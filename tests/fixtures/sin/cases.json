@@ -1,0 +1,27 @@
+[
+ {
+  "name": "base"
+ },
+ {
+  "name": "truncated",
+  "truncate": 29502
+ },
+ {
+  "name": "bad_pointer",
+  "patch": [
+   [
+    18096,
+    3
+   ]
+  ]
+ },
+ {
+  "name": "outside_pointer",
+  "patch": [
+   [
+    10440,
+    4294967280
+   ]
+  ]
+ }
+]

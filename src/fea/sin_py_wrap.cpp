@@ -12,6 +12,9 @@
 #include <nanobind/stl/vector.h>
 
 #include "shell_stress.h"
+#ifdef ADACPP_HAVE_ZLIB
+#include "sin_index.h"
+#endif
 #include "sin_reader.h"
 
 using namespace adacpp::fea::sin;
@@ -255,6 +258,29 @@ void sin_module(nb::module_ &m) {
         },
         "d"_a.noconvert(), "thickness"_a.noconvert(),
         "R-STRESS from D-STRESS (..., 7) and one thickness per leading-axis entry (rows evenly split).");
+
+#ifdef ADACPP_HAVE_ZLIB
+    // sin_index.h. `default_iref` (an int or None) replaces the open's default superelement in the index,
+    // for a caller whose reader has since made another one the active one; left out, the open's.
+    m.def(
+        "build_index",
+        [](const U8In &buf, nb::object default_iref) {
+            IndexOptions opt;
+            if (!default_iref.is(nb::ellipsis()))
+                opt.default_iref = default_iref.is_none() ? std::optional<int64_t>{}
+                                                          : std::optional<int64_t>{nb::cast<int64_t>(default_iref)};
+            std::vector<uint8_t> out;
+            {
+                nb::gil_scoped_release nogil;
+                BufferReader reader(buf.data(), buf.shape(0));
+                out = build_index(reader, opt);
+            }
+            return nb::bytes(reinterpret_cast<const char *>(out.data()), out.size());
+        },
+        "buf"_a, "default_iref"_a.none() = nb::ellipsis(),
+        "The SIN's record index (adapy's sin_index.build_index over a range-streamed open, the same bytes) "
+        "from the whole file as a uint8 array.");
+#endif
 
     nb::class_<CaseIndex>(m, "CaseIndex",
                           "A block's records grouped by first data word (the result case for RV tables), built in "

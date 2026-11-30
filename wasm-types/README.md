@@ -24,11 +24,12 @@ reference for what each argument means.
 | `adacpp_extrude` | **Prismatic extrusion** (section table + per-instance frames -> vertex/index buffers) | `expandBeamSolids` |
 | `adacpp_fea` | **FEA results**: load combinations, derived components and envelopes over baked AFBL/AFEL strides | `combineField`, `envelopeField`, `readBlobHeader`, `version` + [OPFS](#opfs) |
 | `adacpp_clash` | **Convex-contact clash detection** (coal: which members touch or overlap, with contact points, normal, depth, patch area and patch polygon) | `findGlbContacts`, `glbMembers`, `findConvexContacts` |
+| `adacpp_sin` | **Sesam SIN record index** (the `fea.sin_index.bin` adapy opens a SIN from, byte for byte what its `build_index` writes) | `buildSinIndex`, `version` |
 
 The `*_glb`, `brep_writer` and `fea` modules do their file I/O through emscripten's WASMFS (`mod.FS`):
 in-heap by default, and on an OPFS mount in a **dedicated Web Worker**, so multi-GB inputs stream
 through `pread` (bounded RSS) instead of the wasm heap. `adacpp_glb_diff`, `adacpp_extrude` and
-`adacpp_clash` are in-heap only.
+`adacpp_clash` are in-heap only. `adacpp_sin` reads through a callback the host passes (see below).
 
 ## OPFS
 
@@ -81,6 +82,19 @@ mod.FS; // emscripten WASMFS handle, if you need to write the input yourself
 // deflection=2.0, angularDeg=20.0 are the adapy production defaults; meshopt=true compresses.
 const triangles = mod.stepToGlb("/opfs/in.stp", "/opfs/out.glb", "/opfs/spill", 2.0, 20.0, true);
 if (triangles < 0) throw new Error("STEP→GLB failed (I/O error)");
+```
+
+A Sesam SIN's record index, via `adacpp_sin`. The file is never held whole: the module reads 1 MiB
+pages through `read`, synchronously (in the viewer, the source's OPFS copy through a
+`FileSystemSyncAccessHandle`), and keeps at most 64 MiB of them:
+
+```ts
+import createAdacppSin from "./adacpp_sin.js";
+
+const m = await createAdacppSin({ locateFile: (p) => `/wasm/${p}` });
+const r = m.buildSinIndex(size, (offset, length) => bytes /* Uint8Array of exactly `length` */);
+if (r.ok) r.bytes;   // Uint8Array: the index (adapy's sin_index format), the host's own copy
+else r.error;        // why not -- where adapy's open would raise, this refuses
 ```
 
 Prismatic extrusion, via `adacpp_extrude` -- the leanest module here: its core is header-only, so

@@ -166,6 +166,43 @@ if(BUILD_EXTRUDE_WASM)
     return() # standalone target
 endif()
 
+# A Sesam SIN's record index (src/fea/sin_index.h) as a STANDALONE embind wasm module: the browser
+# builds the index of a SIN from its local copy before the bake opens it, instead of walking the file
+# in Pyodide. Reads through a host callback (no file system, no whole file in memory); zlib from
+# emscripten's port for the index's compressed arrays.
+if(BUILD_SIN_WASM)
+    add_executable(
+        adacpp_sin
+        ${CMAKE_SOURCE_DIR}/src/fea/sin_wasm.cpp
+        ${CMAKE_SOURCE_DIR}/src/fea/sin_index.cpp
+    )
+    set_target_properties(
+        adacpp_sin
+        PROPERTIES OUTPUT_NAME "adacpp_sin" SUFFIX ".js"
+    )
+    target_compile_options(
+        adacpp_sin
+        PRIVATE "-sUSE_ZLIB=1" "-fwasm-exceptions"
+    )
+    target_link_options(
+        adacpp_sin
+        PRIVATE
+            "-lembind"
+            "-sUSE_ZLIB=1"
+            "-fwasm-exceptions"
+            "-sALLOW_MEMORY_GROWTH=1"
+            "-sMAXIMUM_MEMORY=4294967296"
+            "-sMODULARIZE=1"
+            "-sEXPORT_ES6=1"
+            "-sEXPORT_NAME=createAdacppSin"
+            "-sENVIRONMENT=web,worker,node"
+            "--emit-tsd"
+            "adacpp_sin.d.ts"
+            "-sSTACK_SIZE=1048576"
+    )
+    return() # standalone target
+endif()
+
 # The OCC-free GLB diff (summarise + match + removed overlay) as a STANDALONE embind wasm module —
 # no OCCT, no pyodide, no tinygltf. Reuses the portable diff core (glb_diff_native.h's
 # summarize_glb_buf, RAM-decode path) + meshoptimizer + nlohmann json. Takes two GLB buffers, returns

@@ -134,6 +134,11 @@ jobs:
       - name: build + test the convex-contact clash embind module
         run: pixi run -e wasm test-clash-wasm
 
+      # The SIN record index the browser builds from its local copy of a result file. Checked byte for
+      # byte against the index adapy's own build_index wrote for the committed fixture deck.
+      - name: build + test the SIN record index embind module
+        run: pixi run -e wasm test-sin-wasm
+
       # The OPFS mount the browser workers stream through. node has no OPFS, so this runs the backend
       # against an in-memory stand-in with the same synchronous handle API.
       - name: test the OPFS sync-access-handle backend (STEP->GLB + FEA modules)
