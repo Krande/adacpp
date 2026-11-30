@@ -3,6 +3,12 @@
 The parity cases (tests/fixtures/clash/convex_contact_cases.json) are what coal's own Python bindings
 report for the same meshes -- see tools/gen_clash_cases.py. tools/test_clash_wasm.mjs checks the wasm
 module against the same file.
+
+Parity holds wherever coal's support-set hull is right, which is every case in the fixture. It is not
+right where three or more points of a support set share its lowest y (points along a straight edge of a
+flat face): adacpp replaces that one coal routine (src/clash/coal_support_set_hull.cpp), so such cases
+are not parity cases -- coal's bindings would be the wrong answer -- and are checked for the true overlap
+in every vertex order instead (test_clash_contact_patch_order.py, and the wasm harness).
 """
 
 import json

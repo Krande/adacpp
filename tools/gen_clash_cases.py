@@ -8,6 +8,11 @@ scipy's qhull -- for the patch area. So this runs in an env with coal and scipy,
 
 Every pair is evaluated (no broad phase), so the fixture also checks that adacpp's broad phase drops
 no pair coal would have reported.
+
+Keep the cases clear of support sets with three or more points on their lowest-y line (extra vertices
+along a straight edge of a flat face): there coal's support-set hull depends on the vertex order and
+the standard library, adacpp replaces it (src/clash/coal_support_set_hull.cpp), and coal is not the
+oracle. tests/py/test_clash_contact_patch_order.py covers that case by its true overlap instead.
 """
 
 from __future__ import annotations
