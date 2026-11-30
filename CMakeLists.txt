@@ -46,6 +46,11 @@ option(
     OFF
 )
 option(
+    BUILD_SIN_WASM
+    "Build ONLY the SIN record index wasm module (embind, zlib; no OCCT/pyodide/Python)"
+    OFF
+)
+option(
     BUILD_STP2GLB_STANDALONE
     "Build ONLY the OCC-free STP2GLB CLI — skip OCCT/CGAL/gmsh/IFC/Python"
     OFF
@@ -274,6 +279,7 @@ if(BUILD_WASM)
         AND NOT BUILD_EXTRUDE_WASM
         AND NOT BUILD_FEA_WASM
         AND NOT BUILD_CLASH_WASM
+        AND NOT BUILD_SIN_WASM
     )
         include(cmake/wasm_occt.cmake)
         # gmsh linked into the pyodide extension against the OCCT above. Off unless asked for: the

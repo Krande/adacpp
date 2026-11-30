@@ -124,6 +124,11 @@ jobs:
         # the same C++ the nanobind module ships as adacpp.clash. No OCCT, no file system.
         run: pixi run -e wasm wbuild-clash
 
+      - name: Build the SIN record index wasm module
+        # Standalone embind module over src/fea/sin_index (the same C++ the nanobind module ships as
+        # adacpp.fea.sin.build_index) and emscripten's zlib port. Reads through a host callback.
+        run: pixi run -e wasm wbuild-sin
+
       # Gate the publish on the artifacts actually working. Every step above only COMPILES; this job
       # went straight from "it linked" to pushing to ghcr, where the viewer consumes it. That is how
       # a wheel whose `import adacpp` raised under pyodide became the published artifact — and, later,
@@ -138,8 +143,9 @@ jobs:
           pixi run -e wasm node tools/test_extrude_wasm.mjs
           pixi run -e wasm node tools/test_fea_wasm.mjs
           pixi run -e wasm node tools/test_clash_wasm.mjs build-wasm-clash/wasm_output/adacpp_clash.js tests/fixtures/clash/convex_contact_cases.json
+          pixi run -e wasm node tools/test_sin_wasm.mjs build-wasm-sin/wasm_output tests/fixtures/sin/synthetic.SIN tests/fixtures/sin/base.sin_index.bin
 
-      - name: Stage /out (wheel + manifest + sha + step-glb + glb-diff + ifc-glb + brep-writer + extrude + fea + clash wasm)
+      - name: Stage /out (wheel + manifest + sha + step-glb + glb-diff + ifc-glb + brep-writer + extrude + fea + clash + sin wasm)
         run: |
           mkdir -p out out/wasm
           cp dist/ada_cpp-*.whl out/
@@ -165,13 +171,16 @@ jobs:
           cp build-wasm-clash/wasm_output/adacpp_clash.js out/wasm/
           cp build-wasm-clash/wasm_output/adacpp_clash.wasm out/wasm/
           cp build-wasm-clash/wasm_output/adacpp_clash.d.ts out/wasm/
+          cp build-wasm-sin/wasm_output/adacpp_sin.js out/wasm/
+          cp build-wasm-sin/wasm_output/adacpp_sin.wasm out/wasm/
+          cp build-wasm-sin/wasm_output/adacpp_sin.d.ts out/wasm/
           cp wasm-types/README.md out/wasm/
           cp wasm-types/THIRD_PARTY_LICENSES.txt out/wasm/  # GPL-3.0 notice + permissive-dep attributions
           cd out
           wheel=$(ls ada_cpp-*.whl)
           printf '{"adacpp":"%s"}\n' "$wheel" > manifest.json
           printf '%s\n' "${GITHUB_SHA}" > adacpp.sha
-          echo "Staged $wheel + out/wasm/ (adacpp_step_glb + adacpp_glb_diff + adacpp_ifc_glb + adacpp_brep_writer + adacpp_extrude + adacpp_fea + adacpp_clash .js/.wasm/.d.ts)"
+          echo "Staged $wheel + out/wasm/ (adacpp_step_glb + adacpp_glb_diff + adacpp_ifc_glb + adacpp_brep_writer + adacpp_extrude + adacpp_fea + adacpp_clash + adacpp_sin .js/.wasm/.d.ts)"
 
       # Bundle the OCC-free wasm modules (.js + .wasm + generated .d.ts + README) into a single
       # versioned zip, so a release carries both the individual files (fetch just one module) and a
