@@ -358,6 +358,8 @@ if(NOT BUILD_WASM)
     find_package(ZLIB)
     if(ZLIB_FOUND)
         list(APPEND ADA_CPP_LINK_LIBS ZLIB::ZLIB)
+        # The SIN record index (adacpp.fea.sin.build_index) compresses its arrays with zlib.
+        list(APPEND ADA_CPP_SOURCES src/fea/sin_index.cpp)
         message(
             STATUS
             "zlib found: gzip-compressed IFC/STEP input enabled (Python ext)"
