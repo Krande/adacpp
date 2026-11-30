@@ -2,6 +2,15 @@
 
 
 
+## v0.50.1 (2026-11-30)
+
+### Fix
+
+* fix(clash): a contact patch no longer depends on the order of a mesh&#39;s vertices (#94)
+
+Co-authored-by: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`e1a29f5`](https://github.com/Krande/adacpp/commit/e1a29f58228b92565e4347ba7a2f13b2a39a94f2))
+
+
 ## v0.50.0 (2026-11-30)
 
 ### Feature
