@@ -232,6 +232,63 @@ for (const [hull, tol, areaRtol] of [[ false, TOL, AREA_RTOL ], [ true, TOL, ARE
     check("glbMembers with an unknown upAxis is an error", typeof badAxis.error === "string", badAxis.error);
 }
 
+// A contact patch must not depend on the order of a mesh's vertices (tests/py/test_clash_contact_patch_order.py,
+// the same meshes): a box whose top face has extra vertices along its straight edges, a plate resting on it and
+// overlapping that face by 0.10 x 0.15. Not in the parity fixture: coal's own Python bindings get this wrong in
+// some orderings (src/clash/coal_support_set_hull.cpp), so the check is the overlap itself, in every ordering.
+{
+    console.log("contact patch vs vertex order (box with points along its top edges, plate on top)");
+    const [x0, x1, y0, y1, z1] = [ 0.0, 0.15, 0.0, 0.2, 0.15 ];
+    const corners = [ [ x0, y0 ], [ x1, y0 ], [ x1, y1 ], [ x0, y1 ] ];
+    const top = [];
+    for (let e = 0; e < 4; ++e) {
+        const [a, b] = [ corners[e], corners[(e + 1) % 4] ];
+        for (let s = 0; s < 4; ++s)
+            top.push([ a[0] + (s / 4) * (b[0] - a[0]), a[1] + (s / 4) * (b[1] - a[1]), z1 ]);
+    }
+    const nt = top.length, bot = nt, ctr = nt + 4;
+    const boxV = [...top, ...corners.map(([ x, y ]) => [x, y, 0.0]), [ (x0 + x1) / 2, (y0 + y1) / 2, z1 ] ];
+    const boxT = [ [ bot, bot + 2, bot + 1 ], [ bot, bot + 3, bot + 2 ] ];
+    for (let k = 0; k < nt; ++k) {
+        const side = Math.floor(k / 4);
+        boxT.push([ ctr, k, (k + 1) % nt ], [ k, bot + side, (k + 1) % nt ],
+                  [ (k + 1) % nt, bot + side, bot + ((side + 1) % 4) ]);
+    }
+    const z = 0.15;
+    const plate = {
+        vertices : [
+            [ 0.05, 0.05, z ], [ 0.25, 0.05, z ], [ 0.25, 0.2, z ], [ 0.05, 0.2, z ], [ 0.05, 0.05, z + 0.01 ],
+            [ 0.25, 0.05, z + 0.01 ], [ 0.25, 0.2, z + 0.01 ], [ 0.05, 0.2, z + 0.01 ]
+        ],
+        triangles : [
+            [ 0, 2, 1 ], [ 0, 3, 2 ], [ 4, 5, 6 ], [ 4, 6, 7 ], [ 0, 1, 5 ], [ 0, 5, 4 ], [ 1, 2, 6 ], [ 1, 6, 5 ],
+            [ 2, 3, 7 ], [ 2, 7, 6 ], [ 3, 0, 4 ], [ 3, 4, 7 ]
+        ]
+    };
+    const OVERLAP = 0.1 * 0.15, ORDERINGS = 200;
+    let seed = 1; // a fixed LCG: the same orderings on every run
+    const rand = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32;
+    for (const hull of [false, true]) {
+        const wrong = [];
+        for (let k = 0; k < ORDERINGS; ++k) {
+            const perm = boxV.map((_, i) => i);
+            for (let i = perm.length - 1; k > 0 && i > 0; --i) {
+                const j = Math.floor(rand() * (i + 1));
+                [perm[i], perm[j]] = [ perm[j], perm[i] ];
+            }
+            const inv = new Array(perm.length);
+            perm.forEach((p, i) => (inv[p] = i));
+            const box = {vertices : perm.map((p) => boxV[p]), triangles : boxT.map((t) => t.map((v) => inv[v]))};
+            const r = Module.findConvexContacts(...soup([ box, plate ]), 0.01, 1e-6, 1e-3, hull);
+            const area = r.error ? r.error : r.contactArea.length === 1 ? r.contactArea[0] : null;
+            if (typeof area !== "number" || Math.abs(area - OVERLAP) > 1e-9)
+                wrong.push([ k, area ]);
+        }
+        check(`hull=${hull}: the overlap in all ${ORDERINGS} orderings`, wrong.length === 0,
+              wrong.length ? `${wrong.length} wrong, e.g. ${JSON.stringify(wrong.slice(0, 5))}` : `${OVERLAP} m2`);
+    }
+}
+
 // Malformed input is an {error}, not a trap.
 const bad = Module.findConvexContacts(new Float64Array(9), new Uint32Array([ 0, 3 ]), new Uint32Array([ 0, 1, 5 ]),
                                       new Uint32Array([ 0, 1 ]), 0.01, 1e-6, 1e-3, false);

@@ -12,7 +12,16 @@
 #   - against cmake/coal/include: coal's three generated headers (config/deprecated/warning.hh) and a
 #     shim for the one Boost.Math constant (pi) the collision code uses;
 #   - against the conda env's Eigen, the same one the rest of adacpp links.
-# No coal source is patched.
+#
+# ONE coal function is replaced, nothing else is changed: details::computeSupportSetConvexHull, the
+# 2D hull of a support set that the contact patch is clipped with. coal v3.0.4's Graham scan sorts
+# with a comparator that is not a strict weak ordering when three or more support points share the
+# lowest y (points along a straight edge of a flat face), so the patch depends on the vertex order
+# and on the standard library. support_functions.cpp is compiled from a copy in the build tree whose
+# only edit renames coal's definition (to ...Coal, then unused); src/clash/coal_support_set_hull.cpp
+# defines the function under its own name. Why, and what stays bit-identical to coal: see that file.
+# The copy is made at configure time and fails the configure if coal's definition is not found, so a
+# coal bump cannot silently drop the replacement.
 #
 # Bumping coal: change the URL + hash, the version in cmake/coal/include/coal/config.hh, and diff
 # coal's src/CMakeLists.txt source list against COAL_SOURCES below.
@@ -121,6 +130,37 @@ set(COAL_SOURCES
     hfield.cpp
 )
 list(TRANSFORM COAL_SOURCES PREPEND ${COAL_SOURCE_DIR}/src/)
+
+# support_functions.cpp with coal's computeSupportSetConvexHull renamed out of the way (see the top of
+# this file). configure_file(COPYONLY) rewrites the copy only when it changes, so a reconfigure does not
+# rebuild it.
+set(_coal_sf ${COAL_SOURCE_DIR}/src/narrowphase/support_functions.cpp)
+set(_coal_sf_copy ${CMAKE_BINARY_DIR}/coal_replaced/support_functions.cpp)
+file(READ ${_coal_sf} _coal_sf_text)
+set(_coal_hull_def
+    "void computeSupportSetConvexHull(SupportSet::Polygon& cloud,"
+)
+string(
+    REPLACE
+    "${_coal_hull_def}"
+    "void computeSupportSetConvexHullCoal(SupportSet::Polygon& cloud,"
+    _coal_sf_replaced
+    "${_coal_sf_text}"
+)
+if(_coal_sf_replaced STREQUAL _coal_sf_text)
+    message(
+        FATAL_ERROR
+        "deps_coal: '${_coal_hull_def}' not found in ${_coal_sf}; re-check src/clash/coal_support_set_hull.cpp against this coal"
+    )
+endif()
+file(WRITE ${_coal_sf_copy}.in "${_coal_sf_replaced}")
+configure_file(${_coal_sf_copy}.in ${_coal_sf_copy} COPYONLY)
+list(REMOVE_ITEM COAL_SOURCES ${_coal_sf})
+list(
+    APPEND COAL_SOURCES
+    ${_coal_sf_copy}
+    ${CMAKE_SOURCE_DIR}/src/clash/coal_support_set_hull.cpp
+)
 
 # coal + the convex-contact pass on top of it, as ONE static library. Only src/clash is public: coal,
 # Eigen and the shim headers stay private, so no consumer compiles against coal (and the shim never

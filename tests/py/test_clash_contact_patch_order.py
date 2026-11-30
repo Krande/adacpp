@@ -5,12 +5,12 @@ straight edges (collinear points -- valid convex input, and what a CAD tessellat
 and a 0.20 x 0.15 x 0.01 plate lying on it, overlapping the box's top by 0.10 x 0.15. The contact patch is that
 overlap: 15 000 mm2, whatever order the box's vertices come in.
 
-As of 0.50.0 (coal v3.0.4 compiled in, unpatched) it is not. Renumbering the box's vertices -- same points, same
-triangles, nothing geometric changed -- gives a different contact area in a fraction of the orderings, on every
+Up to 0.50.0 (coal v3.0.4 compiled in, unpatched) it was not. Renumbering the box's vertices -- same points, same
+triangles, nothing geometric changed -- gave a different contact area in a fraction of the orderings, on every
 build (MSVC, GCC, clang/wasm) and with ``hull`` True or False: 52 mm2 to 14 000 mm2, and in some orderings no
-contact at all. The contact normal (0, 0, 1) and distance 0 are right in every wrong case; the patch polygon is
-what goes wrong. Which build fails which ordering differs, which is why the same input can measure differently on
-two platforms.
+contact at all. The contact normal (0, 0, 1) and distance 0 were right in every wrong case; the patch polygon was
+what went wrong. Which build failed which ordering differed, which is why the same input could measure differently
+on two platforms. The cause was coal's support-set hull; src/clash/coal_support_set_hull.cpp replaces it.
 """
 
 import numpy as np
@@ -44,10 +44,35 @@ def _box_with_edge_points():
 
 def _plate():
     z = 0.15
-    v = np.array([(0.05, 0.05, z), (0.25, 0.05, z), (0.25, 0.20, z), (0.05, 0.20, z),
-                  (0.05, 0.05, z + 0.01), (0.25, 0.05, z + 0.01), (0.25, 0.20, z + 0.01), (0.05, 0.20, z + 0.01)])
-    t = np.array([(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5),
-                  (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)], dtype=np.uint32)
+    v = np.array(
+        [
+            (0.05, 0.05, z),
+            (0.25, 0.05, z),
+            (0.25, 0.20, z),
+            (0.05, 0.20, z),
+            (0.05, 0.05, z + 0.01),
+            (0.25, 0.05, z + 0.01),
+            (0.25, 0.20, z + 0.01),
+            (0.05, 0.20, z + 0.01),
+        ]
+    )
+    t = np.array(
+        [
+            (0, 2, 1),
+            (0, 3, 2),
+            (4, 5, 6),
+            (4, 6, 7),
+            (0, 1, 5),
+            (0, 5, 4),
+            (1, 2, 6),
+            (1, 6, 5),
+            (2, 3, 7),
+            (2, 7, 6),
+            (3, 0, 4),
+            (3, 4, 7),
+        ],
+        dtype=np.uint32,
+    )
     return v, t
 
 
