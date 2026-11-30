@@ -180,7 +180,10 @@ if(BUILD_SIN_WASM)
         adacpp_sin
         PROPERTIES OUTPUT_NAME "adacpp_sin" SUFFIX ".js"
     )
-    target_compile_options(adacpp_sin PRIVATE "-sUSE_ZLIB=1" "-fwasm-exceptions")
+    target_compile_options(
+        adacpp_sin
+        PRIVATE "-sUSE_ZLIB=1" "-fwasm-exceptions"
+    )
     target_link_options(
         adacpp_sin
         PRIVATE

@@ -14,7 +14,7 @@ if (!dir || !deck) {
     console.error("usage: node tools/test_sin_wasm.mjs <module dir> <deck.SIN> [expected index]");
     process.exit(2);
 }
-const {default: createAdacppSin} = await import(pathToFileURL(path.resolve(dir, "adacpp_sin.js")).href);
+const {default : createAdacppSin} = await import(pathToFileURL(path.resolve(dir, "adacpp_sin.js")).href);
 const m = await createAdacppSin();
 console.log("adacpp_sin", m.version());
 
@@ -44,14 +44,17 @@ console.log(
 // A read that returns less than asked: an error the host sees, not a crash.
 const short = m.buildSinIndex(1 << 20, (o, n) => new Uint8Array(Math.max(0, n - 1)));
 console.log("short read:", short.ok ? "ok?!" : `refused (${short.error})`);
-if (short.ok) process.exit(1);
+if (short.ok)
+    process.exit(1);
 // Bytes with no SIN structure: an index of nothing, as adapy's build_index gives (not an error).
 const empty = m.buildSinIndex(1024, (o, n) => new Uint8Array(n));
 console.log("no structure:", empty.ok ? `index of ${empty.bytes.length} bytes` : `refused (${empty.error})`);
 
 if (expected) {
     const want = fs.readFileSync(expected);
-    const same = want.length === r.bytes.length && Buffer.compare(want, Buffer.from(r.bytes.buffer, r.bytes.byteOffset, r.bytes.length)) === 0;
+    const same = want.length === r.bytes.length &&
+                 Buffer.compare(want, Buffer.from(r.bytes.buffer, r.bytes.byteOffset, r.bytes.length)) === 0;
     console.log(`identical to ${path.basename(expected)}: ${same}`);
-    if (!same) process.exit(1);
+    if (!same)
+        process.exit(1);
 }

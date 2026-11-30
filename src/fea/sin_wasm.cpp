@@ -37,10 +37,8 @@ public:
         val bytes = read_(static_cast<double>(offset), static_cast<double>(length));
         const auto got = bytes["length"].as<std::size_t>();
         if (got != length) {
-            throw std::runtime_error(
-                "read of " + std::to_string(length) + " bytes at " + std::to_string(offset) + " returned " +
-                std::to_string(got)
-            );
+            throw std::runtime_error("read of " + std::to_string(length) + " bytes at " + std::to_string(offset) +
+                                     " returned " + std::to_string(got));
         }
         // A view on this module's memory, filled from the host's array in one copy.
         val(typed_memory_view(length, out)).call<void>("set", bytes);
