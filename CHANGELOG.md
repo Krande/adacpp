@@ -2,6 +2,15 @@
 
 
 
+## v0.50.0 (2026-11-30)
+
+### Feature
+
+* feat(fea): the SIN record index in C++ and as a browser wasm module (adacpp_sin) (#93)
+
+Co-authored-by: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`0d259a6`](https://github.com/Krande/adacpp/commit/0d259a6b0d1366ee8d0e13caed062d8571bd248d))
+
+
 ## v0.49.0 (2026-11-28)
 
 ### Feature
