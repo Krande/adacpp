@@ -17,8 +17,7 @@ import pytest
 
 # Lists the shared libraries mapped into the current process and prints the gmsh ones, one per line.
 # The extension module itself is named _ada_cpp_gmsh_ext, so match on the library's basename prefix.
-_LOADED_GMSH = textwrap.dedent(
-    r"""
+_LOADED_GMSH = textwrap.dedent(r"""
     import os, sys
 
     def loaded_libraries():
@@ -67,8 +66,7 @@ _LOADED_GMSH = textwrap.dedent(
             if base.startswith("gmsh") or base.startswith("libgmsh"):
                 hits.append(path)
         return hits
-    """
-)
+    """)
 
 
 def _run(body: str) -> str:
@@ -80,8 +78,7 @@ def _run(body: str) -> str:
 
 def test_import_and_geometry_do_not_load_gmsh(files_dir, tmp_path):
     stp = files_dir / "flat_plate_abaqus_10x10_m_wColors.stp"
-    out = _run(
-        f"""
+    out = _run(f"""
         import adacpp, adacpp.cad, adacpp.fem
         assert not loaded_gmsh(), loaded_gmsh()
         # geometry-only work: OCCT tessellation, the STEP -> GLB converter, the legacy box mesher
@@ -90,8 +87,7 @@ def test_import_and_geometry_do_not_load_gmsh(files_dir, tmp_path):
             adacpp.cadit.conversion.stp_to_glb({str(stp)!r}, {str(tmp_path / "plate.glb")!r})
             adacpp.visit.get_box_mesh((0, 0, 0), (1, 1, 1))
         print("GMSH:", loaded_gmsh())
-        """
-    )
+        """)
     assert "GMSH: []" in out, out
 
 
@@ -101,14 +97,12 @@ def test_meshing_loads_gmsh_and_still_works(tmp_path):
     if not hasattr(adacpp, "fem"):
         pytest.skip("adacpp.fem is native-only")
     msh = tmp_path / "square.msh"
-    out = _run(
-        f"""
+    out = _run(f"""
         import adacpp
         assert not loaded_gmsh(), loaded_gmsh()
         adacpp.fem.create_gmesh({str(msh)!r})
         from adacpp.fem import create_gmesh  # the old name still imports
         print("GMSH:", loaded_gmsh())
-        """
-    )
+        """)
     assert "GMSH: []" not in out, f"meshing ran but no gmsh library is mapped: {out}"
     assert msh.stat().st_size > 0
