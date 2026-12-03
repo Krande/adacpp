@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.53.0 (2026-12-03)
+
+### Features
+
+- **ifc**: CSG primitives, tessellated face sets and mapped items in the native IFC writer
+  ([#99](https://github.com/Krande/adacpp/pull/99),
+  [`1b4fe59`](https://github.com/Krande/adacpp/commit/1b4fe595b3db6fdc497744b154e383eac17063d7))
+
+
 ## v0.52.0 (2026-12-03)
 
 ### Features
