@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.52.0 (2026-12-03)
+
+### Features
+
+- **ifc**: Material profile sets, parametric and shared profiles, valid tapered profiles in the
+  native IFC writer ([#98](https://github.com/Krande/adacpp/pull/98),
+  [`d25e6d7`](https://github.com/Krande/adacpp/commit/d25e6d74bd79bef40bf739ce86af56426459d048))
+
+
 ## v0.51.0 (2026-12-03)
 
 ### Chores
