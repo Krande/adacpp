@@ -157,6 +157,29 @@ struct Opening {
     std::string blob; //!< NGEOM bytes of the opening's solid (in its placement's frame)
 };
 
+// One representation item of a product body given as such (level 3): a CSG primitive
+// ("block", "cylinder", "cone", "sphere", "pyramid": IfcBlock, IfcRightCircularCylinder,
+// IfcRightCircularCone, IfcSphere, IfcRectangularPyramid at `position`) or a tessellated face set
+// ("triangulated": IfcTriangulatedFaceSet, "polygonal": IfcPolygonalFaceSet; 0-based indices).
+struct Item {
+    std::string kind;
+    std::array<double, 3> origin{0, 0, 0}, axis{0, 0, 1}, ref{1, 0, 0};
+    std::map<std::string, double> dims; //!< x_length, y_length, z_length, height, radius, bottom_radius
+    std::vector<std::array<double, 3>> coordinates;
+    std::vector<std::vector<int>> faces;                    //!< triangles, or polygon outer loops
+    std::vector<std::vector<std::vector<int>>> inner_faces; //!< polygonal: per face, its holes
+    bool has_closed = false, closed = false;
+    bool has_color = false;
+    std::array<float, 4> color{0.5f, 0.5f, 0.5f, 1.0f};
+};
+
+// A mapped copy of another product's body (level 3): IfcMappedItem of an IfcRepresentationMap of the
+// source's Body representation, by `transform` (column-major, in this product's frame).
+struct MappedItem {
+    std::string source; //!< guid of the product whose Body is mapped
+    Mat4 transform = identity();
+};
+
 // A product record's description (the record's blob is decoded by the caller).
 struct Product {
     Obj obj;
@@ -168,6 +191,8 @@ struct Product {
     std::array<float, 4> color{0.5f, 0.5f, 0.5f, 1.0f};
     std::vector<std::array<double, 3>> axis; //!< product-local polyline ('Axis' representation)
     std::vector<Opening> openings;
+    std::vector<Item> items;        //!< level 3: the body as CSG primitives / tessellated face sets
+    std::vector<MappedItem> mapped; //!< level 3: the body as mapped copies of other products' bodies
 };
 
 struct Group {
@@ -414,6 +439,8 @@ public:
             m.object_placement = mw_->placement(out, local, rel.lp);
             placed_[o.guid] = {m.object_placement, world};
             product = mw_->emit(out, m);
+            if (product)
+                body_rep_[o.guid] = mw_->last_body_rep();
             if (!product && roots.empty()) {
                 issues_.push_back({label, o.guid, "its profile body is not writable"});
                 product = product_without_body(out, p, o, local, world, rel.lp);
@@ -422,28 +449,47 @@ public:
         if (!product) {
             std::vector<long> items;
             std::string rep_type;
-            for (const adacpp::ngeom::NgeomRoot &root : roots) {
-                std::string rt;
-                long solid = em.emit_solid(out, root, rt);
-                if (!solid)
-                    continue;
-                items.push_back(solid);
+            auto add = [&](long item, const std::string &rt) {
+                items.push_back(item);
                 rep_type = rep_type.empty() || rep_type == rt ? rt : std::string("SolidModel");
-                if (p.has_color)
-                    mw_->style(out, solid, p.color);
-                else if (root.has_color)
-                    mw_->style(out, solid, {root.cr, root.cg, root.cb, root.ca});
+            };
+            if (!p.mapped.empty()) {
+                for (const MappedItem &mi : p.mapped)
+                    add(mapped_item(out, mi, label, o.guid), "MappedRepresentation");
+            } else if (!p.items.empty()) {
+                for (const Item &it : p.items) {
+                    std::string rt;
+                    long id = item(out, it, label, rt);
+                    if (it.has_color || p.has_color)
+                        mw_->style(out, id, it.has_color ? it.color : p.color);
+                    add(id, rt);
+                }
+            } else {
+                for (const adacpp::ngeom::NgeomRoot &root : roots) {
+                    std::string rt;
+                    long solid = em.emit_solid(out, root, rt);
+                    if (!solid)
+                        continue;
+                    add(solid, rt);
+                    if (p.has_color)
+                        mw_->style(out, solid, p.color);
+                    else if (root.has_color)
+                        mw_->style(out, solid, {root.cr, root.cg, root.cb, root.ca});
+                }
+                if (!roots.empty() && items.size() < roots.size())
+                    issues_.push_back({label, o.guid,
+                                       std::to_string(roots.size() - items.size()) + " of " +
+                                           std::to_string(roots.size()) + " body solid(s) not writable as IFC"});
             }
-            if (!roots.empty() && items.size() < roots.size())
-                issues_.push_back({label, o.guid,
-                                   std::to_string(roots.size() - items.size()) + " of " + std::to_string(roots.size()) +
-                                       " body solid(s) not writable as IFC"});
             std::vector<long> reps;
             if (p.axis.size() >= 2)
                 reps.push_back(mw_->axis_rep(out, p.axis));
-            if (!items.empty())
+            if (!items.empty()) {
                 reps.push_back(mw_->entity(out, "IFCSHAPEREPRESENTATION(#" + std::to_string(ctx_body_) + ",'Body','" +
                                                     rep_type + "'," + me::MemberWriter::refs(items) + ")"));
+                if (p.mapped.empty())
+                    body_rep_[o.guid] = reps.back();
+            }
             long pds = reps.empty()
                            ? 0
                            : mw_->entity(out, "IFCPRODUCTDEFINITIONSHAPE($,$," + me::MemberWriter::refs(reps) + ")");
@@ -571,6 +617,131 @@ public:
     }
 
 private:
+    std::map<std::string, long> body_rep_; //!< product guid -> its Body IfcShapeRepresentation
+    std::map<std::string, long> maps_;     //!< product guid -> IfcRepresentationMap of that Body
+
+    long point3(std::string &out, const std::array<double, 3> &p) {
+        return mw_->entity(out, "IFCCARTESIANPOINT(" + me::MemberWriter::p3(p) + ")");
+    }
+    long dir3(std::string &out, const std::array<double, 3> &v) {
+        return mw_->entity(out, "IFCDIRECTION(" + me::MemberWriter::p3(v) + ")");
+    }
+    std::string ref(long id) const {
+        return "#" + std::to_string(id);
+    }
+
+    // A mapped copy of a product's Body (the source must already be written: records stream in order).
+    long mapped_item(std::string &out, const MappedItem &mi, const std::string &label, const std::string &guid) {
+        auto rep = body_rep_.find(mi.source);
+        if (rep == body_rep_.end())
+            throw std::invalid_argument("native IFC writer: '" + label + "' maps the body of '" + mi.source +
+                                        "', which is not a product with a body written before it");
+        long map = 0;
+        auto m = maps_.find(mi.source);
+        if (m != maps_.end()) {
+            map = m->second;
+        } else {
+            long o = point3(out, {0, 0, 0});
+            long a = mw_->entity(out, "IFCAXIS2PLACEMENT3D(" + ref(o) + ",$,$)");
+            map = mw_->entity(out, "IFCREPRESENTATIONMAP(" + ref(a) + "," + ref(rep->second) + ")");
+            maps_[mi.source] = map;
+        }
+        const Mat4 &T = mi.transform;
+        auto len = [](double a, double b, double c) { return std::sqrt(a * a + b * b + c * c); };
+        const double sx = len(T[0], T[1], T[2]), sy = len(T[4], T[5], T[6]), sz = len(T[8], T[9], T[10]);
+        if (!(sx > 0 && sy > 0 && sz > 0))
+            throw std::invalid_argument("native IFC writer: '" + label + "' has a degenerate mapped-item transform");
+        long ax = dir3(out, {T[0] / sx, T[1] / sx, T[2] / sx}), ay = dir3(out, {T[4] / sy, T[5] / sy, T[6] / sy}),
+             az = dir3(out, {T[8] / sz, T[9] / sz, T[10] / sz}), org = point3(out, {T[12], T[13], T[14]});
+        long op = mw_->entity(out, "IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM(" + ref(ax) + "," + ref(ay) + "," +
+                                       ref(org) + "," + me::real(sx) + "," + ref(az) + "," + me::real(sy) + "," +
+                                       me::real(sz) + ")");
+        (void) guid;
+        return mw_->entity(out, "IFCMAPPEDITEM(" + ref(map) + "," + ref(op) + ")");
+    }
+
+    // A CSG primitive or a tessellated face set (Item).
+    long item(std::string &out, const Item &it, const std::string &label, std::string &rep_type) {
+        auto dim = [&](const char *k) {
+            auto d = it.dims.find(k);
+            if (d == it.dims.end() || !(d->second > 0))
+                throw std::invalid_argument("native IFC writer: '" + label + "' item '" + it.kind + "' needs " + k +
+                                            " > 0");
+            return me::real(d->second);
+        };
+        auto position = [&]() {
+            long o = point3(out, it.origin);
+            return ref(mw_->entity(out, "IFCAXIS2PLACEMENT3D(" + ref(o) + "," + ref(dir3(out, it.axis)) + "," +
+                                            ref(dir3(out, it.ref)) + ")"));
+        };
+        rep_type = "CSG";
+        if (it.kind == "block")
+            return mw_->entity(out, "IFCBLOCK(" + position() + "," + dim("x_length") + "," + dim("y_length") + "," +
+                                        dim("z_length") + ")");
+        if (it.kind == "cylinder")
+            return mw_->entity(out, "IFCRIGHTCIRCULARCYLINDER(" + position() + "," + dim("height") + "," +
+                                        dim("radius") + ")");
+        if (it.kind == "cone")
+            return mw_->entity(out, "IFCRIGHTCIRCULARCONE(" + position() + "," + dim("height") + "," +
+                                        dim("bottom_radius") + ")");
+        if (it.kind == "sphere")
+            return mw_->entity(out, "IFCSPHERE(" + position() + "," + dim("radius") + ")");
+        if (it.kind == "pyramid")
+            return mw_->entity(out, "IFCRECTANGULARPYRAMID(" + position() + "," + dim("x_length") + "," +
+                                        dim("y_length") + "," + dim("height") + ")");
+        if (it.kind != "triangulated" && it.kind != "polygonal")
+            throw std::invalid_argument("native IFC writer: '" + label + "' has an item of unknown kind '" + it.kind +
+                                        "'");
+        rep_type = "Tessellation";
+        const long n = (long) it.coordinates.size();
+        if (n < 3 || it.faces.empty())
+            throw std::invalid_argument("native IFC writer: '" + label + "' " + it.kind +
+                                        " item needs coordinates and faces");
+        std::string pts = "(";
+        for (long i = 0; i < n; ++i)
+            pts += (i ? "," : "") + me::MemberWriter::p3(it.coordinates[i]);
+        pts += ")";
+        long pl = mw_->entity(out, "IFCCARTESIANPOINTLIST3D(" + pts + (ifc4x3_ ? ",$)" : ")"));
+        auto loop = [&](const std::vector<int> &ix, size_t min) {
+            if (ix.size() < min)
+                throw std::invalid_argument("native IFC writer: '" + label + "' has a face with too few corners");
+            std::string s = "(";
+            for (size_t k = 0; k < ix.size(); ++k) {
+                if (ix[k] < 0 || ix[k] >= n)
+                    throw std::invalid_argument("native IFC writer: '" + label + "' has a face index out of range");
+                s += (k ? "," : "") + std::to_string(ix[k] + 1);
+            }
+            return s + ")";
+        };
+        const std::string closed = it.has_closed ? (it.closed ? ".T." : ".F.") : "$";
+        if (it.kind == "triangulated") {
+            std::string tris = "(";
+            for (size_t f = 0; f < it.faces.size(); ++f) {
+                if (it.faces[f].size() != 3)
+                    throw std::invalid_argument("native IFC writer: '" + label +
+                                                "' triangulated face is not a triangle");
+                tris += (f ? "," : "") + loop(it.faces[f], 3);
+            }
+            tris += ")";
+            return mw_->entity(out, "IFCTRIANGULATEDFACESET(" + ref(pl) + ",$," + closed + "," + tris + ",$)");
+        }
+        std::vector<long> faces;
+        for (size_t f = 0; f < it.faces.size(); ++f) {
+            const bool holes = f < it.inner_faces.size() && !it.inner_faces[f].empty();
+            if (!holes) {
+                faces.push_back(mw_->entity(out, "IFCINDEXEDPOLYGONALFACE(" + loop(it.faces[f], 3) + ")"));
+                continue;
+            }
+            std::string inner = "(";
+            for (size_t h = 0; h < it.inner_faces[f].size(); ++h)
+                inner += (h ? "," : "") + loop(it.inner_faces[f][h], 3);
+            faces.push_back(
+                mw_->entity(out, "IFCINDEXEDPOLYGONALFACEWITHVOIDS(" + loop(it.faces[f], 3) + "," + inner + "))"));
+        }
+        return mw_->entity(out, "IFCPOLYGONALFACESET(" + ref(pl) + "," + closed + "," + me::MemberWriter::refs(faces) +
+                                    ",$)");
+    }
+
     struct Placed {
         long lp = 0;
         Mat4 world = identity();

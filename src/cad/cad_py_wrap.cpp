@@ -5019,6 +5019,50 @@ inline pe::Product product(const nb::handle &h) {
         p.has_color = true;
     }
     p.axis = points(get(d, "axis"));
+    if (nb::object its = get(d, "items"); !its.is_none())
+        for (nb::handle ih : nb::cast<nb::sequence>(its)) {
+            nb::dict id = nb::cast<nb::dict>(ih);
+            pe::Item it;
+            it.kind = nb::cast<std::string>(id["kind"]);
+            if (nb::object pos = get(id, "position"); !pos.is_none()) {
+                nb::dict pd = nb::cast<nb::dict>(pos);
+                if (nb::object v = get(pd, "origin"); !v.is_none())
+                    it.origin = member_parse::v3(v);
+                if (nb::object v = get(pd, "axis"); !v.is_none())
+                    it.axis = member_parse::v3(v);
+                if (nb::object v = get(pd, "ref"); !v.is_none())
+                    it.ref = member_parse::v3(v);
+            }
+            for (const char *k : {"x_length", "y_length", "z_length", "height", "radius", "bottom_radius"})
+                if (nb::object v = get(id, k); !v.is_none())
+                    it.dims[k] = nb::cast<double>(v);
+            it.coordinates = points(get(id, "coordinates"));
+            if (nb::object fs = get(id, "faces"); !fs.is_none())
+                for (nb::handle fh : nb::cast<nb::sequence>(fs))
+                    it.faces.push_back(nb::cast<std::vector<int>>(fh));
+            if (nb::object fs = get(id, "inner_faces"); !fs.is_none())
+                for (nb::handle fh : nb::cast<nb::sequence>(fs))
+                    it.inner_faces.push_back(fh.is_none() ? std::vector<std::vector<int>>{}
+                                                          : nb::cast<std::vector<std::vector<int>>>(fh));
+            if (nb::object c = get(id, "closed"); !c.is_none()) {
+                it.closed = nb::cast<bool>(c);
+                it.has_closed = true;
+            }
+            if (nb::object c = get(id, "color"); !c.is_none()) {
+                it.color = nb::cast<std::array<float, 4>>(c);
+                it.has_color = true;
+            }
+            p.items.push_back(std::move(it));
+        }
+    if (nb::object ms = get(d, "mapped_items"); !ms.is_none())
+        for (nb::handle mh : nb::cast<nb::sequence>(ms)) {
+            nb::dict md = nb::cast<nb::dict>(mh);
+            pe::MappedItem mi;
+            mi.source = nb::cast<std::string>(md["source"]);
+            if (nb::object t = get(md, "transform"); !t.is_none())
+                mi.transform = mat16(t);
+            p.mapped.push_back(std::move(mi));
+        }
     if (nb::object ops = get(d, "openings"); !ops.is_none())
         for (nb::handle oh : nb::cast<nb::sequence>(ops)) {
             pe::Opening op;
@@ -5365,6 +5409,9 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_ifc_impl(nb::iterable records
     // relationship guids live in a namespace disjoint from the proxies' and the spatial tree's.
     adacpp::ifc_member_emit::MemberWriter members([&]() { return em.alloc_id(); },
                                                   [](uint64_t n) { return ifc_guid(0xD0000000ull + n); }, 6, 11);
+    const bool ifc4x3 = schema.rfind("IFC4X3", 0) == 0;
+    em.set_ifc4x3(ifc4x3);
+    members.set_ifc4x3(ifc4x3);
     long sid = 0;
     for (nb::handle item : records) {
         NgeomEmitRecord rec = parse_ngeom_record(item);
@@ -5454,6 +5501,7 @@ stream_ngeom_to_ifc_model_impl(nb::iterable records, const std::string &out_path
     };
     const long last = W.write_header(buf);
     BrepEmitter em(last, nullptr, deflection, angular_deg);
+    em.set_ifc4x3(W.ifc4x3());
     adacpp::ifc_member_emit::MemberWriter mw([&]() { return em.alloc_id(); }, [&](uint64_t) { return W.next_guid(); },
                                              W.body_context(), 0);
     W.begin(buf, mw);
@@ -6351,7 +6399,7 @@ void cad_module(nb::module_ &m) {
         "build without this function ignores that element (and needs a blob). Bumped when the "
         "description's meaning changes; adding a key does not need a bump.");
     m.def(
-        "ifc_writer_records_version", []() { return 2; },
+        "ifc_writer_records_version", []() { return 3; },
         "Version of the full IFC writer stream_ngeom_to_ifc offers: 0 (absent) = no `model` argument; "
         "1 = `model` (project, owner history, spatial structure, groups/systems, types, relations), "
         "generic product descriptions (any class, caller GUIDs, material, psets/qsets, openings, "
@@ -6359,7 +6407,10 @@ void cad_module(nb::module_ &m) {
         "strict / warn report of what was not written; 2 = members' material through "
         "IfcMaterialProfileSetUsage (material_profile), parametric profiles of any IfcProfileDef class "
         "(profile kind 'parametric'), profiles shared by key, and a tapered extrusion's end profile as "
-        "an IfcDerivedProfileDef of its start where it is one scaled. See docs/ifc_writer_records.md.");
+        "an IfcDerivedProfileDef of its start where it is one scaled; 3 = product bodies as CSG "
+        "primitives and tessellated face sets ('items'), mapped copies of another product's body "
+        "('mapped_items': IfcMappedItem / IfcRepresentationMap), and TRI_MESH blobs as "
+        "IfcTriangulatedFaceSet. See docs/ifc_writer_records.md.");
 
     m.def(
         "ngeom_mesh_record_tags",

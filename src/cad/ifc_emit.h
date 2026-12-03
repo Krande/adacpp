@@ -134,10 +134,40 @@ public:
             rep_type = "AdvancedSweptSolid";
             return emit_swept_disk(out, *root.sweep);
         }
+        if (root.trimesh) {
+            rep_type = "Tessellation";
+            return emit_trimesh(out, *root.trimesh);
+        }
         return 0;
     }
 
+    // The schema point lists are written for: IFC4X3 adds IfcCartesianPointList.TagList.
+    void set_ifc4x3(bool v) {
+        ifc4x3_ = v;
+    }
+
+    // A pre-triangulated body (TRI_MESH) -> IfcTriangulatedFaceSet, as the triangles are; 0 if empty.
+    long emit_trimesh(std::string &out, const TriMeshN &tm) {
+        if (tm.positions.size() < 3 || tm.indices.size() < 3)
+            return 0;
+        std::string pts = "IfcCartesianPointList3D((";
+        for (size_t i = 0; i < tm.positions.size(); ++i) {
+            const Vec3 p = tp(tm.positions[i]);
+            pts += (i ? ",(" : "(") + ifc_real(p.x) + "," + ifc_real(p.y) + "," + ifc_real(p.z) + ")";
+        }
+        pts += ifc4x3_ ? "),$)" : "))";
+        long pl = emit(out, pts);
+        std::string tris = "(";
+        for (size_t t = 0; t + 2 < tm.indices.size(); t += 3)
+            tris += (t ? ",(" : "(") + std::to_string(tm.indices[t] + 1) + "," + std::to_string(tm.indices[t + 1] + 1) +
+                    "," + std::to_string(tm.indices[t + 2] + 1) + ")";
+        tris += ")";
+        ++stats_.faces_out;
+        return emit(out, "IfcTriangulatedFaceSet(#" + std::to_string(pl) + ",$,$," + tris + ",$)");
+    }
+
 private:
+    bool ifc4x3_ = true;
     long nid_;
     const double *tf_;
     double deflection_, angular_;
