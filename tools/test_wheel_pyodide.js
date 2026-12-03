@@ -204,18 +204,28 @@ def write_ifc():
             "profile": ipe, "extrusion": ext, "material": {"name": "S355"},
             "material_profile": {"name": "IPE300", "set_name": "IPE300", "cardinal_point": 5},
             "psets": {"Properties": {"a": 1, "nested": {"b": "c"}}}}
-    stats = cad.stream_ngeom_to_ifc([("B1", b"", None, None, None, beam)], "/model.ifc", model=model, strict=True)
+    box = {"ifc_class": "IfcBuildingElementProxy", "guid": "0Pyodide00000000000005", "name": "box",
+           "parent": "0Pyodide00000000000003",
+           "items": [{"kind": "block", "x_length": 1.0, "y_length": 2.0, "z_length": 3.0},
+                     {"kind": "triangulated", "coordinates": [(0, 0, 0), (1, 0, 0), (0, 1, 0)], "faces": [[0, 1, 2]]}]}
+    copy = {"ifc_class": "IfcBuildingElementProxy", "guid": "0Pyodide00000000000006", "name": "copy",
+            "parent": "0Pyodide00000000000003", "mapped_items": [{"source": "0Pyodide00000000000005"}]}
+    records = [("B1", b"", None, None, None, beam), ("box", b"", None, None, None, box),
+               ("copy", b"", None, None, None, copy)]
+    stats = cad.stream_ngeom_to_ifc(records, "/model.ifc", model=model, strict=True)
     text = open("/model.ifc").read()
     return {"level": cad.ifc_writer_records_version(), "out": stats["solids_out"],
             "has": [k for k in ("IFCBEAM(", "IFCBUILDINGSTOREY(", "IFCMATERIALPROFILESETUSAGE(", "IFCISHAPEPROFILEDEF(",
-                                "IFCDISTRIBUTIONSYSTEM(", "IFCCOMPLEXPROPERTY(", "0Pyodide00000000000004") if k in text]}
+                                "IFCDISTRIBUTIONSYSTEM(", "IFCCOMPLEXPROPERTY(", "0Pyodide00000000000004", "IFCBLOCK(",
+                                "IFCTRIANGULATEDFACESET(", "IFCREPRESENTATIONMAP(", "IFCMAPPEDITEM(") if k in text]}
 `);
         const r = pyjson(py, "stream_ngeom_to_ifc(model=)", "write_ifc()");
         if (r) {
-            check("ifc_writer_records_version() >= 2 in the browser", r.level >= 2, `level=${r.level}`);
-            check("the beam is written", r.out === 1, `solids_out=${r.out}`);
-            check("project, spatial structure, material profile set, parametric profile, system, complex property",
-                  r.has.length === 7, JSON.stringify(r.has));
+            check("ifc_writer_records_version() >= 3 in the browser", r.level >= 3, `level=${r.level}`);
+            check("the beam, the box and its mapped copy are written", r.out === 3, `solids_out=${r.out}`);
+            check("project, spatial structure, material profile set, parametric profile, system, complex property, " +
+                      "CSG and tessellated items, mapped items",
+                  r.has.length === 11, JSON.stringify(r.has));
         }
     }
 

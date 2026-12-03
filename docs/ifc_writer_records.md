@@ -17,7 +17,8 @@ Callers gate on the probes; a build without a probe has level 0.
 |---|---|---|
 | `ifc_member_records_version()` | 1 | a record's sixth element may be a **member** description (IfcBeam / IfcColumn / IfcMember / IfcPlate / IfcSlab / IfcBuildingElementProxy with axis, profile, cuts, material, property sets) |
 | `ifc_writer_records_version()` | 1 | the `model` argument (project, owner history, spatial structure, groups and systems, types, relationships); **product** descriptions of any class; tapered extrusion, sweep and revolve bodies; quantity sets, ports, openings on any product; `strict` and the `skipped` report |
-| `ifc_writer_records_version()` | 2 | adds `material_profile` (a member's material through `IfcMaterialProfileSetUsage`), `"parametric"` profiles of any `IfcProfileDef` class, profiles shared by `key`, and a tapered extrusion's end profile written as an `IfcDerivedProfileDef` of its start when it is the start scaled (released in the version after 0.51.0) |
+| `ifc_writer_records_version()` | 2 | adds `material_profile` (a member's material through `IfcMaterialProfileSetUsage`), `"parametric"` profiles of any `IfcProfileDef` class, profiles shared by `key`, and a tapered extrusion's end profile written as an `IfcDerivedProfileDef` of its start when it is the start scaled (released in 0.52.0) |
+| `ifc_writer_records_version()` | 3 | adds product bodies given as `items` (CSG primitives `IfcBlock` / `IfcRightCircularCylinder` / `IfcRightCircularCone` / `IfcSphere` / `IfcRectangularPyramid`, tessellated `IfcTriangulatedFaceSet` / `IfcPolygonalFaceSet`), `mapped_items` (`IfcMappedItem` of a shared `IfcRepresentationMap` of another product's body), TRI_MESH blobs written as `IfcTriangulatedFaceSet`, and point lists stated per schema (no `TagList` in IFC4) |
 
 Adding an optional key does not bump a level; a change of meaning does.
 
@@ -100,6 +101,12 @@ containers at all, into one `IfcSpatialZone` `Model`.
 | `revolve` | `{"profile", "axis": ((x, y, z), (dx, dy, dz)), "angle": radians, "position"?}` -> `IfcRevolvedAreaSolid` |
 | `cuts` | half-space cuts as for member records -> `IfcBooleanClippingResult` |
 | `material_profile` | (level 2) `{"name", "description", "category", "priority", "set_name", "set_description", "cardinal_point"}` -> the `material` and the body's profile as `IfcMaterialProfile` in an `IfcMaterialProfileSet`, associated through `IfcMaterialProfileSetUsage` (`CardinalPoint`) instead of the bare material. Sets and usages are shared by identical statements; one `IfcRelAssociatesMaterial` per usage |
+| `items` | (level 3) the body as representation items, in the product's own frame (instead of the blob): `{"kind": "block", "position"?, "x_length", "y_length", "z_length"}`, `{"kind": "cylinder", "position"?, "height", "radius"}`, `{"kind": "cone", "position"?, "height", "bottom_radius"}`, `{"kind": "sphere", "position"?, "radius"}`, `{"kind": "pyramid", "position"?, "x_length", "y_length", "height"}` (representation type `CSG`, the primitives as adapy's writer states them, not wrapped in `IfcCsgSolid`); `{"kind": "triangulated", "coordinates": [(x, y, z)], "faces": [[i, j, k]], "closed"?}` and `{"kind": "polygonal", "coordinates", "faces": [[i, ...]], "inner_faces"?: per face [[i, ...]], "closed"?}` (0-based indices; `Tessellation`). Each item may carry its own `color` |
+| `mapped_items` | (level 3) `[{"source": guid, "transform"?: 16 floats}]`: the body as `IfcMappedItem`s of one shared `IfcRepresentationMap` (identity origin) of the source product's Body, each by an `IfcCartesianTransformationOperator3DnonUniform` (axes normalised, their lengths the scales) in this product's frame; representation type `MappedRepresentation`. The source must be written earlier in the stream and have a body of its own |
+
+A blob root that is a pre-triangulated body (NGEOM TRI_MESH) is written as an
+`IfcTriangulatedFaceSet` (level 3); B-rep roots, including B-spline faces, are written as an
+`IfcAdvancedBrep` (as before: a curved plate's thick shell is a product with that blob).
 
 Profiles and curves are the member records' forms: a profile is
 `{"kind": "curves" | "circle" | "circle_hollow" | "parametric", "name", "outer", "inners", "radius",

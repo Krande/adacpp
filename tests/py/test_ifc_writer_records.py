@@ -975,3 +975,284 @@ def test_level2_parity_with_ifcopenshell_beam_writer(beams_written):
     native = {g: _oracle_beam_facts(native_f.by_guid(g)) for g in oracle}
     diffs = {(g, k): (oracle[g][k], native[g][k]) for g in oracle for k in oracle[g] if oracle[g][k] != native[g][k]}
     assert diffs == {}
+
+
+# -- level 3: CSG primitives, tessellated face sets, mapped items, TRI_MESH and B-spline bodies ------
+
+_CUBE = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)]
+_CUBE_QUADS = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]]
+_TET = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)]
+_TET_TRIS = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]
+_POS = {"origin": (0.0, 0.0, 0.0), "axis": (0.0, 0.0, 1.0), "ref": (1.0, 0.0, 0.0)}
+
+# kind -> (item, expected body bbox size)
+_ITEMS = {
+    "block": ({"kind": "block", "position": _POS, "x_length": 1.0, "y_length": 2.0, "z_length": 3.0}, (1, 2, 3)),
+    "cylinder": ({"kind": "cylinder", "position": _POS, "height": 2.0, "radius": 0.5}, (1, 1, 2)),
+    "cone": ({"kind": "cone", "position": _POS, "height": 2.0, "bottom_radius": 0.5}, (1, 1, 2)),
+    "sphere": ({"kind": "sphere", "position": _POS, "radius": 0.75}, (1.5, 1.5, 1.5)),
+    "pyramid": ({"kind": "pyramid", "position": _POS, "x_length": 1.0, "y_length": 2.0, "height": 1.5}, (1, 2, 1.5)),
+    "triangulated": ({"kind": "triangulated", "coordinates": _TET, "faces": _TET_TRIS, "closed": True}, (1, 1, 1)),
+    "polygonal": ({"kind": "polygonal", "coordinates": _CUBE, "faces": _CUBE_QUADS, "closed": True}, (1, 1, 1)),
+}
+# ifcopenshell (0.9) builds no shape for IfcRightCircularCylinder / IfcRightCircularCone, whoever
+# writes them: their geometry is checked by attribute, not by the oracle's mesh.
+_NO_ORACLE_GEOMETRY = ("cylinder", "cone")
+_ITEM_CLASS = {
+    "block": "IfcBlock", "cylinder": "IfcRightCircularCylinder", "cone": "IfcRightCircularCone",
+    "sphere": "IfcSphere", "pyramid": "IfcRectangularPyramid", "triangulated": "IfcTriangulatedFaceSet",
+    "polygonal": "IfcPolygonalFaceSet",
+}  # fmt: skip
+
+
+def _tri_mesh_blob() -> bytes:
+    import struct
+
+    payload = struct.pack("<i", len(_TET)) + b"".join(struct.pack("<3d", *p) for p in _TET)
+    flat = [i for t in _TET_TRIS for i in t]
+    payload += struct.pack("<i", len(flat)) + struct.pack(f"<{len(flat)}i", *flat)
+    out = b"ADANGEOM" + struct.pack("<ii", 1, 1) + struct.pack("<ii", 68, len(payload)) + payload
+    return out + struct.pack("<i", 1) + struct.pack("<ii", 0, 3) + b"tet"
+
+
+def _l3_records(spline_blob: bytes):
+    recs = []
+    for n, (kind, (item, _size)) in enumerate(_ITEMS.items()):
+        d = {"ifc_class": "IfcBuildingElementProxy", "guid": _g(n, "3It"), "name": kind, "parent": _g(3),
+             "placement": _at(100 + 3 * n, 0, 0), "items": [item], "color": [0.8, 0.2, 0.2, 1.0]}  # fmt: skip
+        recs.append((kind, b"", None, None, None, d))
+    # a pre-triangulated body (TRI_MESH) through the blob
+    recs.append(("trimesh", _tri_mesh_blob(), None, None, None,
+                 {"ifc_class": "IfcBuildingElementProxy", "guid": _g(50, "3It"), "name": "trimesh", "parent": _g(3),
+                  "placement": _at(130, 0, 0)}))  # fmt: skip
+    # mapped copies of the block's body: two items, one scaled 2x
+    scaled = [2.0, 0, 0, 0, 0, 2.0, 0, 0, 0, 0, 2.0, 0, 5.0, 0, 0, 1.0]
+    recs.append(("instances", b"", None, None, None,
+                 {"ifc_class": "IfcBuildingElementProxy", "guid": _g(60, "3It"), "name": "instances", "parent": _g(3),
+                  "placement": _at(140, 0, 0),
+                  "mapped_items": [{"source": _g(0, "3It"), "transform": _I}, {"source": _g(0, "3It"),
+                                                                              "transform": scaled}]}))  # fmt: skip
+    recs.append(("instance2", b"", None, None, None,
+                 {"ifc_class": "IfcBuildingElementProxy", "guid": _g(61, "3It"), "name": "instance2", "parent": _g(3),
+                  "placement": _at(160, 0, 0), "mapped_items": [{"source": _g(0, "3It")}]}))  # fmt: skip
+    # a curved (B-spline) plate body through the blob
+    recs.append(("spline", spline_blob, None, None, None,
+                 {"ifc_class": "IfcPlate", "guid": _g(70, "3It"), "name": "spline", "parent": _g(3),
+                  "placement": _at(170, 0, 0)}))  # fmt: skip
+    return recs
+
+
+@pytest.fixture(scope="module")
+def spline_blob(tmp_path_factory) -> bytes:
+    """An NGEOM blob of a closed shell with one B-spline face (a unit cube whose top is a degree-1x1
+    B-spline surface), authored with ifcopenshell and read by the native reader."""
+    import ifcopenshell.api.project as proj
+
+    f = proj.create_file("IFC4X3")
+    P = [f.createIfcCartesianPoint(tuple(map(float, p))) for p in _CUBE]
+    V = [f.createIfcVertexPoint(p) for p in P]
+    edges = {}
+
+    def edge(a, b):
+        key = (min(a, b), max(a, b))
+        if key not in edges:
+            line = f.createIfcPolyline([P[key[0]], P[key[1]]])
+            edges[key] = f.createIfcEdgeCurve(V[key[0]], V[key[1]], line, True)
+        return f.createIfcOrientedEdge(None, None, edges[key], key == (a, b))
+
+    def plane(origin, normal):
+        ax = f.createIfcAxis2Placement3D(f.createIfcCartesianPoint(origin), f.createIfcDirection(normal), None)
+        return f.createIfcPlane(ax)
+
+    planes = [plane((0., 0., 0.), (0., 0., -1.)), None, plane((0., 0., 0.), (0., -1., 0.)),
+              plane((1., 0., 0.), (1., 0., 0.)), plane((0., 1., 0.), (0., 1., 0.)),
+              plane((0., 0., 0.), (-1., 0., 0.))]  # fmt: skip
+    top = f.createIfcBSplineSurfaceWithKnots(
+        1, 1, [[P[4], P[7]], [P[5], P[6]]], "UNSPECIFIED", False, False, False, [2, 2], [2, 2], [0.0, 1.0],
+        [0.0, 1.0], "UNSPECIFIED")  # fmt: skip
+    faces = []
+    for k, quad in enumerate(_CUBE_QUADS):
+        loop = f.createIfcEdgeLoop([edge(quad[i], quad[(i + 1) % 4]) for i in range(4)])
+        surf = top if k == 1 else planes[k]
+        faces.append(f.createIfcAdvancedFace([f.createIfcFaceOuterBound(loop, True)], surf, True))
+    brep = f.createIfcAdvancedBrep(f.createIfcClosedShell(faces))
+    ctx = f.createIfcGeometricRepresentationContext(None, "Model", 3, 1e-5,
+                                                    f.createIfcAxis2Placement3D(P[0], None, None), None)  # fmt: skip
+    rep = f.createIfcShapeRepresentation(ctx, "Body", "AdvancedBrep", [brep])
+    pr = f.createIfcProject(ios.guid.new(), None, "p", None, None, None, None, [ctx], None)
+    pr.UnitsInContext = f.createIfcUnitAssignment([f.createIfcSIUnit(None, "LENGTHUNIT", None, "METRE")])
+    site = f.createIfcSite(ios.guid.new(), None, "s")
+    f.createIfcRelAggregates(ios.guid.new(), None, None, None, pr, [site])
+    plate = f.createIfcPlate(ios.guid.new(), None, "spline", None, None,
+                             f.createIfcLocalPlacement(None, f.createIfcAxis2Placement3D(P[0], None, None)),
+                             f.createIfcProductDefinitionShape(None, None, [rep]))  # fmt: skip
+    f.createIfcRelContainedInSpatialStructure(ios.guid.new(), None, None, None, [plate], site)
+    path = tmp_path_factory.mktemp("spline") / "spline.ifc"
+    f.write(str(path))
+    ((blob, _meta),) = list(cad.IfcNgeomStream(str(path)))
+    return bytes(blob)
+
+
+@pytest.fixture(scope="module")
+def l3_written(tmp_path_factory, spline_blob):
+    path = tmp_path_factory.mktemp("l3") / "l3.ifc"
+    m = _model()
+    m["groups"], m["types"], m["relations"] = [], [], []
+    stats = cad.stream_ngeom_to_ifc(_l3_records(spline_blob), str(path), model=m, strict=True)
+    return path, stats
+
+
+def test_probe_level_3():
+    assert cad.ifc_writer_records_version() >= 3
+
+
+@pytest.mark.parametrize("schema", ["IFC4X3_ADD2", "IFC4"])
+def test_level3_schema_validation_clean(tmp_path, spline_blob, schema):
+    import ifcopenshell.validate
+
+    path = tmp_path / f"l3_{schema}.ifc"
+    m = _model()
+    m["groups"], m["types"], m["relations"] = [], [], []
+    cad.stream_ngeom_to_ifc(_l3_records(spline_blob), str(path), schema=schema, model=m, strict=True)
+    logger = ifcopenshell.validate.json_logger()
+    ifcopenshell.validate.validate(ios.open(str(path)), logger, express_rules=False)
+    assert logger.statements == []
+
+
+@pytest.mark.parametrize("kind", sorted(_ITEMS))
+def test_items_csg_and_tessellated(l3_written, kind):
+    path, _ = l3_written
+    f = ios.open(str(path))
+    n = list(_ITEMS).index(kind)
+    e = f.by_guid(_g(n, "3It"))
+    (body,) = e.Representation.Representations
+    assert body.RepresentationType == ("Tessellation" if kind in ("triangulated", "polygonal") else "CSG")
+    assert body.Items[0].is_a(_ITEM_CLASS[kind])
+    assert body.Items[0].StyledByItem  # coloured
+    if kind in _NO_ORACLE_GEOMETRY:
+        it = body.Items[0]
+        assert (it.Height, getattr(it, "Radius", None) or it.BottomRadius) == (2.0, 0.5)
+        return
+    lo, hi = _bbox(f, e)
+    assert (hi - lo).tolist() == pytest.approx(list(_ITEMS[kind][1]), abs=1e-3)
+    want_lo = [100 + 3 * n, 0, 0]
+    if kind in ("cylinder", "cone", "sphere"):
+        r = (hi - lo)[0] / 2
+        want_lo = [100 + 3 * n - r, -r, -r if kind == "sphere" else 0]
+    if kind == "pyramid":
+        want_lo = [100 + 3 * n, 0, 0]
+    assert lo.tolist() == pytest.approx(want_lo, abs=1e-3)
+
+
+def test_tri_mesh_blob_is_a_triangulated_face_set(l3_written):
+    path, _ = l3_written
+    f = ios.open(str(path))
+    e = f.by_guid(_g(50, "3It"))
+    item = e.Representation.Representations[0].Items[0]
+    assert item.is_a("IfcTriangulatedFaceSet") and len(item.CoordIndex) == 4
+    lo, hi = _bbox(f, e)
+    assert lo.tolist() == pytest.approx([130, 0, 0], abs=1e-6) and (hi - lo).tolist() == pytest.approx([1, 1, 1])
+
+
+def test_mapped_items_share_one_representation_map(l3_written):
+    path, _ = l3_written
+    f = ios.open(str(path))
+    (rmap,) = f.by_type("IfcRepresentationMap")
+    src = f.by_guid(_g(0, "3It"))
+    assert rmap.MappedRepresentation == src.Representation.Representations[0]
+    inst = f.by_guid(_g(60, "3It"))
+    (rep,) = inst.Representation.Representations
+    assert rep.RepresentationType == "MappedRepresentation" and len(rep.Items) == 2
+    assert all(i.is_a("IfcMappedItem") and i.MappingSource == rmap for i in rep.Items)
+    op = rep.Items[1].MappingTarget
+    assert op.is_a("IfcCartesianTransformationOperator3DnonUniform") and (op.Scale, op.Scale2, op.Scale3) == (2, 2, 2)
+    lo, hi = _bbox(f, inst)
+    # the 1x2x3 block at (140,0,0) and its 2x copy at (145,0,0): 2x4x6 up to x 147
+    assert lo.tolist() == pytest.approx([140, 0, 0], abs=1e-6)
+    assert hi.tolist() == pytest.approx([147, 4, 6], abs=1e-6)
+    lo2, hi2 = _bbox(f, f.by_guid(_g(61, "3It")))
+    assert lo2.tolist() == pytest.approx([160, 0, 0], abs=1e-6) and (hi2 - lo2).tolist() == pytest.approx([1, 2, 3])
+
+
+def test_spline_plate_is_an_advanced_brep(l3_written):
+    path, _ = l3_written
+    f = ios.open(str(path))
+    e = f.by_guid(_g(70, "3It"))
+    (body,) = e.Representation.Representations
+    assert body.RepresentationType == "AdvancedBrep" and body.Items[0].is_a("IfcAdvancedBrep")
+    surfaces = {fc.FaceSurface.is_a() for fc in body.Items[0].Outer.CfsFaces}
+    assert "IfcBSplineSurfaceWithKnots" in surfaces
+    lo, hi = _bbox(f, e)
+    assert lo.tolist() == pytest.approx([170, 0, 0], abs=1e-6) and (hi - lo).tolist() == pytest.approx([1, 1, 1])
+
+
+def test_level3_parity_with_ifcopenshell(l3_written):
+    """The same CSG and tessellated items written through ifcopenshell, placed the same way, give the
+    same geometry when ifcopenshell builds both."""
+    import ifcopenshell.api.context as ctxapi
+    import ifcopenshell.api.project as proj
+    from ifcopenshell.api import root, unit
+
+    f = proj.create_file("IFC4X3")
+    pr = root.create_entity(f, "IfcProject", name="oracle")
+    unit.assign_unit(f, length={"is_metric": True, "raw": "METERS"})
+    model = ctxapi.add_context(f, context_type="Model")
+    body = ctxapi.add_context(f, context_type="Model", context_identifier="Body", target_view="MODEL_VIEW",
+                              parent=model)  # fmt: skip
+    del pr
+    native = ios.open(str(l3_written[0]))
+    for n, (kind, (item, _s)) in enumerate(_ITEMS.items()):
+        pos = f.createIfcAxis2Placement3D(f.createIfcCartesianPoint((0.0, 0.0, 0.0)), f.createIfcDirection((0.0, 0.0, 1.0)),
+                                          f.createIfcDirection((1.0, 0.0, 0.0)))  # fmt: skip
+        if kind == "block":
+            it = f.createIfcBlock(pos, 1.0, 2.0, 3.0)
+        elif kind == "cylinder":
+            it = f.createIfcRightCircularCylinder(pos, 2.0, 0.5)
+        elif kind == "cone":
+            it = f.createIfcRightCircularCone(pos, 2.0, 0.5)
+        elif kind == "sphere":
+            it = f.createIfcSphere(pos, 0.75)
+        elif kind == "pyramid":
+            it = f.createIfcRectangularPyramid(pos, 1.0, 2.0, 1.5)
+        elif kind == "triangulated":
+            pl = f.createIfcCartesianPointList3D([tuple(map(float, p)) for p in _TET])
+            it = f.createIfcTriangulatedFaceSet(pl, None, True, [[i + 1 for i in t] for t in _TET_TRIS], None)
+        else:
+            pl = f.createIfcCartesianPointList3D([tuple(map(float, p)) for p in _CUBE])
+            faces = [f.createIfcIndexedPolygonalFace([i + 1 for i in q]) for q in _CUBE_QUADS]
+            it = f.createIfcPolygonalFaceSet(pl, True, faces, None)
+        rep = f.createIfcShapeRepresentation(body, "Body", "CSG", [it])
+        lp = f.createIfcLocalPlacement(None, f.createIfcAxis2Placement3D(
+            f.createIfcCartesianPoint((100.0 + 3 * n, 0.0, 0.0)), None, None))  # fmt: skip
+        e = f.createIfcBuildingElementProxy(ios.guid.new(), None, kind, None, None, lp,
+                                            f.createIfcProductDefinitionShape(None, None, [rep]))  # fmt: skip
+        ne = native.by_guid(_g(n, "3It"))
+        if kind in _NO_ORACLE_GEOMETRY:  # compared by attribute (Position aside)
+            nit = ne.Representation.Representations[0].Items[0]
+            assert nit.is_a() == it.is_a() and list(nit)[1:] == list(it)[1:], kind
+            continue
+        olo, ohi = _bbox(f, e)
+        nlo, nhi = _bbox(native, ne)
+        assert nlo.tolist() == pytest.approx(olo.tolist(), abs=1e-6), kind
+        assert nhi.tolist() == pytest.approx(ohi.tolist(), abs=1e-6), kind
+
+
+@pytest.mark.parametrize(
+    "item, match",
+    [
+        ({"kind": "torus"}, "unknown kind"),
+        ({"kind": "block", "x_length": 1.0, "y_length": 1.0}, "z_length"),
+        ({"kind": "triangulated", "coordinates": _TET, "faces": [[0, 1, 9]]}, "out of range"),
+    ],
+)
+def test_invalid_items_raise(tmp_path, item, match):
+    d = {"ifc_class": "IfcBuildingElementProxy", "guid": _g(1, "1Bd"), "name": "x", "items": [item]}
+    with pytest.raises(ValueError, match=match):
+        cad.stream_ngeom_to_ifc([("x", b"", None, None, None, d)], str(tmp_path / "bad.ifc"), model={})
+
+
+def test_mapping_an_unwritten_source_raises(tmp_path):
+    d = {"ifc_class": "IfcBuildingElementProxy", "guid": _g(1, "1Bd"), "name": "x",
+         "mapped_items": [{"source": _g(2, "1Bd")}]}  # fmt: skip
+    with pytest.raises(ValueError, match="not a product with a body written before"):
+        cad.stream_ngeom_to_ifc([("x", b"", None, None, None, d)], str(tmp_path / "bad.ifc"), model={})

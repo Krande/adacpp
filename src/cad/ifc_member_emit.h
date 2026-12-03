@@ -141,6 +141,14 @@ public:
         : next_id_(next_id), guid_of_(guid_of), ctx_(ctx), ctx_axis_(ctx), rel_to_(rel_to) {}
 
     // Write every product through the schema table (any class, named attributes) -- the model writer.
+    // The schema the point lists are written for when there is no schema table (legacy path).
+    void set_ifc4x3(bool ifc4x3) {
+        ifc4x3_ = ifc4x3;
+    }
+    // The Body representation of the last member emit() wrote.
+    long last_body_rep() const {
+        return last_body_rep_;
+    }
     void set_schema(const ifc_schema::Schema *schema, bool ifc4x3) {
         schema_ = schema;
         ifc4x3_ = ifc4x3;
@@ -230,6 +238,7 @@ public:
         // 'Clipping' names what the items are; strict readers drop a body whose type says otherwise.
         reps.push_back(e(out, "IFCSHAPEREPRESENTATION(" + ref(ctx_) + ",'Body','" +
                                   (m.cuts.empty() ? rep_type : std::string("Clipping")) + "',(" + ref(item) + "))"));
+        last_body_rep_ = reps.back();
         long pds = e(out, "IFCPRODUCTDEFINITIONSHAPE($,$," + refs(reps) + ")");
         long lp =
             m.object_placement ? m.object_placement : placement(out, m.placement, m.rel_to < 0 ? rel_to_ : m.rel_to);
@@ -448,6 +457,7 @@ private:
     long ctx_, ctx_axis_, rel_to_;
     const ifc_schema::Schema *schema_ = nullptr;
     bool ifc4x3_ = true;
+    long last_body_rep_ = 0;
     std::string oh_ = "$";
     uint64_t gseq_ = 0;
     std::map<std::string, long> materials_;
@@ -554,7 +564,8 @@ private:
         for (size_t i = 0; i < c.points.size(); ++i)
             list += (i ? "," : "") + coords(c.points[i]);
         list += ")";
-        long pl = e(out, std::string(three ? "IFCCARTESIANPOINTLIST3D(" : "IFCCARTESIANPOINTLIST2D(") + list + ",$)");
+        long pl = e(out, std::string(three ? "IFCCARTESIANPOINTLIST3D(" : "IFCCARTESIANPOINTLIST2D(") + list +
+                             (ifc4x3_ ? ",$)" : ")")); // TagList is IFC4X3's
         std::string segs = "$";
         if (c.has_segments) {
             segs = "(";
