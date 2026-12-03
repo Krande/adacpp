@@ -193,7 +193,8 @@ else()
         src/geom/Color.cpp
         src/geom/Models.cpp
         src/geom/geometries.cpp
-        src/fem/simple_mesh.cpp
+        # NOT src/fem/simple_mesh.cpp: it calls gmsh, so it is compiled only into the separate
+        # _ada_cpp_gmsh_ext module (cmake/build_python.cmake) and the core module links no gmsh.
         src/visit/ShapeTesselator.cpp
         src/visit/tess_helpers.cpp
         src/visit/manual/solids/boxes.cpp
@@ -216,7 +217,6 @@ set(ADA_CPP_HEADERS
     src/cadit/occt/step_writer.h
     src/cadit/occt/colors.h
     src/cadit/tinygltf/tiny_helpers.h
-    src/fem/simple_mesh.h
     src/geom/Color.h
     src/geom/geometries.h
     src/helpers/helpers.h
@@ -246,8 +246,13 @@ else()
         src/cadit/occt/occt_py_wrap.cpp
         src/cadit/tinygltf/tiny_py_wrap.cpp
         src/geom/geom_py_wrap.cpp
-        src/fem/fem_py_wrap.cpp
         src/visit/visit_py_wrap.cpp
+    )
+    # The gmsh-backed bindings: their own module, the only one linking gmsh (build_python.cmake).
+    set(ADA_CPP_GMSH_PY_SOURCES
+        src/fem/gmsh_ext_py_wrap.cpp
+        src/fem/fem_py_wrap.cpp
+        src/fem/simple_mesh.cpp
     )
 endif()
 set(ADA_CPP_PY_HEADERS
