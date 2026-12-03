@@ -642,6 +642,12 @@ def test_schema_table_is_current():
     tool = pathlib.Path(__file__).resolve().parents[2] / "tools" / "gen_ifc_schema_table.py"
     if not tool.exists():
         pytest.skip("source tree not available")
+    table = tool.parents[1] / "src" / "cad" / "ifc_schema_table.h"
+    made_with = next(
+        ln.split()[-1] for ln in table.read_text(encoding="utf-8").splitlines() if ln.startswith("// ifcopenshell ")
+    )
+    if made_with != ios.version:
+        pytest.skip(f"table generated with ifcopenshell {made_with}, {ios.version} installed")
     r = subprocess.run([sys.executable, str(tool), "--check"], capture_output=True, text=True, check=False)
     assert r.returncode == 0, r.stderr
 
