@@ -5,4 +5,6 @@
 // not anything meshes. adacpp.fem imports this module on first call instead.
 #include "fem_py_wrap.h"
 
-NB_MODULE(_ada_cpp_gmsh_ext, m) { gmsh_module(m); }
+NB_MODULE(_ada_cpp_gmsh_ext, m) {
+    gmsh_module(m);
+}
