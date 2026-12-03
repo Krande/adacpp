@@ -104,6 +104,8 @@ fit_bspline_face_from_grid = _cad.fit_bspline_face_from_grid
 free_faces = _cad.free_faces
 from_topods_pointer = _cad.from_topods_pointer
 ifc_member_records_version = _cad.ifc_member_records_version
+ifc_schema_entity = _cad.ifc_schema_entity
+ifc_schema_enum = _cad.ifc_schema_enum
 ifc_taxonomy_settings = _cad.ifc_taxonomy_settings
 ifc_writer_records_version = _cad.ifc_writer_records_version
 imprint_advanced_faces = _cad.imprint_advanced_faces
@@ -249,6 +251,8 @@ __all__ = [
     "from_topods_pointer",
     "glb_diff",
     "ifc_member_records_version",
+    "ifc_schema_entity",
+    "ifc_schema_enum",
     "ifc_taxonomy_settings",
     "ifc_writer_records_version",
     "imprint_advanced_faces",

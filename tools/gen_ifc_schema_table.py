@@ -1,23 +1,28 @@
-"""Generate src/cad/ifc_schema_table.h: the attribute layout of every IfcRoot and IfcProfileDef entity, per schema.
+"""Generate src/cad/ifc_schema_table.h: the IFC schemas as the native writer needs them.
 
-The native IFC writer (ifc_product_emit.h) writes any rooted entity -- an IfcPump, an
-IfcDistributionSystem, an IfcBuildingStorey, an IfcRelConnectsPorts -- from a name -> value map.
-To put each value in its place it needs what an SPF writer needs: the entity's attributes in
-order, which are optional, which a subtype re-declares as derived (written ``*``), and what kind of
-value each holds (a string, a real, an enumeration and its items, a reference). ifcopenshell knows
-all of that; adacpp must not need it at runtime (nor in the browser), so it is read here, once, at
-development time, into a plain table compiled into the writer.
+The native IFC writer (ifc_product_emit.h) writes any entity -- an IfcPump, an
+IfcDistributionSystem, an IfcBuildingStorey, an IfcRelConnectsPorts, an IfcTrimmedCurve, an
+IfcGridAxis -- from a name -> value map, nested entities included. To put each value in its place
+it needs what an SPF writer needs: the entity's attributes in order, which are optional, which a
+subtype re-declares as derived (written ``*``), what kind of value each holds (a string, a real,
+an enumeration and its items, a reference, a list), and for references which entities, selects
+and defined types they accept. ifcopenshell knows all of that; adacpp must not need it at runtime
+(nor in the browser), so it is read here, once, at development time, into a plain table compiled
+into the writer.
 
     pixi run -e test python tools/gen_ifc_schema_table.py            # regenerate
     pixi run -e test python tools/gen_ifc_schema_table.py --check    # fail if out of date
 
 Line format (one C string each):
-    N|Entity|Supertype|abstract(0/1)|attr:kind:optional;...|derived attr,...
+    N|Entity|Supertype|abstract(0/1)|attr:kind:optional[:reftype];...|derived attr,...
         own attributes only (a subtype appends to its supertype's); kind is
         S string, R real, I integer, B boolean, L logical, E<Enum> enumeration,
-        X a reference, A a list of references, [S [R [I a list of strings / reals / integers,
-        ? anything else (only the writer itself may fill it).
+        X a reference, A a list of references, [<kind> a list of <kind> (nested: [[R, [A, ...),
+        ? anything else (only the writer itself may fill it). reftype names the entity or select
+        a reference (also inside lists) accepts.
     E|Enum|ITEM,ITEM,...
+    S|Select|Member,Member,...        (entities, selects or defined types)
+    T|DefinedType|kind[:reftype]      (the kind of its value)
 """
 
 from __future__ import annotations
@@ -34,8 +39,8 @@ def _simple_kind(name: str) -> str:
     return {"string": "S", "real": "R", "number": "R", "integer": "I", "boolean": "B", "logical": "L"}.get(name, "?")
 
 
-def _kind(t, enums: dict) -> str:
-    """The value kind of an attribute type."""
+def _kind(t, enums: dict) -> tuple[str, str]:
+    """The value kind of an attribute type, and the entity / select a reference accepts."""
     import ifcopenshell.ifcopenshell_wrapper as w
 
     while True:
@@ -47,38 +52,25 @@ def _kind(t, enums: dict) -> str:
             continue
         break
     if isinstance(t, w.simple_type):
-        return _simple_kind(t.declared_type())
+        return _simple_kind(t.declared_type()), ""
     if isinstance(t, w.enumeration_type):
         enums[t.name()] = list(t.enumeration_items())
-        return "E" + t.name()
+        return "E" + t.name(), ""
     if isinstance(t, (w.entity, w.select_type)):
-        return "X"
+        return "X", t.name()
     if isinstance(t, w.aggregation_type):
-        inner = _kind(t.type_of_element(), enums)
-        if inner in ("X", "A"):
-            return "A"
-        if inner in ("S", "R", "I"):
-            return "[" + inner
-        return "?"
-    return "?"
+        inner, ref = _kind(t.type_of_element(), enums)
+        if inner == "?":
+            return "?", ""
+        if inner == "X":
+            return "A", ref
+        return "[" + inner, ref
+    return "?", ""
 
 
-# The roots of the tabled entities: every rooted object, and every profile definition (parametric
-# profiles -- IfcIShapeProfileDef, IfcRectangleHollowProfileDef, ... -- are written by name too).
-_ROOTS = ("IfcRoot", "IfcProfileDef")
-
-
-def _rooted(schema) -> list:
-    out = []
-    for d in schema.declarations():
-        if not hasattr(d, "supertype") or not hasattr(d, "all_attributes"):
-            continue
-        e = d
-        while e is not None and e.name() not in _ROOTS:
-            e = e.supertype()
-        if e is not None:
-            out.append(d)
-    return sorted(out, key=lambda d: d.name())
+def _attr(name: str, kind: tuple[str, str], optional: bool) -> str:
+    k, ref = kind
+    return f"{name}:{k}:{1 if optional else 0}" + (f":{ref}" if ref else "")
 
 
 def _lines(schema_name: str) -> list[str]:
@@ -87,18 +79,22 @@ def _lines(schema_name: str) -> list[str]:
     schema = w.schema_by_name(schema_name)
     enums: dict[str, list[str]] = {}
     lines = []
-    for e in _rooted(schema):
+    entities = sorted((d for d in schema.declarations() if isinstance(d, w.entity)), key=lambda d: d.name())
+    for e in entities:
         sup = e.supertype()
-        own = []
-        for a in e.attributes():
-            own.append(f"{a.name()}:{_kind(a.type_of_attribute(), enums)}:{1 if a.optional() else 0}")
+        own = [_attr(a.name(), _kind(a.type_of_attribute(), enums), a.optional()) for a in e.attributes()]
         derived = [a.name() for a, d in zip(e.all_attributes(), e.derived()) if d]
         lines.append(
             f"N|{e.name()}|{sup.name() if sup else '-'}|{1 if e.is_abstract() else 0}|{';'.join(own)}|{','.join(derived)}"
         )
-    # Enumerations of the owner history's own (non-rooted) entities the writer also states.
-    for name in ("IfcRoleEnum", "IfcStateEnum", "IfcChangeActionEnum"):
-        enums[name] = list(schema.declaration_by_name(name).enumeration_items())
+    for d in sorted((d for d in schema.declarations() if isinstance(d, w.select_type)), key=lambda d: d.name()):
+        lines.append(f"S|{d.name()}|{','.join(sorted(m.name() for m in d.select_list()))}")
+    for d in sorted((d for d in schema.declarations() if isinstance(d, w.type_declaration)), key=lambda d: d.name()):
+        k, ref = _kind(d.declared_type(), enums)
+        lines.append(f"T|{d.name()}|{k}" + (f":{ref}" if ref else ""))
+    for d in schema.declarations():
+        if isinstance(d, w.enumeration_type):
+            enums[d.name()] = list(d.enumeration_items())
     for name in sorted(enums):
         lines.append(f"E|{name}|{','.join(enums[name])}")
     return lines
@@ -109,8 +105,8 @@ def render() -> str:
 
     parts = [
         "// GENERATED by tools/gen_ifc_schema_table.py from ifcopenshell's schema definitions -- do not edit.",
-        "// The attribute layout of every IfcRoot and IfcProfileDef entity in each schema the native IFC",
-        "// writer emits; read by ifc_product_emit.h (format: see the generator's docstring).",
+        "// Every entity's attribute layout, every select and defined type, every enumeration, in each schema",
+        "// the native IFC writer emits; read by ifc_schema.h (format: see the generator's docstring).",
         f"// ifcopenshell {ifcopenshell.version}",
         "#pragma once",
         "",

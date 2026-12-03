@@ -570,7 +570,7 @@ def test_guids_never_shared_between_models(tmp_path, box_blob):
 @pytest.mark.parametrize(
     "bad, match",
     [
-        ({"ifc_class": "IfcNoSuchThing"}, "not an IfcRoot entity"),
+        ({"ifc_class": "IfcNoSuchThing"}, "not an entity of the schema"),
         ({"ifc_class": "IfcElement"}, "abstract"),
         ({"predefined_type": "NOT_AN_ITEM", "ifc_class": "IfcPump"}, "not an item"),
         ({"guid": "short"}, "not a 22-character"),
@@ -1255,4 +1255,304 @@ def test_mapping_an_unwritten_source_raises(tmp_path):
     d = {"ifc_class": "IfcBuildingElementProxy", "guid": _g(1, "1Bd"), "name": "x",
          "mapped_items": [{"source": _g(2, "1Bd")}]}  # fmt: skip
     with pytest.raises(ValueError, match="not a product with a body written before"):
+        cad.stream_ngeom_to_ifc([("x", b"", None, None, None, d)], str(tmp_path / "bad.ifc"), model={})
+
+
+# -- level 4: entity values (curves, grids, alignment directrices), cuts on any body, wire bodies,
+# unused materials, schema queries ----------------------------------------------------------------
+
+
+def _e(cls, **attrs):
+    return {"ifc_class": cls, "attributes": attrs}
+
+
+def _pt(*c):
+    return _e("IfcCartesianPoint", Coordinates=[float(x) for x in c])
+
+
+def _dir(*c):
+    return _e("IfcDirection", DirectionRatios=[float(x) for x in c])
+
+
+def _pv(x):
+    return {"type": "IfcParameterValue", "value": float(x)}
+
+
+def _half_ellipse_profile(a=1.0, b=0.5):
+    """x >= 0 half of an ellipse (semi axes a along x, b along y) closed along the y axis: the profile
+    of a revolved half-ellipsoid (adapy's PrimRevolve with an elliptical arc)."""
+    ell = _e("IfcEllipse", Position=_e("IfcAxis2Placement2D", Location=_pt(0, 0)), SemiAxis1=a, SemiAxis2=b)
+    arc = _e("IfcTrimmedCurve", BasisCurve=ell, Trim1=[_pv(-math.pi / 2)], Trim2=[_pv(math.pi / 2)],
+             SenseAgreement=True, MasterRepresentation="PARAMETER")  # fmt: skip
+    line = _e("IfcPolyline", Points=[_pt(0, b), _pt(0, -b)])
+    seg = lambda c: _e("IfcCompositeCurveSegment", Transition="CONTINUOUS", SameSense=True, ParentCurve=c)
+    outer = _e("IfcCompositeCurve", Segments=[seg(arc), seg(line)], SelfIntersect=False)
+    return {"kind": "parametric", "ifc_class": "IfcArbitraryClosedProfileDef", "name": "half-ellipse",
+            "attributes": {"OuterCurve": outer}}  # fmt: skip
+
+
+def _trimmed_circle_axis(r=2.0, angle=math.pi / 2):
+    circ = _e("IfcCircle", Position=_e("IfcAxis2Placement3D", Location=_pt(0, 0, 0)), Radius=r)
+    return _e("IfcTrimmedCurve", BasisCurve=circ, Trim1=[_pv(0.0), _pt(r, 0, 0)],
+              Trim2=[_pv(angle), _pt(r * math.cos(angle), r * math.sin(angle), 0)], SenseAgreement=True,
+              MasterRepresentation="PARAMETER")  # fmt: skip
+
+
+def _alignment_directrix(length=10.0):
+    """An alignment-style directrix: an IfcCompositeCurve of IfcCurveSegments (IFC4X3)."""
+    line = _e("IfcLine", Pnt=_pt(0, 0, 0), Dir=_e("IfcVector", Orientation=_dir(1, 0, 0), Magnitude=1.0))
+    seg = _e("IfcCurveSegment", Transition="CONTINUOUS",
+             Placement=_e("IfcAxis2Placement3D", Location=_pt(0, 0, 0)),
+             SegmentStart={"type": "IfcLengthMeasure", "value": 0.0},
+             SegmentLength={"type": "IfcLengthMeasure", "value": length}, ParentCurve=line)  # fmt: skip
+    return _e("IfcCompositeCurve", Segments=[seg], SelfIntersect=False)
+
+
+def _l4_model():
+    m = _model()
+    m["groups"], m["types"], m["relations"] = [], [], []
+    m["spatial"].append({"ifc_class": "IfcGrid", "guid": _g(1, "3Gr"), "name": "Grid", "parent": _g(3),
+                         "grid_axes": {"u": [{"tag": "A", "points": [(0, 0, 0), (10, 0, 0)]},
+                                             {"tag": "B", "points": [(0, 5, 0), (10, 5, 0)]}],
+                                       "v": [{"tag": "1", "points": [(0, 0, 0), (0, 5, 0)]}]}})  # fmt: skip
+    m["materials"] = [{"name": "Unused", "category": "Steel"}, {"name": "S355", "category": "Steel"}]
+    return m
+
+
+def _l4_records(box: bytes, schema="IFC4X3_ADD2"):
+    rect = {"kind": "curves", "outer": _rect(0.2, 0.2)}
+    cone = {"kind": "curves", "outer": {"kind": "indexed", "points": [(0, 0), (0.5, 0), (0, 2)],
+                                        "segments": [("line", (1, 2)), ("line", (2, 3)), ("line", (3, 1))]}}  # fmt: skip
+    recs = [
+        # a revolved beam: the trimmed-circle axis (as adapy's create_ifc_trimmed_curve)
+        ("revbeam", b"", None, None, None,
+         {"ifc_class": "IfcBeam", "guid": _g(1, "2Rv"), "name": "revbeam", "parent": _g(3),
+          "placement": _at(200, 0, 0), "axis": _trimmed_circle_axis(),
+          "revolve": {"profile": rect, "position": {"origin": (2, 0, 0), "axis": (0, -1, 0), "ref": (1, 0, 0)},
+                      "axis": ((-2, 0, 0), (0, 1, 0)), "angle": math.pi / 2},
+          "material": {"name": "S355"}}),
+        # a revolved half-ellipsoid (elliptical arc in the profile)
+        ("ellipsoid", b"", None, None, None,
+         {"ifc_class": "IfcBuildingElementProxy", "guid": _g(2, "2Rv"), "name": "ellipsoid", "parent": _g(3),
+          "placement": _at(210, 0, 0),
+          "revolve": {"profile": _half_ellipse_profile(), "axis": ((0, 0, 0), (0, 1, 0)), "angle": 2 * math.pi}}),
+        # a cone as a swept primitive (a right triangle revolved about its axis)
+        ("swept cone", b"", None, None, None,
+         {"ifc_class": "IfcBuildingElementProxy", "guid": _g(3, "2Rv"), "name": "swept cone", "parent": _g(3),
+          "placement": _at(220, 0, 0),
+          "revolve": {"profile": cone, "position": {"origin": (0, 0, 0), "axis": (0, -1, 0), "ref": (1, 0, 0)},
+                      "axis": ((0, 0, 0), (0, 1, 0)), "angle": 2 * math.pi}}),
+        # half-space cuts on a CSG body and on a blob (swept) body
+        ("cut block", b"", None, None, None,
+         {"ifc_class": "IfcBuildingElementProxy", "guid": _g(4, "2Rv"), "name": "cut block", "parent": _g(3),
+          "placement": _at(230, 0, 0), "items": [_ITEMS["block"][0]],
+          "cuts": [{"origin": (0, 0, 1.5), "normal": (0, 0, 1), "agreement": True}]}),
+        ("cut blob", box, None, None, None,
+         {"ifc_class": "IfcBuildingElementProxy", "guid": _g(5, "2Rv"), "name": "cut blob", "parent": _g(3),
+          "placement": _at(240, 0, 0), "cuts": [{"origin": (0, 0, 1.0), "normal": (0, 0, -1), "agreement": True}]}),
+        # wire-only bodies: a polyline curve item and a curve entity item
+        ("wire", b"", None, None, None,
+         {"ifc_class": "IfcBuildingElementProxy", "guid": _g(6, "2Rv"), "name": "wire", "parent": _g(3),
+          "placement": _at(250, 0, 0),
+          "items": [{"kind": "curve", "curve": {"kind": "polyline", "points": [(0, 0, 0), (1, 0, 0), (1, 1, 0)]}}]}),
+        ("arc wire", b"", None, None, None,
+         {"ifc_class": "IfcBuildingElementProxy", "guid": _g(7, "2Rv"), "name": "arc wire", "parent": _g(3),
+          "placement": _at(260, 0, 0), "items": [{"kind": "entity", "entity": _trimmed_circle_axis()}]}),
+    ]  # fmt: skip
+    if schema.startswith("IFC4X3"):
+        recs.append(
+            ("alignment sweep", b"", None, None, None,
+             {"ifc_class": "IfcBuildingElementProxy", "guid": _g(8, "2Rv"), "name": "alignment sweep",
+              "parent": _g(3), "placement": _at(270, 0, 0),
+              "sweep": {"profile": rect, "directrix": _alignment_directrix(), "fixed_reference": (0, 0, 1)}}))  # fmt: skip
+    return recs
+
+
+@pytest.fixture(scope="module")
+def l4_written(tmp_path_factory, box_blob):
+    path = tmp_path_factory.mktemp("l4") / "l4.ifc"
+    stats = cad.stream_ngeom_to_ifc(_l4_records(box_blob), str(path), model=_l4_model(), strict=True)
+    return path, stats
+
+
+def test_probe_level_4():
+    assert cad.ifc_writer_records_version() >= 4
+
+
+@pytest.mark.parametrize("schema", ["IFC4X3_ADD2", "IFC4"])
+def test_level4_schema_validation_clean(tmp_path, box_blob, schema):
+    import ifcopenshell.validate
+
+    path = tmp_path / f"l4_{schema}.ifc"
+    cad.stream_ngeom_to_ifc(_l4_records(box_blob, schema), str(path), schema=schema, model=_l4_model(), strict=True)
+    logger = ifcopenshell.validate.json_logger()
+    ifcopenshell.validate.validate(ios.open(str(path)), logger, express_rules=False)
+    assert logger.statements == []
+
+
+def test_trimmed_circle_axis(l4_written):
+    f = ios.open(str(l4_written[0]))
+    beam = f.by_guid(_g(1, "2Rv"))
+    axis, body = beam.Representation.Representations
+    assert axis.RepresentationIdentifier == "Axis" and axis.RepresentationType == "Curve3D"
+    (tc,) = axis.Items
+    assert tc.is_a("IfcTrimmedCurve") and tc.BasisCurve.is_a("IfcCircle") and tc.BasisCurve.Radius == 2.0
+    assert tc.Trim1[0].is_a("IfcParameterValue") and tc.Trim1[0].wrappedValue == 0.0
+    assert tc.Trim2[1].is_a("IfcCartesianPoint") and tc.MasterRepresentation == "PARAMETER"
+    assert body.Items[0].is_a("IfcRevolvedAreaSolid")
+
+
+def test_elliptical_profile_revolve(l4_written):
+    f = ios.open(str(l4_written[0]))
+    e = f.by_guid(_g(2, "2Rv"))
+    solid = e.Representation.Representations[0].Items[0]
+    assert solid.is_a("IfcRevolvedAreaSolid")
+    seg = solid.SweptArea.OuterCurve.Segments[0].ParentCurve
+    assert seg.is_a("IfcTrimmedCurve") and seg.BasisCurve.is_a("IfcEllipse")
+    lo, hi = _bbox(f, e)
+    assert lo.tolist() == pytest.approx([209, -0.5, -1], abs=2e-2)
+    assert hi.tolist() == pytest.approx([211, 0.5, 1], abs=2e-2)
+
+
+def test_swept_cone(l4_written):
+    f = ios.open(str(l4_written[0]))
+    e = f.by_guid(_g(3, "2Rv"))
+    assert e.Representation.Representations[0].Items[0].is_a("IfcRevolvedAreaSolid")
+    lo, hi = _bbox(f, e)
+    assert (hi - lo).tolist() == pytest.approx([1, 1, 2], abs=2e-2)
+
+
+def test_half_space_cuts_on_shapes(l4_written):
+    f = ios.open(str(l4_written[0]))
+    blk = f.by_guid(_g(4, "2Rv"))
+    (rep,) = blk.Representation.Representations
+    assert rep.RepresentationType == "CSG" and rep.Items[0].is_a() == "IfcBooleanResult"
+    assert rep.Items[0].SecondOperand.is_a("IfcHalfSpaceSolid")
+    lo, hi = _bbox(f, blk)
+    assert (lo[2], hi[2]) == pytest.approx((1.5, 3.0), abs=1e-6)  # the part below z=1.5 is cut away
+    blob = f.by_guid(_g(5, "2Rv"))
+    (rep,) = blob.Representation.Representations
+    assert rep.RepresentationType == "Clipping" and rep.Items[0].is_a("IfcBooleanClippingResult")
+    lo, hi = _bbox(f, blob)
+    assert (lo[2], hi[2]) == pytest.approx((0.0, 1.0), abs=1e-6)  # the part above z=1 is cut away
+
+
+def test_wire_bodies(l4_written):
+    f = ios.open(str(l4_written[0]))
+    for n, cls in ((6, "IfcPolyline"), (7, "IfcTrimmedCurve")):
+        (rep,) = f.by_guid(_g(n, "2Rv")).Representation.Representations
+        assert rep.RepresentationType == "Curve3D" and rep.Items[0].is_a(cls)
+
+
+def test_grid_axes(l4_written):
+    import ifcopenshell.util.element as ue
+
+    f = ios.open(str(l4_written[0]))
+    grid = f.by_guid(_g(1, "3Gr"))
+    assert grid.is_a("IfcGrid") and [a.AxisTag for a in grid.UAxes] == ["A", "B"]
+    assert [a.AxisTag for a in grid.VAxes] == ["1"] and grid.UAxes[1].AxisCurve.Points[0].Coordinates == (0.0, 5.0, 0.0)
+    assert ue.get_container(grid) == f.by_guid(_g(3))
+
+
+def test_alignment_sweep(l4_written):
+    f = ios.open(str(l4_written[0]))
+    e = f.by_guid(_g(8, "2Rv"))
+    solid = e.Representation.Representations[0].Items[0]
+    assert solid.is_a("IfcFixedReferenceSweptAreaSolid")
+    seg = solid.Directrix.Segments[0]
+    assert seg.is_a("IfcCurveSegment") and seg.SegmentLength.wrappedValue == 10.0
+    assert seg.SegmentLength.is_a("IfcLengthMeasure")
+
+
+def test_unused_material_is_written(l4_written):
+    f = ios.open(str(l4_written[0]))
+    names = sorted(m.Name for m in f.by_type("IfcMaterial"))
+    assert names == ["S355", "Unused"]  # one per name, the used one shared
+    used = {r.RelatingMaterial.Name for r in f.by_type("IfcRelAssociatesMaterial")}
+    assert "Unused" not in used and "S355" in used
+
+
+def _ios_from_tree(f, v):
+    """The oracle: the same entity tree created through ifcopenshell."""
+    if isinstance(v, dict) and "ifc_class" in v:
+        return f.create_entity(v["ifc_class"], **{k: _ios_from_tree(f, x) for k, x in v["attributes"].items()})
+    if isinstance(v, dict) and set(v) == {"type", "value"}:
+        return f.create_entity(v["type"], v["value"])
+    if isinstance(v, (list, tuple)):
+        return [_ios_from_tree(f, x) for x in v]
+    return v
+
+
+def test_level4_parity_with_ifcopenshell(l4_written):
+    """The same entity trees created through ifcopenshell read back with the same attributes."""
+    oracle = ios.file(schema="IFC4X3_ADD2")
+    native = ios.open(str(l4_written[0]))
+
+    def same(a, b):
+        if isinstance(a, ios.entity_instance):
+            if a.is_a() != b.is_a():
+                return False
+            if not a.is_entity():
+                return a.wrappedValue == pytest.approx(b.wrappedValue)
+            return all(same(x, y) for x, y in zip(list(a), list(b)))
+        if isinstance(a, tuple):
+            return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+        if isinstance(a, float):
+            return a == pytest.approx(b)
+        return a == b
+
+    ax = native.by_guid(_g(1, "2Rv")).Representation.Representations[0].Items[0]
+    assert same(_ios_from_tree(oracle, _trimmed_circle_axis()), ax)
+    prof = native.by_guid(_g(2, "2Rv")).Representation.Representations[0].Items[0].SweptArea.OuterCurve
+    assert same(_ios_from_tree(oracle, _half_ellipse_profile()["attributes"]["OuterCurve"]), prof)
+    dx = native.by_guid(_g(8, "2Rv")).Representation.Representations[0].Items[0].Directrix
+    assert same(_ios_from_tree(oracle, _alignment_directrix()), dx)
+
+
+def test_schema_queries():
+    pump = cad.ifc_schema_entity("IFC4X3_ADD2", "IfcPump")
+    assert pump["is_element"] and pump["is_product"] and not pump["abstract"] and not pump["is_spatial"]
+    assert "ENDSUCTION" in pump["predefined_items"] and pump["supertype"] == "IfcFlowMovingDevice"
+    assert [a["name"] for a in pump["attributes"]][:3] == ["GlobalId", "OwnerHistory", "Name"]
+    assert cad.ifc_schema_entity("IFC4X3_ADD2", "IfcElement")["abstract"]
+    assert cad.ifc_schema_entity("IFC4", "IfcBuildingStorey")["is_spatial"]
+    assert cad.ifc_schema_entity("IFC4", "IfcNoSuch") is None
+    assert "WATERSUPPLY" in cad.ifc_schema_enum("IFC4X3_ADD2", "IfcDistributionSystemEnum")
+    assert cad.ifc_schema_enum("IFC4", "IfcNoSuchEnum") is None
+    # the query agrees with ifcopenshell's schema
+    import ifcopenshell.ifcopenshell_wrapper as w
+
+    for schema in ("IFC4", "IFC4X3_ADD2"):
+        decl = w.schema_by_name(schema).declaration_by_name("IfcTank")
+        got = cad.ifc_schema_entity(schema, "IfcTank")
+        assert [a["name"] for a in got["attributes"]] == [a.name() for a in decl.all_attributes()]
+
+
+_CIRCLE = _e("IfcCircle", Position=_e("IfcAxis2Placement3D", Location=_pt(0, 0, 0)), Radius=1.0)
+_BAD_ENTITY_VALUES = [
+    # a point where a curve is wanted
+    (
+        {"axis": _e("IfcTrimmedCurve", BasisCurve=_pt(0, 0, 0), Trim1=[_pv(0)], Trim2=[_pv(1)], SenseAgreement=True,
+                    MasterRepresentation="PARAMETER")},
+        "takes IfcCurve",
+    ),
+    # a label where a trimming select (point or parameter value) is wanted
+    (
+        {"axis": _e("IfcTrimmedCurve", BasisCurve=_CIRCLE, Trim1=[{"type": "IfcLabel", "value": "x"}],
+                    Trim2=[_pv(1)], SenseAgreement=True, MasterRepresentation="PARAMETER")},
+        "not a value of type",
+    ),
+    ({"items": [{"kind": "entity", "entity": _e("IfcNoSuch")}]}, "not an entity of the schema"),
+    # a valid control case: a cut CSG body
+    ({"items": [_ITEMS["block"][0]], "cuts": [{"origin": (0, 0, 0), "normal": (0, 0, 1), "agreement": True}]}, None),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("attrs, match", _BAD_ENTITY_VALUES)
+def test_invalid_entity_values_raise(tmp_path, attrs, match):
+    d = {"ifc_class": "IfcBuildingElementProxy", "guid": _g(1, "1Bd"), "name": "x", **attrs}
+    if match is None:  # a valid control case
+        cad.stream_ngeom_to_ifc([("x", b"", None, None, None, d)], str(tmp_path / "ok.ifc"), model={}, strict=True)
+        return
+    with pytest.raises(ValueError, match=match):
         cad.stream_ngeom_to_ifc([("x", b"", None, None, None, d)], str(tmp_path / "bad.ifc"), model={})

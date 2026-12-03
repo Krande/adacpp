@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -39,13 +40,16 @@ namespace adacpp::ifc_member_emit {
 
 // A value as its writer types it (a property, an attribute).
 struct Value {
-    enum class Kind { None, Real, Int, Bool, Text, List, Map } kind = Kind::None;
+    // Entity: an entity instance to write, `s` its class, `fields` its attributes by name (values
+    // may be entities again). Typed: a defined-type value for a select attribute, `s` the type
+    // (IfcParameterValue, IfcLabel, ...), items[0] its value.
+    enum class Kind { None, Real, Int, Bool, Text, List, Map, Entity, Typed } kind = Kind::None;
     double d = 0.0;
     long long i = 0;
     bool b = false;
     std::string s;
     std::vector<Value> items;
-    std::vector<std::pair<std::string, Value>> fields; //!< Kind::Map (a nested set of properties)
+    std::vector<std::pair<std::string, Value>> fields; //!< Kind::Map (nested properties) / Entity
     std::string ifc_type; //!< explicit IFC value type ("IFCPRESSUREMEASURE"); empty = by kind
 };
 using PropSet = std::vector<std::pair<std::string, Value>>;
@@ -140,10 +144,14 @@ using adacpp::ifc_member_emit::Value;
 
 struct AttrDef {
     std::string name;
-    std::string kind; //!< S R I B L E<Enum> X A [S [R [I ? (see the generator)
+    std::string kind;     //!< S R I B L E<Enum> X A [<kind> ? (see the generator)
+    std::string ref_type; //!< the entity or select a reference (also inside lists) accepts
     bool optional = true;
     bool derived = false;
 };
+
+// Writes one Kind::Entity value (and what it refers to) and returns its id.
+using NodeWriter = std::function<long(const Value &)>;
 
 struct EntityDef {
     std::string name, super;
@@ -213,16 +221,56 @@ public:
         return *slot;
     }
 
-    // The entity by name, case-insensitively; nullptr if the schema has no such rooted entity.
+    // The entity by name, case-insensitively; nullptr if the schema has no such entity.
     const EntityDef *find(const std::string &name) const {
         auto it = by_upper_.find(ifc_member_emit::upper(name));
         return it == by_upper_.end() ? nullptr : &it->second;
+    }
+    // A select's members (entities, selects, defined types); nullptr if `name` is no select.
+    const std::vector<std::string> *select_members(const std::string &name) const {
+        auto it = selects_.find(ifc_member_emit::upper(name));
+        return it == selects_.end() ? nullptr : &it->second;
+    }
+    // A defined type's value kind and reference type; nullptr if `name` is no defined type.
+    const std::pair<std::string, std::string> *defined_type(const std::string &name) const {
+        auto it = types_.find(ifc_member_emit::upper(name));
+        return it == types_.end() ? nullptr : &it->second;
+    }
+    // The canonical spelling of a defined type's name ("IFCPARAMETERVALUE" -> "IfcParameterValue").
+    std::string type_name(const std::string &name) const {
+        auto it = type_names_.find(ifc_member_emit::upper(name));
+        return it == type_names_.end() ? name : it->second;
+    }
+    const std::map<std::string, std::vector<std::string>> &enums() const {
+        return enums_;
+    }
+    // Whether a reference typed `ref` (an entity or a select) accepts an instance of `cls`.
+    bool accepts(const std::string &ref, const std::string &cls) const {
+        if (ref.empty())
+            return true;
+        if (find(ref))
+            return is_a(cls, ref);
+        if (const auto *m = select_members(ref))
+            for (const std::string &x : *m)
+                if (accepts(x, cls))
+                    return true;
+        return false;
+    }
+    // Whether a reference typed `ref` (a select) accepts a value of the defined type `type`.
+    bool accepts_type(const std::string &ref, const std::string &type) const {
+        if (ifc_member_emit::upper(ref) == ifc_member_emit::upper(type))
+            return defined_type(type) != nullptr;
+        if (const auto *m = select_members(ref))
+            for (const std::string &x : *m)
+                if (accepts_type(x, type))
+                    return true;
+        return false;
     }
     // A writable entity: throws if the class is unknown or abstract.
     const EntityDef &entity(const std::string &name) const {
         const EntityDef *e = find(name);
         if (!e)
-            throw std::invalid_argument("native IFC writer: '" + name + "' is not an IfcRoot entity of the schema");
+            throw std::invalid_argument("native IFC writer: '" + name + "' is not an entity of the schema");
         if (e->abstract)
             throw std::invalid_argument("native IFC writer: '" + e->name + "' is abstract");
         return *e;
@@ -245,8 +293,10 @@ public:
         return false;
     }
 
-    // The SPF instance (without '#id=' and ';') of `cls` with the named attribute values.
-    std::string render(const std::string &cls, const AttrMap &attrs) const {
+    // The SPF instance (without '#id=' and ';') of `cls` with the named attribute values. Values that
+    // are entities (Kind::Entity, also inside lists) are written through `nw` first; without one
+    // they are an error.
+    std::string render(const std::string &cls, const AttrMap &attrs, const NodeWriter *nw = nullptr) const {
         const EntityDef &e = entity(cls);
         size_t used = 0;
         std::string out = ifc_member_emit::upper(e.name) + "(";
@@ -270,7 +320,7 @@ public:
                 continue;
             }
             ++used;
-            out += encode(e, a, it->second);
+            out += encode(e, a, it->second, nw);
         }
         out += ")";
         if (used != attrs.size())
@@ -287,6 +337,9 @@ public:
 private:
     std::map<std::string, EntityDef> by_upper_;
     std::map<std::string, std::vector<std::string>> enums_;
+    std::map<std::string, std::vector<std::string>> selects_;          //!< UPPER name -> members
+    std::map<std::string, std::pair<std::string, std::string>> types_; //!< UPPER name -> (kind, ref)
+    std::map<std::string, std::string> type_names_;                    //!< UPPER name -> name
 
     static std::vector<std::string> split(const std::string &s, char sep) {
         std::vector<std::string> out;
@@ -315,6 +368,16 @@ private:
                 enums_[f[1]] = f[2].empty() ? std::vector<std::string>{} : split(f[2], ',');
                 continue;
             }
+            if (f[0] == "S" && f.size() >= 3) {
+                selects_[ifc_member_emit::upper(f[1])] = f[2].empty() ? std::vector<std::string>{} : split(f[2], ',');
+                continue;
+            }
+            if (f[0] == "T" && f.size() >= 3) {
+                std::vector<std::string> k = split(f[2], ':');
+                types_[ifc_member_emit::upper(f[1])] = {k[0], k.size() > 1 ? k[1] : std::string()};
+                type_names_[ifc_member_emit::upper(f[1])] = f[1];
+                continue;
+            }
             if (f[0] != "N" || f.size() < 6)
                 continue;
             Raw r;
@@ -328,6 +391,7 @@ private:
                     a.name = p[0];
                     a.kind = p.size() > 1 ? p[1] : "?";
                     a.optional = p.size() > 2 && p[2] == "1";
+                    a.ref_type = p.size() > 3 ? p[3] : std::string();
                     r.own.push_back(a);
                 }
             if (!f[5].empty())
@@ -420,7 +484,46 @@ private:
         return bad(e, a, "cannot be given as a plain value");
     }
 
-    std::string encode(const EntityDef &e, const AttrDef &a, const Attr &x) const {
+    // A value of `kind` (accepting `ref` where it is a reference), nested entities written through `nw`.
+    std::string value(const EntityDef &e, const AttrDef &a, const std::string &kind, const std::string &ref,
+                      const Value &v, const NodeWriter *nw) const {
+        using K = Value::Kind;
+        if (kind == "X") {
+            if (v.kind == K::Entity) {
+                if (!nw)
+                    return bad(e, a, "an entity value cannot be written here");
+                if (!accepts(ref, v.s))
+                    return bad(e, a, "takes " + ref + ", not " + v.s);
+                return "#" + std::to_string((*nw)(v));
+            }
+            if (v.kind == K::Typed) {
+                if (!accepts_type(ref, v.s) || v.items.empty())
+                    return bad(e, a, "takes " + ref + ", not a value of type " + v.s);
+                const auto *t = defined_type(v.s);
+                return ifc_member_emit::upper(type_name(v.s)) + "(" + value(e, a, t->first, t->second, v.items[0], nw) +
+                       ")";
+            }
+            return bad(e, a,
+                       "takes " + (ref.empty() ? std::string("a reference") : ref) +
+                           " (an entity, or a {type, value} for a select)");
+        }
+        if (kind == "A" || (kind.size() > 1 && kind[0] == '[')) {
+            if (v.kind != K::List)
+                return bad(e, a, "expects a list");
+            const std::string inner = kind == "A" ? std::string("X") : kind.substr(1);
+            std::string s = "(";
+            for (size_t i = 0; i < v.items.size(); ++i)
+                s += (i ? "," : "") + value(e, a, inner, ref, v.items[i], nw);
+            return s + ")";
+        }
+        if (kind == "?")
+            return bad(e, a, "cannot be given (binary values are not supported)");
+        if (v.kind == K::Typed) // a defined type stated for a plain attribute: its value is the value
+            return v.items.empty() ? bad(e, a, "empty typed value") : value(e, a, kind, ref, v.items[0], nw);
+        return scalar(e, a, kind, v);
+    }
+
+    std::string encode(const EntityDef &e, const AttrDef &a, const Attr &x, const NodeWriter *nw) const {
         if (x.k == Attr::K::Raw)
             return x.raw;
         if (x.k == Attr::K::Ref) {
@@ -441,17 +544,9 @@ private:
                 s += (i ? ",#" : "#") + std::to_string(x.refs[i]);
             return s + ")";
         }
-        if (a.kind == "X" || a.kind == "A" || a.kind == "?")
-            return bad(e, a, "takes a reference, not a value");
-        if (a.kind.size() == 2 && a.kind[0] == '[') {
-            if (x.v.kind != Value::Kind::List)
-                return bad(e, a, "expects a list");
-            std::string s = "(";
-            for (size_t i = 0; i < x.v.items.size(); ++i)
-                s += (i ? "," : "") + scalar(e, a, a.kind.substr(1), x.v.items[i]);
-            return s + ")";
-        }
-        return scalar(e, a, a.kind, x.v);
+        if ((a.kind == "A" || a.kind[0] == '[') && x.v.kind == Value::Kind::List && x.v.items.empty())
+            return a.optional ? std::string("$") : bad(e, a, "needs at least one item");
+        return value(e, a, a.kind, a.ref_type, x.v, nw);
     }
 };
 

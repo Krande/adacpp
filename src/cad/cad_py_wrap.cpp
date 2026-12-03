@@ -4689,6 +4689,38 @@ inline me::Value value(const nb::handle &h) {
     }
     return v;
 }
+// An attribute value that may be an ENTITY (level 4): {"ifc_class": ..., "attributes": {...}} is an
+// entity instance to write (attributes nested the same way), {"type": "IfcParameterValue", "value": x}
+// a defined-type value for a select attribute, a list a list of such; anything else a plain value.
+inline me::Value node(const nb::handle &h) {
+    if (nb::isinstance<nb::dict>(h)) {
+        nb::dict d = nb::cast<nb::dict>(h);
+        if (d.contains("ifc_class")) {
+            me::Value v;
+            v.kind = me::Value::Kind::Entity;
+            v.s = nb::cast<std::string>(d["ifc_class"]);
+            if (d.contains("attributes") && !d["attributes"].is_none())
+                for (auto [k, x] : nb::cast<nb::dict>(d["attributes"]))
+                    v.fields.emplace_back(nb::cast<std::string>(k), node(x));
+            return v;
+        }
+        if (d.contains("type") && d.contains("value") && nb::len(d) == 2) {
+            me::Value v;
+            v.kind = me::Value::Kind::Typed;
+            v.s = nb::cast<std::string>(d["type"]);
+            v.items.push_back(node(d["value"]));
+            return v;
+        }
+    }
+    if (nb::isinstance<nb::list>(h) || nb::isinstance<nb::tuple>(h)) {
+        me::Value v;
+        v.kind = me::Value::Kind::List;
+        for (nb::handle e : nb::cast<nb::sequence>(h))
+            v.items.push_back(node(e));
+        return v;
+    }
+    return value(h);
+}
 inline me::PropSets sets(const nb::object &o) {
     me::PropSets out;
     if (o.is_none())
@@ -4749,7 +4781,7 @@ inline me::Profile profile(const nb::handle &h) {
         p.ifc_class = nb::cast<std::string>(c);
     if (nb::object a = get(prof, "attributes"); !a.is_none())
         for (auto [k, v] : nb::cast<nb::dict>(a))
-            p.attributes[nb::cast<std::string>(k)] = value(v);
+            p.attributes[nb::cast<std::string>(k)] = node(v);
     return p;
 }
 // The member's "material_profile": associate its material through an IfcMaterialProfileSetUsage.
@@ -4790,7 +4822,13 @@ inline void body(me::Member &m, const nb::dict &d) {
         nb::dict s = nb::cast<nb::dict>(sw);
         m.body = "sweep";
         m.profile = profile(s["profile"]);
-        m.directrix = curve(nb::borrow<nb::object>(s["directrix"]));
+        nb::object dx = nb::borrow<nb::object>(s["directrix"]);
+        if (nb::isinstance<nb::dict>(dx) && nb::cast<nb::dict>(dx).contains("ifc_class")) {
+            m.directrix_node = node(dx); // level 4: any curve entity (an alignment's IfcGradientCurve ...)
+            m.has_directrix_node = true;
+        } else {
+            m.directrix = curve(dx);
+        }
         m.fixed_reference = v3(s["fixed_reference"]);
         position(m, get(s, "position"));
         return;
@@ -4894,6 +4932,7 @@ inline me::Member member(const nb::handle &h) {
 // The field reference is docs/ifc_writer_records.md.
 namespace model_parse {
 namespace pe = adacpp::ifc_product_emit;
+namespace me = adacpp::ifc_member_emit;
 using member_parse::get;
 using member_parse::value;
 
@@ -4967,7 +5006,61 @@ inline pe::Obj obj(const nb::handle &h, const char *default_class) {
     }
     if (nb::object a = get(d, "attributes"); !a.is_none())
         for (auto [k, v] : nb::cast<nb::dict>(a))
-            o.attributes[nb::cast<std::string>(k)] = value(v);
+            o.attributes[nb::cast<std::string>(k)] = member_parse::node(v);
+    // level 4: an IfcGrid's axes, {"u": [{"tag", "points"}], "v": [...], "w": [...]} -> UAxes / VAxes /
+    // WAxes of IfcGridAxis(AxisTag, IfcPolyline(points), SameSense .T.).
+    if (nb::object ga = get(d, "grid_axes"); !ga.is_none()) {
+        nb::dict gd = nb::cast<nb::dict>(ga);
+        auto num = [](double x) {
+            me::Value v;
+            v.kind = me::Value::Kind::Real;
+            v.d = x;
+            return v;
+        };
+        auto entity = [](const char *cls) {
+            me::Value v;
+            v.kind = me::Value::Kind::Entity;
+            v.s = cls;
+            return v;
+        };
+        auto list = []() {
+            me::Value v;
+            v.kind = me::Value::Kind::List;
+            return v;
+        };
+        for (const auto &[key, attr] :
+             {std::pair<const char *, const char *>{"u", "UAxes"}, {"v", "VAxes"}, {"w", "WAxes"}}) {
+            nb::object axes = get(gd, key);
+            if (axes.is_none())
+                continue;
+            me::Value lst = list();
+            for (nb::handle ah : nb::cast<nb::sequence>(axes)) {
+                nb::dict ad = nb::cast<nb::dict>(ah);
+                me::Value pts = list();
+                for (nb::handle ph : nb::cast<nb::sequence>(ad["points"])) {
+                    nb::sequence ps = nb::cast<nb::sequence>(ph);
+                    me::Value coords = list();
+                    for (nb::handle c : ps)
+                        coords.items.push_back(num(nb::cast<double>(c)));
+                    me::Value pt = entity("IfcCartesianPoint");
+                    pt.fields.emplace_back("Coordinates", coords);
+                    pts.items.push_back(pt);
+                }
+                me::Value poly = entity("IfcPolyline");
+                poly.fields.emplace_back("Points", pts);
+                me::Value axis = entity("IfcGridAxis");
+                if (nb::object tag = get(ad, "tag"); !tag.is_none())
+                    axis.fields.emplace_back("AxisTag", value(tag));
+                axis.fields.emplace_back("AxisCurve", poly);
+                me::Value same;
+                same.kind = me::Value::Kind::Bool;
+                same.b = ad.contains("same_sense") ? nb::cast<bool>(ad["same_sense"]) : true;
+                axis.fields.emplace_back("SameSense", same);
+                lst.items.push_back(axis);
+            }
+            o.attributes[attr] = lst;
+        }
+    }
     if (nb::object pl = get(d, "placement"); !pl.is_none()) {
         o.placement = mat16(pl);
         o.has_placement = true;
@@ -5009,6 +5102,20 @@ inline pe::Product product(const nb::handle &h) {
                 c.agreement = nb::cast<bool>(cd["agreement"]);
                 p.member.cuts.push_back(c);
             }
+    } else if (nb::object cuts = get(d, "cuts"); !cuts.is_none()) {
+        // level 4: half-space cuts of a body that is not a profile body (blob / items)
+        for (nb::handle ch : nb::cast<nb::sequence>(cuts)) {
+            nb::dict cd = nb::cast<nb::dict>(ch);
+            adacpp::ifc_member_emit::Cut c;
+            c.origin = member_parse::v3(cd["origin"]);
+            c.normal = member_parse::v3(cd["normal"]);
+            if (nb::object x = get(cd, "xdir"); !x.is_none()) {
+                c.xdir = member_parse::v3(x);
+                c.has_xdir = true;
+            }
+            c.agreement = nb::cast<bool>(cd["agreement"]);
+            p.cuts.push_back(c);
+        }
     }
     if (nb::object mat = get(d, "material"); !mat.is_none()) {
         p.has_material = true;
@@ -5018,12 +5125,28 @@ inline pe::Product product(const nb::handle &h) {
         p.color = nb::cast<std::array<float, 4>>(col);
         p.has_color = true;
     }
-    p.axis = points(get(d, "axis"));
+    if (nb::object ax = get(d, "axis"); !ax.is_none() && nb::isinstance<nb::dict>(ax)) {
+        p.axis_node = member_parse::node(ax); // level 4: a curve entity (a trimmed circle ...)
+        p.has_axis_node = true;
+        if (p.has_member_body) {
+            p.member.has_axis_node = true;
+            p.member.axis_node = p.axis_node;
+            p.member.has_axis = false;
+        }
+    } else {
+        p.axis = points(ax);
+    }
     if (nb::object its = get(d, "items"); !its.is_none())
         for (nb::handle ih : nb::cast<nb::sequence>(its)) {
             nb::dict id = nb::cast<nb::dict>(ih);
             pe::Item it;
             it.kind = nb::cast<std::string>(id["kind"]);
+            if (nb::object en = get(id, "entity"); !en.is_none())
+                it.entity = member_parse::node(en);
+            if (nb::object rt = get(id, "rep_type"); !rt.is_none())
+                it.rep_type = nb::cast<std::string>(rt);
+            if (nb::object cv = get(id, "curve"); !cv.is_none())
+                it.curve = member_parse::curve(cv);
             if (nb::object pos = get(id, "position"); !pos.is_none()) {
                 nb::dict pd = nb::cast<nb::dict>(pos);
                 if (nb::object v = get(pd, "origin"); !v.is_none())
@@ -5157,6 +5280,9 @@ inline pe::Model model(const nb::handle &h) {
             ty.objects = strs(get(nb::cast<nb::dict>(x), "objects"));
             m.types.push_back(std::move(ty));
         }
+    if (nb::object ms = get(d, "materials"); !ms.is_none())
+        for (nb::handle mh : nb::cast<nb::sequence>(ms))
+            m.materials.push_back(member_parse::material(mh));
     if (nb::object r = get(d, "relations"); !r.is_none())
         for (nb::handle x : nb::cast<nb::sequence>(r)) {
             nb::dict rd = nb::cast<nb::dict>(x);
@@ -5171,7 +5297,7 @@ inline pe::Model model(const nb::handle &h) {
             rel.description = str(ds);
             if (nb::object a = get(rd, "attributes"); !a.is_none())
                 for (auto [k, v] : nb::cast<nb::dict>(a))
-                    rel.attributes[nb::cast<std::string>(k)] = value(v);
+                    rel.attributes[nb::cast<std::string>(k)] = member_parse::node(v);
             m.relations.push_back(std::move(rel));
         }
     return m;
@@ -6399,7 +6525,7 @@ void cad_module(nb::module_ &m) {
         "build without this function ignores that element (and needs a blob). Bumped when the "
         "description's meaning changes; adding a key does not need a bump.");
     m.def(
-        "ifc_writer_records_version", []() { return 3; },
+        "ifc_writer_records_version", []() { return 4; },
         "Version of the full IFC writer stream_ngeom_to_ifc offers: 0 (absent) = no `model` argument; "
         "1 = `model` (project, owner history, spatial structure, groups/systems, types, relations), "
         "generic product descriptions (any class, caller GUIDs, material, psets/qsets, openings, "
@@ -6410,7 +6536,66 @@ void cad_module(nb::module_ &m) {
         "an IfcDerivedProfileDef of its start where it is one scaled; 3 = product bodies as CSG "
         "primitives and tessellated face sets ('items'), mapped copies of another product's body "
         "('mapped_items': IfcMappedItem / IfcRepresentationMap), and TRI_MESH blobs as "
-        "IfcTriangulatedFaceSet. See docs/ifc_writer_records.md.");
+        "IfcTriangulatedFaceSet; 4 = ENTITY values ({'ifc_class', 'attributes'} trees, and "
+        "{'type', 'value'} for selects) for any attribute of any entity -- curves (trimmed circles, "
+        "ellipses, composite and alignment curves) in profiles, axes and sweep directrices, "
+        "IfcGrid axes ('grid_axes'), any representation item ('items' kind 'entity'), wire bodies "
+        "('items' kind 'curve'), half-space 'cuts' on any solid body, model['materials'] written "
+        "whether used or not, and the schema queries ifc_schema_entity / ifc_schema_enum. See "
+        "docs/ifc_writer_records.md.");
+    m.def(
+        "ifc_schema_entity",
+        [](const std::string &schema, const std::string &name) -> nb::object {
+            const adacpp::ifc_schema::Schema &s = adacpp::ifc_schema::Schema::get(schema);
+            const adacpp::ifc_schema::EntityDef *e = s.find(name);
+            if (!e)
+                return nb::none();
+            nb::dict d;
+            d["name"] = e->name;
+            d["abstract"] = e->abstract;
+            d["supertype"] = e->super.empty() ? nb::none() : nb::cast(e->super);
+            nb::list sup;
+            for (const adacpp::ifc_schema::EntityDef *p = e->super.empty() ? nullptr : s.find(e->super); p;
+                 p = p->super.empty() ? nullptr : s.find(p->super))
+                sup.append(p->name);
+            d["supertypes"] = sup;
+            d["is_product"] = s.is_a(e->name, "IfcProduct");
+            d["is_element"] = s.is_a(e->name, "IfcElement");
+            d["is_spatial"] = s.is_a(e->name, "IfcSpatialElement");
+            nb::list attrs;
+            nb::object predefined = nb::none();
+            for (const adacpp::ifc_schema::AttrDef &a : e->attrs) {
+                nb::dict ad;
+                ad["name"] = a.name;
+                ad["kind"] = a.kind;
+                ad["optional"] = a.optional;
+                ad["derived"] = a.derived;
+                ad["ref_type"] = a.ref_type.empty() ? nb::none() : nb::cast(a.ref_type);
+                attrs.append(ad);
+                if (a.name == "PredefinedType" && !a.derived && a.kind.size() > 1 && a.kind[0] == 'E')
+                    if (const auto *items = s.enum_items(a.kind.substr(1)))
+                        predefined = nb::cast(*items);
+            }
+            d["attributes"] = attrs;
+            d["predefined_items"] = predefined;
+            return d;
+        },
+        "schema"_a, "name"_a,
+        "An entity of the IFC schema the native writer uses ('IFC4' | 'IFC4X3_ADD2'), or None: name, "
+        "abstract, supertype(s), is_product / is_element / is_spatial, attributes (name, kind, "
+        "optional, derived, ref_type) and the items of its PredefinedType enumeration (None without "
+        "one). Lets a caller choose a class / predefined type the way it would with ifcopenshell's "
+        "schema, without ifcopenshell (e.g. in the browser).");
+    m.def(
+        "ifc_schema_enum",
+        [](const std::string &schema, const std::string &name) -> nb::object {
+            const adacpp::ifc_schema::Schema &s = adacpp::ifc_schema::Schema::get(schema);
+            for (const auto &[k, items] : s.enums())
+                if (adacpp::ifc_member_emit::upper(k) == adacpp::ifc_member_emit::upper(name))
+                    return nb::cast(items);
+            return nb::none();
+        },
+        "schema"_a, "name"_a, "The items of an IFC enumeration ('IfcPumpTypeEnum') in the schema, or None.");
 
     m.def(
         "ngeom_mesh_record_tags",
