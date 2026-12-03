@@ -15,7 +15,6 @@
 #include "cadit/occt/occt_py_wrap.h"
 #include "cadit/ifc/ifc_py_wrap.h"
 #include "cadit/tinygltf/tiny_py_wrap.h"
-#include "fem/fem_py_wrap.h"
 #include "geom/geom_py_wrap.h"
 #include "visit/visit_py_wrap.h"
 #endif
@@ -70,8 +69,9 @@ NB_MODULE(_ada_cpp_ext_impl, m) {
     auto visit_module = m.def_submodule("visit", "Visualization Interoperability toolkit");
     tess_helper_module(visit_module);
     tess_module(visit_module);
-    auto fem_module = m.def_submodule("fem", "fem module");
-    gmsh_module(fem_module);
+    // No `fem` submodule here: the gmsh-backed bindings are in _ada_cpp_gmsh_ext
+    // (src/fem/gmsh_ext_py_wrap.cpp), the only module that links gmsh. Linking it into this module
+    // made every `import adacpp` load libgmsh and run its static initialisers.
     auto geom_module = m.def_submodule("geom", "Geometry module");
     shape_module(geom_module);
 #endif

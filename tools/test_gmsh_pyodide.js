@@ -127,6 +127,36 @@ async function main() {
     if (timingOnly)
         process.exit(0);
 
+    // Natively gmsh moved out of _ada_cpp_ext_impl into _ada_cpp_gmsh_ext so `import adacpp` does not
+    // load libgmsh. The pyodide wheel keeps gmsh statically inside _ada_cpp_ext_impl.so (nothing is
+    // loaded until gmsh is called), and gmsh.py must keep loading its C API from there: an import of
+    // adacpp, a geometry op, then meshing through `import gmsh` -- the path the viewer takes.
+    console.log("\n[gmsh] import path: adacpp, geometry, then gmsh from adacpp's extension");
+    try {
+        const r = JSON.parse(py.runPython(`
+import json, importlib.util
+import adacpp, adacpp.cad as cad, adacpp._ada_cpp_ext_impl as ext
+tri = cad.tessellate(cad.make_box(1.0, 2.0, 3.0))
+import gmsh
+gmsh.initialize(interruptible=False)
+gmsh.option.setNumber("General.Terminal", 0)
+gmsh.model.add("lazy_path")
+gmsh.model.occ.addBox(0, 0, 0, 1, 2, 3)
+gmsh.model.occ.synchronize()
+gmsh.model.mesh.generate(2)
+n = len(gmsh.model.mesh.getNodes()[0])
+gmsh.finalize()
+json.dumps({"tri": len(tri.indices), "nodes": n, "libpath": gmsh.libpath, "ext": ext.__file__,
+            "gmsh_ext": importlib.util.find_spec("adacpp._ada_cpp_gmsh_ext") is not None})
+`));
+        check("adacpp geometry op before meshing", r.tri > 0, `indices=${r.tri}`);
+        check("gmsh meshes after `import adacpp`", r.nodes > 0, `nodes=${r.nodes}`);
+        check("gmsh.py loads gmsh from adacpp._ada_cpp_ext_impl", r.libpath === r.ext, `${r.libpath}`);
+        check("no separate _ada_cpp_gmsh_ext in the pyodide wheel (gmsh stays in the core .so)", !r.gmsh_ext);
+    } catch (e) {
+        check("import path check", false, String(e).split("\n").slice(-3).join(" | "));
+    }
+
     console.log("\n[gmsh] shared cases (tools/gmsh_cases.py)");
     py.FS.writeFile("/gmsh_cases.py", fs.readFileSync(CASES));
     py.FS.writeFile("/fixture.stp", fs.readFileSync(FIXTURE));

@@ -96,6 +96,42 @@ if(NOT EMSCRIPTEN)
     endif()
 endif()
 
+# _ada_cpp_gmsh_ext: the gmsh-backed bindings (adacpp.fem), the ONLY native module that links gmsh.
+# A library linked into _ada_cpp_ext_impl is mapped -- and its static initialisers run -- on every
+# `import adacpp`, meshing or not; conda-forge gmsh builds compiled for AVX2 then kill any process
+# importing adacpp on a CPU without AVX. adacpp.fem imports this module on first call instead, so
+# geometry-only processes never load libgmsh. The pyodide build is unaffected: gmsh is a static
+# archive inside _ada_cpp_ext_impl.so there (wasm_gmsh.cmake) and runs only when called.
+if(NOT EMSCRIPTEN)
+    nanobind_add_module(_ada_cpp_gmsh_ext STABLE_ABI ${ADA_CPP_GMSH_PY_SOURCES})
+    target_include_directories(_ada_cpp_gmsh_ext PRIVATE ${GMSH_INC})
+    target_link_libraries(_ada_cpp_gmsh_ext PRIVATE ${GMSH_LIB})
+    # Same single-symbol export surface as _ada_cpp_ext_impl above.
+    if(APPLE)
+        target_link_options(
+            _ada_cpp_gmsh_ext
+            PRIVATE "LINKER:-exported_symbol,_PyInit__ada_cpp_gmsh_ext"
+        )
+    elseif(UNIX)
+        set(_ADACPP_GMSH_EXPORT_MAP
+            "${CMAKE_CURRENT_BINARY_DIR}/adacpp_gmsh_py_exports.map"
+        )
+        file(
+            WRITE "${_ADACPP_GMSH_EXPORT_MAP}"
+            "{\n  global: PyInit__ada_cpp_gmsh_ext;\n  local: *;\n};\n"
+        )
+        target_link_options(
+            _ada_cpp_gmsh_ext
+            PRIVATE "LINKER:--version-script=${_ADACPP_GMSH_EXPORT_MAP}"
+        )
+        set_property(
+            TARGET _ada_cpp_gmsh_ext
+            APPEND
+            PROPERTY LINK_DEPENDS "${_ADACPP_GMSH_EXPORT_MAP}"
+        )
+    endif()
+endif()
+
 # gzip-compressed IFC/STEP input: enable StreamIndex's zlib inflate ONLY on this target (it links
 # ZLIB::ZLIB via ADA_CPP_LINK_LIBS). Other targets compile gunzip() as the no-op stub, so the
 # minimal STP2GLB CLI / C++ tests need no zlib link. ZLIB_FOUND is set in the top-level CMakeLists.
@@ -256,7 +292,7 @@ else()
 
     # Install the module to site-packages/adacpp
     install(
-        TARGETS _ada_cpp_ext_impl
+        TARGETS _ada_cpp_ext_impl _ada_cpp_gmsh_ext
         LIBRARY DESTINATION ${PYTHON_SITE_PACKAGES}/adacpp
     )
 
