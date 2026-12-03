@@ -20,6 +20,7 @@
 // share in IFC4 / IFC4X3; with one, any product class, attributes placed by the schema.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -44,13 +45,30 @@ struct Curve {
 };
 
 struct Profile {
-    std::string kind = "curves"; //!< "curves" | "circle" | "circle_hollow"
+    std::string kind = "curves"; //!< "curves" | "circle" | "circle_hollow" | "parametric"
     std::string name;
     bool has_name = false;
     Curve outer;
     std::vector<Curve> inners;
     double radius = 0.0, wall_thickness = 0.0;
     PropSets properties; //!< IfcProfileProperties sets (e.g. a writer's section parameters)
+    //! "parametric": any IfcProfileDef class (IfcIShapeProfileDef, IfcRectangleHollowProfileDef, ...)
+    //! with its attributes by name (needs a schema table).
+    std::string ifc_class;
+    std::map<std::string, Value> attributes;
+    //! Profiles with the same key are written once and shared (a section used by many members).
+    std::string key;
+};
+
+// A member's IfcMaterialProfileSetUsage: the member's material and profile as one IfcMaterialProfile
+// in an IfcMaterialProfileSet -- how a model writer associates a beam with its material.
+struct MaterialProfile {
+    std::string name, description, category, set_name, set_description;
+    bool has_name = false, has_description = false, has_category = false, has_set_name = false,
+         has_set_description = false;
+    bool has_priority = false;
+    long long priority = 0;
+    int cardinal_point = 0; //!< IfcCardinalPointReference (1..19); 0 = not stated
 };
 
 struct Cut {
@@ -100,6 +118,10 @@ struct Member {
     std::vector<Cut> cuts;
     bool has_material = false;
     Material material;
+    //! Associate the material through an IfcMaterialProfileSetUsage (with the body's profile)
+    //! instead of the bare IfcMaterial.
+    bool has_material_profile = false;
+    MaterialProfile material_profile;
     PropSets psets;
     QuantitySets qsets;
     bool has_color = false;
@@ -160,21 +182,14 @@ public:
                                   : (m.body == "sweep" ? m.directrix.points.size() < 2
                                                        : (m.body != "revolve" || !(std::fabs(m.angle) > 0.0))))
             return 0;
-        long prof = profile(out, m.profile);
+        long prof = shared_profile(out, m.profile);
         if (!prof)
             return 0;
         long end_prof = 0;
         if (m.has_end_profile) {
-            end_prof = profile(out, m.end_profile);
+            end_prof = tapered_end(out, m.profile, prof, m.end_profile);
             if (!end_prof)
                 return 0;
-        }
-        for (const auto &[set_name, props] : m.profile.properties) {
-            if (props.empty())
-                continue;
-            std::vector<long> ids = properties(out, props);
-            if (!ids.empty())
-                e(out, "IFCPROFILEPROPERTIES('" + text(set_name) + "',$," + refs(ids) + "," + ref(prof) + ")");
         }
         long pos = axis2(out, m.ext_origin, m.ext_axis, m.ext_ref);
         long body = 0;
@@ -219,8 +234,46 @@ public:
         long lp =
             m.object_placement ? m.object_placement : placement(out, m.placement, m.rel_to < 0 ? rel_to_ : m.rel_to);
         long product = product_entity(out, m, lp, pds);
-        attach(out, product, m);
+        attach(out, product, m, prof);
         return product;
+    }
+
+    // A profile, written once per key (and its IfcProfileProperties with it).
+    long shared_profile(std::string &out, const Profile &p) {
+        if (!p.key.empty()) {
+            auto it = profiles_.find(p.key);
+            if (it != profiles_.end())
+                return it->second;
+        }
+        long id = profile(out, p);
+        if (!id)
+            return 0;
+        for (const auto &[set_name, props] : p.properties) {
+            if (props.empty())
+                continue;
+            std::vector<long> ids = properties(out, props);
+            if (!ids.empty())
+                e(out, "IFCPROFILEPROPERTIES('" + text(set_name) + "',$," + refs(ids) + "," + ref(id) + ")");
+        }
+        if (!p.key.empty())
+            profiles_[p.key] = id;
+        return id;
+    }
+
+    // The far-end profile of a tapered extrusion. IFC (IfcTaperedSweptAreaProfiles) wants it to be
+    // either of the start profile's own parametric type, or an IfcDerivedProfileDef of the start
+    // profile. Arbitrary (curve) profiles whose end is the start scaled along x and y become that
+    // derived profile; anything else is written as given (what model writers commonly state).
+    long tapered_end(std::string &out, const Profile &start, long start_id, const Profile &end) {
+        double sx = 1, sy = 1;
+        if (start.kind == "curves" && end.kind == "curves" && scaled(start, end, sx, sy)) {
+            long origin = e(out, "IFCCARTESIANPOINT((0.,0.))");
+            long op = e(out, "IFCCARTESIANTRANSFORMATIONOPERATOR2DNONUNIFORM($,$," + ref(origin) + "," + real(sx) +
+                                 "," + real(sy) + ")");
+            const std::string name = end.has_name ? "'" + text(end.name) + "'" : std::string("$");
+            return e(out, "IFCDERIVEDPROFILEDEF(.AREA.," + name + "," + ref(start_id) + "," + ref(op) + ",$)");
+        }
+        return shared_profile(out, end);
     }
 
     // The product entity itself (no body written here): the class, its attributes, its placement
@@ -251,11 +304,49 @@ public:
     }
 
     // Property sets, quantity sets and the material of `product` (the description's own).
-    void attach(std::string &out, long product, const Member &m) {
+    // `prof` is the body's profile (0: none); with a material profile the material is associated
+    // through an IfcMaterialProfileSetUsage of it.
+    void attach(std::string &out, long product, const Member &m, long prof = 0) {
         attach_psets(out, product, m.psets);
         attach_qsets(out, product, m.qsets);
-        if (m.has_material && !m.material.name.empty())
+        if (m.has_material_profile && prof) {
+            long mat = m.has_material && !m.material.name.empty() ? material(out, m.material) : 0;
+            usage_users_[profile_set_usage(out, m.material_profile, mat, prof)].push_back(product);
+        } else if (m.has_material && !m.material.name.empty()) {
             assign_material(out, m.material, product);
+        }
+    }
+
+    // IfcMaterialProfile -> IfcMaterialProfileSet -> IfcMaterialProfileSetUsage, each written once
+    // for the same material, profile and statement.
+    long profile_set_usage(std::string &out, const MaterialProfile &mp, long mat, long prof) {
+        auto opt = [](bool has, const std::string &s) { return has ? "'" + text(s) + "'" : std::string("$"); };
+        const std::string set_key =
+            std::to_string(mat) + "|" + std::to_string(prof) + "|" + opt(mp.has_name, mp.name) + "|" +
+            opt(mp.has_description, mp.description) + "|" + opt(mp.has_category, mp.category) + "|" +
+            (mp.has_priority ? std::to_string(mp.priority) : "$") + "|" + opt(mp.has_set_name, mp.set_name) + "|" +
+            opt(mp.has_set_description, mp.set_description);
+        long set = 0;
+        auto it = profile_sets_.find(set_key);
+        if (it != profile_sets_.end()) {
+            set = it->second;
+        } else {
+            long p = e(out, "IFCMATERIALPROFILE(" + opt(mp.has_name, mp.name) + "," +
+                                opt(mp.has_description, mp.description) + "," + (mat ? ref(mat) : "$") + "," +
+                                ref(prof) + "," + (mp.has_priority ? std::to_string(mp.priority) : "$") + "," +
+                                opt(mp.has_category, mp.category) + ")");
+            set = e(out, "IFCMATERIALPROFILESET(" + opt(mp.has_set_name, mp.set_name) + "," +
+                             opt(mp.has_set_description, mp.set_description) + ",(" + ref(p) + "),$)");
+            profile_sets_[set_key] = set;
+        }
+        const std::string usage_key = std::to_string(set) + "|" + std::to_string(mp.cardinal_point);
+        auto u = usages_.find(usage_key);
+        if (u != usages_.end())
+            return u->second;
+        long usage = e(out, "IFCMATERIALPROFILESETUSAGE(" + ref(set) + "," +
+                                (mp.cardinal_point > 0 ? std::to_string(mp.cardinal_point) : "$") + ",$)");
+        usages_[usage_key] = usage;
+        return usage;
     }
 
     void attach_psets(std::string &out, long object, const PropSets &sets) {
@@ -329,6 +420,10 @@ public:
               "IFCRELASSOCIATESMATERIAL('" + text(guid) + "'," + oh_ + ",$,$," + refs(users) + "," + ref(mat) + ")");
         }
         material_users_.clear();
+        for (const auto &[usage, users] : usage_users_)
+            e(out,
+              "IFCRELASSOCIATESMATERIAL('" + next_guid() + "'," + oh_ + ",$,$," + refs(users) + "," + ref(usage) + ")");
+        usage_users_.clear();
     }
 
     long entity(std::string &out, const std::string &body) {
@@ -358,6 +453,46 @@ private:
     std::map<std::string, long> materials_;
     std::map<long, std::string> material_guid_;
     std::map<long, std::vector<long>> material_users_;
+    std::map<std::string, long> profiles_, profile_sets_, usages_;
+    std::map<long, std::vector<long>> usage_users_;
+
+    // Whether `end` is `start` scaled by (sx, sy) > 0 about the profile origin: the same curves,
+    // point for point (arcs only under a uniform scale, which keeps them circular).
+    static bool scaled(const Profile &start, const Profile &end, double &sx, double &sy) {
+        if (start.inners.size() != end.inners.size())
+            return false;
+        std::vector<std::pair<const Curve *, const Curve *>> pairs{{&start.outer, &end.outer}};
+        for (size_t i = 0; i < start.inners.size(); ++i)
+            pairs.push_back({&start.inners[i], &end.inners[i]});
+        double mx0 = 0, my0 = 0, mx1 = 0, my1 = 0;
+        bool arcs = false;
+        for (const auto &[a, b] : pairs) {
+            if (a->kind != b->kind || a->points.size() != b->points.size() || a->points.size() < 2 ||
+                a->segments != b->segments)
+                return false;
+            for (const auto &s : a->segments)
+                arcs = arcs || s.first;
+            for (size_t k = 0; k < a->points.size(); ++k) {
+                mx0 = std::max(mx0, std::fabs(a->points[k][0]));
+                my0 = std::max(my0, std::fabs(a->points[k][1]));
+                mx1 = std::max(mx1, std::fabs(b->points[k][0]));
+                my1 = std::max(my1, std::fabs(b->points[k][1]));
+            }
+        }
+        if (!(mx0 > 0 && my0 > 0 && mx1 > 0 && my1 > 0))
+            return false;
+        sx = mx1 / mx0;
+        sy = my1 / my0;
+        const double tol = 1e-9 * std::max({1.0, mx0, my0, mx1, my1});
+        if (arcs && std::fabs(sx - sy) > tol)
+            return false;
+        for (const auto &[a, b] : pairs)
+            for (size_t k = 0; k < a->points.size(); ++k)
+                if (std::fabs(b->points[k][0] - sx * a->points[k][0]) > tol ||
+                    std::fabs(b->points[k][1] - sy * a->points[k][1]) > tol)
+                    return false;
+        return true;
+    }
 
     long e(std::string &out, const std::string &body) {
         long id = next_id_();
@@ -439,6 +574,21 @@ private:
 
     long profile(std::string &out, const Profile &p) {
         const std::string name = p.has_name ? "'" + text(p.name) + "'" : std::string("$");
+        if (p.kind == "parametric") {
+            if (!schema_)
+                return 0; // only the model writer knows the profile classes' layouts
+            if (!schema_->is_a(p.ifc_class, "IfcProfileDef"))
+                throw std::invalid_argument("native IFC writer: profile class '" + p.ifc_class +
+                                            "' is not an IfcProfileDef");
+            ifc_schema::AttrMap a;
+            for (const auto &[k, v] : p.attributes)
+                a[k] = ifc_schema::Attr::val(v);
+            if (!a.count("ProfileType"))
+                a["ProfileType"] = ifc_schema::Attr::text("AREA");
+            if (p.has_name)
+                a["ProfileName"] = ifc_schema::Attr::text(p.name);
+            return e(out, schema_->render(p.ifc_class, a));
+        }
         if (p.kind == "circle")
             return p.radius > 0 ? e(out, "IFCCIRCLEPROFILEDEF(.AREA.," + name + ",$," + real(p.radius) + ")") : 0;
         if (p.kind == "circle_hollow")
