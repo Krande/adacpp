@@ -105,6 +105,7 @@ free_faces = _cad.free_faces
 from_topods_pointer = _cad.from_topods_pointer
 ifc_member_records_version = _cad.ifc_member_records_version
 ifc_taxonomy_settings = _cad.ifc_taxonomy_settings
+ifc_writer_records_version = _cad.ifc_writer_records_version
 imprint_advanced_faces = _cad.imprint_advanced_faces
 imprint_planar_faces = _cad.imprint_planar_faces
 is_planar_face = _cad.is_planar_face
@@ -249,6 +250,7 @@ __all__ = [
     "glb_diff",
     "ifc_member_records_version",
     "ifc_taxonomy_settings",
+    "ifc_writer_records_version",
     "imprint_advanced_faces",
     "imprint_planar_faces",
     "is_planar_face",

@@ -119,7 +119,9 @@ def written(tmp_path_factory):
         ("tube", None, None, None, None, tube),
         ("no depth", b"", None, None, None, not_a_member),
     ]
-    stats = cad.stream_ngeom_to_ifc(records, str(path), unit_scale=1.0)
+    # The member that cannot be written (no depth, no blob) is reported, never dropped silently.
+    with pytest.warns(RuntimeWarning, match="not \\(fully\\) written"):
+        stats = cad.stream_ngeom_to_ifc(records, str(path), unit_scale=1.0)
     return path, stats, {m["name"]: m for m in cad.IfcMemberScan(str(path))}
 
 
@@ -226,7 +228,8 @@ def test_ifcopenshell_reads_the_members(written):
 def test_a_class_outside_the_member_layout_falls_back_to_the_blob(tmp_path):
     # emit() writes the nine-attribute element layout; a class it does not know is not guessed at.
     out = tmp_path / "other.ifc"
-    stats = cad.stream_ngeom_to_ifc([("w", b"", None, None, None, _beam(ifc_class="IfcWall"))], str(out))
+    with pytest.warns(RuntimeWarning, match="not \\(fully\\) written"):
+        stats = cad.stream_ngeom_to_ifc([("w", b"", None, None, None, _beam(ifc_class="IfcWall"))], str(out))
     assert stats["solids_out"] == 0 and stats["solids_skipped"] == 1
     assert "IFCWALL(" not in out.read_text(encoding="utf-8")
 

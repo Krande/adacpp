@@ -11,8 +11,13 @@
 // native write produces is the file a model reader on either side (ifcopenshell or the native
 // member scan) reads back into the same member.
 //
-// Dep-free (stdlib only) so the embind/wasm writer can take it as-is. Entity layouts are IFC4 /
-// IFC4X3 (identical for every entity written here).
+// The same writer also carries what every product of a model writer has, whatever its body: the
+// property and quantity sets, the material association and the presentation colour. The product
+// writer (ifc_product_emit.h) uses those for products whose body is an NGEOM solid.
+//
+// Dep-free (stdlib only) so the embind/wasm writer can take it as-is. Without a schema table
+// (set_schema) the product is one of six element classes written in the nine-attribute layout they
+// share in IFC4 / IFC4X3; with one, any product class, attributes placed by the schema.
 #pragma once
 
 #include <array>
@@ -25,24 +30,9 @@
 #include <utility>
 #include <vector>
 
-#if __has_include(<charconv>)
-#include <charconv>
-#endif
+#include "ifc_schema.h"
 
 namespace adacpp::ifc_member_emit {
-
-// A property value as the member's writer types it.
-struct Value {
-    enum class Kind { None, Real, Int, Bool, Text, List } kind = Kind::None;
-    double d = 0.0;
-    long long i = 0;
-    bool b = false;
-    std::string s;
-    std::vector<Value> items;
-    std::string ifc_type; //!< explicit IFC value type ("IFCPRESSUREMEASURE"); empty = by kind
-};
-using PropSet = std::vector<std::pair<std::string, Value>>;
-using PropSets = std::vector<std::pair<std::string, PropSet>>;
 
 // A profile boundary, in the member scan's own form (ifc_reader.h MemberInfo::ProfileCurve).
 struct Curve {
@@ -70,102 +60,51 @@ struct Cut {
 };
 
 struct Material {
-    std::string name, category, properties_name;
+    std::string name, category, properties_name, guid;
     bool has_category = false;
     PropSet properties;
 };
+
+// One quantity of an IfcElementQuantity: kind is length | area | volume | count | weight | time |
+// number (IFC4X3 only).
+struct Quantity {
+    std::string name, kind;
+    double value = 0.0;
+};
+using QuantitySet = std::vector<Quantity>;
+using QuantitySets = std::vector<std::pair<std::string, QuantitySet>>;
 
 struct Member {
     std::string ifc_class = "IfcBeam";
     std::string guid, name, description, object_type;
     bool has_description = false, has_object_type = false;
+    std::map<std::string, Value> attributes; //!< any further attribute by name (needs a schema)
     std::array<double, 16> placement{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; //!< column-major
+    long rel_to = -1;          //!< IfcObjectPlacement the placement is relative to; -1 = the writer's default
+    long object_placement = 0; //!< an IfcObjectPlacement already written for it (then placement is unused)
     bool has_axis = false;
     std::array<double, 3> axis_p1{0, 0, 0}, axis_p2{0, 0, 0};
     Profile profile;
+    // The body: the profile "extrusion" (ext_dir, depth; tapered with end_profile), "sweep" along a
+    // directrix with a fixed reference (IfcFixedReferenceSweptAreaSolid), or "revolve" about an
+    // axis (IfcRevolvedAreaSolid). ext_origin/ext_axis/ext_ref are the solid's Position in each.
+    std::string body = "extrusion";
+    bool has_end_profile = false; //!< a tapered extrusion: the profile at the far end
+    Profile end_profile;
     std::array<double, 3> ext_origin{0, 0, 0}, ext_axis{0, 0, 1}, ext_ref{1, 0, 0}, ext_dir{0, 0, 1};
     double depth = 0.0;
+    Curve directrix;                                             //!< sweep: 3D curve in Position coordinates
+    std::array<double, 3> fixed_reference{1, 0, 0};              //!< sweep
+    std::array<double, 3> rev_origin{0, 0, 0}, rev_dir{0, 0, 1}; //!< revolve: axis in Position coordinates
+    double angle = 0.0;                                          //!< revolve: radians
     std::vector<Cut> cuts;
     bool has_material = false;
     Material material;
     PropSets psets;
+    QuantitySets qsets;
     bool has_color = false;
     std::array<float, 4> color{0.5f, 0.5f, 0.5f, 1.0f};
 };
-
-// A real that reads back as the same double: the shortest round-trip form where the standard
-// library has it, %.17g otherwise. IFC SPF wants a decimal point and an uppercase exponent.
-inline std::string real(double x) {
-    char buf[40];
-    size_t n = 0;
-#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
-    auto r = std::to_chars(buf, buf + sizeof(buf) - 2, x);
-    n = (size_t) (r.ptr - buf);
-#else
-    n = (size_t) std::snprintf(buf, sizeof(buf) - 2, "%.17g", x);
-#endif
-    std::string s(buf, n);
-    for (char &c : s)
-        if (c == 'e')
-            c = 'E';
-    auto epos = s.find('E');
-    std::string mant = epos == std::string::npos ? s : s.substr(0, epos);
-    std::string exp = epos == std::string::npos ? std::string() : s.substr(epos);
-    if (mant.find('.') == std::string::npos && mant.find("inf") == std::string::npos &&
-        mant.find("nan") == std::string::npos)
-        mant += ".";
-    return mant + exp;
-}
-
-// An SPF string literal (without the quotes): '' for ', \\ for \, and \X2\...\X0\ (UTF-16 hex) for
-// anything outside printable ASCII -- the encoding ifcopenshell and the native reader decode.
-inline std::string text(const std::string &s) {
-    std::string o;
-    o.reserve(s.size());
-    auto hex4 = [](unsigned v) {
-        static const char *H = "0123456789ABCDEF";
-        std::string h(4, '0');
-        for (int k = 3; k >= 0; --k, v >>= 4)
-            h[k] = H[v & 15];
-        return h;
-    };
-    for (size_t i = 0; i < s.size();) {
-        unsigned char c = (unsigned char) s[i];
-        if (c >= 0x20 && c < 0x7F) {
-            if (c == '\'')
-                o += "''";
-            else if (c == '\\')
-                o += "\\\\";
-            else
-                o += (char) c;
-            ++i;
-            continue;
-        }
-        // Decode one UTF-8 code point (an invalid byte is taken as Latin-1).
-        unsigned cp = c;
-        size_t len = 1;
-        if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
-            cp = ((c & 0x1F) << 6) | (s[i + 1] & 0x3F);
-            len = 2;
-        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
-            cp = ((c & 0x0F) << 12) | ((s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F);
-            len = 3;
-        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
-            cp = ((c & 0x07) << 18) | ((s[i + 1] & 0x3F) << 12) | ((s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F);
-            len = 4;
-        }
-        i += len;
-        o += "\\X2\\";
-        if (cp >= 0x10000) {
-            cp -= 0x10000;
-            o += hex4(0xD800 + (cp >> 10)) + hex4(0xDC00 + (cp & 0x3FF));
-        } else {
-            o += hex4(cp);
-        }
-        o += "\\X0\\";
-    }
-    return o;
-}
 
 // Writes members into an SPF DATA section through a caller-owned id allocator. Materials are
 // shared by name: one IfcMaterial (and its property set) per name, one IfcRelAssociatesMaterial
@@ -177,32 +116,92 @@ public:
     // a deterministic IfcGloballyUniqueId for the n-th generated relationship/set.
     template <class NextId, class GuidOf>
     MemberWriter(NextId next_id, GuidOf guid_of, long ctx, long rel_to)
-        : next_id_(next_id), guid_of_(guid_of), ctx_(ctx), rel_to_(rel_to) {}
+        : next_id_(next_id), guid_of_(guid_of), ctx_(ctx), ctx_axis_(ctx), rel_to_(rel_to) {}
+
+    // Write every product through the schema table (any class, named attributes) -- the model writer.
+    void set_schema(const ifc_schema::Schema *schema, bool ifc4x3) {
+        schema_ = schema;
+        ifc4x3_ = ifc4x3;
+    }
+    // The IfcOwnerHistory every rooted entity written here references (0 = none, `$`).
+    void set_owner_history(long id) {
+        oh_ = id ? ref(id) : std::string("$");
+    }
+    void set_contexts(long body, long axis) {
+        ctx_ = body;
+        ctx_axis_ = axis;
+    }
+    const std::string &owner_history() const {
+        return oh_;
+    }
+    const ifc_schema::Schema *schema() const {
+        return schema_;
+    }
+    // A fresh generated GUID (relationships, sets).
+    std::string next_guid() {
+        return guid_of_(gseq_++);
+    }
+
+    // Whether emit() can write this class at all.
+    bool writable_class(const std::string &cls) const {
+        if (schema_) {
+            const ifc_schema::EntityDef *e = schema_->find(cls);
+            return e && !e->abstract && schema_->is_a(cls, "IfcProduct");
+        }
+        return member_class(cls);
+    }
 
     // Emit one member; returns the product id, or 0 when the member is not writable as a member
     // (no profile curve, no depth) -- the caller then writes the product its other way.
     long emit(std::string &out, const Member &m) {
-        if (m.depth <= 0.0 || !member_class(m.ifc_class))
+        if (!writable_class(m.ifc_class))
+            return 0;
+        if (m.body == "extrusion" ? m.depth <= 0.0
+                                  : (m.body == "sweep" ? m.directrix.points.size() < 2
+                                                       : (m.body != "revolve" || !(std::fabs(m.angle) > 0.0))))
             return 0;
         long prof = profile(out, m.profile);
         if (!prof)
             return 0;
+        long end_prof = 0;
+        if (m.has_end_profile) {
+            end_prof = profile(out, m.end_profile);
+            if (!end_prof)
+                return 0;
+        }
         for (const auto &[set_name, props] : m.profile.properties) {
             if (props.empty())
                 continue;
             std::vector<long> ids = properties(out, props);
-            e(out, "IFCPROFILEPROPERTIES('" + text(set_name) + "',$," + refs(ids) + "," + ref(prof) + ")");
+            if (!ids.empty())
+                e(out, "IFCPROFILEPROPERTIES('" + text(set_name) + "',$," + refs(ids) + "," + ref(prof) + ")");
         }
         long pos = axis2(out, m.ext_origin, m.ext_axis, m.ext_ref);
-        long body = e(out, "IFCEXTRUDEDAREASOLID(" + ref(prof) + "," + ref(pos) + "," + ref(dir(out, m.ext_dir)) + "," +
-                               real(m.depth) + ")");
-        if (m.has_color) {
-            auto R = [](float v) { return real((double) v); };
-            long col = e(out, "IFCCOLOURRGB($," + R(m.color[0]) + "," + R(m.color[1]) + "," + R(m.color[2]) + ")");
-            long sh = e(out, "IFCSURFACESTYLESHADING(" + ref(col) + "," + R(1.0f - m.color[3]) + ")");
-            long ss = e(out, "IFCSURFACESTYLE($,.BOTH.,(" + ref(sh) + "))");
-            e(out, "IFCSTYLEDITEM(" + ref(body) + ",(" + ref(ss) + "),$)");
+        long body = 0;
+        std::string rep_type = "SweptSolid";
+        if (m.body == "sweep") {
+            Curve d = m.directrix;
+            d.dim = 3;
+            long dc = curve(out, d);
+            if (!dc)
+                return 0;
+            body = e(out, "IFCFIXEDREFERENCESWEPTAREASOLID(" + ref(prof) + "," + ref(pos) + "," + ref(dc) + ",$,$," +
+                              ref(dir(out, m.fixed_reference)) + ")");
+            rep_type = "AdvancedSweptSolid";
+        } else if (m.body == "revolve") {
+            long ap = e(out, "IFCCARTESIANPOINT(" + p3(m.rev_origin) + ")");
+            long ax = e(out, "IFCAXIS1PLACEMENT(" + ref(ap) + "," + ref(dir(out, m.rev_dir)) + ")");
+            body = e(out,
+                     "IFCREVOLVEDAREASOLID(" + ref(prof) + "," + ref(pos) + "," + ref(ax) + "," + real(m.angle) + ")");
+        } else if (end_prof) {
+            body = e(out, "IFCEXTRUDEDAREASOLIDTAPERED(" + ref(prof) + "," + ref(pos) + "," + ref(dir(out, m.ext_dir)) +
+                              "," + real(m.depth) + "," + ref(end_prof) + ")");
+        } else {
+            body = e(out, "IFCEXTRUDEDAREASOLID(" + ref(prof) + "," + ref(pos) + "," + ref(dir(out, m.ext_dir)) + "," +
+                              real(m.depth) + ")");
         }
+        if (m.has_color)
+            style(out, body, m.color);
         long item = body;
         for (const Cut &c : m.cuts) {
             std::array<double, 3> x = c.has_xdir ? c.xdir : perpendicular(c.normal);
@@ -211,56 +210,129 @@ public:
             item = e(out, "IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.," + ref(item) + "," + ref(hs) + ")");
         }
         std::vector<long> reps;
-        if (m.has_axis) {
-            long a = e(out, "IFCCARTESIANPOINT(" + p3(m.axis_p1) + ")");
-            long b = e(out, "IFCCARTESIANPOINT(" + p3(m.axis_p2) + ")");
-            long pl = e(out, "IFCPOLYLINE((" + ref(a) + "," + ref(b) + "))");
-            reps.push_back(e(out, "IFCSHAPEREPRESENTATION(" + ref(ctx_) + ",'Axis','Curve3D',(" + ref(pl) + "))"));
-        }
+        if (m.has_axis)
+            reps.push_back(axis_rep(out, {m.axis_p1, m.axis_p2}));
         // 'Clipping' names what the items are; strict readers drop a body whose type says otherwise.
         reps.push_back(e(out, "IFCSHAPEREPRESENTATION(" + ref(ctx_) + ",'Body','" +
-                                  (m.cuts.empty() ? "SweptSolid" : "Clipping") + "',(" + ref(item) + "))"));
+                                  (m.cuts.empty() ? rep_type : std::string("Clipping")) + "',(" + ref(item) + "))"));
         long pds = e(out, "IFCPRODUCTDEFINITIONSHAPE($,$," + refs(reps) + ")");
-        const auto &M = m.placement;
-        long place = axis2(out, {M[12], M[13], M[14]}, {M[8], M[9], M[10]}, {M[0], M[1], M[2]});
-        long lp = e(out, "IFCLOCALPLACEMENT(" + (rel_to_ ? ref(rel_to_) : std::string("$")) + "," + ref(place) + ")");
-        long product =
-            e(out, upper(m.ifc_class) + "('" + text(m.guid) + "',$,'" + text(m.name) + "'," +
-                       opt_text(m.has_description, m.description) + "," + opt_text(m.has_object_type, m.object_type) +
-                       "," + ref(lp) + "," + ref(pds) + ",$,$)");
-        for (const auto &[set_name, props] : m.psets) {
-            if (props.empty())
-                continue; // IfcPropertySet.HasProperties is SET [1:?]
-            std::vector<long> ids = properties(out, props);
-            long ps =
-                e(out, "IFCPROPERTYSET('" + guid_of_(gseq_++) + "',$,'" + text(set_name) + "',$," + refs(ids) + ")");
-            e(out,
-              "IFCRELDEFINESBYPROPERTIES('" + guid_of_(gseq_++) + "',$,$,$,(" + ref(product) + ")," + ref(ps) + ")");
-        }
-        if (m.has_material && !m.material.name.empty())
-            material_users_[material(out, m.material)].push_back(product);
+        long lp =
+            m.object_placement ? m.object_placement : placement(out, m.placement, m.rel_to < 0 ? rel_to_ : m.rel_to);
+        long product = product_entity(out, m, lp, pds);
+        attach(out, product, m);
         return product;
+    }
+
+    // The product entity itself (no body written here): the class, its attributes, its placement
+    // and representation ids. With a schema any product class; without one the legacy layout.
+    long product_entity(std::string &out, const Member &m, long lp, long pds) {
+        if (!schema_)
+            return e(out, upper(m.ifc_class) + "('" + text(m.guid) + "'," + oh_ + ",'" + text(m.name) + "'," +
+                              opt_text(m.has_description, m.description) + "," +
+                              opt_text(m.has_object_type, m.object_type) + "," + (lp ? ref(lp) : "$") + "," +
+                              (pds ? ref(pds) : "$") + ",$,$)");
+        using ifc_schema::Attr;
+        ifc_schema::AttrMap a;
+        for (const auto &[k, v] : m.attributes)
+            a[k] = Attr::val(v);
+        a["GlobalId"] = Attr::text(m.guid);
+        if (oh_ != "$")
+            a["OwnerHistory"] = Attr::literal(oh_);
+        a["Name"] = Attr::text(m.name);
+        if (m.has_description)
+            a["Description"] = Attr::text(m.description);
+        if (m.has_object_type)
+            a["ObjectType"] = Attr::text(m.object_type);
+        if (lp)
+            a["ObjectPlacement"] = Attr::of(lp);
+        if (pds)
+            a["Representation"] = Attr::of(pds);
+        return e(out, schema_->render(m.ifc_class, a));
+    }
+
+    // Property sets, quantity sets and the material of `product` (the description's own).
+    void attach(std::string &out, long product, const Member &m) {
+        attach_psets(out, product, m.psets);
+        attach_qsets(out, product, m.qsets);
+        if (m.has_material && !m.material.name.empty())
+            assign_material(out, m.material, product);
+    }
+
+    void attach_psets(std::string &out, long object, const PropSets &sets) {
+        for (const auto &[set_name, props] : sets) {
+            long ps = property_set(out, set_name, props);
+            if (ps)
+                e(out, "IFCRELDEFINESBYPROPERTIES('" + next_guid() + "'," + oh_ + ",$,$,(" + ref(object) + ")," +
+                           ref(ps) + ")");
+        }
+    }
+
+    // An IfcPropertySet of `props`; 0 when nothing in it is writable (HasProperties is SET [1:?]).
+    long property_set(std::string &out, const std::string &set_name, const PropSet &props) {
+        if (props.empty())
+            return 0;
+        std::vector<long> ids = properties(out, props);
+        if (ids.empty())
+            return 0;
+        return e(out, "IFCPROPERTYSET('" + next_guid() + "'," + oh_ + ",'" + text(set_name) + "',$," + refs(ids) + ")");
+    }
+
+    void attach_qsets(std::string &out, long object, const QuantitySets &sets) {
+        for (const auto &[set_name, qs] : sets) {
+            std::vector<long> ids;
+            for (const Quantity &q : qs)
+                ids.push_back(quantity(out, q));
+            if (ids.empty())
+                continue;
+            long eq = e(out, "IFCELEMENTQUANTITY('" + next_guid() + "'," + oh_ + ",'" + text(set_name) + "',$,$," +
+                                 refs(ids) + ")");
+            e(out,
+              "IFCRELDEFINESBYPROPERTIES('" + next_guid() + "'," + oh_ + ",$,$,(" + ref(object) + ")," + ref(eq) + ")");
+        }
+    }
+
+    void assign_material(std::string &out, const Material &mat, long product) {
+        material_users_[material(out, mat)].push_back(product);
+    }
+
+    // IfcStyledItem colouring `item` (alpha -> transparency).
+    void style(std::string &out, long item, const std::array<float, 4> &c) {
+        auto R = [](float v) { return real((double) v); };
+        long col = e(out, "IFCCOLOURRGB($," + R(c[0]) + "," + R(c[1]) + "," + R(c[2]) + ")");
+        long sh = e(out, "IFCSURFACESTYLESHADING(" + ref(col) + "," + R(1.0f - c[3]) + ")");
+        long ss = e(out, "IFCSURFACESTYLE($,.BOTH.,(" + ref(sh) + "))");
+        e(out, "IFCSTYLEDITEM(" + ref(item) + ",(" + ref(ss) + "),$)");
+    }
+
+    // An 'Axis' 'Curve3D' polyline representation through `pts` (>= 2).
+    long axis_rep(std::string &out, const std::vector<std::array<double, 3>> &pts) {
+        std::vector<long> ids;
+        for (const auto &p : pts)
+            ids.push_back(e(out, "IFCCARTESIANPOINT(" + p3(p) + ")"));
+        long pl = e(out, "IFCPOLYLINE(" + refs(ids) + ")");
+        return e(out, "IFCSHAPEREPRESENTATION(" + ref(ctx_axis_) + ",'Axis','Curve3D',(" + ref(pl) + "))");
+    }
+
+    // IfcLocalPlacement of the column-major matrix M relative to `rel_to` (0 = none).
+    long placement(std::string &out, const std::array<double, 16> &M, long rel_to) {
+        long place = axis2(out, {M[12], M[13], M[14]}, unit({M[8], M[9], M[10]}, {0, 0, 1}),
+                           unit({M[0], M[1], M[2]}, {1, 0, 0}));
+        return e(out, "IFCLOCALPLACEMENT(" + (rel_to ? ref(rel_to) : std::string("$")) + "," + ref(place) + ")");
     }
 
     // The material associations, one relationship per material over all its members.
     void finish(std::string &out) {
-        for (const auto &[mat, users] : material_users_)
-            e(out, "IFCRELASSOCIATESMATERIAL('" + guid_of_(gseq_++) + "',$,$,$," + refs(users) + "," + ref(mat) + ")");
+        for (const auto &[mat, users] : material_users_) {
+            auto g = material_guid_.find(mat);
+            const std::string guid = g != material_guid_.end() && !g->second.empty() ? g->second : next_guid();
+            e(out,
+              "IFCRELASSOCIATESMATERIAL('" + text(guid) + "'," + oh_ + ",$,$," + refs(users) + "," + ref(mat) + ")");
+        }
         material_users_.clear();
     }
 
-private:
-    std::function<long()> next_id_;
-    std::function<std::string(uint64_t)> guid_of_;
-    long ctx_, rel_to_;
-    uint64_t gseq_ = 0;
-    std::map<std::string, long> materials_;
-    std::map<long, std::vector<long>> material_users_;
-
-    long e(std::string &out, const std::string &body) {
-        long id = next_id_();
-        out += "#" + std::to_string(id) + "=" + body + ";\n";
-        return id;
+    long entity(std::string &out, const std::string &body) {
+        return e(out, body);
     }
     static std::string ref(long id) {
         return "#" + std::to_string(id);
@@ -271,8 +343,29 @@ private:
             s += (i ? ",#" : "#") + std::to_string(ids[i]);
         return s + ")";
     }
-    // The element classes written here: each has the same nine attributes in IFC4 and IFC4X3
-    // (GlobalId .. PredefinedType), which is the layout emit() writes.
+    static std::string p3(const std::array<double, 3> &p) {
+        return "(" + real(p[0]) + "," + real(p[1]) + "," + real(p[2]) + ")";
+    }
+
+private:
+    std::function<long()> next_id_;
+    std::function<std::string(uint64_t)> guid_of_;
+    long ctx_, ctx_axis_, rel_to_;
+    const ifc_schema::Schema *schema_ = nullptr;
+    bool ifc4x3_ = true;
+    std::string oh_ = "$";
+    uint64_t gseq_ = 0;
+    std::map<std::string, long> materials_;
+    std::map<long, std::string> material_guid_;
+    std::map<long, std::vector<long>> material_users_;
+
+    long e(std::string &out, const std::string &body) {
+        long id = next_id_();
+        out += "#" + std::to_string(id) + "=" + body + ";\n";
+        return id;
+    }
+    // The element classes written without a schema table: each has the same nine attributes in
+    // IFC4 and IFC4X3 (GlobalId .. PredefinedType), which is the layout product_entity() writes.
     static bool member_class(const std::string &cls) {
         static const char *ok[] = {"IFCBEAM",  "IFCCOLUMN", "IFCMEMBER",
                                    "IFCPLATE", "IFCSLAB",   "IFCBUILDINGELEMENTPROXY"};
@@ -282,17 +375,12 @@ private:
                 return true;
         return false;
     }
-    static std::string upper(std::string s) {
-        for (char &c : s)
-            if (c >= 'a' && c <= 'z')
-                c = (char) (c - 32);
-        return s;
-    }
     static std::string opt_text(bool has, const std::string &s) {
         return has ? "'" + text(s) + "'" : std::string("$");
     }
-    static std::string p3(const std::array<double, 3> &p) {
-        return "(" + real(p[0]) + "," + real(p[1]) + "," + real(p[2]) + ")";
+    static std::array<double, 3> unit(const std::array<double, 3> &v, const std::array<double, 3> &fallback) {
+        double l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        return l > 1e-12 ? std::array<double, 3>{v[0] / l, v[1] / l, v[2] / l} : fallback;
     }
     static std::array<double, 3> perpendicular(const std::array<double, 3> &n) {
         // Any unit vector square to n: the plane's own x is not part of a half-space.
@@ -389,20 +477,101 @@ private:
         }
     }
 
+    // A value as text, for a list whose items are not all of one kind.
+    static std::string as_text(const Value &v) {
+        using K = Value::Kind;
+        switch (v.kind) {
+        case K::Real:
+            return real(v.d);
+        case K::Int:
+            return std::to_string(v.i);
+        case K::Bool:
+            return v.b ? "True" : "False";
+        case K::Text:
+            return v.s;
+        case K::List: {
+            std::string s = "[";
+            for (size_t i = 0; i < v.items.size(); ++i)
+                s += (i ? ", " : "") + as_text(v.items[i]);
+            return s + "]";
+        }
+        default:
+            return "";
+        }
+    }
+
+    // A list's items as IfcValues of ONE type (IfcPropertyListValue's values must agree): integers
+    // with reals are all reals; any other mix, or a nested list, is all text.
+    static std::string list_items(const Value &v) {
+        using K = Value::Kind;
+        bool any_real = false, any_int = false, other = false;
+        K first = v.items.front().kind;
+        for (const Value &x : v.items) {
+            any_real = any_real || x.kind == K::Real;
+            any_int = any_int || x.kind == K::Int;
+            other = other || x.kind != first;
+        }
+        const bool numeric_mix = other && any_real && any_int;
+        if (numeric_mix)
+            for (const Value &x : v.items)
+                if (x.kind != K::Real && x.kind != K::Int)
+                    return list_as_text(v);
+        bool nested = false;
+        for (const Value &x : v.items)
+            nested = nested || x.kind == K::List || x.kind == K::Map || x.kind == K::None;
+        if ((other && !numeric_mix) || nested)
+            return list_as_text(v);
+        std::string items = "(";
+        for (size_t i = 0; i < v.items.size(); ++i) {
+            Value x = v.items[i];
+            if (numeric_mix && x.kind == K::Int) {
+                x.kind = K::Real;
+                x.d = (double) x.i;
+            }
+            items += (i ? "," : "") + value(x);
+        }
+        return items + ")";
+    }
+    static std::string list_as_text(const Value &v) {
+        std::string items = "(";
+        for (size_t i = 0; i < v.items.size(); ++i)
+            items += (i ? "," : "") + std::string("IFCTEXT('") + text(as_text(v.items[i])) + "')";
+        return items + ")";
+    }
+
+public:
     std::vector<long> properties(std::string &out, const PropSet &props) {
         std::vector<long> ids;
         for (const auto &[name, v] : props) {
-            if (v.kind == Value::Kind::List) {
-                std::string items = "(";
-                for (size_t i = 0; i < v.items.size(); ++i)
-                    items += (i ? "," : "") + value(v.items[i]);
-                items += ")";
-                ids.push_back(e(out, "IFCPROPERTYLISTVALUE('" + text(name) + "',$," + items + ",$)"));
+            if (v.kind == Value::Kind::Map) {
+                // A nested set of properties: IfcComplexProperty (UsageName is mandatory: its name).
+                std::vector<long> sub = properties(out, v.fields);
+                if (sub.empty())
+                    continue; // HasProperties is SET [1:?]
+                ids.push_back(
+                    e(out, "IFCCOMPLEXPROPERTY('" + text(name) + "',$,'" + text(name) + "'," + refs(sub) + ")"));
+            } else if (v.kind == Value::Kind::List) {
+                ids.push_back(e(out, "IFCPROPERTYLISTVALUE('" + text(name) + "',$," +
+                                         (v.items.empty() ? std::string("$") : list_items(v)) + ",$)"));
             } else {
                 ids.push_back(e(out, "IFCPROPERTYSINGLEVALUE('" + text(name) + "',$," + value(v) + ",$)"));
             }
         }
         return ids;
+    }
+
+private:
+    long quantity(std::string &out, const Quantity &q) {
+        static const std::map<std::string, std::string> kinds = {
+            {"length", "IFCQUANTITYLENGTH"}, {"area", "IFCQUANTITYAREA"},     {"volume", "IFCQUANTITYVOLUME"},
+            {"count", "IFCQUANTITYCOUNT"},   {"weight", "IFCQUANTITYWEIGHT"}, {"time", "IFCQUANTITYTIME"},
+            {"number", "IFCQUANTITYNUMBER"},
+        };
+        auto it = kinds.find(q.kind);
+        if (it == kinds.end() || (q.kind == "number" && !ifc4x3_))
+            throw std::invalid_argument("native IFC writer: quantity '" + q.name + "' has unknown kind '" + q.kind +
+                                        "'" + (q.kind == "number" ? " in IFC4 (IfcQuantityNumber is IFC4X3)" : ""));
+        return e(out, it->second + "('" + text(q.name) + "',$,$," + real(q.value) + ",$)");
     }
 
     long material(std::string &out, const Material &mat) {
@@ -414,9 +583,11 @@ private:
             std::vector<long> ids = properties(out, mat.properties);
             const std::string set_name =
                 mat.properties_name.empty() ? std::string("$") : "'" + text(mat.properties_name) + "'";
-            e(out, "IFCMATERIALPROPERTIES(" + set_name + ",$," + refs(ids) + "," + ref(id) + ")");
+            if (!ids.empty())
+                e(out, "IFCMATERIALPROPERTIES(" + set_name + ",$," + refs(ids) + "," + ref(id) + ")");
         }
         materials_[mat.name] = id;
+        material_guid_[id] = mat.guid;
         return id;
     }
 };

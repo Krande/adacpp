@@ -1,0 +1,108 @@
+# Native IFC writer: records and model description
+
+`adacpp.cad.stream_ngeom_to_ifc` writes IFC4 / IFC4X3_ADD2 files from a stream of NGEOM records,
+without ifcopenshell (also in the Pyodide wheel). This page is the field reference for what a
+record and the `model` argument can carry.
+
+```python
+adacpp.cad.stream_ngeom_to_ifc(records, out_path, schema="IFC4X3_ADD2", unit_scale=1.0,
+                               deflection=2.0, angular_deg=20.0, model=None, strict=False)
+```
+
+## Capability levels
+
+Callers gate on the probes; a build without a probe has level 0.
+
+| probe | level | what it means |
+|---|---|---|
+| `ifc_member_records_version()` | 1 | a record's sixth element may be a **member** description (IfcBeam / IfcColumn / IfcMember / IfcPlate / IfcSlab / IfcBuildingElementProxy with axis, profile, cuts, material, property sets) |
+| `ifc_writer_records_version()` | 1 | the `model` argument (project, owner history, spatial structure, groups and systems, types, relationships); **product** descriptions of any class; tapered extrusion, sweep and revolve bodies; quantity sets, ports, openings on any product; `strict` and the `skipped` report |
+
+Adding an optional key does not bump a level; a change of meaning does.
+
+## Two modes
+
+* `model=None` (legacy): the fixed header (project `adacpp model`, length and plane-angle units),
+  record paths written as nested `IfcSpatialZone`s, member descriptions as before. A product
+  description without a profile body is rejected here (`ValueError`): pass `model=`.
+* `model={...}`: the full writer described below.
+
+In both modes nothing is dropped silently: anything that could not be written is reported in the
+audit dict's `"skipped"` list (`{name, guid, reason}`) and as a `RuntimeWarning`, or raised as
+`RuntimeError` when `strict=True`. Invalid descriptions (an unknown or abstract class, an attribute
+the class does not have, a value of the wrong kind, an enumeration item the schema does not list,
+a missing mandatory attribute, a missing or malformed GUID, a GUID used twice) raise `ValueError`.
+
+## Classes and attributes
+
+Any non-abstract class of the schema is accepted where it fits (products are `IfcProduct`
+subtypes, groups `IfcGroup`, types `IfcTypeObject`, relations `IfcRelationship`). Attributes are
+given by their schema name and placed by the class's attribute layout. The layouts come from a table
+generated from ifcopenshell's schema definitions at development time
+(`tools/gen_ifc_schema_table.py` -> `src/cad/ifc_schema_table.h`); ifcopenshell is not needed at run
+time.
+
+## The object fields (`Obj`)
+
+Used for containers, products, ports, openings, groups and types.
+
+| key | meaning |
+|---|---|
+| `ifc_class` | the class (default per use: `IfcBuildingStorey`, `IfcBuildingElementProxy`, `IfcDistributionPort`, `IfcOpeningElement`, `IfcGroup`, ...) |
+| `guid` | the caller's 22-character IFC GUID (required) |
+| `name` | `Name` |
+| `description`, `object_type`, `tag`, `long_name`, `predefined_type` | shortcuts, written where the class has the attribute |
+| `attributes` | `{AttributeName: value}`: any other attribute (strings, numbers, bools, enumeration items as strings, lists of simple values) |
+| `placement` | 16 floats, column-major 4x4 **world** matrix in model units; written relative to the parent's placement |
+| `parent` | GUID of the container: spatial elements aggregate spatial elements and contain elements; elements aggregate their parts |
+| `psets` | `{set: {name: value}}`; a value is str / float / int / bool / None (written as empty text) / list (`IfcPropertyListValue`) / dict (`IfcComplexProperty`) |
+| `qsets` | `{set: {name: (kind, value)}}`, kind `length` `area` `volume` `count` `weight` `time` (`number` in IFC4X3) -> `IfcElementQuantity` |
+| `ports` | list of `Obj` (default `IfcDistributionPort`; e.g. `attributes={"FlowDirection": "SINK", "SystemType": ...}`), nested on the object by `IfcRelNests` |
+
+## `model`
+
+| key | meaning |
+|---|---|
+| `project` | `Obj` (`IfcProject`): `guid`, `name`, `psets`, attributes. Every GUID the writer has to make up (relationships, property sets) is derived from the project GUID, so models with different project GUIDs never share one; without a project GUID a random one is used |
+| `owner_history` | `{"person": {"identification", "family_name", "given_name", "middle_names", "prefix_titles", "suffix_titles", "roles"}, "organization": {"identification", "name", "description"}, "application": {"version", "full_name", "identifier"}, "state", "change_action", "creation_date", "last_modified_date"}`; omitted: no owner history |
+| `file` | SPF header: `name`, `time_stamp`, `author`, `organization`, `preprocessor_version`, `originating_system`, `authorization`, `description` |
+| `spatial` | list of `Obj`: the containers (`IfcSite`, `IfcBuilding`, `IfcBuildingStorey`, `IfcSpace`, `IfcSpatialZone`, an element such as an `IfcPump` that other products are parts of). `parent` None: aggregated by the project. Any order |
+| `groups` | list of `Obj` + `members` (GUIDs), `services` (GUIDs of spatial elements, for an `IfcSystem`), `assign_name` -> the group (`IfcGroup`, `IfcDistributionSystem`, ...) + `IfcRelAssignsToGroup` (+ `IfcRelServicesBuildings`) |
+| `types` | list of `Obj` + `objects` (GUIDs) -> the type (its `psets` as `HasPropertySets`) + `IfcRelDefinesByType` |
+| `relations` | list of `{"ifc_class", "guid", "name", "description", "attributes"}`: any relationship; reference attributes take GUIDs (a list for a set) |
+
+Units: SI length (prefix from `unit_scale`), area, volume, plane angle (radian). Contexts: `Model`
+with `Body`, `Axis` and `Box` subcontexts.
+
+Products without a `parent` (and without a record path) go to the first root container; with no
+containers at all, into one `IfcSpatialZone` `Model`.
+
+## Records
+
+`(name, blob, rgba|None, transforms|None, paths|None, product|None)`
+
+* With a `product` description (`Obj` plus the keys below): one product of its class with its
+  GUID. Its body is the blob (in the product's own coordinates, relative to `placement`; without a
+  `placement` the record's single transform is the placement, and more than one transform is an
+  error), or a profile body. A product with neither has no representation.
+* Without one: an `IfcBuildingElementProxy` per transform (geometry shared through `IfcMappedItem`
+  when there are several), placed in the container its record path names.
+
+| product key | meaning |
+|---|---|
+| `material` | `{"name", "category", "guid", "properties_name", "properties": [(name, value, ifc_type)]}`; materials are shared by name, one `IfcRelAssociatesMaterial` each (its GUID: the material's `guid`) |
+| `color` | 4 floats (else the record's rgba) |
+| `openings` | `[{"guid", "name", "blob", "placement" (world), "predefined_type"?}]` -> `IfcOpeningElement` + `IfcRelVoidsElement` |
+| `axis` | `[(x, y, z), ...]` product-local polyline -> `Axis` / `Curve3D` representation, written before the body (a weld's path) |
+| `profile` + `extrusion` | `{"origin", "axis", "ref", "direction", "depth"}` -> `IfcExtrudedAreaSolid`; with `extrusion.end_profile` -> `IfcExtrudedAreaSolidTapered` |
+| `sweep` | `{"profile", "directrix": curve, "fixed_reference": (x, y, z), "position"?}` -> `IfcFixedReferenceSweptAreaSolid` |
+| `revolve` | `{"profile", "axis": ((x, y, z), (dx, dy, dz)), "angle": radians, "position"?}` -> `IfcRevolvedAreaSolid` |
+| `cuts` | half-space cuts as for member records -> `IfcBooleanClippingResult` |
+
+Profiles and curves are the member records' forms: a profile is
+`{"kind": "curves" | "circle" | "circle_hollow", "name", "outer", "inners", "radius",
+"wall_thickness", "properties"}`, a curve `{"kind": "polyline" | "indexed", "points",
+"segments": [("line" | "arc", (1-based indices))]}`. `position` is `{"origin", "axis", "ref"}`.
+
+A weld, for example, is a product `{"ifc_class": "IfcFastener", "predefined_type": "WELD",
+"axis": path, "psets": {"Pset_FastenerWeld": {...}}}` with its bead as the blob.

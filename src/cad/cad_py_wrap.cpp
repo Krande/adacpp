@@ -21,6 +21,7 @@
 #include "step_to_mesh_stream.h" // threaded OCC-free STEP->STL/OBJ core (parallel, baked, streaming)
 #include "ifc_emit.h"            // native IFC4 advanced-B-rep emitter (Phase 1, native STEP->IFC writer)
 #include "ifc_member_emit.h"     // structural members (IfcBeam/IfcPlate + axis, profile, cuts, psets)
+#include "ifc_product_emit.h"    // the full model writer (any class, spatial structure, groups, relations)
 #include "step_emit.h"           // native AP242 STEP advanced-B-rep emitter (native STEP->STEP writer)
 #include "brep_file_convert.h"   // shared STEP<->IFC file writers (also compiled into the wasm writer)
 #include "ifc_reader.h"          // native IFC advanced-B-rep reader -> ng:: (native IFC->STEP path)
@@ -4671,6 +4672,11 @@ inline me::Value value(const nb::handle &h) {
         v.kind = K::List;
         for (nb::handle e : nb::cast<nb::sequence>(h))
             v.items.push_back(value(e));
+    } else if (nb::isinstance<nb::dict>(h)) {
+        // A nested set of properties (written as an IfcComplexProperty).
+        v.kind = K::Map;
+        for (auto [k, x] : nb::cast<nb::dict>(h))
+            v.fields.emplace_back(nb::cast<std::string>(nb::str(k)), value(x));
     } else {
         // numpy scalars and the like: a number if it converts to one, else its text.
         try {
@@ -4722,6 +4728,88 @@ inline me::Curve curve(const nb::object &o) {
     }
     return c;
 }
+inline me::Profile profile(const nb::handle &h) {
+    me::Profile p;
+    nb::dict prof = nb::cast<nb::dict>(h);
+    p.kind = nb::cast<std::string>(prof["kind"]);
+    p.name = str_or(get(prof, "name"), p.has_name);
+    p.outer = curve(get(prof, "outer"));
+    nb::object inners = get(prof, "inners");
+    if (!inners.is_none())
+        for (nb::handle c : nb::cast<nb::sequence>(inners))
+            p.inners.push_back(curve(nb::borrow<nb::object>(c)));
+    if (nb::object r = get(prof, "radius"); !r.is_none())
+        p.radius = nb::cast<double>(r);
+    if (nb::object w = get(prof, "wall_thickness"); !w.is_none())
+        p.wall_thickness = nb::cast<double>(w);
+    p.properties = sets(get(prof, "properties"));
+    return p;
+}
+// A description whose body is a profile: an extrusion (member records), a sweep or a revolve.
+inline bool has_body(const nb::dict &d) {
+    return (d.contains("profile") && d.contains("extrusion")) || d.contains("sweep") || d.contains("revolve");
+}
+// Optional {"origin", "axis", "ref"} Position of a swept solid.
+inline void position(me::Member &m, const nb::object &o) {
+    if (o.is_none())
+        return;
+    nb::dict p = nb::cast<nb::dict>(o);
+    m.ext_origin = v3(p["origin"]);
+    m.ext_axis = v3(p["axis"]);
+    m.ext_ref = v3(p["ref"]);
+}
+inline void body(me::Member &m, const nb::dict &d) {
+    if (nb::object sw = get(d, "sweep"); !sw.is_none()) {
+        nb::dict s = nb::cast<nb::dict>(sw);
+        m.body = "sweep";
+        m.profile = profile(s["profile"]);
+        m.directrix = curve(nb::borrow<nb::object>(s["directrix"]));
+        m.fixed_reference = v3(s["fixed_reference"]);
+        position(m, get(s, "position"));
+        return;
+    }
+    if (nb::object rv = get(d, "revolve"); !rv.is_none()) {
+        nb::dict r = nb::cast<nb::dict>(rv);
+        m.body = "revolve";
+        m.profile = profile(r["profile"]);
+        nb::sequence ax = nb::cast<nb::sequence>(r["axis"]);
+        m.rev_origin = v3(ax[0]);
+        m.rev_dir = v3(ax[1]);
+        m.angle = nb::cast<double>(r["angle"]);
+        position(m, get(r, "position"));
+        return;
+    }
+    m.profile = profile(d["profile"]);
+    nb::dict ex = nb::cast<nb::dict>(d["extrusion"]);
+    m.ext_origin = v3(ex["origin"]);
+    m.ext_axis = v3(ex["axis"]);
+    m.ext_ref = v3(ex["ref"]);
+    m.ext_dir = v3(ex["direction"]);
+    m.depth = nb::cast<double>(ex["depth"]);
+    if (nb::object ep = get(ex, "end_profile"); !ep.is_none()) {
+        m.end_profile = profile(ep);
+        m.has_end_profile = true;
+    }
+}
+inline me::Material material(const nb::handle &h) {
+    me::Material mat;
+    nb::dict md = nb::cast<nb::dict>(h);
+    mat.name = nb::cast<std::string>(md["name"]);
+    mat.category = str_or(get(md, "category"), mat.has_category);
+    bool has = false;
+    mat.properties_name = str_or(get(md, "properties_name"), has);
+    mat.guid = str_or(get(md, "guid"), has);
+    nb::object props = get(md, "properties");
+    if (!props.is_none())
+        for (nb::handle ph : nb::cast<nb::sequence>(props)) {
+            nb::sequence p = nb::cast<nb::sequence>(ph);
+            me::Value v = value(p[1]);
+            if (nb::len(p) > 2 && !p[2].is_none())
+                v.ifc_type = nb::cast<std::string>(p[2]);
+            mat.properties.emplace_back(nb::cast<std::string>(p[0]), std::move(v));
+        }
+    return mat;
+}
 inline me::Member member(const nb::handle &h) {
     me::Member m;
     nb::dict d = nb::cast<nb::dict>(h);
@@ -4744,25 +4832,7 @@ inline me::Member member(const nb::handle &h) {
         m.axis_p2 = v3(s[1]);
         m.has_axis = true;
     }
-    nb::dict prof = nb::cast<nb::dict>(d["profile"]);
-    m.profile.kind = nb::cast<std::string>(prof["kind"]);
-    m.profile.name = str_or(get(prof, "name"), m.profile.has_name);
-    m.profile.outer = curve(get(prof, "outer"));
-    nb::object inners = get(prof, "inners");
-    if (!inners.is_none())
-        for (nb::handle c : nb::cast<nb::sequence>(inners))
-            m.profile.inners.push_back(curve(nb::borrow<nb::object>(c)));
-    if (nb::object r = get(prof, "radius"); !r.is_none())
-        m.profile.radius = nb::cast<double>(r);
-    if (nb::object w = get(prof, "wall_thickness"); !w.is_none())
-        m.profile.wall_thickness = nb::cast<double>(w);
-    m.profile.properties = sets(get(prof, "properties"));
-    nb::dict ex = nb::cast<nb::dict>(d["extrusion"]);
-    m.ext_origin = v3(ex["origin"]);
-    m.ext_axis = v3(ex["axis"]);
-    m.ext_ref = v3(ex["ref"]);
-    m.ext_dir = v3(ex["direction"]);
-    m.depth = nb::cast<double>(ex["depth"]);
+    body(m, d);
     nb::object cuts = get(d, "cuts");
     if (!cuts.is_none())
         for (nb::handle ch : nb::cast<nb::sequence>(cuts)) {
@@ -4779,21 +4849,8 @@ inline me::Member member(const nb::handle &h) {
         }
     nb::object mat = get(d, "material");
     if (!mat.is_none()) {
-        nb::dict md = nb::cast<nb::dict>(mat);
         m.has_material = true;
-        m.material.name = nb::cast<std::string>(md["name"]);
-        m.material.category = str_or(get(md, "category"), m.material.has_category);
-        bool has_pn = false;
-        m.material.properties_name = str_or(get(md, "properties_name"), has_pn);
-        nb::object props = get(md, "properties");
-        if (!props.is_none())
-            for (nb::handle ph : nb::cast<nb::sequence>(props)) {
-                nb::sequence p = nb::cast<nb::sequence>(ph);
-                me::Value v = value(p[1]);
-                if (nb::len(p) > 2 && !p[2].is_none())
-                    v.ifc_type = nb::cast<std::string>(p[2]);
-                m.material.properties.emplace_back(nb::cast<std::string>(p[0]), std::move(v));
-            }
+        m.material = material(mat);
     }
     m.psets = sets(get(d, "psets"));
     nb::object col = get(d, "color");
@@ -4804,6 +4861,249 @@ inline me::Member member(const nb::handle &h) {
     return m;
 }
 } // namespace member_parse
+
+// -- the model description (stream_ngeom_to_ifc's `model`) and the generic product description -----
+// The field reference is docs/ifc_writer_records.md.
+namespace model_parse {
+namespace pe = adacpp::ifc_product_emit;
+using member_parse::get;
+using member_parse::value;
+
+inline std::string str(const nb::object &o) {
+    return o.is_none() ? std::string() : nb::cast<std::string>(nb::str(o));
+}
+inline std::vector<std::string> strs(const nb::object &o) {
+    std::vector<std::string> v;
+    if (o.is_none())
+        return v;
+    if (nb::isinstance<nb::str>(o)) {
+        v.push_back(nb::cast<std::string>(o));
+        return v;
+    }
+    for (nb::handle h : nb::cast<nb::sequence>(o))
+        v.push_back(nb::cast<std::string>(nb::str(h)));
+    return v;
+}
+inline pe::Mat4 mat16(const nb::object &o) {
+    pe::Mat4 m = pe::identity();
+    size_t i = 0;
+    for (nb::handle v : nb::cast<nb::sequence>(o))
+        if (i < 16)
+            m[i++] = nb::cast<double>(v);
+    if (i != 16)
+        throw nb::value_error("native IFC writer: a placement is 16 floats (column-major 4x4)");
+    return m;
+}
+inline adacpp::ifc_member_emit::QuantitySets qsets(const nb::object &o) {
+    adacpp::ifc_member_emit::QuantitySets out;
+    if (o.is_none())
+        return out;
+    for (auto [k, qs] : nb::cast<nb::dict>(o)) {
+        adacpp::ifc_member_emit::QuantitySet set;
+        for (auto [qk, qv] : nb::cast<nb::dict>(qs)) {
+            adacpp::ifc_member_emit::Quantity q;
+            q.name = nb::cast<std::string>(nb::str(qk));
+            if (nb::isinstance<nb::dict>(qv)) {
+                nb::dict qd = nb::cast<nb::dict>(qv);
+                q.kind = nb::cast<std::string>(qd["kind"]);
+                q.value = nb::cast<double>(qd["value"]);
+            } else {
+                nb::sequence s = nb::cast<nb::sequence>(qv);
+                q.kind = nb::cast<std::string>(s[0]);
+                q.value = nb::cast<double>(s[1]);
+            }
+            set.push_back(q);
+        }
+        out.emplace_back(nb::cast<std::string>(nb::str(k)), std::move(set));
+    }
+    return out;
+}
+inline pe::Obj obj(const nb::handle &h, const char *default_class) {
+    pe::Obj o;
+    nb::dict d = nb::cast<nb::dict>(h);
+    o.ifc_class = d.contains("ifc_class") && !d["ifc_class"].is_none() ? nb::cast<std::string>(d["ifc_class"])
+                                                                       : std::string(default_class);
+    o.guid = str(get(d, "guid"));
+    nb::object nm = get(d, "name");
+    o.has_name = !nm.is_none();
+    o.name = str(nm);
+    static const std::pair<const char *, const char *> shortcuts[] = {{"description", "Description"},
+                                                                      {"object_type", "ObjectType"},
+                                                                      {"tag", "Tag"},
+                                                                      {"long_name", "LongName"},
+                                                                      {"predefined_type", "PredefinedType"}};
+    for (const auto &[key, attr] : shortcuts) {
+        nb::object v = get(d, key);
+        if (!v.is_none())
+            o.soft[attr] = value(v);
+    }
+    if (nb::object a = get(d, "attributes"); !a.is_none())
+        for (auto [k, v] : nb::cast<nb::dict>(a))
+            o.attributes[nb::cast<std::string>(k)] = value(v);
+    if (nb::object pl = get(d, "placement"); !pl.is_none()) {
+        o.placement = mat16(pl);
+        o.has_placement = true;
+    }
+    o.parent = str(get(d, "parent"));
+    o.psets = member_parse::sets(get(d, "psets"));
+    o.qsets = qsets(get(d, "qsets"));
+    if (nb::object ports = get(d, "ports"); !ports.is_none())
+        for (nb::handle ph : nb::cast<nb::sequence>(ports))
+            o.ports.push_back(obj(ph, "IfcDistributionPort"));
+    return o;
+}
+inline std::vector<std::array<double, 3>> points(const nb::object &o) {
+    std::vector<std::array<double, 3>> pts;
+    if (o.is_none())
+        return pts;
+    for (nb::handle p : nb::cast<nb::sequence>(o))
+        pts.push_back(member_parse::v3(p));
+    return pts;
+}
+inline pe::Product product(const nb::handle &h) {
+    pe::Product p;
+    nb::dict d = nb::cast<nb::dict>(h);
+    p.obj = obj(h, "IfcBuildingElementProxy");
+    if (member_parse::has_body(d)) {
+        p.has_member_body = true;
+        member_parse::body(p.member, d);
+        if (nb::object cuts = get(d, "cuts"); !cuts.is_none())
+            for (nb::handle ch : nb::cast<nb::sequence>(cuts)) {
+                nb::dict cd = nb::cast<nb::dict>(ch);
+                adacpp::ifc_member_emit::Cut c;
+                c.origin = member_parse::v3(cd["origin"]);
+                c.normal = member_parse::v3(cd["normal"]);
+                if (nb::object x = get(cd, "xdir"); !x.is_none()) {
+                    c.xdir = member_parse::v3(x);
+                    c.has_xdir = true;
+                }
+                c.agreement = nb::cast<bool>(cd["agreement"]);
+                p.member.cuts.push_back(c);
+            }
+    }
+    if (nb::object mat = get(d, "material"); !mat.is_none()) {
+        p.has_material = true;
+        p.material = member_parse::material(mat);
+    }
+    if (nb::object col = get(d, "color"); !col.is_none()) {
+        p.color = nb::cast<std::array<float, 4>>(col);
+        p.has_color = true;
+    }
+    p.axis = points(get(d, "axis"));
+    if (nb::object ops = get(d, "openings"); !ops.is_none())
+        for (nb::handle oh : nb::cast<nb::sequence>(ops)) {
+            pe::Opening op;
+            op.obj = obj(oh, "IfcOpeningElement");
+            nb::dict od = nb::cast<nb::dict>(oh);
+            nb::bytes b = nb::cast<nb::bytes>(od["blob"]);
+            op.blob.assign(b.c_str(), b.size());
+            p.openings.push_back(std::move(op));
+        }
+    return p;
+}
+inline pe::Model model(const nb::handle &h) {
+    pe::Model m;
+    nb::dict d = nb::cast<nb::dict>(h);
+    if (nb::object p = get(d, "project"); !p.is_none())
+        m.project = obj(p, "IfcProject");
+    else
+        m.project.ifc_class = "IfcProject";
+    if (nb::object oh = get(d, "owner_history"); !oh.is_none()) {
+        nb::dict o = nb::cast<nb::dict>(oh);
+        pe::OwnerHistory &h2 = m.owner_history;
+        h2.present = true;
+        if (nb::object p = get(o, "person"); !p.is_none()) {
+            nb::dict pd = nb::cast<nb::dict>(p);
+            h2.person_id = str(get(pd, "identification"));
+            h2.family_name = str(get(pd, "family_name"));
+            h2.given_name = str(get(pd, "given_name"));
+            h2.middle_names = strs(get(pd, "middle_names"));
+            h2.prefix_titles = strs(get(pd, "prefix_titles"));
+            h2.suffix_titles = strs(get(pd, "suffix_titles"));
+            h2.roles = strs(get(pd, "roles"));
+        }
+        if (nb::object org = get(o, "organization"); !org.is_none()) {
+            nb::dict od = nb::cast<nb::dict>(org);
+            h2.org_id = str(get(od, "identification"));
+            h2.org_name = str(get(od, "name"));
+            h2.org_description = str(get(od, "description"));
+        }
+        if (h2.org_name.empty())
+            h2.org_name = "organization";
+        if (nb::object app = get(o, "application"); !app.is_none()) {
+            nb::dict ad = nb::cast<nb::dict>(app);
+            if (nb::object v = get(ad, "version"); !v.is_none())
+                h2.app_version = str(v);
+            if (nb::object v = get(ad, "full_name"); !v.is_none())
+                h2.app_full_name = str(v);
+            if (nb::object v = get(ad, "identifier"); !v.is_none())
+                h2.app_identifier = str(v);
+        }
+        if (nb::object v = get(o, "state"); !v.is_none())
+            h2.state = str(v);
+        h2.change_action = str(get(o, "change_action"));
+        nb::object cd = get(o, "creation_date");
+        h2.creation_date = cd.is_none() ? (long long) std::time(nullptr) : nb::cast<long long>(cd);
+        if (nb::object v = get(o, "last_modified_date"); !v.is_none()) {
+            h2.last_modified_date = nb::cast<long long>(v);
+            h2.has_last_modified = true;
+        }
+    }
+    if (nb::object f = get(d, "file"); !f.is_none()) {
+        nb::dict fd = nb::cast<nb::dict>(f);
+        m.file.name = str(get(fd, "name"));
+        m.file.time_stamp = str(get(fd, "time_stamp"));
+        m.file.author = strs(get(fd, "author"));
+        m.file.organization = strs(get(fd, "organization"));
+        if (nb::object v = get(fd, "preprocessor_version"); !v.is_none())
+            m.file.preprocessor = str(v);
+        if (nb::object v = get(fd, "originating_system"); !v.is_none())
+            m.file.originating_system = str(v);
+        m.file.authorization = str(get(fd, "authorization"));
+        m.file.description = strs(get(fd, "description"));
+    }
+    if (nb::object s = get(d, "spatial"); !s.is_none())
+        for (nb::handle x : nb::cast<nb::sequence>(s))
+            m.spatial.push_back(obj(x, "IfcBuildingStorey"));
+    if (nb::object g = get(d, "groups"); !g.is_none())
+        for (nb::handle x : nb::cast<nb::sequence>(g)) {
+            pe::Group gr;
+            gr.obj = obj(x, "IfcGroup");
+            nb::dict gd = nb::cast<nb::dict>(x);
+            gr.members = strs(get(gd, "members"));
+            gr.services = strs(get(gd, "services"));
+            nb::object an = get(gd, "assign_name");
+            gr.has_assign_name = !an.is_none();
+            gr.assign_name = str(an);
+            m.groups.push_back(std::move(gr));
+        }
+    if (nb::object t = get(d, "types"); !t.is_none())
+        for (nb::handle x : nb::cast<nb::sequence>(t)) {
+            pe::TypeObj ty;
+            ty.obj = obj(x, "IfcBuildingElementProxyType");
+            ty.objects = strs(get(nb::cast<nb::dict>(x), "objects"));
+            m.types.push_back(std::move(ty));
+        }
+    if (nb::object r = get(d, "relations"); !r.is_none())
+        for (nb::handle x : nb::cast<nb::sequence>(r)) {
+            nb::dict rd = nb::cast<nb::dict>(x);
+            pe::Relation rel;
+            rel.ifc_class = nb::cast<std::string>(rd["ifc_class"]);
+            rel.guid = str(get(rd, "guid"));
+            nb::object n = get(rd, "name");
+            rel.has_name = !n.is_none();
+            rel.name = str(n);
+            nb::object ds = get(rd, "description");
+            rel.has_description = !ds.is_none();
+            rel.description = str(ds);
+            if (nb::object a = get(rd, "attributes"); !a.is_none())
+                for (auto [k, v] : nb::cast<nb::dict>(a))
+                    rel.attributes[nb::cast<std::string>(k)] = value(v);
+            m.relations.push_back(std::move(rel));
+        }
+    return m;
+}
+} // namespace model_parse
 
 // Attach a record's out-of-band metadata to a decoded root (the blob carries geometry + id only).
 // Template so both record forms share it: NgeomEmitRecord (Python-owned blob, the serial STEP/IFC
@@ -5040,6 +5340,9 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_ifc_impl(nb::iterable records
     for (nb::handle item : records) {
         NgeomEmitRecord rec = parse_ngeom_record(item);
         if (!rec.member.is_none()) {
+            if (!member_parse::has_body(nb::cast<nb::dict>(rec.member)))
+                throw nb::value_error("stream_ngeom_to_ifc: a product description without a profile body is written "
+                                      "only with model= (see ifc_writer_records_version)");
             adacpp::ifc_member_emit::Member m = member_parse::member(rec.member);
             if (m.name.empty())
                 m.name = rec.name;
@@ -5092,6 +5395,111 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_ifc_impl(nb::iterable records
     std::fclose(fp);
     fs.geom = em.stats();
     return fs;
+}
+
+// NGEOM records + a MODEL description -> IFC file: the full writer (ifc_product_emit.h). Project,
+// owner history, units and contexts first, then the containers, then each record as the product it
+// describes (record element 6: any class, the caller's GUID, material, property/quantity sets,
+// openings, ports; body from the blob or a profile), and finally everything that refers across
+// products (containment, materials, groups, types, relations). Records without a description are
+// written as IfcBuildingElementProxy. What cannot be written is returned in `issues`.
+static adacpp::ifc_emit::FileStats
+stream_ngeom_to_ifc_model_impl(nb::iterable records, const std::string &out_path, const std::string &schema,
+                               double unit_scale, double deflection, double angular_deg, const nb::handle &model_obj,
+                               std::vector<adacpp::ifc_product_emit::Issue> &issues) {
+    using namespace adacpp::ifc_emit;
+    namespace pe = adacpp::ifc_product_emit;
+    FileStats fs;
+    fs.unit_scale = unit_scale;
+    pe::ModelWriter W(schema, unit_scale, model_parse::model(model_obj));
+    std::unique_ptr<std::FILE, int (*)(std::FILE *)> fp(std::fopen(out_path.c_str(), "wb"), &std::fclose);
+    if (!fp)
+        throw std::runtime_error("stream_ngeom_to_ifc: cannot open '" + out_path + "' for writing");
+    std::string buf;
+    buf.reserve(1 << 22);
+    auto flush = [&](bool force) {
+        if (buf.size() >= (4u << 20) || force) {
+            std::fwrite(buf.data(), 1, buf.size(), fp.get());
+            buf.clear();
+        }
+    };
+    const long last = W.write_header(buf);
+    BrepEmitter em(last, nullptr, deflection, angular_deg);
+    adacpp::ifc_member_emit::MemberWriter mw([&]() { return em.alloc_id(); }, [&](uint64_t) { return W.next_guid(); },
+                                             W.body_context(), 0);
+    W.begin(buf, mw);
+    for (nb::handle item : records) {
+        NgeomEmitRecord rec = parse_ngeom_record(item);
+        std::vector<adacpp::ngeom::NgeomRoot> roots;
+        if (rec.blob.size() > 0) {
+            adacpp::ngeom::NgeomDoc doc =
+                adacpp::ngeom::decode(reinterpret_cast<const uint8_t *>(rec.blob.c_str()), rec.blob.size());
+            roots = std::move(doc.roots);
+            for (NgeomRoot &root : roots)
+                apply_record_meta(root, rec);
+        }
+        ++fs.solids_in;
+        const size_t before = W.issues().size();
+        if (!rec.member.is_none()) {
+            pe::Product p = model_parse::product(rec.member);
+            if (p.obj.name.empty() && !p.obj.has_name)
+                p.obj.name = rec.name;
+            if (!p.has_color && rec.color[3] >= 0.0f) {
+                p.color = rec.color;
+                p.has_color = true;
+            }
+            if (!p.has_member_body && roots.empty() && rec.blob.size() > 0)
+                W.issues().push_back({p.obj.name, p.obj.guid, "its NGEOM blob holds no solid"});
+            W.product(buf, em, std::move(p), roots, rec.transforms,
+                      rec.paths.empty() ? std::vector<std::pair<int, std::string>>{} : rec.paths[0]);
+        } else if (roots.empty()) {
+            W.issues().push_back({rec.name, "", "no product description and no solid in its blob"});
+        } else {
+            W.anonymous(buf, em, rec.name, roots, rec.transforms, rec.paths);
+        }
+        if (W.issues().size() > before)
+            ++fs.products_skipped;
+        else
+            ++fs.solids_out;
+        ++fs.instances_out;
+        flush(false);
+    }
+    fs.products_total = fs.solids_in;
+    W.finish(buf);
+    buf += "ENDSEC;\nEND-ISO-10303-21;\n";
+    flush(true);
+    fs.geom = em.stats();
+    issues = W.issues();
+    return fs;
+}
+
+// Report what a writer could not write: raise (strict) or warn -- never drop it silently.
+static void report_ifc_issues(nb::dict &stats, const std::vector<adacpp::ifc_product_emit::Issue> &issues,
+                              long legacy_skipped, bool strict) {
+    nb::list lst;
+    for (const auto &is : issues) {
+        nb::dict d;
+        d["name"] = is.name;
+        d["guid"] = is.guid;
+        d["reason"] = is.reason;
+        lst.append(d);
+    }
+    stats["skipped"] = lst;
+    const size_t n = issues.size() + (size_t) std::max(0L, legacy_skipped);
+    if (n == 0)
+        return;
+    std::string msg = "stream_ngeom_to_ifc: " + std::to_string(n) + " product(s) not (fully) written";
+    for (size_t i = 0; i < issues.size() && i < 5; ++i)
+        msg += (i ? "; " : ": ") + (issues[i].name.empty() ? issues[i].guid : issues[i].name) + " (" +
+               issues[i].reason + ")";
+    if (issues.size() > 5)
+        msg += "; ...";
+    if (legacy_skipped > 0 && issues.empty())
+        msg += " (no IFC form for their solid; see the audit's drop_reasons)";
+    if (strict)
+        throw std::runtime_error(msg);
+    if (PyErr_WarnEx(PyExc_RuntimeWarning, msg.c_str(), 1) < 0)
+        throw nb::python_error();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -5874,12 +6282,21 @@ void cad_module(nb::module_ &m) {
     m.def(
         "stream_ngeom_to_ifc",
         [](nb::iterable records, const std::string &out_path, const std::string &schema, double unit_scale,
-           double deflection, double angular_deg) -> nb::dict {
-            return ngeom_emit_stats_dict(
-                stream_ngeom_to_ifc_impl(records, out_path, schema, unit_scale, deflection, angular_deg));
+           double deflection, double angular_deg, nb::object model, bool strict) -> nb::dict {
+            std::vector<adacpp::ifc_product_emit::Issue> issues;
+            if (model.is_none()) {
+                nb::dict stats = ngeom_emit_stats_dict(
+                    stream_ngeom_to_ifc_impl(records, out_path, schema, unit_scale, deflection, angular_deg));
+                report_ifc_issues(stats, issues, nb::cast<long>(stats["solids_skipped"]), strict);
+                return stats;
+            }
+            nb::dict stats = ngeom_emit_stats_dict(stream_ngeom_to_ifc_model_impl(
+                records, out_path, schema, unit_scale, deflection, angular_deg, model, issues));
+            report_ifc_issues(stats, issues, 0, strict);
+            return stats;
         },
         "records"_a, "out_path"_a, "schema"_a = "IFC4X3_ADD2", "unit_scale"_a = 1.0, "deflection"_a = 2.0,
-        "angular_deg"_a = 20.0,
+        "angular_deg"_a = 20.0, "model"_a = nb::none(), "strict"_a = false,
         "Native IFC writer from a stream of NGEOM records — the record-stream sibling of blobs_to_ifc "
         "(same record shape as stream_ngeom_to_step). Decodes each blob and emits the analytic IFC "
         "solid (IfcAdvancedBrep / IfcExtrudedAreaSolid / ...) + IfcStyledItem colour + the "
@@ -5889,12 +6306,28 @@ void cad_module(nb::module_ &m) {
         "element is a MEMBER description (dict): such a record is written as that structural member "
         "-- IfcBeam / IfcPlate / ... with its axis, profile (arcs kept, profile properties), "
         "half-space cuts as IfcBooleanClippingResult, material and property sets -- and its blob is "
-        "only the fallback (it may be empty). See ifc_member_records_version.");
+        "only the fallback (it may be empty). See ifc_member_records_version.\n\n"
+        "model (dict, ifc_writer_records_version() >= 1): the full model writer -- project (name, "
+        "GUID), owner history, length/area/volume/angle units, Body/Axis/Box subcontexts, real spatial "
+        "structure (model['spatial']: IfcSite / IfcBuilding / IfcBuildingStorey / IfcSpace / any "
+        "container class, with GUID, placement, property sets), groups and systems, types and "
+        "relationships; each record's sixth element is then a PRODUCT description of any class with "
+        "the caller's GUID, material, property/quantity sets, openings and ports, its body the blob "
+        "or a profile (extrusion, tapered extrusion, sweep, revolve). Field reference: "
+        "docs/ifc_writer_records.md. strict: raise RuntimeError when anything could not be written; "
+        "otherwise a RuntimeWarning is issued and the audit dict lists it under 'skipped'.");
     m.def(
         "ifc_member_records_version", []() { return 1; },
         "Version of the member description stream_ngeom_to_ifc reads as a record's sixth element. A "
         "build without this function ignores that element (and needs a blob). Bumped when the "
         "description's meaning changes; adding a key does not need a bump.");
+    m.def(
+        "ifc_writer_records_version", []() { return 1; },
+        "Version of the full IFC writer stream_ngeom_to_ifc offers: 0 (absent) = no `model` argument; "
+        "1 = `model` (project, owner history, spatial structure, groups/systems, types, relations), "
+        "generic product descriptions (any class, caller GUIDs, material, psets/qsets, openings, "
+        "ports, axis), tapered extrusion (extrusion.end_profile), sweep and revolve bodies, and the "
+        "strict / warn report of what was not written. See docs/ifc_writer_records.md.");
 
     m.def(
         "ngeom_mesh_record_tags",
