@@ -183,6 +183,42 @@ def convert():
         }
     }
 
+    // ---- group 4b: the full IFC writer (model=) -- what procedural IFC export in the browser runs ----
+    console.log("\n[ifc] stream_ngeom_to_ifc(model=...) writes a model without ifcopenshell");
+    {
+        const py = await fresh(wheel);
+        py.runPython(`
+import adacpp.cad as cad
+
+def write_ifc():
+    ipe = {"kind": "parametric", "ifc_class": "IfcIShapeProfileDef", "name": "IPE300", "key": "IPE300",
+           "attributes": {"OverallWidth": 0.15, "OverallDepth": 0.3, "WebThickness": 0.0071, "FlangeThickness": 0.0107}}
+    ext = {"origin": (0, 0, 0), "axis": (0, 0, 1), "ref": (1, 0, 0), "direction": (0, 0, 1), "depth": 4.0}
+    model = {"project": {"guid": "0Pyodide00000000000001", "name": "browser"},
+             "spatial": [{"ifc_class": "IfcSite", "guid": "0Pyodide00000000000002", "name": "Site"},
+                         {"ifc_class": "IfcBuildingStorey", "guid": "0Pyodide00000000000003", "name": "Deck",
+                          "parent": "0Pyodide00000000000002"}],
+             "groups": [{"ifc_class": "IfcDistributionSystem", "guid": "0Pyodide00000000000009", "name": "Sys",
+                         "predefined_type": "WATERSUPPLY", "members": ["0Pyodide00000000000004"]}]}
+    beam = {"ifc_class": "IfcBeam", "guid": "0Pyodide00000000000004", "name": "B1", "parent": "0Pyodide00000000000003",
+            "profile": ipe, "extrusion": ext, "material": {"name": "S355"},
+            "material_profile": {"name": "IPE300", "set_name": "IPE300", "cardinal_point": 5},
+            "psets": {"Properties": {"a": 1, "nested": {"b": "c"}}}}
+    stats = cad.stream_ngeom_to_ifc([("B1", b"", None, None, None, beam)], "/model.ifc", model=model, strict=True)
+    text = open("/model.ifc").read()
+    return {"level": cad.ifc_writer_records_version(), "out": stats["solids_out"],
+            "has": [k for k in ("IFCBEAM(", "IFCBUILDINGSTOREY(", "IFCMATERIALPROFILESETUSAGE(", "IFCISHAPEPROFILEDEF(",
+                                "IFCDISTRIBUTIONSYSTEM(", "IFCCOMPLEXPROPERTY(", "0Pyodide00000000000004") if k in text]}
+`);
+        const r = pyjson(py, "stream_ngeom_to_ifc(model=)", "write_ifc()");
+        if (r) {
+            check("ifc_writer_records_version() >= 2 in the browser", r.level >= 2, `level=${r.level}`);
+            check("the beam is written", r.out === 1, `solids_out=${r.out}`);
+            check("project, spatial structure, material profile set, parametric profile, system, complex property",
+                  r.has.length === 7, JSON.stringify(r.has));
+        }
+    }
+
     // ---- group 5: the mesh buffers, WITHOUT loading numpy by hand ----
     // The wheel must declare its own runtime deps. Mesh.positions/.indices are zero-copy
     // nb::ndarray<nb::numpy> views, so numpy is a hard requirement; the wheel used to declare NO

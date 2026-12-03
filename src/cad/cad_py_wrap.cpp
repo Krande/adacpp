@@ -4743,7 +4743,34 @@ inline me::Profile profile(const nb::handle &h) {
     if (nb::object w = get(prof, "wall_thickness"); !w.is_none())
         p.wall_thickness = nb::cast<double>(w);
     p.properties = sets(get(prof, "properties"));
+    if (nb::object k = get(prof, "key"); !k.is_none())
+        p.key = nb::cast<std::string>(nb::str(k));
+    if (nb::object c = get(prof, "ifc_class"); !c.is_none())
+        p.ifc_class = nb::cast<std::string>(c);
+    if (nb::object a = get(prof, "attributes"); !a.is_none())
+        for (auto [k, v] : nb::cast<nb::dict>(a))
+            p.attributes[nb::cast<std::string>(k)] = value(v);
     return p;
+}
+// The member's "material_profile": associate its material through an IfcMaterialProfileSetUsage.
+inline void material_profile(me::Member &m, const nb::dict &d) {
+    nb::object o = get(d, "material_profile");
+    if (o.is_none())
+        return;
+    nb::dict md = nb::cast<nb::dict>(o);
+    me::MaterialProfile &mp = m.material_profile;
+    m.has_material_profile = true;
+    mp.name = str_or(get(md, "name"), mp.has_name);
+    mp.description = str_or(get(md, "description"), mp.has_description);
+    mp.category = str_or(get(md, "category"), mp.has_category);
+    mp.set_name = str_or(get(md, "set_name"), mp.has_set_name);
+    mp.set_description = str_or(get(md, "set_description"), mp.has_set_description);
+    if (nb::object p = get(md, "priority"); !p.is_none()) {
+        mp.priority = nb::cast<long long>(p);
+        mp.has_priority = true;
+    }
+    if (nb::object c = get(md, "cardinal_point"); !c.is_none())
+        mp.cardinal_point = nb::cast<int>(c);
 }
 // A description whose body is a profile: an extrusion (member records), a sweep or a revolve.
 inline bool has_body(const nb::dict &d) {
@@ -4852,6 +4879,7 @@ inline me::Member member(const nb::handle &h) {
         m.has_material = true;
         m.material = material(mat);
     }
+    material_profile(m, d);
     m.psets = sets(get(d, "psets"));
     nb::object col = get(d, "color");
     if (!col.is_none()) {
@@ -4967,6 +4995,7 @@ inline pe::Product product(const nb::handle &h) {
     if (member_parse::has_body(d)) {
         p.has_member_body = true;
         member_parse::body(p.member, d);
+        member_parse::material_profile(p.member, d);
         if (nb::object cuts = get(d, "cuts"); !cuts.is_none())
             for (nb::handle ch : nb::cast<nb::sequence>(cuts)) {
                 nb::dict cd = nb::cast<nb::dict>(ch);
@@ -6322,12 +6351,15 @@ void cad_module(nb::module_ &m) {
         "build without this function ignores that element (and needs a blob). Bumped when the "
         "description's meaning changes; adding a key does not need a bump.");
     m.def(
-        "ifc_writer_records_version", []() { return 1; },
+        "ifc_writer_records_version", []() { return 2; },
         "Version of the full IFC writer stream_ngeom_to_ifc offers: 0 (absent) = no `model` argument; "
         "1 = `model` (project, owner history, spatial structure, groups/systems, types, relations), "
         "generic product descriptions (any class, caller GUIDs, material, psets/qsets, openings, "
         "ports, axis), tapered extrusion (extrusion.end_profile), sweep and revolve bodies, and the "
-        "strict / warn report of what was not written. See docs/ifc_writer_records.md.");
+        "strict / warn report of what was not written; 2 = members' material through "
+        "IfcMaterialProfileSetUsage (material_profile), parametric profiles of any IfcProfileDef class "
+        "(profile kind 'parametric'), profiles shared by key, and a tapered extrusion's end profile as "
+        "an IfcDerivedProfileDef of its start where it is one scaled. See docs/ifc_writer_records.md.");
 
     m.def(
         "ngeom_mesh_record_tags",

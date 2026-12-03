@@ -17,6 +17,7 @@ Callers gate on the probes; a build without a probe has level 0.
 |---|---|---|
 | `ifc_member_records_version()` | 1 | a record's sixth element may be a **member** description (IfcBeam / IfcColumn / IfcMember / IfcPlate / IfcSlab / IfcBuildingElementProxy with axis, profile, cuts, material, property sets) |
 | `ifc_writer_records_version()` | 1 | the `model` argument (project, owner history, spatial structure, groups and systems, types, relationships); **product** descriptions of any class; tapered extrusion, sweep and revolve bodies; quantity sets, ports, openings on any product; `strict` and the `skipped` report |
+| `ifc_writer_records_version()` | 2 | adds `material_profile` (a member's material through `IfcMaterialProfileSetUsage`), `"parametric"` profiles of any `IfcProfileDef` class, profiles shared by `key`, and a tapered extrusion's end profile written as an `IfcDerivedProfileDef` of its start when it is the start scaled (released in the version after 0.51.0) |
 
 Adding an optional key does not bump a level; a change of meaning does.
 
@@ -98,11 +99,24 @@ containers at all, into one `IfcSpatialZone` `Model`.
 | `sweep` | `{"profile", "directrix": curve, "fixed_reference": (x, y, z), "position"?}` -> `IfcFixedReferenceSweptAreaSolid` |
 | `revolve` | `{"profile", "axis": ((x, y, z), (dx, dy, dz)), "angle": radians, "position"?}` -> `IfcRevolvedAreaSolid` |
 | `cuts` | half-space cuts as for member records -> `IfcBooleanClippingResult` |
+| `material_profile` | (level 2) `{"name", "description", "category", "priority", "set_name", "set_description", "cardinal_point"}` -> the `material` and the body's profile as `IfcMaterialProfile` in an `IfcMaterialProfileSet`, associated through `IfcMaterialProfileSetUsage` (`CardinalPoint`) instead of the bare material. Sets and usages are shared by identical statements; one `IfcRelAssociatesMaterial` per usage |
 
 Profiles and curves are the member records' forms: a profile is
-`{"kind": "curves" | "circle" | "circle_hollow", "name", "outer", "inners", "radius",
-"wall_thickness", "properties"}`, a curve `{"kind": "polyline" | "indexed", "points",
+`{"kind": "curves" | "circle" | "circle_hollow" | "parametric", "name", "outer", "inners", "radius",
+"wall_thickness", "properties", "ifc_class", "attributes", "key"}`, a curve `{"kind": "polyline" | "indexed", "points",
 "segments": [("line" | "arc", (1-based indices))]}`. `position` is `{"origin", "axis", "ref"}`.
+
+* `"parametric"` (level 2, model mode): any `IfcProfileDef` class by `ifc_class` with its attributes by
+  name, e.g. `{"kind": "parametric", "ifc_class": "IfcIShapeProfileDef", "name": "IPE300",
+  "attributes": {"OverallWidth": 0.15, "OverallDepth": 0.3, "WebThickness": 0.0071,
+  "FlangeThickness": 0.0107}}`; `ProfileType` defaults to `AREA`, `ProfileName` is `name`.
+* `key` (level 2): profiles with the same key are written once (with their `properties`) and shared
+  by every member that names it -- one profile per section, as a model writer states it.
+* Tapered extrusions (level 2): IFC requires the end profile to be of the start's parametric type, or
+  an `IfcDerivedProfileDef` of the start (`IfcTaperedSweptAreaProfiles`). Give parametric profiles of
+  one class at both ends, or curve profiles: when the end is the start scaled along x and y (arcs:
+  uniformly) it is written as an `IfcDerivedProfileDef` with an
+  `IfcCartesianTransformationOperator2DnonUniform`; otherwise it is written as given.
 
 A weld, for example, is a product `{"ifc_class": "IfcFastener", "predefined_type": "WELD",
 "axis": path, "psets": {"Pset_FastenerWeld": {...}}}` with its bead as the blob.

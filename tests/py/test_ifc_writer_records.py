@@ -773,3 +773,205 @@ def test_parity_with_ifcopenshell_writer(written):
     assert set(native) - extra == named
     diffs = {g: (oracle[g], native[g]) for g in named if oracle[g] != native[g]}
     assert diffs == {}
+
+
+# -- level 2: material profile sets, parametric and shared profiles, valid tapered profiles ----------
+
+
+def _ipe(key="IPE300", h=0.3, b=0.15):
+    return {
+        "kind": "parametric",
+        "ifc_class": "IfcIShapeProfileDef",
+        "name": key,
+        "key": key if h == 0.3 else f"{key}-{h}",
+        "attributes": {"OverallWidth": b, "OverallDepth": h, "WebThickness": 0.0071, "FlangeThickness": 0.0107},
+        "properties": {"ADA_Section": {"sec_type": "IG", "h": h}},
+    }
+
+
+def _mp(name="IPE300", cardinal=5):
+    # What adapy's writer states for a beam: IfcMaterialProfile(Name=section, 'A material profile',
+    # material, profile, $, 'LoadBearing') in an IfcMaterialProfileSet named after the section.
+    return {"name": name, "description": "A material profile", "category": "LoadBearing", "set_name": name,
+            "cardinal_point": cardinal}  # fmt: skip
+
+
+def _beam_records():
+    ext = {"origin": (0, 0, 0), "axis": (0, 0, 1), "ref": (1, 0, 0), "direction": (0, 0, 1), "depth": 4.0}
+    s355 = {"name": "S355", "category": "Steel"}
+
+    def beam(n, x, **kw):
+        d = {"ifc_class": "IfcBeam", "guid": _g(n, "2Bm"), "name": f"B{n}", "parent": _g(3), "placement": _at(x, 20, 5),
+             "profile": _ipe(), "extrusion": ext, "material": s355, "material_profile": _mp(),
+             "axis": ((0, 0, 0), (0, 0, 4)), "object_type": "Beam", "description": "IPE300"}  # fmt: skip
+        d.update(kw)
+        return (d["name"], b"", None, None, None, d)
+
+    arb = lambda w, h: {"kind": "curves", "name": "RECT", "outer": _rect(w, h)}
+    i_poly = lambda h: {"kind": "curves", "name": "Ipoly", "outer": {"kind": "polyline", "points": [
+        (-0.075, -h / 2), (0.075, -h / 2), (0.075, -h / 2 + 0.01), (0.004, -h / 2 + 0.01), (0.004, h / 2 - 0.01),
+        (0.075, h / 2 - 0.01), (0.075, h / 2), (-0.075, h / 2), (-0.075, h / 2 - 0.01), (-0.004, h / 2 - 0.01),
+        (-0.004, -h / 2 + 0.01), (-0.075, -h / 2 + 0.01), (-0.075, -h / 2)]}}  # fmt: skip
+    return [
+        beam(1, 0),
+        beam(2, 2),
+        beam(3, 4, material_profile=_mp(cardinal=8)),  # same set, another usage
+        # tapered, parametric both ends: same class -> valid as is
+        beam(4, 6, extrusion={**ext, "end_profile": _ipe(h=0.5)}),
+        # tapered, arbitrary, end = start scaled -> IfcDerivedProfileDef of the start
+        beam(
+            5, 8, profile=arb(0.2, 0.3), extrusion={**ext, "end_profile": arb(0.2, 0.6)}, material_profile=_mp("RECT")
+        ),
+        # tapered, arbitrary, not a scale (constant flange thickness) -> written as given
+        beam(6, 10, profile=i_poly(0.3), extrusion={**ext, "end_profile": i_poly(0.5)}, material_profile=_mp("Ipoly")),
+        # a column through the same shared profile
+        beam(7, 12, ifc_class="IfcColumn", object_type=None),
+    ]
+
+
+@pytest.fixture(scope="module")
+def beams_written(tmp_path_factory):
+    path = tmp_path_factory.mktemp("beams") / "beams.ifc"
+    model = _model()
+    model["groups"], model["types"], model["relations"] = [], [], []
+    model["types"] = [{"ifc_class": "IfcBeamType", "guid": _g(900, "2Bm"), "name": "IPE300", "description": "IPE300",
+                       "predefined_type": "BEAM", "objects": [_g(n, "2Bm") for n in (1, 2, 3, 4, 5, 6)]}]  # fmt: skip
+    cad.stream_ngeom_to_ifc(_beam_records(), str(path), model=model, strict=True)
+    return path
+
+
+def test_probe_level_2():
+    assert cad.ifc_writer_records_version() >= 2
+
+
+@pytest.mark.parametrize("schema", ["IFC4X3_ADD2", "IFC4"])
+def test_level2_schema_validation_clean(tmp_path, schema):
+    import ifcopenshell.validate
+
+    path = tmp_path / f"beams_{schema}.ifc"
+    model = _model()
+    model["groups"], model["types"], model["relations"] = [], [], []
+    cad.stream_ngeom_to_ifc(_beam_records(), str(path), schema=schema, model=model, strict=True)
+    logger = ifcopenshell.validate.json_logger()
+    ifcopenshell.validate.validate(ios.open(str(path)), logger, express_rules=False)
+    assert logger.statements == []
+
+
+def test_material_profile_set_usage(beams_written):
+    import ifcopenshell.util.element as ue
+
+    f = ios.open(str(beams_written))
+    # one shared parametric profile (and its parameter set) for every member of the section
+    ishapes = [p for p in f.by_type("IfcIShapeProfileDef") if p.ProfileName == "IPE300" and p.OverallDepth == 0.3]
+    assert len(ishapes) == 1
+    assert len([pp for pp in f.by_type("IfcProfileProperties") if pp.ProfileDefinition == ishapes[0]]) == 1
+    usages = set()
+    for n in (1, 2, 3, 7):
+        e = f.by_guid(_g(n, "2Bm"))
+        usage = ue.get_material(e)
+        assert usage.is_a("IfcMaterialProfileSetUsage")
+        usages.add(usage.id())
+        (mp,) = usage.ForProfileSet.MaterialProfiles
+        assert usage.ForProfileSet.Name == "IPE300"
+        assert (mp.Name, mp.Description, mp.Category) == ("IPE300", "A material profile", "LoadBearing")
+        assert mp.Material.Name == "S355" and mp.Profile == ishapes[0]
+        assert usage.CardinalPoint == (8 if n == 3 else 5)
+        body = next(r for r in e.Representation.Representations if r.RepresentationIdentifier == "Body")
+        assert body.Items[0].SweptArea == ishapes[0]
+        # exactly one material association (IfcBuiltElement.MaxOneMaterialAssociation)
+        assert len([r for r in e.HasAssociations if r.is_a("IfcRelAssociatesMaterial")]) == 1
+    assert len(usages) == 2  # cardinal 5 shared, 8 its own
+    assert len({u.ForProfileSet.id() for u in f.by_type("IfcMaterialProfileSetUsage")
+                if u.ForProfileSet.Name == "IPE300"}) == 1  # fmt: skip
+    lo, hi = _bbox(f, f.by_guid(_g(1, "2Bm")))
+    assert (hi - lo).tolist() == pytest.approx([0.15, 0.3, 4.0], abs=1e-6)
+
+
+def _tapered_ok(solid) -> bool:
+    """IFC's IfcTaperedSweptAreaProfiles, as the schema states it."""
+    start, end = solid.SweptArea, solid.EndSweptArea
+    if end.is_a("IfcDerivedProfileDef"):
+        return end.ParentProfile == start
+    return start.is_a("IfcParameterizedProfileDef") and start.is_a() == end.is_a()
+
+
+def test_tapered_profiles(beams_written):
+    f = ios.open(str(beams_written))
+
+    def body(n):
+        e = f.by_guid(_g(n, "2Bm"))
+        return next(r for r in e.Representation.Representations if r.RepresentationIdentifier == "Body").Items[0]
+
+    para, scaled, other = body(4), body(5), body(6)
+    assert para.is_a("IfcExtrudedAreaSolidTapered") and _tapered_ok(para)
+    assert para.EndSweptArea.is_a("IfcIShapeProfileDef") and para.EndSweptArea.OverallDepth == 0.5
+    assert scaled.EndSweptArea.is_a("IfcDerivedProfileDef") and _tapered_ok(scaled)
+    op = scaled.EndSweptArea.Operator
+    assert op.is_a("IfcCartesianTransformationOperator2DnonUniform") and (op.Scale, op.Scale2) == (1.0, 2.0)
+    assert not _tapered_ok(other)  # not a scale of its start: written as given
+    for n, (dy0, dy1) in ((4, (0.3, 0.5)), (5, (0.3, 0.6))):
+        lo, hi = _bbox(f, f.by_guid(_g(n, "2Bm")))
+        assert (hi - lo)[1] == pytest.approx(max(dy0, dy1), abs=1e-6)
+        assert (hi - lo)[2] == pytest.approx(4.0, abs=1e-6)
+
+
+def _oracle_beam_facts(e):
+    import ifcopenshell.util.element as ue
+
+    usage = ue.get_material(e)
+    (mp,) = usage.ForProfileSet.MaterialProfiles
+    return {
+        "class": e.is_a(),
+        "material_kind": usage.is_a(),
+        "set": usage.ForProfileSet.Name,
+        "mp": (mp.Name, mp.Description, mp.Category, mp.Priority),
+        "material": mp.Material.Name,
+        "profile": (mp.Profile.is_a(), mp.Profile.ProfileName),
+        "cardinal": usage.CardinalPoint,
+        "type": ue.get_type(e).Name if ue.get_type(e) else None,
+        "object_type": e.ObjectType,
+        "description": e.Description,
+    }
+
+
+def test_level2_parity_with_ifcopenshell_beam_writer(beams_written):
+    """The same beams stated the way adapy's ifcopenshell writer states them (add_material_assignment:
+    IfcMaterialProfile -> IfcMaterialProfileSet -> IfcMaterialProfileSetUsage, IfcBeamType) read
+    back identically."""
+    import ifcopenshell.api.material as mat
+    import ifcopenshell.api.project as proj
+    import ifcopenshell.api.type as typ
+    from ifcopenshell.api import root
+
+    f = proj.create_file("IFC4X3")
+    steel = mat.add_material(f, name="S355", category="Steel")
+    profiles = {}
+    btype = root.create_entity(f, "IfcBeamType", name="IPE300", predefined_type="BEAM")
+    oracle = {}
+    for _n, _b, _c, _t, _p, d in _beam_records():
+        p = d["profile"]
+        key = p.get("key") or id(p)
+        if key not in profiles:
+            if p["kind"] == "parametric":
+                profiles[key] = f.create_entity(
+                    p["ifc_class"], ProfileType="AREA", ProfileName=p["name"], **p["attributes"]
+                )
+            else:
+                profiles[key] = f.create_entity(
+                    "IfcArbitraryClosedProfileDef", ProfileType="AREA", ProfileName=p["name"]
+                )
+        e = root.create_entity(f, d["ifc_class"], name=d["name"])
+        e.GlobalId, e.ObjectType, e.Description = d["guid"], d.get("object_type"), d.get("description")
+        m = d["material_profile"]
+        mp = f.createIfcMaterialProfile(m["name"], m["description"], steel, profiles[key], None, m["category"])
+        mps = f.createIfcMaterialProfileSet(m["set_name"], None, [mp], None)
+        usage = f.create_entity("IfcMaterialProfileSetUsage", mps, m["cardinal_point"])
+        f.createIfcRelAssociatesMaterial(ios.guid.new(), None, None, None, [e], usage)
+        if d["guid"] != _g(7, "2Bm"):
+            typ.assign_type(f, related_objects=[e], relating_type=btype)
+        e.ObjectType = d.get("object_type")  # assign_type clears it; adapy states it alongside the type
+        oracle[d["guid"]] = _oracle_beam_facts(e)
+    native_f = ios.open(str(beams_written))
+    native = {g: _oracle_beam_facts(native_f.by_guid(g)) for g in oracle}
+    diffs = {(g, k): (oracle[g][k], native[g][k]) for g in oracle for k in oracle[g] if oracle[g][k] != native[g][k]}
+    assert diffs == {}
