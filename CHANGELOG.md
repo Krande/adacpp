@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.53.1 (2026-12-03)
+
+### Bug Fixes
+
+- Load gmsh only when meshing, not on import adacpp
+  ([#100](https://github.com/Krande/adacpp/pull/100),
+  [`9ad8f4c`](https://github.com/Krande/adacpp/commit/9ad8f4ce4ba62089c463722df71d55da72930b56))
+
+
 ## v0.53.0 (2026-12-03)
 
 ### Features
