@@ -199,7 +199,9 @@ inline std::string ifc_length_unit_line(double unit_scale) {
     else if (close(unit_scale, 1e-6))
         prefix = ".MICRO.";
     std::string pf = prefix ? prefix : "$";
-    return "#7=IFCSIUNIT(*,.LENGTHUNIT.," + pf + ",.METRE.);\n#8=IFCUNITASSIGNMENT((#7));\n";
+    // #5 is the plane angle unit (radians; ifc_header_block): without one a reader may take
+    // IfcRevolvedAreaSolid.Angle in degrees, and a pipe elbow then sweeps the wrong way.
+    return "#7=IFCSIUNIT(*,.LENGTHUNIT.," + pf + ",.METRE.);\n#8=IFCUNITASSIGNMENT((#7,#5));\n";
 }
 
 inline std::string ifc_header_block(const std::string &schema, double unit_scale) {
@@ -212,8 +214,8 @@ inline std::string ifc_header_block(const std::string &schema, double unit_scale
     // leaf elements are contained in their deepest zone (emit_spatial_tree). No building semantics.
     // Reserved header ids #1..#13 (K) — keep in sync with the parallel writer's K + renumber threshold.
     b += "#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCDIRECTION((0.,0.,1.));\n#3=IFCDIRECTION((1.,0.,0.));\n"
-         "#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);\n#5=IFCDIRECTION((1.,0.));\n"
-         "#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,#5);\n";
+         "#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);\n#5=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);\n"
+         "#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n";
     b += ifc_length_unit_line(unit_scale);
     b += "#9=IFCPROJECT('" + ifc_guid(0xF0000001ull) + "',$,'adacpp model',$,$,$,$,(#6),#8);\n";
     b += "#10=IFCAXIS2PLACEMENT3D(#1,$,$);\n#11=IFCLOCALPLACEMENT($,#10);\n";
