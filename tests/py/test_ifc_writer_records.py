@@ -1,0 +1,775 @@
+"""The full native IFC writer: stream_ngeom_to_ifc(..., model=...) against ifcopenshell as the oracle.
+
+A synthetic model -- no downstream data -- with what a model writer states: a project with its
+owner history, a site / building / storey / space structure with placements and property sets,
+products of many classes (pipe segment and fitting, cable segment, duct segment, pump, tank,
+fastener / weld, proxy, beam, tapered beam, plate) with the caller's GUIDs, materials, property
+and quantity sets, openings and ports, a group, a distribution system serving a storey, a type and
+a port connection. ifcopenshell reads the written file back and every fact is checked against the
+description: class, GUID, name, container, placement (world bounding boxes through
+ifcopenshell.geom), property / quantity sets, material, openings, ports, group and system members,
+type, relationships, and the schema validation is clean (IFC4X3_ADD2 and IFC4).
+"""
+
+from __future__ import annotations
+
+import math
+import pathlib
+import subprocess
+import sys
+import warnings
+
+import pytest
+
+from adacpp import cad
+
+ios = pytest.importorskip("ifcopenshell")
+
+_I = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+_PROJECT = "1ProjectGuidForTest0001"[:22]
+
+
+def _g(n: int, prefix: str = "0Ad") -> str:
+    """A valid, readable 22-char IFC GUID."""
+    s = f"{prefix}{n:019d}"
+    return s[:22]
+
+
+def _at(x=0.0, y=0.0, z=0.0, rot_z_deg=0.0) -> list[float]:
+    c, s = math.cos(math.radians(rot_z_deg)), math.sin(math.radians(rot_z_deg))
+    return [c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0]
+
+
+def _rect(w: float, h: float) -> dict:
+    return {
+        "kind": "polyline",
+        "points": [(-w / 2, -h / 2), (w / 2, -h / 2), (w / 2, h / 2), (-w / 2, h / 2), (-w / 2, -h / 2)],
+    }
+
+
+@pytest.fixture(scope="module")
+def box_blob(tmp_path_factory) -> bytes:
+    """An NGEOM blob of a 1 x 2 x 3 box with a corner at the origin (made by the native writer +
+    reader, so the test needs nothing but adacpp)."""
+    member = {
+        "ifc_class": "IfcBuildingElementProxy",
+        "guid": _g(999, "3Zz"),
+        "name": "box",
+        "placement": _I,
+        "profile": {
+            "kind": "curves",
+            "outer": {"kind": "polyline", "points": [(0, 0), (1, 0), (1, 2), (0, 2), (0, 0)]},
+        },
+        "extrusion": {"origin": (0, 0, 0), "axis": (0, 0, 1), "ref": (1, 0, 0), "direction": (0, 0, 1), "depth": 3.0},
+    }
+    path = tmp_path_factory.mktemp("blob") / "box.ifc"
+    cad.stream_ngeom_to_ifc([("box", b"", None, None, None, member)], str(path))
+    ((blob, _meta),) = list(cad.IfcNgeomStream(str(path)))
+    return bytes(blob)
+
+
+def _model() -> dict:
+    return {
+        "project": {"guid": _PROJECT, "name": "SyntheticProject", "psets": {"ProjectInfo": {"revision": 3}}},
+        "owner_history": {
+            "person": {"identification": "tester", "roles": ["ENGINEER"]},
+            "organization": {"identification": "ORG", "name": "Test Organisation"},
+            "application": {"version": "1.0", "full_name": "test writer", "identifier": "TW"},
+            "creation_date": 1_700_000_000,
+        },
+        "file": {"name": "synthetic.ifc", "time_stamp": "2026-01-01T00:00:00", "author": ["tester"]},
+        "spatial": [
+            {
+                "ifc_class": "IfcSite",
+                "guid": _g(1),
+                "name": "Site",
+                "attributes": {"CompositionType": "ELEMENT"},
+                "psets": {"SiteInfo": {"area": 1000.5, "nested": {"a": 1, "b": "two"}}},
+            },
+            {
+                "ifc_class": "IfcBuilding",
+                "guid": _g(2),
+                "name": "Building",
+                "parent": _g(1),
+                "placement": _at(10, 0, 0),
+            },
+            {
+                "ifc_class": "IfcBuildingStorey",
+                "guid": _g(3),
+                "name": "Deck",
+                "parent": _g(2),
+                "placement": _at(10, 0, 5),
+                "attributes": {"Elevation": 5.0},
+                "long_name": "Main deck",
+            },
+            {
+                "ifc_class": "IfcSpace",
+                "guid": _g(4),
+                "name": "Room",
+                "parent": _g(3),
+                "placement": _at(12, 0, 5),
+                "predefined_type": "INTERNAL",
+            },
+            {
+                "ifc_class": "IfcPump",
+                "guid": _g(5),
+                "name": "Pump1",
+                "parent": _g(3),
+                "placement": _at(20, 0, 5),
+                "predefined_type": "ENDSUCTION",
+                "psets": {"Pset_Equipment": {"tag": "P-1"}},
+                "ports": [
+                    {
+                        "guid": _g(51),
+                        "name": "suction",
+                        "placement": _at(19, 0, 5),
+                        "attributes": {"FlowDirection": "SINK", "SystemType": "WATERSUPPLY"},
+                    },
+                    {
+                        "guid": _g(52),
+                        "name": "discharge",
+                        "placement": _at(21, 0, 5),
+                        "attributes": {"FlowDirection": "SOURCE"},
+                    },
+                ],
+            },
+            {
+                "ifc_class": "IfcTank",
+                "guid": _g(6),
+                "name": "Tank1",
+                "parent": _g(3),
+                "placement": _at(30, 0, 5),
+                "ports": [
+                    {
+                        "guid": _g(61),
+                        "name": "inlet",
+                        "placement": _at(30, 0, 5),
+                        "attributes": {"FlowDirection": "SINK"},
+                    }
+                ],
+            },
+        ],
+        "groups": [
+            {
+                "ifc_class": "IfcGroup",
+                "guid": _g(100),
+                "name": "Steel",
+                "description": "structural steel",
+                "members": [_g(20), _g(21)],
+            },
+            {
+                "ifc_class": "IfcDistributionSystem",
+                "guid": _g(101),
+                "name": "CoolingWater",
+                "predefined_type": "WATERSUPPLY",
+                "members": [_g(10), _g(11), _g(5)],
+                "services": [_g(3)],
+                "psets": {"SystemInfo": {"medium": "water"}},
+            },
+        ],
+        "types": [
+            {
+                "ifc_class": "IfcBeamType",
+                "guid": _g(200),
+                "name": "IPE300",
+                "predefined_type": "BEAM",
+                "objects": [_g(20)],
+                "psets": {"Section": {"h": 0.3}},
+            },
+        ],
+        "relations": [
+            {
+                "ifc_class": "IfcRelConnectsPorts",
+                "name": "flows_to",
+                "attributes": {"RelatingPort": _g(52), "RelatedPort": _g(61)},
+            },
+        ],
+    }
+
+
+def _records(box: bytes) -> list[tuple]:
+    def prod(n, cls, name, parent, at, **kw):
+        d = {"ifc_class": cls, "guid": _g(n), "name": name, "parent": parent, "placement": at}
+        d.update(kw)
+        return d
+
+    beam_profile = {"kind": "curves", "name": "IPE300", "outer": _rect(0.15, 0.3)}
+    extrusion = {"origin": (0, 0, 0), "axis": (0, 0, 1), "ref": (1, 0, 0), "direction": (0, 0, 1), "depth": 4.0}
+    return [
+        # A pipe segment: blob body, material, nested + list + flat psets, quantities.
+        (
+            "pipe",
+            box,
+            [0.2, 0.4, 0.8, 1.0],
+            None,
+            None,
+            prod(
+                10,
+                "IfcPipeSegment",
+                "Pipe1",
+                _g(3),
+                _at(11, 1, 5),
+                predefined_type="RIGIDSEGMENT",
+                material={"name": "S316", "category": "Steel", "guid": _g(300)},
+                psets={
+                    "Properties": {
+                        "FUNCTION": "cooling",
+                        "dn": 100,
+                        "tags": ["a", "b"],
+                        "mixed": [1, 2.5],
+                        "doc": {"rev": 2, "by": "x"},
+                        "none": None,
+                        "flag": True,
+                    }
+                },
+                qsets={"Qto_PipeSegmentBaseQuantities": {"Length": ("length", 3.0), "GrossWeight": ("weight", 12.5)}},
+            ),
+        ),
+        # A fitting with a revolve body (an elbow), contained in the storey.
+        (
+            "elbow",
+            b"",
+            None,
+            None,
+            None,
+            prod(
+                11,
+                "IfcPipeFitting",
+                "Elbow1",
+                _g(3),
+                _at(14, 0, 5),
+                predefined_type="BEND",
+                revolve={
+                    "profile": {"kind": "circle_hollow", "radius": 0.05, "wall_thickness": 0.005},
+                    "axis": ((0.2, 0.0, 0.0), (0.0, 1.0, 0.0)),
+                    "angle": math.pi / 2,
+                },
+                material={"name": "S316"},
+            ),
+        ),
+        # A cable segment swept along a directrix (fixed reference).
+        (
+            "cable",
+            b"",
+            None,
+            None,
+            None,
+            prod(
+                12,
+                "IfcCableSegment",
+                "Cable1",
+                _g(4),
+                _at(12, 0, 5),
+                predefined_type="CABLESEGMENT",
+                sweep={
+                    "profile": {"kind": "curves", "outer": _rect(0.1, 0.05)},
+                    "directrix": {"kind": "polyline", "points": [(0, 0, 0), (2, 0, 0), (2, 2, 0)]},
+                    "fixed_reference": (0, 0, 1),
+                },
+            ),
+        ),
+        # A duct segment with a blob body and no material.
+        ("duct", box, None, None, None, prod(13, "IfcDuctSegment", "Duct1", _g(3), _at(40, 0, 5))),
+        # An equipment body: a part of the pump (aggregated into it).
+        ("pumpbody", box, None, None, None, prod(14, "IfcBuildingElementProxy", "PumpBody", _g(5), _at(20, 0, 5))),
+        # A beam and a tapered beam (member bodies).
+        (
+            "beam",
+            b"",
+            None,
+            None,
+            None,
+            prod(
+                20,
+                "IfcBeam",
+                "Beam1",
+                _g(3),
+                _at(10, 10, 5),
+                profile=beam_profile,
+                extrusion=extrusion,
+                axis=((0, 0, 0), (0, 0, 4)),
+                material={"name": "S355", "category": "Steel"},
+                psets={"Properties": {"grade": "S355"}},
+            ),
+        ),
+        (
+            "tapered",
+            b"",
+            None,
+            None,
+            None,
+            prod(
+                21,
+                "IfcBeam",
+                "Tapered1",
+                _g(3),
+                _at(10, 12, 5),
+                profile=beam_profile,
+                extrusion={**extrusion, "end_profile": {"kind": "curves", "outer": _rect(0.15, 0.6)}},
+                material={"name": "S355", "category": "Steel"},
+            ),
+        ),
+        # A plate with an opening (a box hole) and a weld on it.
+        (
+            "plate",
+            box,
+            None,
+            None,
+            None,
+            prod(
+                22,
+                "IfcPlate",
+                "Plate1",
+                _g(3),
+                _at(50, 0, 5),
+                openings=[{"guid": _g(400), "name": "hole", "blob": box, "placement": _at(50.25, 0.5, 5.5)}],
+            ),
+        ),
+        (
+            "weld",
+            box,
+            None,
+            None,
+            None,
+            prod(
+                23,
+                "IfcFastener",
+                "Weld1",
+                _g(3),
+                _at(50, 0, 8),
+                predefined_type="WELD",
+                axis=[(0, 0, 0), (1, 0, 0)],
+                psets={"Pset_FastenerWeld": {"Type1": "fillet"}, "Properties": {"members": "[]"}},
+            ),
+        ),
+        # A record with no description at all: an IfcBuildingElementProxy, never dropped.
+        ("loose", box, None, [_at(60, 0, 0)], None),
+    ]
+
+
+@pytest.fixture(scope="module")
+def written(tmp_path_factory, box_blob):
+    path = tmp_path_factory.mktemp("model") / "model.ifc"
+    stats = cad.stream_ngeom_to_ifc(_records(box_blob), str(path), model=_model(), strict=True)
+    return path, stats
+
+
+def _by_guid(f, g):
+    return f.by_guid(g)
+
+
+def _bbox(f, ent):
+    import ifcopenshell.geom
+    import numpy as np
+
+    s = ifcopenshell.geom.settings()
+    s.set("use-world-coords", True)
+    body = [r for r in ent.Representation.Representations if r.RepresentationIdentifier == "Body"]
+    shape = ifcopenshell.geom.create_shape(s, ent, body[0]) if body else ifcopenshell.geom.create_shape(s, ent)
+    v = np.asarray(shape.geometry.verts).reshape(-1, 3)
+    return v.min(axis=0), v.max(axis=0)
+
+
+def test_probe():
+    assert cad.ifc_writer_records_version() >= 1
+    assert cad.ifc_member_records_version() >= 1
+
+
+def test_audit(written):
+    _path, stats = written
+    assert stats["solids_in"] == len(_records(b"x"))
+    assert stats["solids_skipped"] == 0
+    assert stats["skipped"] == []
+
+
+@pytest.mark.parametrize("schema", ["IFC4X3_ADD2", "IFC4"])
+def test_schema_validation_clean(tmp_path, box_blob, schema):
+    import ifcopenshell.validate
+
+    path = tmp_path / f"model_{schema}.ifc"
+    cad.stream_ngeom_to_ifc(_records(box_blob), str(path), schema=schema, model=_model(), strict=True)
+    f = ios.open(str(path))
+    assert f.schema_identifier.upper().startswith(schema[:6])
+    logger = ifcopenshell.validate.json_logger()
+    ifcopenshell.validate.validate(f, logger, express_rules=False)
+    assert logger.statements == []
+
+
+def test_project_owner_history_units(written):
+    path, _ = written
+    f = ios.open(str(path))
+    (p,) = f.by_type("IfcProject")
+    assert p.GlobalId == _PROJECT and p.Name == "SyntheticProject"
+    (oh,) = f.by_type("IfcOwnerHistory")
+    assert oh.OwningUser.ThePerson.Identification == "tester"
+    assert oh.OwningUser.ThePerson.Roles[0].Role == "ENGINEER"
+    assert oh.OwningApplication.ApplicationFullName == "test writer"
+    assert oh.CreationDate == 1_700_000_000
+    assert all(e.OwnerHistory == oh for e in f.by_type("IfcRoot"))
+    units = {u.UnitType for u in f.by_type("IfcUnitAssignment")[0].Units}
+    assert units == {"LENGTHUNIT", "AREAUNIT", "VOLUMEUNIT", "PLANEANGLEUNIT"}
+    subs = {c.ContextIdentifier for c in f.by_type("IfcGeometricRepresentationSubContext")}
+    assert subs == {"Body", "Axis", "Box"}
+    import ifcopenshell.util.element as ue
+
+    assert ue.get_psets(p)["ProjectInfo"]["revision"] == 3
+
+
+def test_spatial_structure(written):
+    import ifcopenshell.util.element as ue
+
+    path, _ = written
+    f = ios.open(str(path))
+    site, bld, storey, space = (f.by_guid(_g(i)) for i in (1, 2, 3, 4))
+    assert [e.is_a() for e in (site, bld, storey, space)] == ["IfcSite", "IfcBuilding", "IfcBuildingStorey", "IfcSpace"]
+    assert ue.get_aggregate(site).is_a("IfcProject")
+    assert ue.get_aggregate(bld) == site and ue.get_aggregate(storey) == bld and ue.get_aggregate(space) == storey
+    assert storey.Elevation == 5.0 and storey.LongName == "Main deck"
+    assert site.CompositionType == "ELEMENT" and space.PredefinedType == "INTERNAL"
+    assert ue.get_psets(site)["SiteInfo"]["area"] == pytest.approx(1000.5)
+    # A nested dict is an IfcComplexProperty (valid), not a property set inside a list.
+    (cp,) = [p for p in f.by_type("IfcComplexProperty") if p.Name == "nested"]
+    assert {p.Name for p in cp.HasProperties} == {"a", "b"}
+    # Placements are relative to the parent's and land where the description puts them.
+    import ifcopenshell.util.placement as up
+
+    assert up.get_local_placement(storey.ObjectPlacement)[:3, 3].tolist() == pytest.approx([10, 0, 5])
+    assert storey.ObjectPlacement.PlacementRelTo == bld.ObjectPlacement
+    pump = f.by_guid(_g(5))
+    assert pump.is_a("IfcPump") and pump.PredefinedType == "ENDSUCTION"
+    assert ue.get_container(pump) == storey
+
+
+_EXPECT = {
+    10: ("IfcPipeSegment", "Pipe1", 3, (11, 1, 5)),
+    11: ("IfcPipeFitting", "Elbow1", 3, None),
+    12: ("IfcCableSegment", "Cable1", 4, None),
+    13: ("IfcDuctSegment", "Duct1", 3, (40, 0, 5)),
+    20: ("IfcBeam", "Beam1", 3, None),
+    21: ("IfcBeam", "Tapered1", 3, None),
+    22: ("IfcPlate", "Plate1", 3, (50, 0, 5)),
+    23: ("IfcFastener", "Weld1", 3, (50, 0, 8)),
+}
+
+
+@pytest.mark.parametrize("n", sorted(_EXPECT))
+def test_products(written, n):
+    import ifcopenshell.util.element as ue
+
+    path, _ = written
+    f = ios.open(str(path))
+    cls, name, parent, corner = _EXPECT[n]
+    e = f.by_guid(_g(n))
+    assert e.is_a() == cls and e.Name == name
+    assert ue.get_container(e) == f.by_guid(_g(parent))
+    if corner is not None:  # a box blob: world bbox = placement + (1, 2, 3)
+        lo, hi = _bbox(f, e)
+        assert lo.tolist() == pytest.approx(list(corner), abs=1e-6)
+        assert (hi - lo).tolist() == pytest.approx([1, 2, 3], abs=1e-6)
+
+
+def test_product_facts(written):
+    import ifcopenshell.util.element as ue
+
+    path, _ = written
+    f = ios.open(str(path))
+    pipe = f.by_guid(_g(10))
+    assert pipe.PredefinedType == "RIGIDSEGMENT"
+    ps = ue.get_psets(pipe)
+    props = ps["Properties"]
+    assert props["FUNCTION"] == "cooling" and props["dn"] == 100 and props["flag"] is True
+    assert props["tags"] == ["a", "b"] and props["mixed"] == [1.0, 2.5]
+    q = ue.get_psets(pipe, qtos_only=True)["Qto_PipeSegmentBaseQuantities"]
+    assert q["Length"] == pytest.approx(3.0) and q["GrossWeight"] == pytest.approx(12.5)
+    assert ue.get_material(pipe).Name == "S316"
+    assert ue.get_material(f.by_guid(_g(11))).Name == "S316"  # shared by name
+    rel = [r for r in f.by_type("IfcRelAssociatesMaterial") if r.RelatingMaterial.Name == "S316"]
+    assert len(rel) == 1 and rel[0].GlobalId == _g(300)
+    assert ue.get_material(f.by_guid(_g(20))).Name == "S355"
+    # The weld: IfcFastener WELD, Axis before Body, its property sets.
+    weld = f.by_guid(_g(23))
+    assert weld.PredefinedType == "WELD"
+    assert [r.RepresentationIdentifier for r in weld.Representation.Representations] == ["Axis", "Body"]
+    assert ue.get_psets(weld)["Pset_FastenerWeld"]["Type1"] == "fillet"
+    # The equipment body is a part of the pump.
+    assert ue.get_aggregate(f.by_guid(_g(14))) == f.by_guid(_g(5))
+    # Bodies of the profile kinds.
+    assert f.by_guid(_g(11)).Representation.Representations[0].Items[0].is_a("IfcRevolvedAreaSolid")
+    assert f.by_guid(_g(12)).Representation.Representations[0].Items[0].is_a("IfcFixedReferenceSweptAreaSolid")
+    tapered = f.by_guid(_g(21)).Representation.Representations[-1].Items[0]
+    assert tapered.is_a("IfcExtrudedAreaSolidTapered")
+
+
+def test_tapered_beam_geometry(written):
+    path, _ = written
+    f = ios.open(str(path))
+    lo, hi = _bbox(f, f.by_guid(_g(21)))
+    # start 0.15 x 0.3, end 0.15 x 0.6, 4 long along z from (10, 12, 5)
+    assert lo.tolist() == pytest.approx([10 - 0.075, 12 - 0.3, 5], abs=1e-6)
+    assert hi.tolist() == pytest.approx([10 + 0.075, 12 + 0.3, 9], abs=1e-6)
+
+
+def test_openings_ports_groups_types_relations(written):
+    import ifcopenshell.util.element as ue
+    import ifcopenshell.util.system as us
+
+    path, _ = written
+    f = ios.open(str(path))
+    plate = f.by_guid(_g(22))
+    (void,) = plate.HasOpenings
+    hole = void.RelatedOpeningElement
+    assert hole.GlobalId == _g(400) and hole.Name == "hole" and hole.PredefinedType == "OPENING"
+    lo, _hi = _bbox(f, hole)
+    assert lo.tolist() == pytest.approx([50.25, 0.5, 5.5], abs=1e-6)
+    pump = f.by_guid(_g(5))
+    assert {p.Name for p in us.get_ports(pump)} == {"suction", "discharge"}
+    suction = f.by_guid(_g(51))
+    assert suction.FlowDirection == "SINK" and suction.SystemType == "WATERSUPPLY"
+    (conn,) = f.by_type("IfcRelConnectsPorts")
+    assert conn.RelatingPort == f.by_guid(_g(52)) and conn.RelatedPort == f.by_guid(_g(61)) and conn.Name == "flows_to"
+    grp = f.by_guid(_g(100))
+    assert grp.is_a() == "IfcGroup" and grp.Description == "structural steel"
+    assert {o.GlobalId for o in grp.IsGroupedBy[0].RelatedObjects} == {_g(20), _g(21)}
+    sysm = f.by_guid(_g(101))
+    assert sysm.is_a("IfcDistributionSystem") and sysm.PredefinedType == "WATERSUPPLY"
+    assert {o.GlobalId for o in us.get_system_elements(sysm)} == {_g(10), _g(11), _g(5)}
+    assert [b.GlobalId for b in sysm.ServicesBuildings[0].RelatedBuildings] == [_g(3)]
+    assert ue.get_psets(sysm)["SystemInfo"]["medium"] == "water"
+    bt = f.by_guid(_g(200))
+    assert ue.get_type(f.by_guid(_g(20))) == bt
+    assert ue.get_psets(bt)["Section"]["h"] == pytest.approx(0.3)
+
+
+def test_anonymous_record_is_a_proxy(written):
+    path, _ = written
+    f = ios.open(str(path))
+    named = {e.Name: e for e in f.by_type("IfcBuildingElementProxy")}
+    assert "loose" in named
+    lo, _ = _bbox(f, named["loose"])
+    assert lo.tolist() == pytest.approx([60, 0, 0], abs=1e-6)
+
+
+def test_guids_never_shared_between_models(tmp_path, box_blob):
+    """Generated GUIDs come from the project GUID: two models never share one, and the same model
+    written twice is byte-identical."""
+    a, b, c = tmp_path / "a.ifc", tmp_path / "b.ifc", tmp_path / "c.ifc"
+    m2 = _model()
+    m2["project"]["guid"] = "2OtherProjectGuid00001"
+    cad.stream_ngeom_to_ifc(_records(box_blob), str(a), model=_model())
+    cad.stream_ngeom_to_ifc(_records(box_blob), str(b), model=m2)
+    cad.stream_ngeom_to_ifc(_records(box_blob), str(c), model=_model())
+    assert a.read_bytes() == c.read_bytes()
+    fa, fb = ios.open(str(a)), ios.open(str(b))
+    ga = {e.GlobalId for e in fa.by_type("IfcRoot")}
+    gb = {e.GlobalId for e in fb.by_type("IfcRoot")}
+    given = {_g(n) for n in (1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 20, 21, 22, 23, 51, 52, 61, 100, 101, 200, 300, 400)}
+    assert len(ga) == len(fa.by_type("IfcRoot"))  # unique within the file
+    assert (ga & gb) - given == set()
+
+
+@pytest.mark.parametrize(
+    "bad, match",
+    [
+        ({"ifc_class": "IfcNoSuchThing"}, "not an IfcRoot entity"),
+        ({"ifc_class": "IfcElement"}, "abstract"),
+        ({"predefined_type": "NOT_AN_ITEM", "ifc_class": "IfcPump"}, "not an item"),
+        ({"guid": "short"}, "not a 22-character"),
+        ({"guid": None}, "no guid"),
+        ({"attributes": {"NoSuchAttr": 1}}, "has no attribute"),
+    ],
+)
+def test_invalid_descriptions_raise(tmp_path, box_blob, bad, match):
+    d = {"ifc_class": "IfcBuildingElementProxy", "guid": _g(1, "1Bd"), "name": "x"}
+    d.update(bad)
+    with pytest.raises(ValueError, match=match):
+        cad.stream_ngeom_to_ifc([("x", box_blob, None, None, None, d)], str(tmp_path / "bad.ifc"), model={})
+
+
+def test_several_placements_for_one_guid_raise(tmp_path, box_blob):
+    d = {"ifc_class": "IfcBuildingElementProxy", "guid": _g(1, "1Bd"), "name": "x"}
+    with pytest.raises(ValueError, match="several placements"):
+        cad.stream_ngeom_to_ifc([("x", box_blob, None, [_I, _I], None, d)], str(tmp_path / "bad.ifc"), model={})
+
+
+def test_unwritable_body_warns_or_raises(tmp_path):
+    rec = (
+        "empty",
+        b"ADANGEOM" + (1).to_bytes(4, "little") + (0).to_bytes(4, "little") + (0).to_bytes(4, "little"),
+        None,
+        None,
+        None,
+        {"ifc_class": "IfcPipeSegment", "guid": _g(7, "1Bd"), "name": "empty"},
+    )
+    with pytest.warns(RuntimeWarning, match="not \\(fully\\) written"):
+        st = cad.stream_ngeom_to_ifc([rec], str(tmp_path / "w.ifc"), model={})
+    assert st["skipped"] and st["skipped"][0]["guid"] == _g(7, "1Bd")
+    with pytest.raises(RuntimeError, match="not \\(fully\\) written"):
+        cad.stream_ngeom_to_ifc([rec], str(tmp_path / "s.ifc"), model={}, strict=True)
+
+
+def test_default_container_without_spatial(tmp_path, box_blob):
+    import ifcopenshell.util.element as ue
+
+    path = tmp_path / "flat.ifc"
+    d = {"ifc_class": "IfcTank", "guid": _g(8, "1Bd"), "name": "t"}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        cad.stream_ngeom_to_ifc([("t", box_blob, None, None, None, d)], str(path), model={"project": {"name": "P"}})
+    f = ios.open(str(path))
+    assert ue.get_container(f.by_guid(_g(8, "1Bd"))).is_a("IfcSpatialZone")
+    # No project GUID given: a random one, so two such files never share generated GUIDs.
+    path2 = tmp_path / "flat2.ifc"
+    cad.stream_ngeom_to_ifc([("t", box_blob, None, None, None, d)], str(path2), model={"project": {"name": "P"}})
+    assert f.by_type("IfcProject")[0].GlobalId != ios.open(str(path2)).by_type("IfcProject")[0].GlobalId
+
+
+def test_legacy_header_declares_plane_angle_unit(tmp_path, box_blob):
+    path = tmp_path / "legacy.ifc"
+    cad.stream_ngeom_to_ifc([("b", box_blob, None, None, None)], str(path))
+    f = ios.open(str(path))
+    units = {u.UnitType for u in f.by_type("IfcUnitAssignment")[0].Units}
+    assert units == {"LENGTHUNIT", "PLANEANGLEUNIT"}
+
+
+def test_legacy_path_rejects_bodiless_product(tmp_path, box_blob):
+    d = {"ifc_class": "IfcPipeSegment", "guid": _g(9, "1Bd"), "name": "p"}
+    with pytest.raises(ValueError, match="model="):
+        cad.stream_ngeom_to_ifc([("p", box_blob, None, None, None, d)], str(tmp_path / "x.ifc"))
+
+
+def test_schema_table_is_current():
+    """The checked-in attribute table matches the installed ifcopenshell's schemas."""
+    tool = pathlib.Path(__file__).resolve().parents[2] / "tools" / "gen_ifc_schema_table.py"
+    if not tool.exists():
+        pytest.skip("source tree not available")
+    table = tool.parents[1] / "src" / "cad" / "ifc_schema_table.h"
+    made_with = next(
+        ln.split()[-1] for ln in table.read_text(encoding="utf-8").splitlines() if ln.startswith("// ifcopenshell ")
+    )
+    if made_with != ios.version:
+        pytest.skip(f"table generated with ifcopenshell {made_with}, {ios.version} installed")
+    r = subprocess.run([sys.executable, str(tool), "--check"], capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr
+
+
+# -- two-writer parity: the same description written by ifcopenshell.api (the oracle writer) --------
+
+
+def _oracle_file(model: dict, records: list[tuple]):
+    """The model's semantic content (no geometry) written through ifcopenshell.api, the way an
+    ifcopenshell-based model writer states it."""
+    import ifcopenshell.api.aggregate as agg
+    import ifcopenshell.api.group as grp
+    import ifcopenshell.api.material as mat
+    import ifcopenshell.api.project as proj
+    import ifcopenshell.api.type as typ
+    from ifcopenshell.api import nest, pset, root, spatial, system
+
+    f = proj.create_file("IFC4X3")
+    shortcuts = {"description": "Description", "object_type": "ObjectType", "tag": "Tag", "long_name": "LongName",
+                 "predefined_type": "PredefinedType"}  # fmt: skip
+
+    def make(d, default):
+        e = root.create_entity(f, d.get("ifc_class") or default, name=d.get("name"))
+        e.GlobalId = d["guid"]
+        for k, attr in shortcuts.items():
+            if d.get(k) is not None and hasattr(e, attr):
+                setattr(e, attr, d[k])
+        for k, v in (d.get("attributes") or {}).items():
+            setattr(e, k, v)
+        for name, props in (d.get("psets") or {}).items():
+            # adapy's writer states a property it has no value for as an empty text, as the native one does
+            flat = {k: "" if v is None else v for k, v in props.items() if not isinstance(v, (dict, list))}
+            pset.edit_pset(f, pset.add_pset(f, e, name), properties=flat)
+        for port in d.get("ports") or []:
+            p = make(port, "IfcDistributionPort")
+            nest.assign_object(f, related_objects=[p], relating_object=e)
+        return e
+
+    project = make({**model["project"], "ifc_class": "IfcProject"}, "IfcProject")
+    by = {}
+    for d in model["spatial"]:
+        by[d["guid"]] = make(d, "IfcBuildingStorey")
+    for d in model["spatial"]:
+        e, parent = by[d["guid"]], by.get(d.get("parent")) or project
+        if e.is_a("IfcSpatialElement"):
+            agg.assign_object(f, products=[e], relating_object=parent)
+        else:
+            spatial.assign_container(f, products=[e], relating_structure=parent)
+    mats = {}
+    for _n, _b, _c, _t, _p, *rest in records:
+        if not rest:
+            continue
+        d = rest[0]
+        e = make(d, "IfcBuildingElementProxy")
+        by[d["guid"]] = e
+        parent = by[d["parent"]]
+        if parent.is_a("IfcSpatialElement"):
+            spatial.assign_container(f, products=[e], relating_structure=parent)
+        else:
+            agg.assign_object(f, products=[e], relating_object=parent)
+        if d.get("material"):
+            m = d["material"]
+            if m["name"] not in mats:
+                mats[m["name"]] = mat.add_material(f, name=m["name"], category=m.get("category"))
+            mat.assign_material(f, products=[e], material=mats[m["name"]])
+    for g in model["groups"]:
+        if g.get("ifc_class", "IfcGroup") == "IfcGroup":
+            ge = grp.add_group(f, name=g["name"], description=g.get("description"))
+            ge.GlobalId = g["guid"]
+            grp.assign_group(f, products=[by[m] for m in g["members"]], group=ge)
+        else:
+            ge = system.add_system(f, ifc_class=g["ifc_class"])
+            ge.GlobalId, ge.Name, ge.PredefinedType = g["guid"], g["name"], g.get("predefined_type")
+            system.assign_system(f, products=[by[m] for m in g["members"]], system=ge)
+        for name, props in (g.get("psets") or {}).items():
+            pset.edit_pset(f, pset.add_pset(f, ge, name), properties=props)
+    for t in model["types"]:
+        te = make(t, "IfcBeamType")
+        typ.assign_type(f, related_objects=[by[o] for o in t["objects"]], relating_type=te)
+    return f
+
+
+def _facts(f) -> dict:
+    """What a model reader takes from a file, per GlobalId of every rooted object."""
+    import ifcopenshell.util.element as ue
+
+    out = {}
+    for e in f.by_type("IfcObjectDefinition"):
+        if e.is_a("IfcOpeningElement"):
+            continue
+        container = ue.get_container(e) if e.is_a("IfcElement") else None
+        parent = ue.get_aggregate(e)
+        nested = ue.get_nest(e)
+        psets = {k: {p: v for p, v in props.items() if p != "id" and isinstance(v, (str, int, float, bool))}
+                 for k, props in ue.get_psets(e, psets_only=True).items()}  # fmt: skip
+        m = ue.get_material(e) if e.is_a("IfcProduct") else None
+        typ = ue.get_type(e) if e.is_a("IfcObject") else None
+        out[e.GlobalId] = {
+            "class": e.is_a(),
+            "name": e.Name,
+            "predefined": getattr(e, "PredefinedType", None),
+            "container": container.GlobalId if container else None,
+            "aggregate": parent.GlobalId if parent else None,
+            "nest": nested.GlobalId if nested else None,
+            "psets": psets,
+            "material": m.Name if m is not None and m.is_a("IfcMaterial") else None,
+            "type": typ.GlobalId if typ else None,
+            "groups": sorted(g.GlobalId for g in ue.get_groups(e)) if e.is_a("IfcObject") else [],
+        }
+    return out
+
+
+def test_parity_with_ifcopenshell_writer(written):
+    """Read back with ifcopenshell, the native file states the same objects, classes, names,
+    predefined types, containment, aggregation, nesting, property sets, materials, types and group
+    memberships as the same description written through ifcopenshell.api."""
+    path, _ = written
+    native = _facts(ios.open(str(path)))
+    oracle = _facts(_oracle_file(_model(), _records(b"")))
+    named = {g for g, v in oracle.items() if not v["class"].startswith("IfcRel")}
+    # The native file also has the description-less proxy (no GUID of its own): not in the oracle.
+    extra = {g for g, v in native.items() if v["name"] == "loose"}
+    assert set(native) - extra == named
+    diffs = {g: (oracle[g], native[g]) for g in named if oracle[g] != native[g]}
+    assert diffs == {}
