@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.54.1 (2026-12-04)
+
+### Bug Fixes
+
+- Stream tessellation tracks mesh the exact solid far from the origin, close hollow caps and honour
+  the angle on occ/cgal ([#102](https://github.com/Krande/adacpp/pull/102),
+  [`d42a0fb`](https://github.com/Krande/adacpp/commit/d42a0fb20aa88645e2957413f339a218257d7678))
+
+
 ## v0.54.0 (2026-12-04)
 
 ### Features
