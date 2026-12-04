@@ -38,6 +38,7 @@
 
 #include <Standard_Failure.hxx>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -368,6 +369,14 @@ TessMesh tessellate_via_taxonomy(const NgeomDoc &doc, const std::string &kernel_
     // mesher-linear-deflection, and BRepMesh (append_occ_shape) is handed the same angle. An
     // explicit mesher-angular-deflection override (below) still wins, for both.
     settings.get<ifc::MesherAngularDeflection>().value = taxonomy_angular_rad(angular_deg);
+#if !ADACPP_IFCOPENSHELL_09
+    // ifcopenshell 0.8's CGAL kernel ignores the mesher deflections for circles and cuts every full
+    // circle into a fixed circle-segments (16) -- a tube 2.5% short in volume at a 10 degree step. Give
+    // it the segment count the angle asks for, never fewer than its own 16 (an explicit
+    // circle-segments override below still wins). 0.9 derives the count from the setting above.
+    settings.get<ifc::CircleSegments>().value =
+        std::max(16, (int) std::ceil(2.0 * PI / taxonomy_angular_rad(angular_deg) - 1e-9));
+#endif
     // Default: skip the wire self-intersection check. A live gdb profile showed
     // ifcopenshell's wire_intersections (recursive 2D curve-curve global
     // optimization) dominating ~2/3 of taxonomy time, and our taxonomy shells

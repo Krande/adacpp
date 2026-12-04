@@ -82,6 +82,9 @@ using cgal_shape = ::cgal_shape_t;
 // 0.8 keeps the setting types in an inline namespace beside the Settings class, not in it.
 using NoWireIntersectionCheck = ::ifcopenshell::geometry::settings::NoWireIntersectionCheck;
 using MesherAngularDeflection = ::ifcopenshell::geometry::settings::MesherAngularDeflection;
+// 0.8's CGAL kernel takes a fixed circle segment count (default 16); 0.9 derives it from the mesher
+// deflections when this is 0.
+using CircleSegments = ::ifcopenshell::geometry::settings::CircleSegments;
 #endif
 
 // Pointer to the T held by a settings value, or nullptr (std::get_if / boost::get semantics).
