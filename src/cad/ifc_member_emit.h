@@ -111,7 +111,11 @@ struct Member {
     Profile end_profile;
     std::array<double, 3> ext_origin{0, 0, 0}, ext_axis{0, 0, 1}, ext_ref{1, 0, 0}, ext_dir{0, 0, 1};
     double depth = 0.0;
-    Curve directrix;                                             //!< sweep: 3D curve in Position coordinates
+    Curve directrix;                 //!< sweep: 3D curve in Position coordinates
+    bool has_directrix_node = false; //!< sweep: the directrix as an entity (an alignment's IfcGradientCurve ...)
+    Value directrix_node;
+    bool has_axis_node = false; //!< the 'Axis' representation's curve as an entity (a trimmed circle ...)
+    Value axis_node;
     std::array<double, 3> fixed_reference{1, 0, 0};              //!< sweep
     std::array<double, 3> rev_origin{0, 0, 0}, rev_dir{0, 0, 1}; //!< revolve: axis in Position coordinates
     double angle = 0.0;                                          //!< revolve: radians
@@ -187,7 +191,7 @@ public:
         if (!writable_class(m.ifc_class))
             return 0;
         if (m.body == "extrusion" ? m.depth <= 0.0
-                                  : (m.body == "sweep" ? m.directrix.points.size() < 2
+                                  : (m.body == "sweep" ? (!m.has_directrix_node && m.directrix.points.size() < 2)
                                                        : (m.body != "revolve" || !(std::fabs(m.angle) > 0.0))))
             return 0;
         long prof = shared_profile(out, m.profile);
@@ -205,7 +209,7 @@ public:
         if (m.body == "sweep") {
             Curve d = m.directrix;
             d.dim = 3;
-            long dc = curve(out, d);
+            long dc = m.has_directrix_node ? node(out, m.directrix_node) : curve(out, d);
             if (!dc)
                 return 0;
             body = e(out, "IFCFIXEDREFERENCESWEPTAREASOLID(" + ref(prof) + "," + ref(pos) + "," + ref(dc) + ",$,$," +
@@ -233,7 +237,9 @@ public:
             item = e(out, "IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.," + ref(item) + "," + ref(hs) + ")");
         }
         std::vector<long> reps;
-        if (m.has_axis)
+        if (m.has_axis_node)
+            reps.push_back(axis_rep_node(out, m.axis_node));
+        else if (m.has_axis)
             reps.push_back(axis_rep(out, {m.axis_p1, m.axis_p2}));
         // 'Clipping' names what the items are; strict readers drop a body whose type says otherwise.
         reps.push_back(e(out, "IFCSHAPEREPRESENTATION(" + ref(ctx_) + ",'Body','" +
@@ -309,7 +315,8 @@ public:
             a["ObjectPlacement"] = Attr::of(lp);
         if (pds)
             a["Representation"] = Attr::of(pds);
-        return e(out, schema_->render(m.ifc_class, a));
+        const ifc_schema::NodeWriter nw = node_writer(out);
+        return e(out, schema_->render(m.ifc_class, a, &nw));
     }
 
     // Property sets, quantity sets and the material of `product` (the description's own).
@@ -389,6 +396,36 @@ public:
             e(out,
               "IFCRELDEFINESBYPROPERTIES('" + next_guid() + "'," + oh_ + ",$,$,(" + ref(object) + ")," + ref(eq) + ")");
         }
+    }
+
+    // An entity value (Value::Kind::Entity) and every entity it refers to; returns its id. Needs the
+    // schema table (the model writer).
+    long node(std::string &out, const Value &v) {
+        if (!schema_)
+            throw std::invalid_argument("native IFC writer: entity values need the model writer (model=)");
+        if (v.kind != Value::Kind::Entity)
+            throw std::invalid_argument("native IFC writer: expected an entity ({ifc_class, attributes})");
+        ifc_schema::AttrMap a;
+        for (const auto &[k, x] : v.fields)
+            a[k] = ifc_schema::Attr::val(x);
+        const ifc_schema::NodeWriter nw = node_writer(out);
+        return e(out, schema_->render(v.s, a, &nw));
+    }
+    ifc_schema::NodeWriter node_writer(std::string &out) {
+        return [this, &out](const Value &c) { return node(out, c); };
+    }
+    // An 'Axis' representation of one curve entity ('Curve3D', or 'Curve2D' for a 2D curve).
+    long axis_rep_node(std::string &out, const Value &curve) {
+        long c = node(out, curve);
+        return e(out, "IFCSHAPEREPRESENTATION(" + ref(ctx_axis_) + ",'Axis','Curve3D',(" + ref(c) + "))");
+    }
+    // A polyline / indexed curve (the member records' curve form) as its IFC curve; 0 if < 2 points.
+    long curve_entity(std::string &out, const Curve &c) {
+        return curve(out, c);
+    }
+    // The IfcMaterial of `mat` (written once per name), associated with nothing yet.
+    long material_entity(std::string &out, const Material &mat) {
+        return material(out, mat);
     }
 
     void assign_material(std::string &out, const Material &mat, long product) {
@@ -598,7 +635,8 @@ private:
                 a["ProfileType"] = ifc_schema::Attr::text("AREA");
             if (p.has_name)
                 a["ProfileName"] = ifc_schema::Attr::text(p.name);
-            return e(out, schema_->render(p.ifc_class, a));
+            const ifc_schema::NodeWriter nw = node_writer(out);
+            return e(out, schema_->render(p.ifc_class, a, &nw));
         }
         if (p.kind == "circle")
             return p.radius > 0 ? e(out, "IFCCIRCLEPROFILEDEF(.AREA.," + name + ",$," + real(p.radius) + ")") : 0;

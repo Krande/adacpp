@@ -171,6 +171,12 @@ struct Item {
     bool has_closed = false, closed = false;
     bool has_color = false;
     std::array<float, 4> color{0.5f, 0.5f, 0.5f, 1.0f};
+    //! level 4: "entity": any representation item as an entity value (`entity`), written as given in
+    //! a representation of `rep_type` (default by class); "curve": a polyline / indexed curve
+    //! (`curve`) as a 'Curve3D' item -- a wire-only body.
+    me::Value entity;
+    std::string rep_type;
+    me::Curve curve;
 };
 
 // A mapped copy of another product's body (level 3): IfcMappedItem of an IfcRepresentationMap of the
@@ -193,6 +199,9 @@ struct Product {
     std::vector<Opening> openings;
     std::vector<Item> items;        //!< level 3: the body as CSG primitives / tessellated face sets
     std::vector<MappedItem> mapped; //!< level 3: the body as mapped copies of other products' bodies
+    std::vector<me::Cut> cuts;      //!< level 4: half-space cuts of a body that is not a profile body
+    bool has_axis_node = false;     //!< level 4: the 'Axis' curve as an entity (a trimmed circle ...)
+    me::Value axis_node;
 };
 
 struct Group {
@@ -237,6 +246,7 @@ struct Model {
     std::vector<Group> groups;
     std::vector<TypeObj> types;
     std::vector<Relation> relations;
+    std::vector<me::Material> materials; //!< level 4: materials written whether or not anything uses them
 };
 
 // Something the writer could not write as described: reported (warning or error), never dropped.
@@ -365,6 +375,9 @@ public:
         mw.set_owner_history(oh_);
         mw.set_contexts(ctx_body_, ctx_axis_);
         mw_ = &mw;
+        for (const me::Material &mat : model_.materials)
+            if (!mat.name.empty())
+                mw.material_entity(out, mat);
         if (!model_.project.psets.empty())
             mw.attach_psets(out, project_, model_.project.psets);
         std::map<std::string, size_t> by_guid;
@@ -481,8 +494,21 @@ public:
                                        std::to_string(roots.size() - items.size()) + " of " +
                                            std::to_string(roots.size()) + " body solid(s) not writable as IFC"});
             }
+            if (!p.cuts.empty() && !items.empty()) {
+                if (!p.mapped.empty() || rep_type == "Curve3D" || rep_type == "Curve2D")
+                    throw std::invalid_argument("native IFC writer: '" + label +
+                                                "' has cuts, but its body is not a solid to cut");
+                // IfcBooleanClippingResult takes a swept solid (or a clipping) as its first operand;
+                // anything else is cut by an IfcBooleanResult.
+                const bool clipping = rep_type == "SweptSolid" || rep_type == "AdvancedSweptSolid";
+                for (long &id : items)
+                    id = cut(out, id, p.cuts, clipping);
+                rep_type = clipping ? "Clipping" : "CSG";
+            }
             std::vector<long> reps;
-            if (p.axis.size() >= 2)
+            if (p.has_axis_node)
+                reps.push_back(mw_->axis_rep_node(out, p.axis_node));
+            else if (p.axis.size() >= 2)
                 reps.push_back(mw_->axis_rep(out, p.axis));
             if (!items.empty()) {
                 reps.push_back(mw_->entity(out, "IFCSHAPEREPRESENTATION(#" + std::to_string(ctx_body_) + ",'Body','" +
@@ -620,6 +646,73 @@ private:
     std::map<std::string, long> body_rep_; //!< product guid -> its Body IfcShapeRepresentation
     std::map<std::string, long> maps_;     //!< product guid -> IfcRepresentationMap of that Body
 
+    // Schema::render with nested entity values written through the member writer.
+    std::string render(std::string &out, const std::string &cls, const sc::AttrMap &a) {
+        const sc::NodeWriter nw = mw_->node_writer(out);
+        return schema_.render(cls, a, &nw);
+    }
+
+    // The representation type of an item of class `cls` (IfcShapeRepresentationTypes).
+    std::string rep_type_of(const std::string &cls) const {
+        static const std::pair<const char *, const char *> by[] = {
+            {"IfcBooleanClippingResult", "Clipping"},
+            {"IfcBooleanResult", "CSG"},
+            {"IfcCsgPrimitive3D", "CSG"},
+            {"IfcCsgSolid", "CSG"},
+            {"IfcSweptDiskSolid", "AdvancedSweptSolid"},
+            {"IfcSectionedSolid", "AdvancedSweptSolid"},
+            {"IfcFixedReferenceSweptAreaSolid", "AdvancedSweptSolid"},
+            {"IfcDirectrixCurveSweptAreaSolid", "AdvancedSweptSolid"},
+            {"IfcSurfaceCurveSweptAreaSolid", "AdvancedSweptSolid"},
+            {"IfcExtrudedAreaSolidTapered", "AdvancedSweptSolid"},
+            {"IfcRevolvedAreaSolidTapered", "AdvancedSweptSolid"},
+            {"IfcSweptAreaSolid", "SweptSolid"},
+            {"IfcAdvancedBrep", "AdvancedBrep"},
+            {"IfcFacetedBrep", "Brep"},
+            {"IfcTessellatedItem", "Tessellation"},
+            {"IfcFaceBasedSurfaceModel", "SurfaceModel"},
+            {"IfcShellBasedSurfaceModel", "SurfaceModel"},
+            {"IfcAdvancedFace", "AdvancedSurface"},
+            {"IfcMappedItem", "MappedRepresentation"},
+            {"IfcBoundingBox", "BoundingBox"},
+            {"IfcSurface", "Surface3D"},
+            {"IfcCurve", "Curve3D"},
+            {"IfcGeometricSet", "GeometricSet"},
+            {"IfcPoint", "Point"},
+        };
+        for (const auto &[c, t] : by)
+            if (schema_.is_a(cls, c))
+                return t;
+        return "SolidModel";
+    }
+
+    // `item` cut by each half-space in turn.
+    long cut(std::string &out, long item, const std::vector<me::Cut> &cuts, bool clipping) {
+        for (const me::Cut &c : cuts) {
+            long plane = mw_->entity(
+                out,
+                "IFCPLANE(" + ref(axis_place(out, c.origin, c.normal, c.has_xdir ? c.xdir : perp(c.normal))) + ")");
+            long hs = mw_->entity(out, "IFCHALFSPACESOLID(" + ref(plane) + "," + (c.agreement ? ".T." : ".F.") + ")");
+            item = mw_->entity(out, std::string(clipping ? "IFCBOOLEANCLIPPINGRESULT" : "IFCBOOLEANRESULT") +
+                                        "(.DIFFERENCE.," + ref(item) + "," + ref(hs) + ")");
+        }
+        return item;
+    }
+    long axis_place(std::string &out, const std::array<double, 3> &o, const std::array<double, 3> &z,
+                    const std::array<double, 3> &x) {
+        long p = point3(out, o);
+        return mw_->entity(out,
+                           "IFCAXIS2PLACEMENT3D(" + ref(p) + "," + ref(dir3(out, z)) + "," + ref(dir3(out, x)) + ")");
+    }
+    static std::array<double, 3> perp(const std::array<double, 3> &n) {
+        std::array<double, 3> a =
+            std::abs(n[0]) < 0.9 ? std::array<double, 3>{1, 0, 0} : std::array<double, 3>{0, 1, 0};
+        double d = a[0] * n[0] + a[1] * n[1] + a[2] * n[2];
+        std::array<double, 3> x{a[0] - d * n[0], a[1] - d * n[1], a[2] - d * n[2]};
+        double l = std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+        return l > 0 ? std::array<double, 3>{x[0] / l, x[1] / l, x[2] / l} : std::array<double, 3>{1, 0, 0};
+    }
+
     long point3(std::string &out, const std::array<double, 3> &p) {
         return mw_->entity(out, "IFCCARTESIANPOINT(" + me::MemberWriter::p3(p) + ")");
     }
@@ -689,6 +782,20 @@ private:
         if (it.kind == "pyramid")
             return mw_->entity(out, "IFCRECTANGULARPYRAMID(" + position() + "," + dim("x_length") + "," +
                                         dim("y_length") + "," + dim("height") + ")");
+        if (it.kind == "entity") {
+            long id = mw_->node(out, it.entity);
+            rep_type = it.rep_type.empty() ? rep_type_of(it.entity.s) : it.rep_type;
+            return id;
+        }
+        if (it.kind == "curve") {
+            me::Curve c = it.curve;
+            c.dim = 3;
+            long id = mw_->curve_entity(out, c);
+            if (!id)
+                throw std::invalid_argument("native IFC writer: '" + label + "' curve item needs >= 2 points");
+            rep_type = "Curve3D";
+            return id;
+        }
         if (it.kind != "triangulated" && it.kind != "polygonal")
             throw std::invalid_argument("native IFC writer: '" + label + "' has an item of unknown kind '" + it.kind +
                                         "'");
@@ -846,6 +953,10 @@ private:
             m.axis_p1 = p.axis.front();
             m.axis_p2 = p.axis.back();
         }
+        if (p.has_axis_node) {
+            m.has_axis_node = true;
+            m.axis_node = p.axis_node;
+        }
     }
 
     long product_without_body(std::string &out, const Product &p, const Obj &o, const Mat4 &local, const Mat4 &world,
@@ -921,7 +1032,7 @@ private:
         sc::AttrMap a = attrs_of(o);
         if (schema_.has_attr(def, "ObjectPlacement"))
             a["ObjectPlacement"] = sc::Attr::of(lp);
-        long id = mw_->entity(out, schema_.render(def.name, a));
+        long id = mw_->entity(out, render(out, def.name, a));
         guid_ids_[o.guid] = id;
         class_of_[o.guid] = def.name;
         placed_[o.guid] = {lp, world};
@@ -991,7 +1102,7 @@ private:
         a["Representation"] = sc::Attr::of(pds);
         if (!a.count("PredefinedType") && schema_.has_attr(schema_.entity(o.ifc_class), "PredefinedType"))
             a["PredefinedType"] = sc::Attr::text("OPENING");
-        long id = mw_->entity(out, schema_.render(o.ifc_class, a));
+        long id = mw_->entity(out, render(out, o.ifc_class, a));
         guid_ids_[o.guid] = id;
         placed_[o.guid] = {lp, world};
         mw_->attach_psets(out, id, o.psets);
@@ -1012,7 +1123,7 @@ private:
             long lp = mw_->placement(out, hp.lp ? mul(inverse(hp.world), world) : world, hp.lp);
             sc::AttrMap a = attrs_of(port);
             a["ObjectPlacement"] = sc::Attr::of(lp);
-            long id = mw_->entity(out, schema_.render(port.ifc_class, a));
+            long id = mw_->entity(out, render(out, port.ifc_class, a));
             guid_ids_[port.guid] = id;
             placed_[port.guid] = {lp, world};
             mw_->attach_psets(out, id, port.psets);
@@ -1046,7 +1157,7 @@ private:
         if (!schema_.is_a(o.ifc_class, "IfcGroup"))
             throw std::invalid_argument("native IFC writer: group '" + label + "' (" + o.ifc_class +
                                         ") is not an IfcGroup");
-        long id = mw_->entity(out, schema_.render(o.ifc_class, attrs_of(o)));
+        long id = mw_->entity(out, render(out, o.ifc_class, attrs_of(o)));
         guid_ids_[o.guid] = id;
         mw_->attach_psets(out, id, o.psets);
         std::vector<long> members = resolve(g.members, label);
@@ -1059,7 +1170,7 @@ private:
                 a["Name"] = sc::Attr::text(g.assign_name);
             a["RelatedObjects"] = sc::Attr::list(members);
             a["RelatingGroup"] = sc::Attr::of(id);
-            mw_->entity(out, schema_.render("IfcRelAssignsToGroup", a));
+            mw_->entity(out, render(out, "IfcRelAssignsToGroup", a));
         }
         std::vector<long> services = resolve(g.services, label);
         if (!services.empty()) {
@@ -1072,7 +1183,7 @@ private:
                 a["OwnerHistory"] = sc::Attr::of(oh_);
             a["RelatingSystem"] = sc::Attr::of(id);
             a["RelatedBuildings"] = sc::Attr::list(services);
-            mw_->entity(out, schema_.render("IfcRelServicesBuildings", a));
+            mw_->entity(out, render(out, "IfcRelServicesBuildings", a));
         }
     }
 
@@ -1090,7 +1201,7 @@ private:
         sc::AttrMap a = attrs_of(o);
         if (!sets.empty())
             a["HasPropertySets"] = sc::Attr::list(sets);
-        long id = mw_->entity(out, schema_.render(o.ifc_class, a));
+        long id = mw_->entity(out, render(out, o.ifc_class, a));
         guid_ids_[o.guid] = id;
         std::vector<long> objs = resolve(t.objects, label);
         if (!objs.empty()) {
@@ -1100,7 +1211,7 @@ private:
                 r["OwnerHistory"] = sc::Attr::of(oh_);
             r["RelatedObjects"] = sc::Attr::list(objs);
             r["RelatingType"] = sc::Attr::of(id);
-            mw_->entity(out, schema_.render("IfcRelDefinesByType", r));
+            mw_->entity(out, render(out, "IfcRelDefinesByType", r));
         }
     }
 
@@ -1127,7 +1238,12 @@ private:
                     ad = &x;
             if (!ad)
                 throw std::invalid_argument("native IFC writer: " + def.name + " has no attribute '" + k + "'");
-            if (ad->kind == "X") {
+            const bool given =
+                v.kind == me::Value::Kind::Entity || v.kind == me::Value::Kind::Typed ||
+                (v.kind == me::Value::Kind::List && !v.items.empty() && v.items[0].kind != me::Value::Kind::Text);
+            if (given) { // an entity (or a typed value) stated in place, not a guid
+                a[k] = sc::Attr::val(v);
+            } else if (ad->kind == "X") {
                 if (v.kind != me::Value::Kind::Text)
                     throw std::invalid_argument("native IFC writer: " + def.name + "." + k + " takes a guid");
                 std::vector<long> ids = resolve({v.s}, label);
@@ -1149,7 +1265,7 @@ private:
                 a[k] = sc::Attr::val(v);
             }
         }
-        mw_->entity(out, schema_.render(def.name, a));
+        mw_->entity(out, render(out, def.name, a));
     }
 };
 

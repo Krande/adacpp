@@ -210,22 +210,45 @@ def write_ifc():
                      {"kind": "triangulated", "coordinates": [(0, 0, 0), (1, 0, 0), (0, 1, 0)], "faces": [[0, 1, 2]]}]}
     copy = {"ifc_class": "IfcBuildingElementProxy", "guid": "0Pyodide00000000000006", "name": "copy",
             "parent": "0Pyodide00000000000003", "mapped_items": [{"source": "0Pyodide00000000000005"}]}
+    # level 4: an entity-valued axis (a trimmed circle), a half-space cut, a grid, an unused material
+    def e(cls, **a):
+        return {"ifc_class": cls, "attributes": a}
+    pt = lambda *c: e("IfcCartesianPoint", Coordinates=[float(x) for x in c])
+    arc = e("IfcTrimmedCurve", BasisCurve=e("IfcCircle", Position=e("IfcAxis2Placement3D", Location=pt(0, 0, 0)),
+                                            Radius=2.0),
+            Trim1=[{"type": "IfcParameterValue", "value": 0.0}], Trim2=[{"type": "IfcParameterValue", "value": 1.0}],
+            SenseAgreement=True, MasterRepresentation="PARAMETER")
+    wire = {"ifc_class": "IfcBuildingElementProxy", "guid": "0Pyodide00000000000007", "name": "wire",
+            "parent": "0Pyodide00000000000003", "axis": arc,
+            "items": [{"kind": "block", "x_length": 1.0, "y_length": 1.0, "z_length": 1.0}],
+            "cuts": [{"origin": (0, 0, 0.5), "normal": (0, 0, 1), "agreement": True}]}
+    model["spatial"].append({"ifc_class": "IfcGrid", "guid": "0Pyodide00000000000008", "name": "grid",
+                             "parent": "0Pyodide00000000000003",
+                             "grid_axes": {"u": [{"tag": "A", "points": [(0, 0, 0), (1, 0, 0)]}],
+                                           "v": [{"tag": "1", "points": [(0, 0, 0), (0, 1, 0)]}]}})
+    model["materials"] = [{"name": "Unused"}]
     records = [("B1", b"", None, None, None, beam), ("box", b"", None, None, None, box),
-               ("copy", b"", None, None, None, copy)]
+               ("copy", b"", None, None, None, copy), ("wire", b"", None, None, None, wire)]
     stats = cad.stream_ngeom_to_ifc(records, "/model.ifc", model=model, strict=True)
     text = open("/model.ifc").read()
+    pump = cad.ifc_schema_entity("IFC4X3_ADD2", "IfcPump")
     return {"level": cad.ifc_writer_records_version(), "out": stats["solids_out"],
+            "schema": bool(pump and "ENDSUCTION" in pump["predefined_items"]
+                           and "WATERSUPPLY" in cad.ifc_schema_enum("IFC4", "IfcDistributionSystemEnum")),
             "has": [k for k in ("IFCBEAM(", "IFCBUILDINGSTOREY(", "IFCMATERIALPROFILESETUSAGE(", "IFCISHAPEPROFILEDEF(",
                                 "IFCDISTRIBUTIONSYSTEM(", "IFCCOMPLEXPROPERTY(", "0Pyodide00000000000004", "IFCBLOCK(",
-                                "IFCTRIANGULATEDFACESET(", "IFCREPRESENTATIONMAP(", "IFCMAPPEDITEM(") if k in text]}
+                                "IFCTRIANGULATEDFACESET(", "IFCREPRESENTATIONMAP(", "IFCMAPPEDITEM(", "IFCTRIMMEDCURVE(",
+                                "IFCPARAMETERVALUE(", "IFCBOOLEANRESULT(", "IFCGRIDAXIS(", "'Unused'") if k in text]}
 `);
         const r = pyjson(py, "stream_ngeom_to_ifc(model=)", "write_ifc()");
         if (r) {
-            check("ifc_writer_records_version() >= 3 in the browser", r.level >= 3, `level=${r.level}`);
-            check("the beam, the box and its mapped copy are written", r.out === 3, `solids_out=${r.out}`);
+            check("ifc_writer_records_version() >= 4 in the browser", r.level >= 4, `level=${r.level}`);
+            check("the beam, the box, its mapped copy and the cut wire are written", r.out === 4,
+                  `solids_out=${r.out}`);
             check("project, spatial structure, material profile set, parametric profile, system, complex property, " +
-                      "CSG and tessellated items, mapped items",
-                  r.has.length === 11, JSON.stringify(r.has));
+                      "CSG and tessellated items, mapped items, entity values, cuts, grid axes, unused material",
+                  r.has.length === 16, JSON.stringify(r.has));
+            check("ifc_schema_entity / ifc_schema_enum answer in the browser", r.schema === true);
         }
     }
 

@@ -18,7 +18,39 @@ Callers gate on the probes; a build without a probe has level 0.
 | `ifc_member_records_version()` | 1 | a record's sixth element may be a **member** description (IfcBeam / IfcColumn / IfcMember / IfcPlate / IfcSlab / IfcBuildingElementProxy with axis, profile, cuts, material, property sets) |
 | `ifc_writer_records_version()` | 1 | the `model` argument (project, owner history, spatial structure, groups and systems, types, relationships); **product** descriptions of any class; tapered extrusion, sweep and revolve bodies; quantity sets, ports, openings on any product; `strict` and the `skipped` report |
 | `ifc_writer_records_version()` | 2 | adds `material_profile` (a member's material through `IfcMaterialProfileSetUsage`), `"parametric"` profiles of any `IfcProfileDef` class, profiles shared by `key`, and a tapered extrusion's end profile written as an `IfcDerivedProfileDef` of its start when it is the start scaled (released in 0.52.0) |
-| `ifc_writer_records_version()` | 3 | adds product bodies given as `items` (CSG primitives `IfcBlock` / `IfcRightCircularCylinder` / `IfcRightCircularCone` / `IfcSphere` / `IfcRectangularPyramid`, tessellated `IfcTriangulatedFaceSet` / `IfcPolygonalFaceSet`), `mapped_items` (`IfcMappedItem` of a shared `IfcRepresentationMap` of another product's body), TRI_MESH blobs written as `IfcTriangulatedFaceSet`, and point lists stated per schema (no `TagList` in IFC4) |
+| `ifc_writer_records_version()` | 3 | adds product bodies given as `items` (CSG primitives `IfcBlock` / `IfcRightCircularCylinder` / `IfcRightCircularCone` / `IfcSphere` / `IfcRectangularPyramid`, tessellated `IfcTriangulatedFaceSet` / `IfcPolygonalFaceSet`), `mapped_items` (`IfcMappedItem` of a shared `IfcRepresentationMap` of another product's body), TRI_MESH blobs written as `IfcTriangulatedFaceSet`, and point lists stated per schema (no `TagList` in IFC4) (released in 0.53.0) |
+| `ifc_writer_records_version()` | 4 | adds **entity values** for any attribute of any entity (see below): curves -- trimmed circles and ellipses, composite and alignment curves -- in profiles (`"parametric"` profiles of any class, e.g. `IfcArbitraryClosedProfileDef` with an `IfcCompositeCurve` outer curve), in the `Axis` representation (`axis`) and as a sweep's `directrix`; `grid_axes` for `IfcGrid` containers; `items` of kind `"entity"` (any representation item) and `"curve"` (wire bodies); `cuts` on any solid body; `model["materials"]`; and the schema queries `ifc_schema_entity` / `ifc_schema_enum` |
+
+## Entity values (level 4)
+
+Wherever an attribute value is accepted (`attributes` of any object, `"parametric"` profile
+attributes, relation attributes) and in `axis`, `sweep.directrix` and `items[].entity`, a value may
+be an entity to write:
+
+* `{"ifc_class": "IfcTrimmedCurve", "attributes": {"BasisCurve": {...}, "Trim1": [...], ...}}` -- any
+  non-abstract entity of the schema, its attributes by name, nested to any depth (written bottom-up,
+  each instance once per occurrence);
+* `{"type": "IfcParameterValue", "value": 0.5}` -- a defined-type value where the attribute is a
+  select (`IfcTrimmingSelect`, `IfcCurveMeasureSelect`, `IfcValue`, ...);
+* a list of either, for list attributes (nested lists for lists of lists).
+
+Each value is checked against the schema: the attribute must accept the entity (its declared entity,
+or a member of its select), the defined type must be a member of the select, mandatory attributes
+must be given, enumeration items must be the schema's. The schema table now holds every entity,
+select, defined type and enumeration of IFC4 and IFC4X3_ADD2.
+
+`grid_axes` on an `IfcGrid` container: `{"u": [{"tag", "points": [(x, y, z), ...], "same_sense"?}],
+"v": [...], "w"?: [...]}` -> `UAxes` / `VAxes` / `WAxes` of `IfcGridAxis` with an `IfcPolyline`.
+
+`model["materials"]`: material dicts (as a product's `material`) written as `IfcMaterial` whether
+or not a product uses them (one per name, shared with the products' own).
+
+Schema queries (no ifcopenshell needed, also in the browser):
+
+* `adacpp.cad.ifc_schema_entity(schema, name)` -> `{name, abstract, supertype, supertypes,
+  is_product, is_element, is_spatial, attributes: [{name, kind, optional, derived, ref_type}],
+  predefined_items}` or None;
+* `adacpp.cad.ifc_schema_enum(schema, name)` -> the enumeration's items or None.
 
 Adding an optional key does not bump a level; a change of meaning does.
 
@@ -103,6 +135,9 @@ containers at all, into one `IfcSpatialZone` `Model`.
 | `material_profile` | (level 2) `{"name", "description", "category", "priority", "set_name", "set_description", "cardinal_point"}` -> the `material` and the body's profile as `IfcMaterialProfile` in an `IfcMaterialProfileSet`, associated through `IfcMaterialProfileSetUsage` (`CardinalPoint`) instead of the bare material. Sets and usages are shared by identical statements; one `IfcRelAssociatesMaterial` per usage |
 | `items` | (level 3) the body as representation items, in the product's own frame (instead of the blob): `{"kind": "block", "position"?, "x_length", "y_length", "z_length"}`, `{"kind": "cylinder", "position"?, "height", "radius"}`, `{"kind": "cone", "position"?, "height", "bottom_radius"}`, `{"kind": "sphere", "position"?, "radius"}`, `{"kind": "pyramid", "position"?, "x_length", "y_length", "height"}` (representation type `CSG`, the primitives as adapy's writer states them, not wrapped in `IfcCsgSolid`); `{"kind": "triangulated", "coordinates": [(x, y, z)], "faces": [[i, j, k]], "closed"?}` and `{"kind": "polygonal", "coordinates", "faces": [[i, ...]], "inner_faces"?: per face [[i, ...]], "closed"?}` (0-based indices; `Tessellation`). Each item may carry its own `color` |
 | `mapped_items` | (level 3) `[{"source": guid, "transform"?: 16 floats}]`: the body as `IfcMappedItem`s of one shared `IfcRepresentationMap` (identity origin) of the source product's Body, each by an `IfcCartesianTransformationOperator3DnonUniform` (axes normalised, their lengths the scales) in this product's frame; representation type `MappedRepresentation`. The source must be written earlier in the stream and have a body of its own |
+| `items` (level 4) | `{"kind": "entity", "entity": <entity value>, "rep_type"?}`: any representation item written as given (an `IfcBooleanResult` tree, an `IfcAdvancedFace`, a curve ...); the representation type defaults by class (`Curve3D` for curves, `CSG`, `SweptSolid`, `AdvancedSweptSolid`, `Tessellation`, `AdvancedBrep`, `Brep`, `SurfaceModel` ...). `{"kind": "curve", "curve": <polyline / indexed curve>}`: a `Curve3D` item. Items that are all curves make a wire-only body |
+| `cuts` (level 4) | on any product whose body is a solid (blob or `items`, not only profile bodies): each `{"origin", "normal", "xdir"?, "agreement"}` an `IfcHalfSpaceSolid` (`AgreementFlag` true: the normal points away from the half-space's material) subtracted from every body item -- by `IfcBooleanClippingResult` for a swept solid (`Clipping`), else by `IfcBooleanResult` (`CSG`) |
+| `axis` (level 4) | may also be an entity value: the `Axis` representation's curve (e.g. a revolved beam's `IfcTrimmedCurve` on an `IfcCircle`) |
 
 A blob root that is a pre-triangulated body (NGEOM TRI_MESH) is written as an
 `IfcTriangulatedFaceSet` (level 3); B-rep roots, including B-spline faces, are written as an
