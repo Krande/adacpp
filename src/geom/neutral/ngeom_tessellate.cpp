@@ -244,6 +244,25 @@ void log_surf_params(const Surface &s) {
                      (int) !b->weights.empty(), b->size());
 }
 
+// ---- local origin of a boolean root ---------------------------------------------------
+// TessMesh positions are float32, and the mesh boolean (Manifold) sizes its merge/collapse tolerance
+// from the largest coordinate it is handed. A solid a few hundred metres from the origin therefore
+// reached the boolean with ~1e-4 of float noise AND a tolerance large enough to collapse the short
+// chords of a small fillet: measured on a rounded hollow section cut by a half space, 0.7 mm off-plane
+// at ~500 m and +22% volume with the fillet faces gone at ~5 km. So a boolean root is meshed about a
+// local origin near itself (tessellate_one_root sets it, tessellate_doc moves the result back): every
+// surface evaluation stays in double world coordinates, only the float32 store and everything
+// downstream of it (the boolean, the weld) see small numbers.
+//
+// Only booleans: every other root is evaluated in double and rounded to float32 once, which is
+// already the nearest float to the exact point -- a detour through a local origin could only round
+// twice, and would let a root split into face slices (huge_root_tess.h) round its shared seam
+// vertices differently per slice. 0 => nothing is subtracted (byte-identical to before).
+inline Vec3 &tls_origin() {
+    static thread_local Vec3 o{0, 0, 0};
+    return o;
+}
+
 // ---- mesh accumulator with checkpoint/rollback (TriMesh) ----------------------------
 struct Mesh {
     TessMesh &m;
@@ -252,9 +271,10 @@ struct Mesh {
         return (uint32_t) (m.positions.size() / 3);
     }
     void push_vertex(const Vec3 &p, const Vec3 &n) {
-        m.positions.push_back((float) p.x);
-        m.positions.push_back((float) p.y);
-        m.positions.push_back((float) p.z);
+        const Vec3 &o = tls_origin();
+        m.positions.push_back((float) (p.x - o.x));
+        m.positions.push_back((float) (p.y - o.y));
+        m.positions.push_back((float) (p.z - o.z));
         m.normals.push_back((float) n.x);
         m.normals.push_back((float) n.y);
         m.normals.push_back((float) n.z);
@@ -3045,7 +3065,40 @@ Vec3 rotate_about(const Vec3 &p, const Vec3 &o, const Vec3 &k, double th) {
     return o + v * c + k.cross(v) * s + k * (k.dot(v) * (1.0 - c));
 }
 
-// ExtrudedAreaSolid -> two caps (profile triangulated in local XY via libtess2, with holes) +
+// Triangulate a swept solid's end cap (its planar profile, holes included) so that the cap's boundary
+// IS the profile ring the side walls are built from, vertex for vertex.
+//
+// libtess2 does not guarantee that. Its output vertices are float32 round trips of the input, and
+// where a vertex of one loop lies on the LINE of another loop's edge it can emit a triangle edge
+// running along that line straight past the other loop's vertices: measured on a rounded hollow
+// section, whose outer fillet has a chord point on the extension of the inner wall, the cap spanned
+// the inner wall's two tangent points with a single edge -- area right, but a T-junction against the
+// wall, so the solid did not close. A constrained Delaunay triangulation of exactly the ring points
+// (detria: no Steiner points, constraint edges never split) cannot do either. libtess2 stays the
+// fallback for the profiles detria refuses (self-touching loops, duplicate points).
+//
+// The triangles are wound like the outer loop, which is the winding libtess2 hands back and what
+// the callers' cap/wall orientation (and their final inside-out check) are written against.
+Tess2Out cap_triangulation(const std::vector<std::vector<Uv>> &loops_uv) {
+    if (!loops_uv.empty()) {
+        std::vector<std::vector<std::array<double, 2>>> loops(loops_uv.begin(), loops_uv.end());
+        CdtPolyTriangulation cdt = triangulate_polygon_cdt(loops);
+        if (cdt.ok) {
+            const bool cw = poly_area(loops_uv.front()) < 0.0;
+            Tess2Out out;
+            out.verts.assign(cdt.verts.begin(), cdt.verts.end());
+            out.tris = std::move(cdt.tris);
+            if (cw)
+                for (Tri &t : out.tris)
+                    std::swap(t[1], t[2]);
+            out.ok = true;
+            return out;
+        }
+    }
+    return run_tess2(loops_uv, 1.0, 1.0);
+}
+
+// ExtrudedAreaSolid -> two caps (profile triangulated in local XY, with holes; cap_triangulation) +
 // a quad side band per boundary loop. Profile lives in the local XY plane (z=0); the position
 // frame F places the swept solid; d is the local sweep vector (direction * depth).
 void tessellate_extrusion(const ExtrusionN &ex, const TessParams &tp, Mesh &mesh) {
@@ -3068,7 +3121,7 @@ void tessellate_extrusion(const ExtrusionN &ex, const TessParams &tp, Mesh &mesh
         if (uv.size() >= 3)
             loops_uv.push_back(std::move(uv));
     }
-    Tess2Out cap = run_tess2(loops_uv, 1.0, 1.0);
+    Tess2Out cap = cap_triangulation(loops_uv);
     if (cap.ok) {
         for (const Tri &t : cap.tris) {
             const Uv &u0 = cap.verts[t[0]], &u1 = cap.verts[t[1]], &u2 = cap.verts[t[2]];
@@ -3193,7 +3246,7 @@ void tessellate_revolve(const RevolveN &rv, const TessParams &tp, Mesh &mesh) {
             Vec3 pr = rotate_about({u, v, 0.0}, axo, axd, th);
             return F.to_world(pr.x, pr.y, pr.z);
         };
-        Tess2Out cap = run_tess2(loops_uv, 1.0, 1.0);
+        Tess2Out cap = cap_triangulation(loops_uv);
         if (cap.ok) {
             for (const Tri &t : cap.tris) {
                 const Uv &u0 = cap.verts[t[0]], &u1 = cap.verts[t[1]], &u2 = cap.verts[t[2]];
@@ -3274,7 +3327,7 @@ void tessellate_sweep(const SweepN &sw, const TessParams &tp, Mesh &mesh) {
         }
     }
 
-    Tess2Out cap = run_tess2(loops_uv, 1.0, 1.0);
+    Tess2Out cap = cap_triangulation(loops_uv);
     if (cap.ok) {
         for (const Tri &t : cap.tris) {
             const Uv &u0 = cap.verts[t[0]], &u1 = cap.verts[t[1]], &u2 = cap.verts[t[2]];
@@ -3353,12 +3406,94 @@ void append_mesh(TessMesh &dst, const TessMesh &src) {
 }
 } // namespace
 
+// A point on (or at the placement of) a solid operand, for root_origin. False when there is none.
+static bool item_anchor(const SolidItemN &it, Vec3 &p);
+
+static bool face_anchor(const std::vector<std::shared_ptr<FaceSurfaceN>> &faces, Vec3 &p) {
+    for (const auto &f : faces) {
+        if (!f)
+            continue;
+        for (const FaceBoundN &b : f->bounds) {
+            if (!b.loop)
+                continue;
+            if (b.loop->is_poly && !b.loop->polygon.empty()) {
+                p = b.loop->polygon.front();
+                return true;
+            }
+            if (!b.loop->is_poly && !b.loop->edges.empty()) {
+                p = b.loop->edges.front().start;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool item_anchor(const SolidItemN &it, Vec3 &p) {
+    if (it.boolean)
+        return item_anchor(it.boolean->a, p) || item_anchor(it.boolean->b, p);
+    if (it.extrusion) {
+        p = it.extrusion->frame.o;
+        return true;
+    }
+    if (it.revolve) {
+        p = it.revolve->frame.o;
+        return true;
+    }
+    if (it.sweep) {
+        const SweepN &sw = *it.sweep;
+        p = sw.origin.empty() ? sw.frame.o : sw.frame.to_world(sw.origin[0].x, sw.origin[0].y, sw.origin[0].z);
+        return true;
+    }
+    return face_anchor(it.faces, p);
+}
+
+// The local origin a root is meshed about (see tls_origin): for a boolean root, a point of its
+// first operand snapped to whole model units, so local + origin is exact in double and the move
+// back rounds once. A boolean within kLocalOriginMin units of the origin keeps the world origin --
+// its output does not change at all -- and so does every other kind of root.
+static Vec3 root_origin(const NgeomRoot &root) {
+    constexpr double kLocalOriginMin = 16.0;
+    if (!root.boolean)
+        return {0, 0, 0};
+    SolidItemN it;
+    it.boolean = root.boolean;
+    Vec3 p{0, 0, 0};
+    if (!item_anchor(it, p) || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+        return {0, 0, 0};
+    if (std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)}) < kLocalOriginMin)
+        return {0, 0, 0};
+    return {std::round(p.x), std::round(p.y), std::round(p.z)};
+}
+
+// Move a root's float positions from its local origin back to the world (normals are unchanged).
+static void place_at_origin(TessMesh &m, const Vec3 &o) {
+    if (o.x == 0.0 && o.y == 0.0 && o.z == 0.0)
+        return;
+    for (size_t i = 0; i + 2 < m.positions.size(); i += 3) {
+        m.positions[i] = (float) ((double) m.positions[i] + o.x);
+        m.positions[i + 1] = (float) ((double) m.positions[i + 1] + o.y);
+        m.positions[i + 2] = (float) ((double) m.positions[i + 2] + o.z);
+    }
+}
+
 // Tessellate ONE root's geometry into `out` (no group bookkeeping — the caller records ranges).
-static void tessellate_one_root(const NgeomRoot &root, const TessParams &tp, TessMesh &out) {
+// `out` is left about root_origin(root), which is returned: the caller moves it back with
+// place_at_origin once it has welded the root (the weld, too, is better off in small numbers).
+static Vec3 tessellate_one_root(const NgeomRoot &root, const TessParams &tp, TessMesh &out) {
     // Publish the model scale for this worker thread so the curvature functions (angle_step ->
     // adaptive_max_angle) can relax density on small features without a signature change. Constant
     // for the whole call, so setting it per root (idempotent) is safe under the root/face pools.
     tls_model_scale() = tp.model_scale;
+    const Vec3 origin = root_origin(root);
+    struct OriginScope {
+        explicit OriginScope(const Vec3 &o) {
+            tls_origin() = o;
+        }
+        ~OriginScope() {
+            tls_origin() = Vec3{0, 0, 0};
+        }
+    } origin_scope(origin);
     if (root.extrusion) {
         Mesh m(out);
         tessellate_extrusion(*root.extrusion, tp, m);
@@ -3500,7 +3635,7 @@ static void tessellate_one_root(const NgeomRoot &root, const TessParams &tp, Tes
                     }
                 }
             } // locals freed here -> next batch's peak is one batch, not all n faces
-            return;
+            return origin;
         }
         for (size_t fi = 0; fi < root.faces.size(); ++fi) {
             const auto &face = root.faces[fi];
@@ -3518,6 +3653,7 @@ static void tessellate_one_root(const NgeomRoot &root, const TessParams &tp, Tes
             }
         }
     }
+    return origin;
 }
 
 TessMesh tessellate_doc(const NgeomDoc &doc, const TessParams &tp) {
@@ -3566,8 +3702,9 @@ TessMesh tessellate_doc(const NgeomDoc &doc, const TessParams &tp) {
     if (want <= 1 || roots.size() < 2) {
         for (const NgeomRoot &root : roots) {
             TessMesh rm;
-            tessellate_one_root(root, tp, rm);
+            const Vec3 origin = tessellate_one_root(root, tp, rm);
             weld_root(rm);
+            place_at_origin(rm, origin);
             uint32_t first = (uint32_t) mesh.indices.size();
             uint32_t vfirst = (uint32_t) (mesh.positions.size() / 3);
             mesh.mesh_type = rm.mesh_type; // single-root streaming: propagate LINES/TRIANGLES
@@ -3591,8 +3728,9 @@ TessMesh tessellate_doc(const NgeomDoc &doc, const TessParams &tp) {
     for (unsigned t = 0; t < nthreads; ++t)
         pool.emplace_back([&]() {
             for (size_t i = next.fetch_add(1); i < roots.size(); i = next.fetch_add(1)) {
-                tessellate_one_root(roots[i], tp1, locals[i]);
+                const Vec3 origin = tessellate_one_root(roots[i], tp1, locals[i]);
                 weld_root(locals[i]);
+                place_at_origin(locals[i], origin);
             }
         });
     for (std::thread &th : pool)

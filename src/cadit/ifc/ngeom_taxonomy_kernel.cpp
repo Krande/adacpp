@@ -23,7 +23,9 @@
 #include <BRepPrimAPI_MakeRevol.hxx>
 #include <BRepPrimAPI_MakeSphere.hxx>
 #include <Bnd_Box.hxx>
+#include <IMeshTools_Parameters.hxx>
 #include <Poly_Triangulation.hxx>
+#include <Precision.hxx>
 #include <TopAbs_Orientation.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopLoc_Location.hxx>
@@ -95,8 +97,25 @@ void place_positions(TessMesh &mesh, size_t v_first, const Frame &F) {
     }
 }
 
+// The angular deflection (radians) the taxonomy tracks mesh curved geometry with: the caller's
+// angular_deg, the same step the libtess2/cdt tracks take. Without a value (<= 0) it is BRepMesh's
+// and ifcopenshell's own 0.5 rad default.
+double taxonomy_angular_rad(double angular_deg) {
+    return angular_deg > 0.0 ? angular_deg * PI / 180.0 : 0.5;
+}
+
 // BRepMesh a healed OCC shape and append its triangles + smooth per-vertex normals to `out`.
-void append_occ_shape(const TopoDS_Shape &shape, double deflection, TessMesh &out) {
+// `angular` (radians) bounds the turn between facets on a curved surface and along a curved edge,
+// as max_angle does on the libtess2/cdt tracks; the linear `deflection` bounds the chord sag. As
+// there, the stricter of the two wins.
+//
+// Two things used to undo that. The angle was a hard-coded 0.5 rad whatever the caller asked for.
+// And BRepMesh derives a minimum segment length from the linear deflection (MinSize = 0.1 x
+// deflection unless set), so the stream's coarse metre-scale deflection (adapy sends 2 m: the
+// libtess2 track lets the angle govern) forbade any segment under 0.2 m -- a 300 mm tube came out a
+// pentagon, 40 triangles and 24% of its volume short, and every bolt hole a polygon of a few sides.
+// MinSize is pinned to the modelling precision instead, so only the two tolerances decide.
+void append_occ_shape(const TopoDS_Shape &shape, double deflection, double angular, TessMesh &out) {
     if (shape.IsNull())
         return;
     if (deflection <= 0) {
@@ -111,7 +130,15 @@ void append_occ_shape(const TopoDS_Shape &shape, double deflection, TessMesh &ou
             deflection = 0.1;
         }
     }
-    BRepMesh_IncrementalMesh(shape, deflection, Standard_False, 0.5, Standard_True);
+    IMeshTools_Parameters params;
+    params.Deflection = deflection;
+    params.Angle = angular;
+    params.DeflectionInterior = deflection;
+    params.AngleInterior = angular; // BRepMesh's default doubles the angle inside a face
+    params.MinSize = Precision::Confusion();
+    params.Relative = Standard_False;
+    params.InParallel = Standard_True;
+    BRepMesh_IncrementalMesh(shape, params);
 
     uint32_t base = (uint32_t) (out.positions.size() / 3);
     size_t normals_start = out.normals.size();
@@ -334,9 +361,13 @@ std::vector<TaxonomySetting> taxonomy_settings_info() {
 TessMesh tessellate_via_taxonomy(const NgeomDoc &doc, const std::string &kernel_name, double deflection,
                                  double angular_deg,
                                  const std::vector<std::pair<std::string, std::string>> &overrides) {
-    (void) angular_deg; // the kernels mesh from their own settings
     TessMesh mesh;
     ifc::settings settings;
+    // Honour the caller's angular step, as the libtess2/cdt tracks do: the CGAL kernel derives its
+    // circle segment count from the stricter of mesher-angular-deflection and
+    // mesher-linear-deflection, and BRepMesh (append_occ_shape) is handed the same angle. An
+    // explicit mesher-angular-deflection override (below) still wins, for both.
+    settings.get<ifc::MesherAngularDeflection>().value = taxonomy_angular_rad(angular_deg);
     // Default: skip the wire self-intersection check. A live gdb profile showed
     // ifcopenshell's wire_intersections (recursive 2D curve-curve global
     // optimization) dominating ~2/3 of taxonomy time, and our taxonomy shells
@@ -345,6 +376,7 @@ TessMesh tessellate_via_taxonomy(const NgeomDoc &doc, const std::string &kernel_
     settings.get<ifc::NoWireIntersectionCheck>().value = true;
     for (const auto &kv : overrides)
         apply_setting(settings, kv.first, kv.second);
+    const double angular = *settings.get<ifc::MesherAngularDeflection>().value;
     const bool use_cgal = (kernel_name == "cgal");
     std::unique_ptr<ifc::occ_kernel> occ;
     std::unique_ptr<ifc::cgal_kernel> cgal;
@@ -373,27 +405,27 @@ TessMesh tessellate_via_taxonomy(const NgeomDoc &doc, const std::string &kernel_
                 } else {
                     TopoDS_Shape shape = extrusion_to_occ(*occ, *root.extrusion);
                     if (!shape.IsNull())
-                        append_occ_shape(shape, deflection, mesh);
+                        append_occ_shape(shape, deflection, angular, mesh);
                 }
             } else if (root.revolve) {
                 // Revolved solid via OCC MakeRevol (ifcopenshell's revolve convert
                 // derefs a null schema instance -> segfault on our items).
                 TopoDS_Shape shape = revolve_to_occ(*occ, *root.revolve);
                 if (!shape.IsNull())
-                    append_occ_shape(shape, deflection, mesh);
+                    append_occ_shape(shape, deflection, angular, mesh);
             } else if (root.boolean) {
                 // CSG boolean: build each operand's TopoDS_Shape and apply
                 // BRepAlgoAPI directly (same null-instance reason as revolve).
                 TopoDS_Shape shape = boolean_to_occ(*occ, *root.boolean);
                 if (!shape.IsNull())
-                    append_occ_shape(shape, deflection, mesh);
+                    append_occ_shape(shape, deflection, angular, mesh);
             } else if (root.sphere) {
                 // Sphere primitive via OCC MakeSphere (taxonomy has no sphere solid).
                 const SphereN &s = *root.sphere;
                 TopoDS_Shape shape =
                     BRepPrimAPI_MakeSphere(gp_Pnt(s.frame.o.x, s.frame.o.y, s.frame.o.z), s.radius).Shape();
                 if (!shape.IsNull())
-                    append_occ_shape(shape, deflection, mesh);
+                    append_occ_shape(shape, deflection, angular, mesh);
             } else if (auto shell = to_taxonomy_shell(root.faces)) {
                 if (use_cgal) {
                     ifc::cgal_shape shape;
@@ -402,7 +434,7 @@ TessMesh tessellate_via_taxonomy(const NgeomDoc &doc, const std::string &kernel_
                 } else {
                     TopoDS_Shape shape;
                     if (occ->convert(shell, shape))
-                        append_occ_shape(shape, deflection, mesh);
+                        append_occ_shape(shape, deflection, angular, mesh);
                     else
                         taxonomy_debug(root.id, "occ convert(shell) returned false");
                 }
