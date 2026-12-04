@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.54.0 (2026-12-04)
+
+### Features
+
+- **ifc**: Entity values, grid axes, cuts on any body, wire bodies, unused materials and schema
+  queries in the native IFC writer ([#101](https://github.com/Krande/adacpp/pull/101),
+  [`2a9c296`](https://github.com/Krande/adacpp/commit/2a9c296f4dfdb32fcac28ac78ee9d90cfae17e0e))
+
+
 ## v0.53.1 (2026-12-03)
 
 ### Bug Fixes
