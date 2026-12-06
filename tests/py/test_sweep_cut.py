@@ -5,7 +5,7 @@ the origin) and moved with transform."""
 
 import pytest
 
-import adacpp.cad as cad
+from adacpp import cad
 
 if not hasattr(cad, "sweep_cut"):
     pytest.skip("extension built without sweep_cut", allow_module_level=True)
@@ -72,7 +72,7 @@ def test_footprint_cut_both_modes_agree(per_cell):
 def test_arc_tool():
     deck, _ = _deck_and_web()
     # a quarter arc from (0.2, 0) through its middle to (0, 0.2), centred on the origin
-    m = 0.2 * 2 ** -0.5
+    m = 0.2 * 2**-0.5
     r = cad.sweep_cut([deck], [], [[0.2, 0, -0.02, m, m, -0.02, 0, 0.2, -0.02, 0, 0, 0.02]])
     assert r.tools_built == 1
     assert r.body_volume_out[0] == pytest.approx(r.body_volume_in[0], rel=1e-6)

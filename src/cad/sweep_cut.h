@@ -56,20 +56,20 @@
 namespace adacpp::sweepcut {
 
 struct Result {
-    std::string brep;                        // compound of the cells (BRepTools text, gmsh-readable)
-    std::vector<std::vector<int>> owners;    // per cell, in compound order: indices of its bodies
-    std::vector<double> cell_volume;         // per cell
-    std::vector<double> body_volume_in;      // per body, before
-    std::vector<double> body_volume_out;     // per body: its cells (a shared cell counts for each owner)
-    std::vector<double> body_volume_given;   // per body: thin overlap volume given to a larger neighbour
-    std::vector<int> invalid_bodies;         // bodies failing BRepCheck_Analyzer on input
-    std::vector<int> uncut_cells;            // per-cell mode: fused cells the split failed on (kept whole)
+    std::string brep;                      // compound of the cells (BRepTools text, gmsh-readable)
+    std::vector<std::vector<int>> owners;  // per cell, in compound order: indices of its bodies
+    std::vector<double> cell_volume;       // per cell
+    std::vector<double> body_volume_in;    // per body, before
+    std::vector<double> body_volume_out;   // per body: its cells (a shared cell counts for each owner)
+    std::vector<double> body_volume_given; // per body: thin overlap volume given to a larger neighbour
+    std::vector<int> invalid_bodies;       // bodies failing BRepCheck_Analyzer on input
+    std::vector<int> uncut_cells;          // per-cell mode: fused cells the split failed on (kept whole)
     int tools_built = 0;
     int tools_failed = 0;
     int overlaps_absorbed = 0;
-    bool result_valid = true;                // BRepCheck_Analyzer on the output compound
-    bool conformal = true;                   // per-cell mode: false when the pieces could not be glued
-    std::string warnings;                    // builder warnings, as text
+    bool result_valid = true; // BRepCheck_Analyzer on the output compound
+    bool conformal = true;    // per-cell mode: false when the pieces could not be glued
+    std::string warnings;     // builder warnings, as text
 };
 
 inline double volume_of(const TopoDS_Shape &s) {
@@ -169,8 +169,8 @@ template <class Builder> inline TopTools_ListOfShape children_of(Builder &b, con
 }
 
 inline Result sweep_cut(const std::vector<std::string> &bodies,
-                        const std::vector<std::array<double, 9>> &lines,   // a(3) b(3) v(3)
-                        const std::vector<std::array<double, 12>> &arcs,   // a(3) mid(3) b(3) v(3)
+                        const std::vector<std::array<double, 9>> &lines, // a(3) b(3) v(3)
+                        const std::vector<std::array<double, 12>> &arcs, // a(3) mid(3) b(3) v(3)
                         double fuzzy, int glue, double absorb, bool non_destructive, bool check_inverted,
                         bool per_cell = false) {
     Result res;
@@ -193,13 +193,11 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
     if (solids.empty())
         throw std::runtime_error("sweep_cut: no solids in the bodies");
 
-    auto glue_of = [](int g) {
-        return g == 2 ? BOPAlgo_GlueFull : (g == 1 ? BOPAlgo_GlueShift : BOPAlgo_GlueOff);
-    };
+    auto glue_of = [](int g) { return g == 2 ? BOPAlgo_GlueFull : (g == 1 ? BOPAlgo_GlueShift : BOPAlgo_GlueOff); };
 
     // --- 1. the bodies against each other; thin overlaps go to their larger owner
-    std::vector<TopoDS_Shape> cells;            // after stage 1
-    std::vector<std::set<int>> cell_owner;      // bodies per cell
+    std::vector<TopoDS_Shape> cells;       // after stage 1
+    std::vector<std::set<int>> cell_owner; // bodies per cell
     const bool cutting = (!lines.empty() || !arcs.empty()) && !per_cell;
     if (cutting) {
         // with cut tools the bodies go straight into the one split (below): a second boolean over
@@ -207,7 +205,7 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
         cells = solids;
         for (int b : solid_body)
             cell_owner.push_back(std::set<int>{b});
-    } else if (solids.size() == 1) {            // nothing to fuse against (BOPAlgo needs two arguments)
+    } else if (solids.size() == 1) { // nothing to fuse against (BOPAlgo needs two arguments)
         cells = solids;
         cell_owner = {std::set<int>{solid_body[0]}};
     } else {
@@ -391,7 +389,8 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
                     got.push_back(e.Current());
                     v1 += volume_of(e.Current());
                 }
-                if (std::abs(v1 - v0) <= (fz > 0.0 ? 1e-3 : 1e-6) * v0 + 1e-12 && BRepCheck_Analyzer(sp.Shape()).IsValid()) {
+                if (std::abs(v1 - v0) <= (fz > 0.0 ? 1e-3 : 1e-6) * v0 + 1e-12 &&
+                    BRepCheck_Analyzer(sp.Shape()).IsValid()) {
                     for (const auto &g : got) {
                         pieces.push_back(g);
                         piece_owner.push_back(cell_owner[i]);
@@ -417,7 +416,8 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
             for (const auto &x : pieces)
                 vp += volume_of(x);
             std::ostringstream w;
-            w << "[per-cell] cells " << cells.size() << " volume " << vc << "; pieces " << pieces.size() << " volume " << vp << "\n";
+            w << "[per-cell] cells " << cells.size() << " volume " << vc << "; pieces " << pieces.size() << " volume "
+              << vp << "\n";
             res.warnings += w.str();
         }
         // the shared faces: one general fuse of all pieces (no fuzzy value: they come from one
@@ -507,7 +507,8 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
             out_owner = piece_owner;
             res.conformal = false;
             res.warnings += "[glue] the split cells could not be glued without a loss: returned unglued\n";
-        }    } else {
+        }
+    } else {
         // the splitter (not the plain general fuse, which keeps a face inside a solid as an
         // internal face): the cells are split by each other and by the tools, conformally
         BOPAlgo_Splitter gf;
@@ -555,7 +556,6 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
             gf.DumpWarnings(w);
             res.warnings += "[cut] " + w.str();
         }
-
     }
 
     // a thin overlap cell of the split belongs to its larger owner (ownership only: with tools the
