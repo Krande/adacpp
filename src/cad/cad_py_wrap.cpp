@@ -32,7 +32,8 @@
 #include "../geom/neutral/ngeom_tessellate.h"
 #include "../geom/neutral/ngeom_meshopt.h"
 #include "../cadit/step/step_reader.h"
-#include "sweep_cut.h" // conformal general fuse of bodies + cut tools, for hex-sweep partitioning
+#include "sweep_cut.h"    // conformal general fuse of bodies + cut tools, for hex-sweep partitioning
+#include "split_plates.h" // batch per-plate split (threaded natively)
 
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/array.h>
@@ -7114,6 +7115,25 @@ void cad_module(nb::module_ &m) {
         "across the cell to its opposite face, splitting it there; the neighbours given get the same "
         "cut so the new edges are imprinted on their shared faces. Returns (BREP texts: the cell, then "
         "the neighbours; note).");
+    nb::class_<adacpp::sweepcut::PlateSplit>(m, "PlateSplit")
+        .def_ro("brep", &adacpp::sweepcut::PlateSplit::brep)
+        .def_ro("ok", &adacpp::sweepcut::PlateSplit::ok)
+        .def_ro("cells", &adacpp::sweepcut::PlateSplit::cells)
+        .def_ro("tools_failed", &adacpp::sweepcut::PlateSplit::tools_failed)
+        .def_ro("seconds", &adacpp::sweepcut::PlateSplit::seconds)
+        .def_ro("note", &adacpp::sweepcut::PlateSplit::note);
+    m.def(
+        "split_plates",
+        [](const std::vector<std::string> &bodies, const std::vector<std::vector<std::array<double, 9>>> &lines,
+           const std::vector<std::vector<std::array<double, 12>>> &arcs, int threads) {
+            nb::gil_scoped_release release;
+            return adacpp::sweepcut::split_plates(bodies, lines, arcs, threads);
+        },
+        "bodies"_a, "lines"_a, "arcs"_a, "threads"_a = 0,
+        "Split each body (BREP text) on its own by its own cut tools (segments [a, b, v] and arcs "
+        "[a, mid, b, v]; one list of each per body), bodies in parallel (threads 0: all cores; serial "
+        "under wasm). Each split is sweep_cut's per-cell path: exact, fuzzy, fill-and-re-cut, then the "
+        "tools in halves. A result whose volume changes is rejected and the body returned unsplit.");
     m.def("boolean", &boolean_impl, "op"_a, "a"_a, "b"_a,
           "CSG of two shapes. op is one of 'UNION', 'INTERSECTION', "
           "'DIFFERENCE' (a - b).");

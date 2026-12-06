@@ -151,3 +151,13 @@ def test_cut_cell_by_edge_extrusion_splits_and_imprints_the_neighbour():
     assert cad.fuse_conformal([out[0]]).body_volume_in[0] == pytest.approx(1.0 * 0.6 * 0.02, rel=1e-6)
     # the web is not cut through (the tool only reaches its bottom face) but keeps its volume
     assert cad.fuse_conformal([out[1]]).body_volume_in[0] == pytest.approx(0.6 * 0.012 * 0.2, rel=1e-6)
+
+
+def test_split_plates_batch_matches_single_and_runs_in_parallel():
+    deck, web = _deck_and_web()
+    lines = [[-0.6, y, -0.02, 0.6, y, -0.02, 0, 0, 0.02] for y in (-0.006, 0.006)]  # right across the deck
+    out = cad.split_plates([deck, deck, web], [lines, [], []], [[], [], []], threads=2)
+    assert [r.ok for r in out] == [True, True, True]
+    assert out[0].cells == 3 and out[1].cells == 1 and out[2].cells == 1
+    single = cad.sweep_cut([deck], lines, [], per_cell=True)
+    assert len(single.owners) == out[0].cells

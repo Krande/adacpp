@@ -57,6 +57,7 @@ ImprintedFace = _cad.ImprintedFace
 Mesh = _cad.Mesh
 MeshType = _cad.MeshType
 PcurveData = _cad.PcurveData
+PlateSplit = _cad.PlateSplit
 ShapeHandle = _cad.ShapeHandle
 StepNgeomStream = _cad.StepNgeomStream
 StepRootMeta = _cad.StepRootMeta
@@ -157,6 +158,7 @@ solid_from_polygons_route = _cad.solid_from_polygons_route
 solids = _cad.solids
 solids_from_meshes_batch = _cad.solids_from_meshes_batch
 solids_from_polygons_batch = _cad.solids_from_polygons_batch
+split_plates = _cad.split_plates
 step_bytes_to_glb_bytes = _cad.step_bytes_to_glb_bytes
 step_emit_ifc_brep = _cad.step_emit_ifc_brep
 step_parity = _cad.step_parity
@@ -214,6 +216,7 @@ __all__ = [
     "Mesh",
     "MeshType",
     "PcurveData",
+    "PlateSplit",
     "ShapeHandle",
     "StepNgeomStream",
     "StepRootMeta",
@@ -315,6 +318,7 @@ __all__ = [
     "solids",
     "solids_from_meshes_batch",
     "solids_from_polygons_batch",
+    "split_plates",
     "step_bytes_to_glb_bytes",
     "step_emit_ifc_brep",
     "step_parity",
