@@ -62,6 +62,7 @@
 #include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
 #include <array>
+#include <functional>
 #include <map>
 #include <set>
 #include <sstream>
@@ -789,13 +790,18 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
                     }
                 }
                 if (!ok) {
-                    // tool by tool: a tool whose split fails or changes the volume is left out
-                    // (reported), the others still cut
+                    // tools in halves: a group whose split fails or changes the volume is split in two
+                    // and retried; a single tool that still fails is left out (reported). Far fewer
+                    // splits than one per tool when most of the tools go through.
                     std::vector<TopoDS_Shape> cur{cells[i]};
                     int dropped = 0, used = 0;
-                    for (const auto &tl : tls) {
+                    std::vector<TopoDS_Shape> tv(tls.begin(), tls.end());
+                    std::function<void(size_t, size_t)> apply = [&](size_t lo, size_t hi) {
+                        if (lo >= hi)
+                            return;
                         Bnd_Box tb;
-                        BRepBndLib::Add(tl, tb);
+                        for (size_t t = lo; t < hi; ++t)
+                            BRepBndLib::Add(tv[t], tb);
                         TopTools_ListOfShape a1, t1;
                         double v0 = 0.0;
                         std::vector<TopoDS_Shape> untouched;
@@ -810,8 +816,9 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
                             v0 += volume_of(p);
                         }
                         if (a1.IsEmpty())
-                            continue;
-                        t1.Append(tl);
+                            return;
+                        for (size_t t = lo; t < hi; ++t)
+                            t1.Append(tv[t]);
                         BOPAlgo_Splitter sp;
                         sp.SetArguments(a1);
                         sp.SetTools(t1);
@@ -825,15 +832,22 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
                                 got.push_back(e.Current());
                                 v1 += volume_of(e.Current());
                             }
-                        if (sp.HasErrors() || std::abs(v1 - v0) > 1e-6 * v0 + 1e-12 ||
-                            !BRepCheck_Analyzer(sp.Shape()).IsValid()) {
-                            dropped++;
-                            continue;
+                        if (!sp.HasErrors() && std::abs(v1 - v0) <= 1e-6 * v0 + 1e-12 &&
+                            BRepCheck_Analyzer(sp.Shape()).IsValid()) {
+                            used += static_cast<int>(hi - lo);
+                            untouched.insert(untouched.end(), got.begin(), got.end());
+                            cur.swap(untouched);
+                            return;
                         }
-                        used++;
-                        untouched.insert(untouched.end(), got.begin(), got.end());
-                        cur.swap(untouched);
-                    }
+                        if (hi - lo == 1) {
+                            dropped++;
+                            return;
+                        }
+                        const size_t mid = lo + (hi - lo) / 2;
+                        apply(lo, mid);
+                        apply(mid, hi);
+                    };
+                    apply(0, tv.size());
                     if (cur.size() > 1) {
                         for (const auto &g : cur) {
                             pieces.push_back(g);
@@ -843,8 +857,8 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
                         ok = true;
                         res.tools_failed += dropped;
                         res.warnings += "[per-cell] cell " + std::to_string(i) +
-                                        " split tool by tool: " + std::to_string(used) + " tools used, " +
-                                        std::to_string(dropped) + " left out\n";
+                                        " split in halves (tool by tool where needed): " + std::to_string(used) +
+                                        " tools used, " + std::to_string(dropped) + " left out\n";
                     }
                 }
             }
