@@ -129,6 +129,7 @@ make_sphere = _cad.make_sphere
 make_volumes_from_faces = _cad.make_volumes_from_faces
 make_wire = _cad.make_wire
 merge_cells = _cad.merge_cells
+mesh_quality = _cad.mesh_quality
 mesh_spike_stats = _cad.mesh_spike_stats
 meshopt_decode_index_sequence = _cad.meshopt_decode_index_sequence
 meshopt_decode_vertex_buffer = _cad.meshopt_decode_vertex_buffer
@@ -286,6 +287,7 @@ __all__ = [
     "make_volumes_from_faces",
     "make_wire",
     "merge_cells",
+    "mesh_quality",
     "mesh_spike_stats",
     "meshopt_decode_index_sequence",
     "meshopt_decode_vertex_buffer",

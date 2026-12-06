@@ -114,6 +114,11 @@ jobs:
         # no meshoptimizer, no manifold, no OCCT. The leanest build in this job.
         run: pixi run -e wasm wbuild-extrude
 
+      - name: Build the mesh quality wasm module
+        # Standalone embind module over the header-only mesh_quality.h: scaled Jacobian, aspect ratio
+        # and inverted flag per element, for the viewer's mesh inspector.
+        run: pixi run -e wasm wbuild-meshq
+
       - name: Build the FEA kernels wasm module
         # Standalone embind module over src/fea (load combinations, derived components, envelopes,
         # AFBL/AFEL writer) -- the same C++ the nanobind module ships. No OCCT, no tessellator.
@@ -141,11 +146,12 @@ jobs:
           pixi run -e wasm node tools/test_gmsh_pyodide.js dist/ada_cpp-*.whl
           pixi run -e wasm node tools/test_step_glb_wasm.mjs files/flat_plate_abaqus_10x10_m_wColors.stp
           pixi run -e wasm node tools/test_extrude_wasm.mjs
+          pixi run -e wasm node tools/test_meshq_wasm.mjs
           pixi run -e wasm node tools/test_fea_wasm.mjs
           pixi run -e wasm node tools/test_clash_wasm.mjs build-wasm-clash/wasm_output/adacpp_clash.js tests/fixtures/clash/convex_contact_cases.json
           pixi run -e wasm node tools/test_sin_wasm.mjs build-wasm-sin/wasm_output tests/fixtures/sin/synthetic.SIN tests/fixtures/sin/base.sin_index.bin
 
-      - name: Stage /out (wheel + manifest + sha + step-glb + glb-diff + ifc-glb + brep-writer + extrude + fea + clash + sin wasm)
+      - name: Stage /out (wheel + manifest + sha + step-glb + glb-diff + ifc-glb + brep-writer + extrude + meshq + fea + clash + sin wasm)
         run: |
           mkdir -p out out/wasm
           cp dist/ada_cpp-*.whl out/
@@ -165,6 +171,9 @@ jobs:
           cp build-wasm-extrude/wasm_output/adacpp_extrude.js out/wasm/
           cp build-wasm-extrude/wasm_output/adacpp_extrude.wasm out/wasm/
           cp build-wasm-extrude/wasm_output/adacpp_extrude.d.ts out/wasm/
+          cp build-wasm-meshq/wasm_output/adacpp_meshq.js out/wasm/
+          cp build-wasm-meshq/wasm_output/adacpp_meshq.wasm out/wasm/
+          cp build-wasm-meshq/wasm_output/adacpp_meshq.d.ts out/wasm/
           cp build-wasm-fea/wasm_output/adacpp_fea.js out/wasm/
           cp build-wasm-fea/wasm_output/adacpp_fea.wasm out/wasm/
           cp build-wasm-fea/wasm_output/adacpp_fea.d.ts out/wasm/
@@ -180,7 +189,7 @@ jobs:
           wheel=$(ls ada_cpp-*.whl)
           printf '{"adacpp":"%s"}\n' "$wheel" > manifest.json
           printf '%s\n' "${GITHUB_SHA}" > adacpp.sha
-          echo "Staged $wheel + out/wasm/ (adacpp_step_glb + adacpp_glb_diff + adacpp_ifc_glb + adacpp_brep_writer + adacpp_extrude + adacpp_fea + adacpp_clash + adacpp_sin .js/.wasm/.d.ts)"
+          echo "Staged $wheel + out/wasm/ (adacpp_step_glb + adacpp_glb_diff + adacpp_ifc_glb + adacpp_brep_writer + adacpp_extrude + adacpp_meshq + adacpp_fea + adacpp_clash + adacpp_sin .js/.wasm/.d.ts)"
 
       # Bundle the OCC-free wasm modules (.js + .wasm + generated .d.ts + README) into a single
       # versioned zip, so a release carries both the individual files (fetch just one module) and a

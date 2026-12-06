@@ -31,6 +31,11 @@ option(
     OFF
 )
 option(
+    BUILD_MESHQ_WASM
+    "Build ONLY the per-element mesh quality wasm module adacpp_meshq (embind, header-only core)"
+    OFF
+)
+option(
     BUILD_EXTRUDE_WASM
     "Build ONLY the prismatic-extrusion expander wasm module (embind, header-only core)"
     OFF
@@ -231,6 +236,7 @@ if(BUILD_WASM)
         src/cad/cad_py_wrap.cpp
         src/geom/neutral/extrude_py_wrap.cpp
         src/geom/neutral/topo_py_wrap.cpp
+        src/geom/neutral/meshq_py_wrap.cpp
         src/fea/fea_py_wrap.cpp
         src/fea/sin_py_wrap.cpp
         src/clash/clash_py_wrap.cpp
@@ -241,6 +247,7 @@ else()
         src/cad/cad_py_wrap.cpp
         src/geom/neutral/extrude_py_wrap.cpp
         src/geom/neutral/topo_py_wrap.cpp
+        src/geom/neutral/meshq_py_wrap.cpp
         src/fea/fea_py_wrap.cpp
         src/fea/sin_py_wrap.cpp
         src/clash/clash_py_wrap.cpp
@@ -284,6 +291,7 @@ if(BUILD_WASM)
         AND NOT BUILD_IFC_GLB_WASM
         AND NOT BUILD_BREP_WRITER_WASM
         AND NOT BUILD_EXTRUDE_WASM
+        AND NOT BUILD_MESHQ_WASM
         AND NOT BUILD_FEA_WASM
         AND NOT BUILD_CLASH_WASM
         AND NOT BUILD_SIN_WASM

@@ -22,14 +22,15 @@ reference for what each argument means.
 | `adacpp_brep_writer` | **STEP → IFC** and **IFC → STEP** (B-rep) | `stepToIfc`, `ifcToStep` + [OPFS](#opfs) |
 | `adacpp_glb_diff` | **GLB diff** (element-level, with removed-element overlay) | `diffGlb` |
 | `adacpp_extrude` | **Prismatic extrusion** (section table + per-instance frames -> vertex/index buffers) | `expandBeamSolids` |
+| `adacpp_meshq` | **Mesh quality** per element (scaled Jacobian, aspect ratio, inverted) for hex8/hex20/wedge6/wedge15/tet4/tet10 | `meshQuality`, `elementTypes` |
 | `adacpp_fea` | **FEA results**: load combinations, derived components and envelopes over baked AFBL/AFEL strides | `combineField`, `envelopeField`, `readBlobHeader`, `version` + [OPFS](#opfs) |
 | `adacpp_clash` | **Convex-contact clash detection** (coal: which members touch or overlap, with contact points, normal, depth, patch area and patch polygon) | `findGlbContacts`, `glbMembers`, `findConvexContacts` |
 | `adacpp_sin` | **Sesam SIN record index** (the `fea.sin_index.bin` adapy opens a SIN from, byte for byte what its `build_index` writes) | `buildSinIndex`, `version` |
 
 The `*_glb`, `brep_writer` and `fea` modules do their file I/O through emscripten's WASMFS (`mod.FS`):
 in-heap by default, and on an OPFS mount in a **dedicated Web Worker**, so multi-GB inputs stream
-through `pread` (bounded RSS) instead of the wasm heap. `adacpp_glb_diff`, `adacpp_extrude` and
-`adacpp_clash` are in-heap only. `adacpp_sin` reads through a callback the host passes (see below).
+through `pread` (bounded RSS) instead of the wasm heap. `adacpp_glb_diff`, `adacpp_extrude`,
+`adacpp_meshq` and `adacpp_clash` are in-heap only. `adacpp_sin` reads through a callback the host passes (see below).
 
 ## OPFS
 
@@ -96,6 +97,32 @@ const r = m.buildSinIndex(size, (offset, length) => bytes /* Uint8Array of exact
 if (r.ok) r.bytes;   // Uint8Array: the index (adapy's sin_index format), the host's own copy
 else r.error;        // why not -- where adapy's open would raise, this refuses
 ```
+
+Mesh quality, via `adacpp_meshq` -- standalone (no Pyodide), header-only core, and the same C++ as
+the worker's `adacpp.cad.mesh_quality`, so the inspector and the mesher's report agree element by
+element:
+
+```ts
+import createAdacppMeshq from "./adacpp_meshq.js";
+
+const m = await createAdacppMeshq({ locateFile: (p) => `/wasm/${p}` });
+
+m.elementTypes();  // ["hex8", "hex20", "wedge6", "wedge15", "tet4", "tet10"]
+
+// One call per element block (one element type):
+//   nodes: Float64Array, x y z per node
+//   conn:  Int32Array, 0-based indices into nodes, nodes-per-element per element, gmsh node order
+//          (hex20 / wedge15 / tet10 are measured on their corner nodes, the first 8 / 6 / 4)
+const q = m.meshQuality(nodes, conn, "hex20");
+// q.sj:       Float64Array, min over the corners of det[e1 e2 e3] / (|e1||e2||e3|):
+//             1 = perfect, <= 0 inverted (tets: corner 0 only)
+// q.ar:       Float64Array, longest / shortest corner edge
+// q.inverted: Uint8Array, 1 where sj <= 0
+// Bad input (unknown etype, conn length not a multiple of the node count, an index out of range)
+// throws an Error whose message says which.
+```
+
+Arrays are copied in and out, so the result stays valid after later calls.
 
 Prismatic extrusion, via `adacpp_extrude` -- the leanest module here: its core is header-only, so
 it links no tessellator, no mesh compressor and no CAD kernel. Give it a section table and one
