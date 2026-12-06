@@ -6810,7 +6810,32 @@ void cad_module(nb::module_ &m) {
           "builds one branch of a spatial tree without slicing a subset file first. GlobalIds that "
           "match no body (containers, curve-only axes, ids absent from the file) are reported on "
           "stderr and skipped; a filter matching NOTHING returns -1 rather than writing an empty "
-          "GLB as if it had succeeded.");
+          "GLB as if it had succeeded. Products whose body tessellates to nothing are named on "
+          "stderr ([IFC-DROPPED]) and in last_stream_ifc_to_glb_report().");
+
+    m.def(
+        "last_stream_ifc_to_glb_report",
+        []() {
+            adacpp::IfcGlbReport r = adacpp::last_ifc_glb_report();
+            nb::dict d;
+            d["total"] = r.total;
+            d["written"] = r.written;
+            d["curve_only"] = r.curve_only;
+            nb::list dropped;
+            for (const auto &p : r.dropped) {
+                nb::dict e;
+                e["id"] = p.id;
+                e["guid"] = p.guid;
+                e["name"] = p.name;
+                e["type"] = p.type;
+                dropped.append(e);
+            }
+            d["dropped"] = dropped;
+            return d;
+        },
+        "Accounting of the last stream_ifc_to_glb in this process: total products attempted, written, "
+        "curve_only (left out by design) and dropped ([{id, guid, name, type}] -- bodies that "
+        "tessellated to nothing, e.g. a failed boolean). total == written + curve_only + len(dropped).");
 
     m.def("stream_step_to_mesh", &stream_step_to_mesh_impl, "in_path"_a, "out_path"_a, "fmt"_a, "deflection"_a = 2.0,
           "angular_deg"_a = 20.0, "num_threads"_a = 0, "model_scale"_a = 0.0,

@@ -127,19 +127,41 @@ public:
         std::vector<Vec3> ring = lp.is_poly ? lp.polygon : lp.discretize(deflection_, angular_);
         if (ring.size() < 3)
             return 0;
-        Vec3 c{0, 0, 0};
-        for (const Vec3 &p : ring)
-            c = c + p;
-        c = c * (1.0 / (double) ring.size());
-        double radius = (ring[0] - c).norm();
+        const Vec3 c{0, 0, 0}; // a swept disk is centred on its directrix
+        // Only a disk / concentric annulus IS a swept disk. Any other section (a flat bar swept on a
+        // bent path) returns 0 and the caller falls back to the exact BREP, instead of writing a round
+        // bar of the section's corner radius.
+        // On one circle AND sampled densely (no gap over 45 degrees): a centred rectangle's corners are
+        // on a circle too. A polygon outline is never a disk.
+        auto on_circle = [](const std::vector<Vec3> &pts, const Vec3 &ctr) {
+            if (pts.size() < 3)
+                return -1.0;
+            double r0 = (pts[0] - ctr).norm();
+            if (r0 <= 1e-12)
+                return -1.0;
+            for (size_t i = 0; i < pts.size(); ++i) {
+                const Vec3 a = pts[i] - ctr, b = pts[(i + 1) % pts.size()] - ctr;
+                if (std::abs(a.norm() - r0) > 1e-6 * std::max(1.0, r0))
+                    return -1.0;
+                if (a.dot(b) / (a.norm() * b.norm()) < std::cos(PI / 4.0) - 1e-12)
+                    return -1.0;
+            }
+            return r0;
+        };
+        if (lp.is_poly)
+            return 0;
+        double radius = on_circle(ring, c);
         if (radius <= 1e-9)
             return 0;
         double inner = 0.0;
-        if (sw.profile->bounds.size() > 1 && sw.profile->bounds[1].loop) {
+        if (sw.profile->bounds.size() > 1) {
+            if (sw.profile->bounds.size() > 2 || !sw.profile->bounds[1].loop)
+                return 0;
             const LoopN &ih = *sw.profile->bounds[1].loop;
             std::vector<Vec3> il = ih.is_poly ? ih.polygon : ih.discretize(deflection_, angular_);
-            if (il.size() >= 3)
-                inner = (il[0] - c).norm();
+            inner = on_circle(il, c);
+            if (inner <= 1e-9 || inner >= radius)
+                return 0;
         }
         std::vector<long> dids;
         dids.reserve(sw.origin.size());

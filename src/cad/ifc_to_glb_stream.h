@@ -19,6 +19,7 @@
 #include <deque>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -39,15 +40,57 @@
 
 namespace adacpp {
 
+// What became of one product: its triangles went into the GLB, it tessellated to nothing (a body
+// that should have been drawn and was not -- a failed boolean, an unbuildable profile), or it is a
+// curve-only body (an alignment axis), which a triangles-only GLB leaves out by design.
+enum class IfcBake { Written, Empty, CurveOnly };
+
+// Every product stream_ifc_to_glb did NOT write, so no caller has to infer drops from a count.
+struct IfcDroppedProduct {
+    long id = 0;
+    std::string guid, name, type;
+};
+struct IfcGlbReport {
+    long total = 0;                         // products attempted (after the include_guids filter)
+    long written = 0;                       // products with triangles in the GLB
+    long curve_only = 0;                    // curve-only bodies, left out by design
+    std::vector<IfcDroppedProduct> dropped; // tessellated to nothing: never silent
+};
+// The report of the last stream_ifc_to_glb in this process (copied out under a lock).
+inline IfcGlbReport &ifc_glb_report_slot(std::mutex *&mu) {
+    static std::mutex m;
+    static IfcGlbReport r;
+    mu = &m;
+    return r;
+}
+inline IfcGlbReport last_ifc_glb_report() {
+    std::mutex *mu = nullptr;
+    IfcGlbReport &r = ifc_glb_report_slot(mu);
+    std::lock_guard<std::mutex> lk(*mu);
+    return r;
+}
+inline void set_last_ifc_glb_report(IfcGlbReport rep) {
+    std::mutex *mu = nullptr;
+    IfcGlbReport &r = ifc_glb_report_slot(mu);
+    std::lock_guard<std::mutex> lk(*mu);
+    r = std::move(rep);
+}
+
 // Bake one tessellated product to metres and add it to `lane`. Returns true when it added triangles.
 // `rr` carries the product's colour, transforms and names (its faces are not read).
+inline IfcBake ifc_bake_mesh_status(const ngeom::NgeomRoot &rr, ngeom::TessMesh &&tm, double usc,
+                                    adacpp::glb::GlbSpillWriter &lane);
 inline bool ifc_bake_mesh(const ngeom::NgeomRoot &rr, ngeom::TessMesh &&tm, double usc,
                           adacpp::glb::GlbSpillWriter &lane) {
+    return ifc_bake_mesh_status(rr, std::move(tm), usc, lane) == IfcBake::Written;
+}
+inline IfcBake ifc_bake_mesh_status(const ngeom::NgeomRoot &rr, ngeom::TessMesh &&tm, double usc,
+                                    adacpp::glb::GlbSpillWriter &lane) {
     using namespace adacpp::ngeom;
-    if (tm.indices.empty())
-        return false;
     if (tm.mesh_type == MeshType::LINES)
-        return false; // curve-only body (alignment axis); GlbSolid is triangles-only
+        return IfcBake::CurveOnly; // curve-only body (alignment axis); GlbSolid is triangles-only
+    if (tm.indices.empty())
+        return IfcBake::Empty;
     adacpp::glb::GlbSolid gs;
     gs.positions = std::move(tm.positions);
     gs.indices = std::move(tm.indices);
@@ -74,14 +117,15 @@ inline bool ifc_bake_mesh(const ngeom::NgeomRoot &rr, ngeom::TessMesh &&tm, doub
         }
     }
     lane.add(gs);
-    return true;
+    return IfcBake::Written;
 }
 
 // Resolve one product, tessellate it, bake it to metres and add it to `lane`. Returns true when the
 // product produced triangles. The per-product body of stream_ifc_to_glb, shared with the sharded
 // browser path (ifc_glb_shard.h) so both write the same solids.
-inline bool ifc_bake_product(adacpp::ifc_read::IfcResolver &r, long pid, const ngeom::TessParams &tpp, double usc,
-                             adacpp::glb::GlbSpillWriter &lane, adacpp::prof::StepProfiler *prof = nullptr) {
+inline IfcBake ifc_bake_product_status(adacpp::ifc_read::IfcResolver &r, long pid, const ngeom::TessParams &tpp,
+                                       double usc, adacpp::glb::GlbSpillWriter &lane,
+                                       adacpp::prof::StepProfiler *prof = nullptr) {
     using namespace adacpp::ngeom;
     NgeomRoot root = r.resolve_product(pid);
     r.clear_cache(); // bounded memory: statement/surface caches don't grow across products
@@ -98,7 +142,11 @@ inline bool ifc_bake_product(adacpp::ifc_read::IfcResolver &r, long pid, const n
                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     if (prof)
         prof->solid(tm.indices.size() / 3);
-    return ifc_bake_mesh(one.roots[0], std::move(tm), usc, lane);
+    return ifc_bake_mesh_status(one.roots[0], std::move(tm), usc, lane);
+}
+inline bool ifc_bake_product(adacpp::ifc_read::IfcResolver &r, long pid, const ngeom::TessParams &tpp, double usc,
+                             adacpp::glb::GlbSpillWriter &lane, adacpp::prof::StepProfiler *prof = nullptr) {
+    return ifc_bake_product_status(r, pid, tpp, usc, lane, prof) == IfcBake::Written;
 }
 
 // `pipeline` / `face_regions` / `pin_boundary` mean exactly what they do on stream_step_to_glb, and
@@ -125,6 +173,7 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
                               bool face_regions = false, bool pin_boundary = true,
                               const std::vector<std::string> &include_guids = {}) {
     using namespace adacpp::ngeom;
+    set_last_ifc_glb_report({}); // a failed run must not leave the previous run's report behind
     adacpp::tune_malloc_for_streaming();
     adacpp::ngeom::reset_tess_face_stats();               // count dropped faces (audit health flag)
     adacpp::prof::StepProfiler prof("stream_ifc_to_glb"); // ADACPP_STEP_PROFILE, same report as STEP's
@@ -238,6 +287,19 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
         return -1;
 
     std::atomic<long> nwritten{0};
+    std::atomic<long> ncurve{0};
+    std::mutex drop_mu;
+    std::vector<long> dropped; // products that tessellated to nothing (reported below, never silent)
+    auto account = [&](IfcBake st, long pid) {
+        if (st == IfcBake::Written)
+            nwritten.fetch_add(1, std::memory_order_relaxed);
+        else if (st == IfcBake::CurveOnly)
+            ncurve.fetch_add(1, std::memory_order_relaxed);
+        else {
+            std::lock_guard<std::mutex> lk(drop_mu);
+            dropped.push_back(pid);
+        }
+    };
     bool ok = false;
     { // lanes scoped so their temp files are gone before the (maybe) rmdir
         std::deque<adacpp::glb::GlbSpillWriter> lanes;
@@ -249,8 +311,7 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
         // bake to metres + spill. Shared by the huge-prefix phase and the worker pool.
         auto process = [&](adacpp::ifc_read::IfcResolver &r, adacpp::glb::GlbSpillWriter &lane, size_t i,
                            const TessParams &tpp) {
-            if (ifc_bake_product(r, roots[i], tpp, usc, lane, &prof))
-                nwritten.fetch_add(1, std::memory_order_relaxed);
+            account(ifc_bake_product_status(r, roots[i], tpp, usc, lane, &prof), roots[i]);
         };
 
         // Phase A — the huge prefix, one product at a time with every thread on its faces.
@@ -287,8 +348,7 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
                     return slice;
                 });
                 prof.solid(hm.mesh.indices.size() / 3);
-                if (ifc_bake_mesh(hm.meta, std::move(hm.mesh), usc, lanes[0]))
-                    nwritten.fetch_add(1, std::memory_order_relaxed);
+                account(ifc_bake_mesh_status(hm.meta, std::move(hm.mesh), usc, lanes[0]), roots[i]);
             }
             adacpp::mem_trim();
         }
@@ -328,6 +388,24 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
         ::rmdir(spill.c_str());
     if (adacpp::ngeom::tess_dropped_faces() || adacpp::ngeom::tess_suspect_faces())
         std::fprintf(stderr, "[GEOMHEALTH-JSON] %s\n", adacpp::ngeom::tess_geomhealth_json().c_str());
+    // A product with a body that drew nothing is a converter failure, not a filter: name every one
+    // (stderr for logs, last_ifc_glb_report() for callers that must not infer drops from a count).
+    IfcGlbReport rep;
+    rep.total = (long) roots.size();
+    rep.written = nwritten.load();
+    rep.curve_only = ncurve.load();
+    std::sort(dropped.begin(), dropped.end());
+    for (long pid : dropped)
+        rep.dropped.push_back({pid, master.product_guid(pid), master.product_name(pid), master.product_type(pid)});
+    if (!rep.dropped.empty()) {
+        std::string names;
+        for (size_t k = 0; k < rep.dropped.size() && k < 20; ++k)
+            names += (k ? ", #" : "#") + std::to_string(rep.dropped[k].id) + " " + rep.dropped[k].type + " '" +
+                     rep.dropped[k].name + "'";
+        std::fprintf(stderr, "[IFC-DROPPED] %zu of %ld products tessellated to nothing and are NOT in the GLB: %s%s\n",
+                     rep.dropped.size(), rep.total, names.c_str(), rep.dropped.size() > 20 ? ", ..." : "");
+    }
+    set_last_ifc_glb_report(std::move(rep));
     return ok ? nwritten.load() : -1;
 }
 

@@ -118,6 +118,7 @@ imprint_advanced_faces = _cad.imprint_advanced_faces
 imprint_planar_faces = _cad.imprint_planar_faces
 is_planar_face = _cad.is_planar_face
 is_valid = _cad.is_valid
+last_stream_ifc_to_glb_report = _cad.last_stream_ifc_to_glb_report
 loft_profiles = _cad.loft_profiles
 make_box = _cad.make_box
 make_cylinder = _cad.make_cylinder
@@ -272,6 +273,7 @@ __all__ = [
     "imprint_planar_faces",
     "is_planar_face",
     "is_valid",
+    "last_stream_ifc_to_glb_report",
     "loft_profiles",
     "make_box",
     "make_cylinder",
