@@ -230,6 +230,7 @@ if(BUILD_WASM)
         src/adacpp_py_wrap.cpp
         src/cad/cad_py_wrap.cpp
         src/geom/neutral/extrude_py_wrap.cpp
+        src/geom/neutral/topo_py_wrap.cpp
         src/fea/fea_py_wrap.cpp
         src/fea/sin_py_wrap.cpp
         src/clash/clash_py_wrap.cpp
@@ -239,6 +240,7 @@ else()
         src/adacpp_py_wrap.cpp
         src/cad/cad_py_wrap.cpp
         src/geom/neutral/extrude_py_wrap.cpp
+        src/geom/neutral/topo_py_wrap.cpp
         src/fea/fea_py_wrap.cpp
         src/fea/sin_py_wrap.cpp
         src/clash/clash_py_wrap.cpp

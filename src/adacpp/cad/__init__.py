@@ -62,6 +62,7 @@ StepNgeomStream = _cad.StepNgeomStream
 StepRootMeta = _cad.StepRootMeta
 StepShapeData = _cad.StepShapeData
 SweepCutResult = _cad.SweepCutResult
+TopoIndex = _cad.TopoIndex
 area = _cad.area
 bbox = _cad.bbox
 blobs_to_ifc = _cad.blobs_to_ifc
@@ -187,6 +188,7 @@ wire_points = _cad.wire_points
 wires = _cad.wires
 write_glb_bytes = _cad.write_glb_bytes
 write_step = _cad.write_step
+write_topo_glb = _cad.write_topo_glb
 
 # Compiled only in the native build (the #ifndef __EMSCRIPTEN__ guards in
 # cad_py_wrap.cpp). Bound to a stub rather than skipped, so this module's surface and
@@ -216,6 +218,7 @@ __all__ = [
     "StepRootMeta",
     "StepShapeData",
     "SweepCutResult",
+    "TopoIndex",
     "area",
     "bbox",
     "blobs_to_ifc",
@@ -342,4 +345,5 @@ __all__ = [
     "wires",
     "write_glb_bytes",
     "write_step",
+    "write_topo_glb",
 ]
