@@ -89,3 +89,23 @@ def test_thin_overlap_goes_to_the_larger_body():
     # without absorbing, the overlap is a cell of its own owned by both
     r = cad.fuse_conformal([deck, web])
     assert any(sorted(o) == [0, 1] for o in r.owners)
+
+
+def test_heal_merges_split_faces_and_keeps_volume():
+    # two touching boxes united: the union carries the seam as split faces on four sides
+    a = cad.make_box(0.5, 0.4, 0.02)
+    b = cad.transform(cad.make_box(0.5, 0.4, 0.02), [1.0, 0, 0, 0.5, 0, 1.0, 0, 0, 0, 0, 1.0, 0])
+    body = cad.serialize(cad.boolean("UNION", a, b))
+    raw = cad.fuse_conformal([body])
+    healed = cad.fuse_conformal([body], heal=1e-6)
+    assert len(healed.heal_report) == 1
+    note = healed.heal_report[0]
+    assert "faces 10->6" in note, note
+    assert healed.body_volume_in[0] == pytest.approx(raw.body_volume_in[0], rel=1e-9)
+    assert healed.body_volume_out[0] == pytest.approx(0.008, rel=1e-6)
+    assert healed.result_valid
+
+
+def test_heal_is_off_by_default():
+    deck, web = _deck_and_web()
+    assert list(cad.fuse_conformal([deck, web]).heal_report) == []

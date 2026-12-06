@@ -6318,6 +6318,7 @@ void cad_module(nb::module_ &m) {
         .def_ro("invalid_bodies", &adacpp::sweepcut::Result::invalid_bodies)
         .def_ro("uncut_cells", &adacpp::sweepcut::Result::uncut_cells)
         .def_ro("conformal", &adacpp::sweepcut::Result::conformal)
+        .def_ro("heal_report", &adacpp::sweepcut::Result::heal_report)
         .def_ro("tools_built", &adacpp::sweepcut::Result::tools_built)
         .def_ro("tools_failed", &adacpp::sweepcut::Result::tools_failed)
         .def_ro("overlaps_absorbed", &adacpp::sweepcut::Result::overlaps_absorbed)
@@ -7371,7 +7372,7 @@ void cad_module(nb::module_ &m) {
           "declined -- and the caller should author it whole. It never means the face vanished.");
 
     m.def("sweep_cut", &adacpp::sweepcut::sweep_cut, "bodies"_a, "lines"_a, "arcs"_a, "fuzzy"_a = 0.0, "glue"_a = 0,
-          "absorb"_a = 0.0, "non_destructive"_a = true, "check_inverted"_a = true, "per_cell"_a = false,
+          "absorb"_a = 0.0, "non_destructive"_a = true, "check_inverted"_a = true, "per_cell"_a = false, "heal"_a = 0.0,
           "Conformal general fuse of solid bodies (BREP text each) with cut tools given as data -- "
           "segments [a, b, v] and arcs [a, mid, b, v], each swept along v into a face. Default: the bodies "
           "and all tools in one BOPAlgo_Splitter pass (fuzzy value, glue 0 off / 1 shift / 2 full); overlap "
@@ -7379,14 +7380,16 @@ void cad_module(nb::module_ &m) {
           "(BOPAlgo_CellsBuilder), each cell is split on its own by the tools near it (a cell whose split "
           "fails or loses volume stays whole: uncut_cells), and the pieces are glued back into shared faces "
           "(`conformal` is false when that glue would lose volume and the pieces come back unglued). Returns "
-          "the cells as one BREP compound, the bodies of every cell (from the history) and each body's "
+          "heal > 0 heals each body first (ShapeFix, small edges, UnifySameDomain; kept only if valid and "
+          "volume-preserving; heal_report says what changed). Returns the cells as one BREP compound, the bodies of "
+          "every cell (from the history) and each body's "
           "volume before and after.");
     m.def(
         "fuse_conformal",
-        [](const std::vector<std::string> &bodies, double fuzzy, int glue, double absorb) {
-            return adacpp::sweepcut::sweep_cut(bodies, {}, {}, fuzzy, glue, absorb, true, true);
+        [](const std::vector<std::string> &bodies, double fuzzy, int glue, double absorb, double heal) {
+            return adacpp::sweepcut::sweep_cut(bodies, {}, {}, fuzzy, glue, absorb, true, true, false, heal);
         },
-        "bodies"_a, "fuzzy"_a = 0.0, "glue"_a = 0, "absorb"_a = 0.0,
+        "bodies"_a, "fuzzy"_a = 0.0, "glue"_a = 0, "absorb"_a = 0.0, "heal"_a = 0.0,
         "sweep_cut without tools: the bodies fused into conformal cells, with the cell owners and the "
         "per-body volume check.");
 

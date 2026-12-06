@@ -24,6 +24,7 @@
 #include <BOPAlgo_Splitter.hxx>
 #include <BOPAlgo_CellsBuilder.hxx>
 #include <BOPAlgo_GlueEnum.hxx>
+#include <BRepBuilderAPI_Copy.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
@@ -35,7 +36,16 @@
 #include <BRepBndLib.hxx>
 #include <BRepGProp.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
+#include <BOPAlgo_ArgumentAnalyzer.hxx>
 #include <BRepTools.hxx>
+#include <BRep_Tool.hxx>
+#include <ShapeFix_Shape.hxx>
+#include <ShapeFix_ShapeTolerance.hxx>
+#include <ShapeFix_Wireframe.hxx>
+#include <ShapeUpgrade_UnifySameDomain.hxx>
+#include <TopTools_IndexedMapOfShape.hxx>
+#include <TopAbs.hxx>
+#include <TopExp.hxx>
 #include <BRep_Builder.hxx>
 #include <GC_MakeArcOfCircle.hxx>
 #include <GProp_GProps.hxx>
@@ -67,9 +77,10 @@ struct Result {
     int tools_built = 0;
     int tools_failed = 0;
     int overlaps_absorbed = 0;
-    bool result_valid = true; // BRepCheck_Analyzer on the output compound
-    bool conformal = true;    // per-cell mode: false when the pieces could not be glued
-    std::string warnings;     // builder warnings, as text
+    bool result_valid = true;             // BRepCheck_Analyzer on the output compound
+    bool conformal = true;                // per-cell mode: false when the pieces could not be glued
+    std::string warnings;                 // builder warnings, as text
+    std::vector<std::string> heal_report; // per body (heal on): what the healing changed
 };
 
 inline double volume_of(const TopoDS_Shape &s) {
@@ -168,11 +179,107 @@ template <class Builder> inline TopTools_ListOfShape children_of(Builder &b, con
     return out;
 }
 
+inline int count_of(const TopoDS_Shape &s, TopAbs_ShapeEnum t) {
+    TopTools_IndexedMapOfShape m;
+    TopExp::MapShapes(s, t, m);
+    return m.Extent();
+}
+
+// Self-interference of one body (BOPAlgo_ArgumentAnalyzer): the faults the general fuse reports
+// later as SelfInterfering / AcquiredSelfIntersection.
+inline bool self_interferes(const TopoDS_Shape &s, std::string *what = nullptr) {
+    BOPAlgo_ArgumentAnalyzer a;
+    a.SetShape1(s);
+    a.SelfInterMode() = true;
+    a.SmallEdgeMode() = false;
+    a.Perform();
+    if (what && a.HasFaulty()) {
+        // which sub-shapes interfere, by type pair, with the gap between them
+        std::map<std::string, int> kinds;
+        for (const auto &r : a.GetCheckResult()) {
+            std::string k = "status" + std::to_string(static_cast<int>(r.GetCheckStatus()));
+            for (const auto &x : r.GetFaultyShapes1())
+                k += std::string(" ") + TopAbs::ShapeTypeToString(x.ShapeType());
+            kinds[k]++;
+        }
+        std::ostringstream o;
+        for (const auto &[k, n] : kinds)
+            o << " [" << k << " x" << n << "]";
+        *what = o.str();
+    }
+    return a.HasFaulty();
+}
+
+// Heal one body before the fuse: ShapeFix_Shape (wires, faces, shells, solid orientation),
+// small edges dropped and wire gaps closed (ShapeFix_Wireframe), then coplanar / co-cylindrical
+// faces and collinear edges merged (ShapeUpgrade_UnifySameDomain). The result is kept only if
+// it is valid, a solid, and keeps the volume within 1e-4; else the body stays as it was. `note`
+// says what changed.
+inline TopoDS_Shape heal_body(const TopoDS_Shape &s, double tol, std::string &note) {
+    std::ostringstream o;
+    const double v0 = volume_of(s);
+    const int f0 = count_of(s, TopAbs_FACE), e0 = count_of(s, TopAbs_EDGE);
+    const bool ok0 = BRepCheck_Analyzer(s).IsValid();
+    std::string faults;
+    const bool si0 = self_interferes(s, &faults);
+    TopoDS_Shape r = s;
+    try {
+        ShapeFix_Shape sf(r);
+        sf.SetPrecision(tol);
+        sf.SetMaxTolerance(std::max(10.0 * tol, 1e-4));
+        sf.Perform();
+        if (sf.Status(ShapeExtend_DONE)) {
+            r = sf.Shape();
+            o << " shapefix";
+        }
+        ShapeFix_Wireframe wf(r);
+        wf.SetPrecision(tol);
+        wf.ModeDropSmallEdges() = Standard_True;
+        bool gaps = wf.FixWireGaps(), small = wf.FixSmallEdges();
+        if (gaps || small) {
+            r = wf.Shape();
+            o << (gaps ? " wire-gaps" : "") << (small ? " small-edges" : "");
+        }
+        // tolerances grown on import (a vertex whose tolerance sphere reaches a neighbouring
+        // edge is what the fuse reports as a vertex/edge self-interference): cap them at `tol`
+        double tmax = 0.0;
+        for (TopExp_Explorer e(r, TopAbs_VERTEX); e.More(); e.Next())
+            tmax = std::max(tmax, BRep_Tool::Tolerance(TopoDS::Vertex(e.Current())));
+        if (tmax > tol) {
+            BRepBuilderAPI_Copy cp(r);
+            r = cp.Shape();
+            ShapeFix_ShapeTolerance().LimitTolerance(r, Precision::Confusion(), tol);
+            o << " tolerance " << tmax << "->" << tol;
+        }
+        ShapeUpgrade_UnifySameDomain u(r, Standard_True, Standard_True, Standard_False);
+        u.SetLinearTolerance(tol);
+        u.Build();
+        r = u.Shape();
+    } catch (const Standard_Failure &ex) {
+        o << " failed (" << ex.GetMessageString() << ")";
+        note = o.str();
+        return s;
+    }
+    const int f1 = count_of(r, TopAbs_FACE), e1 = count_of(r, TopAbs_EDGE);
+    const bool ok1 = BRepCheck_Analyzer(r).IsValid();
+    const double v1 = count_of(r, TopAbs_SOLID) ? volume_of(r) : 0.0;
+    if (!ok1 || std::abs(v1 - v0) > 1e-4 * std::max(v0, 1e-12)) {
+        o << " rejected (valid " << ok1 << ", volume " << v0 << " -> " << v1 << ")";
+        note = o.str();
+        return s;
+    }
+    const bool si1 = self_interferes(r);
+    o << " faces " << f0 << "->" << f1 << " edges " << e0 << "->" << e1 << " valid " << ok0 << "->" << ok1
+      << " self-interference " << si0 << "->" << si1 << faults;
+    note = o.str();
+    return r;
+}
+
 inline Result sweep_cut(const std::vector<std::string> &bodies,
                         const std::vector<std::array<double, 9>> &lines, // a(3) b(3) v(3)
                         const std::vector<std::array<double, 12>> &arcs, // a(3) mid(3) b(3) v(3)
                         double fuzzy, int glue, double absorb, bool non_destructive, bool check_inverted,
-                        bool per_cell = false) {
+                        bool per_cell = false, double heal = 0.0) {
     Result res;
     const int nb = static_cast<int>(bodies.size());
     // --- inputs: each body's solids, each tagged with its body
@@ -184,6 +291,11 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
         TopoDS_Shape s = read_brep(bodies[i]);
         if (!BRepCheck_Analyzer(s).IsValid())
             res.invalid_bodies.push_back(i);
+        if (heal > 0.0) { // heal: the tolerance for the healing (0: off)
+            std::string note;
+            s = heal_body(s, heal, note);
+            res.heal_report.push_back(note);
+        }
         for (TopExp_Explorer e(s, TopAbs_SOLID); e.More(); e.Next()) {
             solids.push_back(e.Current());
             solid_body.push_back(i);
