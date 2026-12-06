@@ -1,0 +1,91 @@
+"""sweep_cut / fuse_conformal: conformal general fuse of solid bodies with cut tools given as data.
+
+Synthetic joints only: a deck slab with a web standing on it, boxes made with make_box (centred on
+the origin) and moved with transform."""
+
+import pytest
+
+import adacpp.cad as cad
+
+if not hasattr(cad, "sweep_cut"):
+    pytest.skip("extension built without sweep_cut", allow_module_level=True)
+
+
+def _box(dx, dy, dz, x=0.0, y=0.0, z=0.0):
+    b = cad.make_box(dx, dy, dz)
+    if x or y or z:
+        b = cad.transform(b, [1.0, 0.0, 0.0, float(x), 0.0, 1.0, 0.0, float(y), 0.0, 0.0, 1.0, float(z)])
+    return cad.serialize(b)
+
+
+def _deck_and_web():
+    deck = _box(1.0, 0.6, 0.02, z=-0.01)  # z -0.02..0
+    web = _box(0.6, 0.012, 0.2, z=0.1)  # z 0..0.2, x -0.3..0.3, y -0.006..0.006
+    return deck, web
+
+
+def test_single_body_split_by_one_tool():
+    deck, _ = _deck_and_web()
+    # a vertical cut through the deck along x = 0.1
+    r = cad.sweep_cut([deck], [[0.1, -1, -0.02, 0.1, 1, -0.02, 0, 0, 0.02]], [])
+    assert len(r.owners) == 2 and all(o == [0] for o in r.owners)
+    assert sum(r.cell_volume) == pytest.approx(r.body_volume_in[0], rel=1e-6)
+    assert r.body_volume_out[0] == pytest.approx(r.body_volume_in[0], rel=1e-6)
+    assert r.result_valid and r.tools_built == 1 and r.tools_failed == 0
+
+
+def test_bodies_fuse_conformally_and_keep_their_volume():
+    deck, web = _deck_and_web()
+    r = cad.fuse_conformal([deck, web])
+    assert sorted(map(tuple, r.owners)) == [(0,), (1,)]
+    for a, b in zip(r.body_volume_in, r.body_volume_out):
+        assert b == pytest.approx(a, rel=1e-6)
+    assert r.result_valid
+
+
+def test_web_footprint_cuts_the_deck_into_a_column_and_a_rest():
+    deck, web = _deck_and_web()
+    # the web's footprint on the deck (its two long sides), swept through the deck's thickness
+    lines = [[-0.3, y, -0.02, 0.3, y, -0.02, 0, 0, 0.02] for y in (-0.006, 0.006)]
+    lines += [[x, -0.006, -0.02, x, 0.006, -0.02, 0, 0, 0.02] for x in (-0.3, 0.3)]
+    r = cad.sweep_cut([deck, web], lines, [])
+    deck_cells = [v for v, o in zip(r.cell_volume, r.owners) if o == [0]]
+    assert len(deck_cells) == 2  # the column under the web, and the rest
+    assert min(deck_cells) == pytest.approx(0.6 * 0.012 * 0.02, rel=1e-6)
+    for a, b in zip(r.body_volume_in, r.body_volume_out):
+        assert b == pytest.approx(a, rel=1e-6)
+
+
+@pytest.mark.parametrize("per_cell", [False, True])
+def test_footprint_cut_both_modes_agree(per_cell):
+    deck, web = _deck_and_web()
+    lines = [[-0.3, y, -0.02, 0.3, y, -0.02, 0, 0, 0.02] for y in (-0.006, 0.006)]
+    lines += [[x, -0.006, -0.02, x, 0.006, -0.02, 0, 0, 0.02] for x in (-0.3, 0.3)]
+    r = cad.sweep_cut([deck, web], lines, [], per_cell=per_cell)
+    assert len([o for o in r.owners if o == [0]]) == 2
+    assert not r.uncut_cells
+    for a, b in zip(r.body_volume_in, r.body_volume_out):
+        assert b == pytest.approx(a, rel=1e-6)
+    assert r.result_valid
+
+
+def test_arc_tool():
+    deck, _ = _deck_and_web()
+    # a quarter arc from (0.2, 0) through its middle to (0, 0.2), centred on the origin
+    m = 0.2 * 2 ** -0.5
+    r = cad.sweep_cut([deck], [], [[0.2, 0, -0.02, m, m, -0.02, 0, 0.2, -0.02, 0, 0, 0.02]])
+    assert r.tools_built == 1
+    assert r.body_volume_out[0] == pytest.approx(r.body_volume_in[0], rel=1e-6)
+
+
+def test_thin_overlap_goes_to_the_larger_body():
+    deck = _box(1.0, 0.6, 0.02, z=-0.01)  # z -0.02..0
+    # a web reaching 0.4 mm into the deck
+    web = _box(0.6, 0.012, 0.2, z=0.1 - 0.0004)
+    r = cad.fuse_conformal([deck, web], absorb=0.002)
+    assert r.overlaps_absorbed == 1
+    assert all(len(o) == 1 for o in r.owners)
+    assert r.body_volume_out[0] == pytest.approx(r.body_volume_in[0], rel=1e-6)  # the deck keeps the overlap
+    # without absorbing, the overlap is a cell of its own owned by both
+    r = cad.fuse_conformal([deck, web])
+    assert any(sorted(o) == [0, 1] for o in r.owners)

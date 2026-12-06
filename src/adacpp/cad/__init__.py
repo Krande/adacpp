@@ -61,6 +61,7 @@ ShapeHandle = _cad.ShapeHandle
 StepNgeomStream = _cad.StepNgeomStream
 StepRootMeta = _cad.StepRootMeta
 StepShapeData = _cad.StepShapeData
+SweepCutResult = _cad.SweepCutResult
 area = _cad.area
 bbox = _cad.bbox
 blobs_to_ifc = _cad.blobs_to_ifc
@@ -103,6 +104,7 @@ find_beam_joints = _cad.find_beam_joints
 fit_bspline_face_from_grid = _cad.fit_bspline_face_from_grid
 free_faces = _cad.free_faces
 from_topods_pointer = _cad.from_topods_pointer
+fuse_conformal = _cad.fuse_conformal
 ifc_member_records_version = _cad.ifc_member_records_version
 ifc_schema_entity = _cad.ifc_schema_entity
 ifc_schema_enum = _cad.ifc_schema_enum
@@ -164,6 +166,7 @@ stream_step_to_mesh = _cad.stream_step_to_mesh
 stream_step_to_meshes = _cad.stream_step_to_meshes
 stream_step_to_ngeom = _cad.stream_step_to_ngeom
 stream_step_to_step = _cad.stream_step_to_step
+sweep_cut = _cad.sweep_cut
 tess_tracks = _cad.tess_tracks
 tessellate = _cad.tessellate
 tessellate_batch = _cad.tessellate_batch
@@ -207,6 +210,7 @@ __all__ = [
     "StepNgeomStream",
     "StepRootMeta",
     "StepShapeData",
+    "SweepCutResult",
     "area",
     "bbox",
     "blobs_to_ifc",
@@ -249,6 +253,7 @@ __all__ = [
     "fit_bspline_face_from_grid",
     "free_faces",
     "from_topods_pointer",
+    "fuse_conformal",
     "glb_diff",
     "ifc_member_records_version",
     "ifc_schema_entity",
@@ -311,6 +316,7 @@ __all__ = [
     "stream_step_to_meshes",
     "stream_step_to_ngeom",
     "stream_step_to_step",
+    "sweep_cut",
     "tess_tracks",
     "tessellate",
     "tessellate_batch",
