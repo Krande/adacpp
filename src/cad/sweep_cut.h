@@ -475,6 +475,72 @@ inline std::vector<TopoDS_Shape> fill_and_recut_bodies(const std::vector<TopoDS_
     }
     return out;
 }
+// Cut a cell by extruding one of its edges (segment [a, b] or arc [a, mid, b]) along `dir` across
+// the cell to its opposite face -- the extrusion runs one box diagonal, the splitter keeps only
+// what lies in the cell -- and split the cell with that face. `neighbours` touching the cut get the
+// same tool, so the new edges are imprinted on their shared faces too (conformal). Returns the
+// split cell and the neighbours (unchanged where a split fails or changes a volume) and a note.
+inline std::vector<TopoDS_Shape> cut_by_edge_extrusion(const TopoDS_Shape &cell,
+                                                       const std::vector<TopoDS_Shape> &neighbours,
+                                                       const std::vector<double> &edge, const gp_Vec &dir,
+                                                       std::string &note) {
+    std::vector<TopoDS_Shape> out{cell};
+    out.insert(out.end(), neighbours.begin(), neighbours.end());
+    Bnd_Box bb;
+    BRepBndLib::Add(cell, bb);
+    const double len = std::sqrt(bb.SquareExtent()) * 1.01;
+    if (dir.Magnitude() < 1e-12) {
+        note = " no direction";
+        return out;
+    }
+    gp_Vec v = dir.Normalized() * len;
+    TopoDS_Edge e;
+    try {
+        if (edge.size() == 6) {
+            e = BRepBuilderAPI_MakeEdge(gp_Pnt(edge[0], edge[1], edge[2]), gp_Pnt(edge[3], edge[4], edge[5])).Edge();
+        } else if (edge.size() == 9) {
+            GC_MakeArcOfCircle arc(gp_Pnt(edge[0], edge[1], edge[2]), gp_Pnt(edge[3], edge[4], edge[5]),
+                                   gp_Pnt(edge[6], edge[7], edge[8]));
+            e = BRepBuilderAPI_MakeEdge(arc.Value()).Edge();
+        } else {
+            note = " edge needs 6 (segment) or 9 (arc) values";
+            return out;
+        }
+    } catch (const Standard_Failure &ex) {
+        note = std::string(" edge not built (") + ex.GetMessageString() + ")";
+        return out;
+    }
+    TopoDS_Shape tool = BRepPrimAPI_MakePrism(e, v).Shape();
+    std::ostringstream o;
+    int k = 0;
+    for (auto &s : out) {
+        TopTools_ListOfShape a1, t1;
+        a1.Append(s);
+        t1.Append(tool);
+        BOPAlgo_Splitter sp;
+        sp.SetArguments(a1);
+        sp.SetTools(t1);
+        sp.SetRunParallel(false);
+        sp.SetNonDestructive(true);
+        sp.Perform();
+        const double v0 = volume_of(s);
+        if (sp.HasErrors()) {
+            o << " [" << k << " split failed]";
+        } else {
+            TopoDS_Shape r = sp.Shape();
+            const double v1 = volume_of(r);
+            if (std::abs(v1 - v0) > 1e-6 * v0 || !BRepCheck_Analyzer(r).IsValid())
+                o << " [" << k << " rejected: volume " << v0 << " -> " << v1 << "]";
+            else {
+                o << " [" << k << ": " << count_of(s, TopAbs_SOLID) << "->" << count_of(r, TopAbs_SOLID) << " solids]";
+                s = r;
+            }
+        }
+        ++k;
+    }
+    note = o.str();
+    return out;
+}
 inline Result sweep_cut(const std::vector<std::string> &bodies,
                         const std::vector<std::array<double, 9>> &lines, // a(3) b(3) v(3)
                         const std::vector<std::array<double, 12>> &arcs, // a(3) mid(3) b(3) v(3)

@@ -90,6 +90,7 @@ build_swept_disk_solid = _cad.build_swept_disk_solid
 build_torus = _cad.build_torus
 build_wire = _cad.build_wire
 center_of_mass = _cad.center_of_mass
+cut_cell_by_edge_extrusion = _cad.cut_cell_by_edge_extrusion
 cut_surfaces = _cad.cut_surfaces
 distance = _cad.distance
 edges = _cad.edges
@@ -242,6 +243,7 @@ __all__ = [
     "build_torus",
     "build_wire",
     "center_of_mass",
+    "cut_cell_by_edge_extrusion",
     "cut_surfaces",
     "distance",
     "edges",

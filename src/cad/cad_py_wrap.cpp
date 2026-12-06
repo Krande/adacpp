@@ -7067,6 +7067,28 @@ void cad_module(nb::module_ &m) {
         "bodies"_a, "region"_a, "tol"_a = 0.0,
         "Fill and re-cut a group of bodies over one region from one fill box (a \"clay\" merge of the "
         "region, re-cut to each body's shape). Returns (BREP texts, notes).");
+    m.def(
+        "cut_cell_by_edge_extrusion",
+        [](const std::string &cell, const std::vector<double> &edge, const std::vector<double> &direction,
+           const std::vector<std::string> &neighbours) {
+            if (direction.size() != 3)
+                throw std::invalid_argument("direction needs 3 values");
+            std::vector<TopoDS_Shape> nb;
+            for (const auto &b : neighbours)
+                nb.push_back(adacpp::sweepcut::read_brep(b));
+            std::string note;
+            auto res = adacpp::sweepcut::cut_by_edge_extrusion(adacpp::sweepcut::read_brep(cell), nb, edge,
+                                                               gp_Vec(direction[0], direction[1], direction[2]), note);
+            std::vector<std::string> out;
+            for (const auto &s : res)
+                out.push_back(adacpp::sweepcut::write_brep(s));
+            return std::make_pair(out, note);
+        },
+        "cell"_a, "edge"_a, "direction"_a, "neighbours"_a = std::vector<std::string>{},
+        "Cut a cell by extruding an edge (segment: 6 values, arc: 9 values a, mid, b) along `direction` "
+        "across the cell to its opposite face, splitting it there; the neighbours given get the same "
+        "cut so the new edges are imprinted on their shared faces. Returns (BREP texts: the cell, then "
+        "the neighbours; note).");
     m.def("boolean", &boolean_impl, "op"_a, "a"_a, "b"_a,
           "CSG of two shapes. op is one of 'UNION', 'INTERSECTION', "
           "'DIFFERENCE' (a - b).");

@@ -140,3 +140,14 @@ def test_fill_and_recut_bodies_over_one_region():
     r = cad.fuse_conformal(breps)
     assert r.body_volume_in[0] == pytest.approx(1.0 * 0.6 * 0.02, rel=1e-6)
     assert r.body_volume_in[1] == pytest.approx(0.6 * 0.012 * 0.2, rel=1e-6)
+
+
+def test_cut_cell_by_edge_extrusion_splits_and_imprints_the_neighbour():
+    deck, web = _deck_and_web()  # web stands on the deck (z 0..0.2), deck z -0.02..0
+    # an edge on the deck's top face across it at x = 0.1, extruded down through the deck
+    out, note = cad.cut_cell_by_edge_extrusion(deck, [0.1, -0.3, 0.0, 0.1, 0.3, 0.0], [0.0, 0.0, -1.0], [web])
+    assert len(out) == 2, note
+    assert "[0: 1->2 solids]" in note, note  # the deck in two
+    assert cad.fuse_conformal([out[0]]).body_volume_in[0] == pytest.approx(1.0 * 0.6 * 0.02, rel=1e-6)
+    # the web is not cut through (the tool only reaches its bottom face) but keeps its volume
+    assert cad.fuse_conformal([out[1]]).body_volume_in[0] == pytest.approx(0.6 * 0.012 * 0.2, rel=1e-6)
