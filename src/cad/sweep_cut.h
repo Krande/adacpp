@@ -795,7 +795,10 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
                     // splits than one per tool when most of the tools go through.
                     std::vector<TopoDS_Shape> cur{cells[i]};
                     int dropped = 0, used = 0;
-                    std::vector<TopoDS_Shape> tv(tls.begin(), tls.end());
+                    std::vector<TopoDS_Shape> tv; // (built by hand: an NCollection list iterator is no random-access
+                                                  // range for std::vector on every OCC)
+                    for (TopTools_ListOfShape::Iterator it_(tls); it_.More(); it_.Next())
+                        tv.push_back(it_.Value());
                     std::function<void(size_t, size_t)> apply = [&](size_t lo, size_t hi) {
                         if (lo >= hi)
                             return;
