@@ -7019,6 +7019,23 @@ void cad_module(nb::module_ &m) {
 
     // --- shape-algebra verbs (mirror adapy's CadBackend) ---
 
+    m.def(
+        "fill_and_recut",
+        [](const std::string &body, const std::vector<double> &region, double tol) {
+            TopoDS_Shape s = adacpp::sweepcut::read_brep(body);
+            Bnd_Box box;
+            if (region.size() == 6)
+                box.Update(region[0], region[1], region[2], region[3], region[4], region[5]);
+            std::string note;
+            TopoDS_Shape r = adacpp::sweepcut::fill_and_recut(s, region.size() == 6 ? &box : nullptr, tol, note);
+            return std::make_pair(adacpp::sweepcut::write_brep(r), note);
+        },
+        "body"_a, "region"_a = std::vector<double>{}, "tol"_a = 0.0,
+        "Fill and re-cut: the region (xmin, ymin, zmin, xmax, ymax, zmax; empty: the whole body) is "
+        "filled with a fresh box and cut back to the body, giving it new topology with the same "
+        "geometry. Kept only if valid, free of self-interference and volume-preserving (1e-6). "
+        "Returns (BREP text, note on what was replaced or why not).");
+
     m.def("boolean", &boolean_impl, "op"_a, "a"_a, "b"_a,
           "CSG of two shapes. op is one of 'UNION', 'INTERSECTION', "
           "'DIFFERENCE' (a - b).");

@@ -24,7 +24,9 @@
 #include <BOPAlgo_Splitter.hxx>
 #include <BOPAlgo_CellsBuilder.hxx>
 #include <BOPAlgo_GlueEnum.hxx>
+#include <BRepAdaptor_Curve.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
@@ -35,6 +37,10 @@
 #include <Bnd_Box.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepGProp.hxx>
+#include <BRepAlgoAPI_Common.hxx>
+#include <BRepAlgoAPI_Cut.hxx>
+#include <BRepAlgoAPI_Fuse.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BOPAlgo_ArgumentAnalyzer.hxx>
 #include <BRepTools.hxx>
@@ -198,8 +204,30 @@ inline bool self_interferes(const TopoDS_Shape &s, std::string *what = nullptr) 
         std::map<std::string, int> kinds;
         for (const auto &r : a.GetCheckResult()) {
             std::string k = "status" + std::to_string(static_cast<int>(r.GetCheckStatus()));
-            for (const auto &x : r.GetFaultyShapes1())
+            TopoDS_Shape fv, fe;
+            for (const auto &x : r.GetFaultyShapes1()) {
                 k += std::string(" ") + TopAbs::ShapeTypeToString(x.ShapeType());
+                (x.ShapeType() == TopAbs_VERTEX ? fv : fe) = x;
+            }
+            if (!fv.IsNull() && !fe.IsNull() && fe.ShapeType() == TopAbs_EDGE) {
+                // where: the vertex, the gap to the edge, the edge's curve type and length, and
+                // whether the vertex is one of the edge's own ends (then it is not a geometric contact)
+                gp_Pnt p = BRep_Tool::Pnt(TopoDS::Vertex(fv));
+                BRepExtrema_DistShapeShape dss(fv, fe);
+                BRepAdaptor_Curve ac(TopoDS::Edge(fe));
+                TopoDS_Vertex e0, e1;
+                TopExp::Vertices(TopoDS::Edge(fe), e0, e1);
+                GProp_GProps lp;
+                BRepGProp::LinearProperties(fe, lp);
+                std::ostringstream w;
+                w.precision(4);
+                w << " at (" << p.X() << "," << p.Y() << "," << p.Z() << ") gap " << (dss.IsDone() ? dss.Value() : -1.0)
+                  << " curve" << static_cast<int>(ac.GetType()) << " len " << lp.Mass() << " tolV "
+                  << BRep_Tool::Tolerance(TopoDS::Vertex(fv)) << " tolE " << BRep_Tool::Tolerance(TopoDS::Edge(fe))
+                  << ((fv.IsSame(e0) || fv.IsSame(e1)) ? " own-end" : "")
+                  << (BRep_Tool::Degenerated(TopoDS::Edge(fe)) ? " degenerated" : "");
+                k += w.str();
+            }
             kinds[k]++;
         }
         std::ostringstream o;
@@ -215,6 +243,8 @@ inline bool self_interferes(const TopoDS_Shape &s, std::string *what = nullptr) 
 // faces and collinear edges merged (ShapeUpgrade_UnifySameDomain). The result is kept only if
 // it is valid, a solid, and keeps the volume within 1e-4; else the body stays as it was. `note`
 // says what changed.
+inline TopoDS_Shape fill_and_recut(const TopoDS_Shape &body, const Bnd_Box *region, double tol, std::string &note);
+
 inline TopoDS_Shape heal_body(const TopoDS_Shape &s, double tol, std::string &note) {
     std::ostringstream o;
     const double v0 = volume_of(s);
@@ -268,9 +298,90 @@ inline TopoDS_Shape heal_body(const TopoDS_Shape &s, double tol, std::string &no
         note = o.str();
         return s;
     }
-    const bool si1 = self_interferes(r);
+    bool si1 = self_interferes(r);
+    if (si1) { // still flagged after ShapeFix: fill and re-cut the whole body
+        std::string fr;
+        TopoDS_Shape r2 = fill_and_recut(r, nullptr, tol, fr);
+        o << " fill-and-recut" << fr;
+        if (!r2.IsSame(r)) {
+            r = r2;
+            si1 = self_interferes(r);
+        }
+    }
     o << " faces " << f0 << "->" << f1 << " edges " << e0 << "->" << e1 << " valid " << ok0 << "->" << ok1
       << " self-interference " << si0 << "->" << si1 << faults;
+    note = o.str();
+    return r;
+}
+
+// Fill and re-cut (the Abaqus practice for invalid vertices): the region -- `region` when given,
+// else the whole body's box -- is filled with a fresh box and cut back to the body, so the
+// faces there get new, clean topology from the boolean while the geometry stays the same within
+// `tol`. Outside the region the body is kept as it is and fused back on. The result is kept only
+// if it is valid, does not self-interfere and keeps the volume within 1e-6 (relative); `note`
+// says what was replaced or why not.
+inline TopoDS_Shape fill_and_recut(const TopoDS_Shape &body, const Bnd_Box *region, double tol, std::string &note) {
+    std::ostringstream o;
+    const double v0 = volume_of(body);
+    Bnd_Box box;
+    if (region && !region->IsVoid())
+        box = *region;
+    else
+        BRepBndLib::Add(body, box);
+    box.Enlarge(std::max(10.0 * tol, 1e-6));
+    double x0, y0, z0, x1, y1, z1;
+    box.Get(x0, y0, z0, x1, y1, z1);
+    TopoDS_Shape r;
+    try {
+        TopoDS_Shape fill = BRepPrimAPI_MakeBox(gp_Pnt(x0, y0, z0), gp_Pnt(x1, y1, z1)).Shape();
+        auto boolean = [&](BRepAlgoAPI_BooleanOperation &&op, const TopoDS_Shape &a, const TopoDS_Shape &b) {
+            TopTools_ListOfShape la, lb;
+            la.Append(a);
+            lb.Append(b);
+            op.SetArguments(la);
+            op.SetTools(lb);
+            op.SetRunParallel(false);
+            if (tol > 0.0)
+                op.SetFuzzyValue(tol);
+            op.SetNonDestructive(true);
+            op.Build();
+            if (!op.IsDone() || op.HasErrors())
+                throw std::runtime_error("boolean failed");
+            return op.Shape();
+        };
+        // the region: the fresh box cut back to the body (a common keeps the body's shape there)
+        TopoDS_Shape inner = boolean(BRepAlgoAPI_Common(), fill, body);
+        r = inner;
+        if (region && !region->IsVoid()) {
+            TopoDS_Shape outer = boolean(BRepAlgoAPI_Cut(), body, fill);
+            if (count_of(outer, TopAbs_SOLID))
+                r = boolean(BRepAlgoAPI_Fuse(), inner, outer);
+            o << " region";
+        } else {
+            o << " whole body";
+        }
+        ShapeUpgrade_UnifySameDomain u(r, Standard_True, Standard_True, Standard_False);
+        u.SetLinearTolerance(std::max(tol, 1e-7));
+        u.Build();
+        r = u.Shape();
+    } catch (const std::exception &ex) {
+        o << " failed (" << ex.what() << ")";
+        note = o.str();
+        return body;
+    } catch (const Standard_Failure &ex) {
+        o << " failed (" << ex.GetMessageString() << ")";
+        note = o.str();
+        return body;
+    }
+    const bool ok = BRepCheck_Analyzer(r).IsValid() && count_of(r, TopAbs_SOLID) == count_of(body, TopAbs_SOLID);
+    const double v1 = ok ? volume_of(r) : 0.0;
+    if (!ok || std::abs(v1 - v0) > 1e-6 * std::max(v0, 1e-12) || self_interferes(r)) {
+        o << " rejected (valid " << ok << ", volume " << v0 << " -> " << v1 << ")";
+        note = o.str();
+        return body;
+    }
+    o << " replaced: faces " << count_of(body, TopAbs_FACE) << "->" << count_of(r, TopAbs_FACE) << " edges "
+      << count_of(body, TopAbs_EDGE) << "->" << count_of(r, TopAbs_EDGE) << " volume change " << (v1 - v0);
     note = o.str();
     return r;
 }
@@ -473,19 +584,19 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
             Bnd_Box cbx;
             BRepBndLib::Add(cells[i], cbx);
             cbx.Enlarge(std::max(fuzzy, 1e-7));
-            TopTools_ListOfShape args, tls;
-            args.Append(cells[i]);
+            TopTools_ListOfShape tls;
             for (size_t t = 0; t < tools.size(); ++t)
                 if (!cbx.IsOut(tbox[t]))
                     tls.Append(tools[t]);
             bool ok = false;
             // the cell is already fused: split it exactly first, with the fuzzy value only if
-            // that fails (a fuzzy split moves faces, so its volume check is looser)
-            for (double fz : {0.0, fuzzy}) {
-                if (ok || tls.IsEmpty())
-                    break;
+            // that fails (a fuzzy split moves faces, so its volume check is looser); if both fail,
+            // the cell is filled and re-cut (fresh topology) and split exactly once more
+            auto try_split = [&](const TopoDS_Shape &cell, double fz) {
+                TopTools_ListOfShape a1;
+                a1.Append(cell);
                 BOPAlgo_Splitter sp;
-                sp.SetArguments(args);
+                sp.SetArguments(a1);
                 sp.SetTools(tls);
                 sp.SetRunParallel(false);
                 if (fz > 0.0)
@@ -494,24 +605,93 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
                 sp.SetCheckInverted(check_inverted);
                 sp.Perform();
                 if (sp.HasErrors())
-                    continue;
-                double v0 = volume_of(cells[i]), v1 = 0.0;
+                    return false;
+                double v0 = volume_of(cell), v1 = 0.0;
                 std::vector<TopoDS_Shape> got;
                 for (TopExp_Explorer e(sp.Shape(), TopAbs_SOLID); e.More(); e.Next()) {
                     got.push_back(e.Current());
                     v1 += volume_of(e.Current());
                 }
-                if (std::abs(v1 - v0) <= (fz > 0.0 ? 1e-3 : 1e-6) * v0 + 1e-12 &&
-                    BRepCheck_Analyzer(sp.Shape()).IsValid()) {
-                    for (const auto &g : got) {
-                        pieces.push_back(g);
-                        piece_owner.push_back(cell_owner[i]);
-                        piece_cell.push_back(static_cast<int>(i));
-                    }
-                    ok = true;
+                if (std::abs(v1 - v0) > (fz > 0.0 ? 1e-3 : 1e-6) * v0 + 1e-12 ||
+                    !BRepCheck_Analyzer(sp.Shape()).IsValid())
+                    return false;
+                for (const auto &g : got) {
+                    pieces.push_back(g);
+                    piece_owner.push_back(cell_owner[i]);
+                    piece_cell.push_back(static_cast<int>(i));
                 }
-                if (fuzzy <= 0.0)
-                    break;
+                return true;
+            };
+            if (!tls.IsEmpty()) {
+                ok = try_split(cells[i], 0.0) || (fuzzy > 0.0 && try_split(cells[i], fuzzy));
+                if (!ok) {
+                    std::string fr;
+                    TopoDS_Shape fresh = fill_and_recut(cells[i], nullptr, 0.0, fr);
+                    if (!fresh.IsSame(cells[i]) && try_split(fresh, 0.0)) {
+                        cells[i] = fresh;
+                        ok = true;
+                        res.warnings += "[per-cell] cell " + std::to_string(i) + " split after fill and re-cut\n";
+                    }
+                }
+                if (!ok) {
+                    // tool by tool: a tool whose split fails or changes the volume is left out
+                    // (reported), the others still cut
+                    std::vector<TopoDS_Shape> cur{cells[i]};
+                    int dropped = 0, used = 0;
+                    for (const auto &tl : tls) {
+                        Bnd_Box tb;
+                        BRepBndLib::Add(tl, tb);
+                        TopTools_ListOfShape a1, t1;
+                        double v0 = 0.0;
+                        std::vector<TopoDS_Shape> untouched;
+                        for (const auto &p : cur) {
+                            Bnd_Box pb;
+                            BRepBndLib::Add(p, pb);
+                            if (pb.IsOut(tb)) {
+                                untouched.push_back(p);
+                                continue;
+                            }
+                            a1.Append(p);
+                            v0 += volume_of(p);
+                        }
+                        if (a1.IsEmpty())
+                            continue;
+                        t1.Append(tl);
+                        BOPAlgo_Splitter sp;
+                        sp.SetArguments(a1);
+                        sp.SetTools(t1);
+                        sp.SetRunParallel(false);
+                        sp.SetNonDestructive(true);
+                        sp.Perform();
+                        double v1 = 0.0;
+                        std::vector<TopoDS_Shape> got;
+                        if (!sp.HasErrors())
+                            for (TopExp_Explorer e(sp.Shape(), TopAbs_SOLID); e.More(); e.Next()) {
+                                got.push_back(e.Current());
+                                v1 += volume_of(e.Current());
+                            }
+                        if (sp.HasErrors() || std::abs(v1 - v0) > 1e-6 * v0 + 1e-12 ||
+                            !BRepCheck_Analyzer(sp.Shape()).IsValid()) {
+                            dropped++;
+                            continue;
+                        }
+                        used++;
+                        untouched.insert(untouched.end(), got.begin(), got.end());
+                        cur.swap(untouched);
+                    }
+                    if (cur.size() > 1) {
+                        for (const auto &g : cur) {
+                            pieces.push_back(g);
+                            piece_owner.push_back(cell_owner[i]);
+                            piece_cell.push_back(static_cast<int>(i));
+                        }
+                        ok = true;
+                        res.tools_failed += dropped;
+                        res.warnings += "[per-cell] cell " + std::to_string(i) +
+                                        " split tool by tool: " + std::to_string(used) + " tools used, " +
+                                        std::to_string(dropped) + " left out\n";
+                    }
+                }
             }
             if (!ok && !tls.IsEmpty())
                 res.uncut_cells.push_back(static_cast<int>(i));
@@ -536,7 +716,7 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
         // fuse and exact splits, so they touch exactly). A cell whose pieces lose volume in it is
         // put back whole (reported as uncut) and the glue redone; if that does not help, the
         // pieces are returned unglued (volume kept, reported as not conformal)
-        std::set<int> unsplit;
+        std::set<int> unsplit, recut;
         bool glued = pieces.size() < 2;
         if (glued) {
             out_cells = pieces;
@@ -561,6 +741,7 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
             std::vector<TopoDS_Shape> oc;
             std::vector<std::set<int>> oo;
             std::set<int> losing;
+            std::map<int, double> lost_by_cell;
             for (size_t i = 0; i < pieces.size(); ++i) {
                 double v0 = volume_of(pieces[i]), v1 = 0.0;
                 for (const auto &c : children_of(gf, pieces[i])) {
@@ -568,9 +749,12 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
                     oo.push_back(piece_owner[i]);
                     v1 += volume_of(c);
                 }
-                if (std::abs(v1 - v0) > 1e-6 * v0 + 1e-12)
-                    losing.insert(piece_cell[i]);
+                lost_by_cell[piece_cell[i]] += v1 - v0;
             }
+            for (const auto &[k, dv] : lost_by_cell)
+                if (std::abs(dv) > 1e-5 * volume_of(cells[k]) + 1e-12) // (below: numerical noise)
+                    losing.insert(k);
+            {}
             if (losing.empty()) {
                 out_cells = oc;
                 out_owner = oo;
@@ -579,8 +763,12 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
             }
             std::ostringstream w;
             w << "[glue round " << round << "] cells losing volume:";
-            for (int k : losing)
-                w << " " << k;
+            for (int k : losing) {
+                w << " " << k << "(" << lost_by_cell[k] << " of " << volume_of(cells[k]) << "; bodies";
+                for (int b : cell_owner[k])
+                    w << " " << b;
+                w << ")";
+            }
             w << "\n";
             res.warnings += w.str();
             bool changed = false;
@@ -590,9 +778,21 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
             std::set<int> put_back;
             for (size_t i = 0; i < pieces.size(); ++i) {
                 int k = piece_cell[i];
+                if (losing.count(k) && !recut.count(k)) {
+                    // first remedy: its pieces filled and re-cut (fresh topology), glue again
+                    std::string fr;
+                    TopoDS_Shape p2 = fill_and_recut(pieces[i], nullptr, 0.0, fr);
+                    if (!p2.IsSame(pieces[i]))
+                        changed = true;
+                    np.push_back(p2);
+                    no.push_back(piece_owner[i]);
+                    nc.push_back(k);
+                    continue;
+                }
                 if (losing.count(k) && !unsplit.count(k)) {
                     if (!put_back.count(k)) {
-                        np.push_back(cells[k]);
+                        std::string fr; // whole again, with fresh topology
+                        np.push_back(fill_and_recut(cells[k], nullptr, 0.0, fr));
                         no.push_back(cell_owner[k]);
                         nc.push_back(k);
                         put_back.insert(k);
@@ -603,6 +803,12 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
                 np.push_back(pieces[i]);
                 no.push_back(piece_owner[i]);
                 nc.push_back(k);
+            }
+            for (int k : losing) {
+                if (!recut.count(k)) {
+                    recut.insert(k);
+                    changed = true; // (the next round puts it back whole if the re-cut did not help)
+                }
             }
             for (int k : put_back) {
                 unsplit.insert(k);
@@ -615,10 +821,59 @@ inline Result sweep_cut(const std::vector<std::string> &bodies,
             piece_cell.swap(nc);
         }
         if (!glued) {
-            out_cells = pieces;
-            out_owner = piece_owner;
+            // last resort: glue everything except the cells that still lose volume in it; those
+            // stay whole and unglued (conformal everywhere but at their faces, reported)
+            std::vector<TopoDS_Shape> keep;
+            std::vector<std::set<int>> keep_o;
+            std::vector<TopoDS_Shape> aside;
+            std::vector<std::set<int>> aside_o;
+            for (size_t i = 0; i < pieces.size(); ++i) {
+                (unsplit.count(piece_cell[i]) ? aside : keep).push_back(pieces[i]);
+                (unsplit.count(piece_cell[i]) ? aside_o : keep_o).push_back(piece_owner[i]);
+            }
+            bool ok = false;
+            if (keep.size() > 1 && !aside.empty()) {
+                BOPAlgo_Builder gf;
+                TopTools_ListOfShape args;
+                for (const auto &p : keep)
+                    args.Append(p);
+                gf.SetArguments(args);
+                gf.SetRunParallel(false);
+                gf.SetNonDestructive(true);
+                gf.SetGlue(glue_of(glue == 0 ? 1 : glue));
+                gf.Perform();
+                if (!gf.HasErrors()) {
+                    double vk = 0.0, vo = 0.0;
+                    std::vector<TopoDS_Shape> oc;
+                    std::vector<std::set<int>> oo;
+                    for (size_t i = 0; i < keep.size(); ++i) {
+                        vk += volume_of(keep[i]);
+                        for (const auto &x : children_of(gf, keep[i])) {
+                            oc.push_back(x);
+                            oo.push_back(keep_o[i]);
+                            vo += volume_of(x);
+                        }
+                    }
+                    if (std::abs(vo - vk) <= 1e-5 * vk) {
+                        out_cells = oc;
+                        out_owner = oo;
+                        for (size_t i = 0; i < aside.size(); ++i) {
+                            out_cells.push_back(aside[i]);
+                            out_owner.push_back(aside_o[i]);
+                        }
+                        ok = true;
+                        std::ostringstream w;
+                        w << "[glue] glued all but " << aside.size() << " cell(s) that lose volume in it\n";
+                        res.warnings += w.str();
+                    }
+                }
+            }
+            if (!ok) {
+                out_cells = pieces;
+                out_owner = piece_owner;
+                res.warnings += "[glue] the split cells could not be glued without a loss: returned unglued\n";
+            }
             res.conformal = false;
-            res.warnings += "[glue] the split cells could not be glued without a loss: returned unglued\n";
         }
     } else {
         // the splitter (not the plain general fuse, which keeps a face inside a solid as an

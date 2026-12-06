@@ -109,3 +109,18 @@ def test_heal_merges_split_faces_and_keeps_volume():
 def test_heal_is_off_by_default():
     deck, web = _deck_and_web()
     assert list(cad.fuse_conformal([deck, web]).heal_report) == []
+
+
+def test_fill_and_recut_gives_fresh_topology_with_the_same_volume():
+    # a plate with a notch whose tip nearly closes onto the far edge (a sliver vertex 3 microns away)
+    plate = cad.make_box(1.0, 0.4, 0.02)
+    notch = cad.transform(cad.make_box(0.02, 0.4 - 3e-6, 0.04), [1.0, 0, 0, 0.0, 0, 1.0, 0, 3e-6 / 2, 0, 0, 1.0, 0])
+    body = cad.serialize(cad.boolean("DIFFERENCE", plate, notch))
+    v_in = cad.fuse_conformal([body]).body_volume_in[0]
+    brep, note = cad.fill_and_recut(body)
+    assert "replaced" in note, note
+    assert cad.fuse_conformal([brep]).body_volume_in[0] == pytest.approx(v_in, rel=1e-6)
+    # a region around the notch only
+    brep2, note2 = cad.fill_and_recut(body, [-0.05, -0.25, -0.05, 0.05, 0.25, 0.05])
+    assert "region" in note2 and "replaced" in note2, note2
+    assert cad.fuse_conformal([brep2]).body_volume_in[0] == pytest.approx(v_in, rel=1e-6)
