@@ -386,6 +386,95 @@ inline TopoDS_Shape fill_and_recut(const TopoDS_Shape &body, const Bnd_Box *regi
     return r;
 }
 
+// Fill and re-cut, extrude mode ("clay"): the body is rebuilt from its slab -- the box across
+// `dir` covering its footprint, extruded from s0 to s1 along `dir` (a little past both ends) --
+// cut back to the body's shape. The plate gets topology made fresh by one boolean, with the
+// same geometry; kept under the same checks as fill_and_recut.
+inline TopoDS_Shape fill_and_recut_extrude(const TopoDS_Shape &body, const gp_Dir &dir, double s0, double s1,
+                                           double tol, std::string &note) {
+    gp_Dir u = std::abs(dir.X()) < 0.9 ? dir.Crossed(gp::DX()) : dir.Crossed(gp::DY());
+    gp_Dir v = dir.Crossed(u);
+    double umin = 1e300, umax = -1e300, vmin = 1e300, vmax = -1e300;
+    for (TopExp_Explorer e(body, TopAbs_VERTEX); e.More(); e.Next()) {
+        gp_XYZ p = BRep_Tool::Pnt(TopoDS::Vertex(e.Current())).XYZ();
+        umin = std::min(umin, p.Dot(u.XYZ()));
+        umax = std::max(umax, p.Dot(u.XYZ()));
+        vmin = std::min(vmin, p.Dot(v.XYZ()));
+        vmax = std::max(vmax, p.Dot(v.XYZ()));
+    }
+    // curved faces bulge past their vertices: pad by the box diagonal fraction
+    Bnd_Box bb;
+    BRepBndLib::Add(body, bb);
+    const double pad = 0.05 * std::sqrt(bb.SquareExtent()) + 10.0 * tol, padd = std::max(10.0 * tol, 1e-6);
+    gp_Pnt o(dir.XYZ() * (s0 - padd) + u.XYZ() * (umin - pad) + v.XYZ() * (vmin - pad));
+    std::ostringstream w;
+    TopoDS_Shape slab;
+    try {
+        gp_Ax2 ax(o, dir, u);
+        slab = BRepPrimAPI_MakeBox(ax, umax - umin + 2 * pad, vmax - vmin + 2 * pad, s1 - s0 + 2 * padd).Shape();
+    } catch (const Standard_Failure &ex) {
+        note = std::string(" extrude failed (") + ex.GetMessageString() + ")";
+        return body;
+    }
+    Bnd_Box region;
+    BRepBndLib::Add(slab, region);
+    // the slab is the fill: cut back to the body (a common), checked as in fill_and_recut
+    const double v0 = volume_of(body);
+    TopoDS_Shape r;
+    try {
+        BRepAlgoAPI_Common op;
+        TopTools_ListOfShape la, lb;
+        la.Append(slab);
+        lb.Append(body);
+        op.SetArguments(la);
+        op.SetTools(lb);
+        op.SetRunParallel(false);
+        if (tol > 0.0)
+            op.SetFuzzyValue(tol);
+        op.SetNonDestructive(true);
+        op.Build();
+        if (!op.IsDone() || op.HasErrors())
+            throw std::runtime_error("common failed");
+        ShapeUpgrade_UnifySameDomain un(op.Shape(), Standard_True, Standard_True, Standard_False);
+        un.SetLinearTolerance(std::max(tol, 1e-7));
+        un.Build();
+        r = un.Shape();
+    } catch (const std::exception &ex) {
+        note = std::string(" extrude failed (") + ex.what() + ")";
+        return body;
+    } catch (const Standard_Failure &ex) {
+        note = std::string(" extrude failed (") + ex.GetMessageString() + ")";
+        return body;
+    }
+    const bool ok = BRepCheck_Analyzer(r).IsValid() && count_of(r, TopAbs_SOLID) == count_of(body, TopAbs_SOLID);
+    const double v1 = ok ? volume_of(r) : 0.0;
+    if (!ok || std::abs(v1 - v0) > 1e-6 * std::max(v0, 1e-12) || self_interferes(r)) {
+        w << " extrude rejected (valid " << ok << ", volume " << v0 << " -> " << v1 << ")";
+        note = w.str();
+        return body;
+    }
+    w << " extrude replaced: faces " << count_of(body, TopAbs_FACE) << "->" << count_of(r, TopAbs_FACE)
+      << " volume change " << (v1 - v0);
+    note = w.str();
+    return r;
+}
+
+// Fill and re-cut a group of bodies over one region ("clay" merge): one fill box over the region,
+// each body cut back to its own shape from the same fill, so the faces they share in the region
+// are rebuilt by the same boolean. Returns the bodies (unchanged where a check fails) and a note each.
+inline std::vector<TopoDS_Shape> fill_and_recut_bodies(const std::vector<TopoDS_Shape> &bodies, const Bnd_Box &region,
+                                                       double tol, std::vector<std::string> &notes) {
+    std::vector<TopoDS_Shape> out;
+    notes.clear();
+    for (const auto &b : bodies) {
+        std::string n;
+        Bnd_Box bb;
+        BRepBndLib::Add(b, bb);
+        out.push_back(bb.IsOut(region) ? b : fill_and_recut(b, &region, tol, n));
+        notes.push_back(bb.IsOut(region) ? " outside the region" : n);
+    }
+    return out;
+}
 inline Result sweep_cut(const std::vector<std::string> &bodies,
                         const std::vector<std::array<double, 9>> &lines, // a(3) b(3) v(3)
                         const std::vector<std::array<double, 12>> &arcs, // a(3) mid(3) b(3) v(3)

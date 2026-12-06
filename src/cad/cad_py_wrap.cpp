@@ -7036,6 +7036,37 @@ void cad_module(nb::module_ &m) {
         "geometry. Kept only if valid, free of self-interference and volume-preserving (1e-6). "
         "Returns (BREP text, note on what was replaced or why not).");
 
+    m.def(
+        "fill_and_recut_extrude",
+        [](const std::string &body, const std::vector<double> &direction, double s0, double s1, double tol) {
+            if (direction.size() != 3)
+                throw std::invalid_argument("direction needs 3 values");
+            std::string note;
+            TopoDS_Shape r = adacpp::sweepcut::fill_and_recut_extrude(
+                adacpp::sweepcut::read_brep(body), gp_Dir(direction[0], direction[1], direction[2]), s0, s1, tol, note);
+            return std::make_pair(adacpp::sweepcut::write_brep(r), note);
+        },
+        "body"_a, "direction"_a, "s0"_a, "s1"_a, "tol"_a = 0.0,
+        "Fill and re-cut, extrude mode: the body rebuilt from its slab (its footprint across `direction`, "
+        "extruded from s0 to s1 along it) cut back to its shape. Returns (BREP text, note).");
+    m.def(
+        "fill_and_recut_bodies",
+        [](const std::vector<std::string> &bodies, const std::vector<double> &region, double tol) {
+            if (region.size() != 6)
+                throw std::invalid_argument("region needs 6 values");
+            std::vector<TopoDS_Shape> in;
+            for (const auto &b : bodies)
+                in.push_back(adacpp::sweepcut::read_brep(b));
+            Bnd_Box box;
+            box.Update(region[0], region[1], region[2], region[3], region[4], region[5]);
+            std::vector<std::string> notes, out;
+            for (const auto &s : adacpp::sweepcut::fill_and_recut_bodies(in, box, tol, notes))
+                out.push_back(adacpp::sweepcut::write_brep(s));
+            return std::make_pair(out, notes);
+        },
+        "bodies"_a, "region"_a, "tol"_a = 0.0,
+        "Fill and re-cut a group of bodies over one region from one fill box (a \"clay\" merge of the "
+        "region, re-cut to each body's shape). Returns (BREP texts, notes).");
     m.def("boolean", &boolean_impl, "op"_a, "a"_a, "b"_a,
           "CSG of two shapes. op is one of 'UNION', 'INTERSECTION', "
           "'DIFFERENCE' (a - b).");

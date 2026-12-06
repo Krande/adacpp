@@ -124,3 +124,19 @@ def test_fill_and_recut_gives_fresh_topology_with_the_same_volume():
     brep2, note2 = cad.fill_and_recut(body, [-0.05, -0.25, -0.05, 0.05, 0.25, 0.05])
     assert "region" in note2 and "replaced" in note2, note2
     assert cad.fuse_conformal([brep2]).body_volume_in[0] == pytest.approx(v_in, rel=1e-6)
+
+
+def test_fill_and_recut_extrude_rebuilds_a_plate_from_its_slab():
+    deck, _ = _deck_and_web()  # deck: z -0.02..0
+    brep, note = cad.fill_and_recut_extrude(deck, [0.0, 0.0, 1.0], -0.02, 0.0)
+    assert "extrude replaced" in note, note
+    assert cad.fuse_conformal([brep]).body_volume_in[0] == pytest.approx(1.0 * 0.6 * 0.02, rel=1e-6)
+
+
+def test_fill_and_recut_bodies_over_one_region():
+    deck, web = _deck_and_web()
+    breps, notes = cad.fill_and_recut_bodies([deck, web], [-0.1, -0.1, -0.05, 0.1, 0.1, 0.05])
+    assert len(breps) == 2 and all("replaced" in n for n in notes), notes
+    r = cad.fuse_conformal(breps)
+    assert r.body_volume_in[0] == pytest.approx(1.0 * 0.6 * 0.02, rel=1e-6)
+    assert r.body_volume_in[1] == pytest.approx(0.6 * 0.012 * 0.2, rel=1e-6)
