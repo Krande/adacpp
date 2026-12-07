@@ -84,3 +84,5 @@ def test_general_fuse_replace_and_tolerance_snapshot():
     got = ps.replace([b], [[shapes[k] for k in images[0]]])
     assert len(got[0]) == 2 and sum(ps.volume(i) for i in ps.ids()) == pytest.approx(3.0)
     assert cad.fuse_unify(ps.shape(got[0][0]), ps.shape(got[0][1])) is not None
+    (cp,) = cad.copy_shapes([ps.shape(got[0][0])])
+    assert cad.volume(cp) == pytest.approx(ps.volume(got[0][0]))

@@ -7287,6 +7287,17 @@ void cad_module(nb::module_ &m) {
             },
             "face"_a, "solid"_a, "The faces of `face` clipped to the solid (their parts inside it).");
         m.def(
+            "copy_shapes",
+            [](const std::vector<ShapeHandle> &shapes) {
+                std::vector<ShapeHandle> o;
+                for (const auto &h : shapes)
+                    o.emplace_back(BRepBuilderAPI_Copy(h.topods()).Shape());
+                return o;
+            },
+            "shapes"_a,
+            "Deep copies (BRepBuilderAPI_Copy), one per shape: a general fuse on them leaves the originals as they "
+            "were.");
+        m.def(
             "shape_from_brep", [](const std::string &text) { return ShapeHandle(pc::read_brep(text)); }, "text"_a,
             "The shape of a BREP text.");
         m.def(

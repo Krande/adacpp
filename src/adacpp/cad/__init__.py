@@ -167,6 +167,7 @@ shape_centroid = _cad.shape_centroid
 shapes_from_brep = _cad.shapes_from_brep
 plane_section = _cad.plane_section
 clip_face = _cad.clip_face
+copy_shapes = _cad.copy_shapes
 shape_from_brep = _cad.shape_from_brep
 SolidClassifier = _cad.SolidClassifier
 ToleranceSnapshot = _cad.ToleranceSnapshot
@@ -266,6 +267,7 @@ __all__ = [
     "build_wire",
     "center_of_mass",
     "clip_face",
+    "copy_shapes",
     "cut_cell_by_edge_extrusion",
     "cut_surfaces",
     "distance",
