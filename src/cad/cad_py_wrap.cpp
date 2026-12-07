@@ -7154,6 +7154,7 @@ void cad_module(nb::module_ &m) {
             .def_static("from_brep", &PS::from_brep, "text"_a, "Cells = the solids of the BREP, ids 1.. in order.")
             .def("to_brep", &PS::to_brep, "order"_a = std::vector<int>{},
                  "BREP text of the cells in `order` (all, in id order, when empty).")
+            .def_rw("closed_check", &PS::closed_check, "Split trials also refuse pieces with an open shell.")
             .def("ids", &PS::ids)
             .def("__len__", &PS::size)
             .def("has", &PS::has, "id"_a)
@@ -7315,6 +7316,9 @@ void cad_module(nb::module_ &m) {
         m.def(
             "shape_bbox", [](const ShapeHandle &h) { return pc::bbox_of(h.topods()); }, "shape"_a,
             "Bounding box (xmin, ymin, zmin, xmax, ymax, zmax), tolerances included.");
+        m.def(
+            "shell_closed", [](const ShapeHandle &h) { return pc::shell_closed(h.topods()); }, "shape"_a,
+            "Every edge used an even number of times by the boundary faces (a seam twice): no free edge.");
         m.def("shape_centroid", [](const ShapeHandle &h) { return pc::centroid_of(h.topods()); }, "shape"_a);
         m.def(
             "shapes_from_brep",

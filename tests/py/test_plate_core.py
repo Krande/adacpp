@@ -32,6 +32,7 @@ def test_cells_and_face_neighbours():
     assert ps.face_neighbours(b) == sorted([a, c])
     assert ps.face_neighbours(a) == [b]
     assert ps.face_count() == 16  # 3 x 6 faces, 2 shared
+    assert all(cad.shell_closed(ps.shape(i)) for i in ps.ids()) and ps.closed_check
     assert sum(ps.volume(i) for i in ps.ids()) == pytest.approx(3.0)
 
 

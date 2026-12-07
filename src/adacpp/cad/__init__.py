@@ -169,6 +169,7 @@ plane_section = _cad.plane_section
 clip_face = _cad.clip_face
 copy_shapes = _cad.copy_shapes
 shape_from_brep = _cad.shape_from_brep
+shell_closed = _cad.shell_closed
 SolidClassifier = _cad.SolidClassifier
 ToleranceSnapshot = _cad.ToleranceSnapshot
 step_bytes_to_glb_bytes = _cad.step_bytes_to_glb_bytes
@@ -335,6 +336,7 @@ __all__ = [
     "shape_from_brep",
     "shape_type",
     "shapes_from_brep",
+    "shell_closed",
     "shells",
     "solid_from_mesh",
     "solid_from_polygons",

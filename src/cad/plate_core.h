@@ -66,6 +66,44 @@ inline double area_of(const TopoDS_Shape &s) {
     return p.Mass();
 }
 
+// A cheap validity test of a cell: every edge used an even number of times by its boundary faces (each use in a
+// face's wires counts: a seam twice). An edge used an odd number of times is a free edge of the shell: a general
+// fuse can return pieces with open shells whose volume still looks right, and every later boolean on such a piece
+// loses volume or inverts. Degenerate faces and edges used four times occur in healthy bodies and are allowed.
+inline bool shell_closed(const TopoDS_Shape &s) {
+    NCollection_DataMap<TopoDS_Shape, int, TopTools_ShapeMapHasher> uses, fuse;
+    TopTools_IndexedMapOfShape fm;
+    TopExp::MapShapes(s, TopAbs_FACE, fm);
+    // (the combined boundary: a face the solid uses twice - an inner face, both sides - is not on it)
+    for (TopExp_Explorer x(s, TopAbs_FACE); x.More(); x.Next()) {
+        // (an INTERNAL face, one use, is not on it either)
+        const int k =
+            (x.Current().Orientation() == TopAbs_INTERNAL || x.Current().Orientation() == TopAbs_EXTERNAL) ? 2 : 1;
+        int *c = fuse.ChangeSeek(x.Current());
+        if (c)
+            *c += k;
+        else
+            fuse.Bind(x.Current(), k);
+    }
+    for (int i = 1; i <= fm.Extent(); ++i) {
+        if (fuse.Find(fm(i)) % 2 == 0)
+            continue;
+        for (TopExp_Explorer x(fm(i), TopAbs_EDGE); x.More(); x.Next()) { // (a seam counts twice)
+            if (x.Current().Orientation() == TopAbs_INTERNAL || x.Current().Orientation() == TopAbs_EXTERNAL)
+                continue; // (an edge inside the face bounds nothing)
+            int *c = uses.ChangeSeek(x.Current());
+            if (c)
+                ++*c;
+            else
+                uses.Bind(x.Current(), 1);
+        }
+    }
+    for (NCollection_DataMap<TopoDS_Shape, int, TopTools_ShapeMapHasher>::Iterator it(uses); it.More(); it.Next())
+        if (it.Value() % 2)
+            return false;
+    return true;
+}
+
 // The general fuse of `args` (objects first, then tools: the order matters for the images' order).
 // images[i]: the solids argument i became (itself when unchanged; empty when deleted or not a solid).
 // result: the solids of the result, in the builder's order (argument order, then image order).
@@ -252,6 +290,8 @@ struct SplitOut {
 class PlateState {
 public:
     PlateState() = default;
+
+    bool closed_check = true; // split trials also refuse pieces with an open shell (shell_closed)
 
     static PlateState from_brep(const std::string &text) {
         PlateState st;
@@ -482,12 +522,22 @@ public:
                 }
             const int npc = static_cast<int>(g.images[0].size());
             bool ok = std::abs(vt - vref) <= rtol * std::max(vref, 1e-12) + 1e-12 && npc >= 2 && neg == 0;
+            if (ok && closed_check) { // (no piece with an open shell)
+                for (size_t k = 0; k < nobj && ok; ++k)
+                    for (const auto &x : g.images[k])
+                        if (!shell_closed(x)) {
+                            ok = false;
+                            break;
+                        }
+            }
             char buf[200];
             std::snprintf(buf, sizeof(buf), "volume %.6g -> %.6g, pieces %d", v0, vt, npc);
             why = buf;
             if (neg) {
                 std::snprintf(buf, sizeof(buf), ", %d inverted", neg);
                 why += buf;
+            } else if (!ok && npc >= 2) { // (the reference's wording, whatever failed)
+                why += ", open shell(s)";
             }
             if (ok && min_rel > 0.0) {
                 double mp = 1e300;
