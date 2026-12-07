@@ -7158,19 +7158,23 @@ void cad_module(nb::module_ &m) {
             .def("__len__", &PS::size)
             .def("has", &PS::has, "id"_a)
             .def("volume", &PS::volume, "id"_a)
-            .def("centroid", [](const PS &s, int id) { return pc::centroid_of(s.get(id)); }, "id"_a)
-            .def("bbox", [](const PS &s, int id) { return pc::bbox_of(s.get(id)); }, "id"_a)
+            .def(
+                "centroid", [](const PS &s, int id) { return pc::centroid_of(s.get(id)); }, "id"_a)
+            .def(
+                "bbox", [](const PS &s, int id) { return pc::bbox_of(s.get(id)); }, "id"_a)
             .def("face_neighbours", &PS::face_neighbours, "id"_a)
             .def("face_count", &PS::face_count, "which"_a = std::vector<int>{})
             .def("face_area", &PS::face_area, "which"_a = std::vector<int>{},
                  "Area of the distinct faces of the cells (a shared face counts once).")
             .def("shared_face_area", &PS::shared_face_area, "id"_a,
                  "{neighbour id: area of the faces the cell shares with it}.")
-            .def("shape", [](const PS &s, int id) { return ShapeHandle(s.get(id)); }, "id"_a)
+            .def(
+                "shape", [](const PS &s, int id) { return ShapeHandle(s.get(id)); }, "id"_a)
             .def(
                 "pointer", [](const PS &s, int id) { return reinterpret_cast<uintptr_t>(&s.get(id)); }, "id"_a,
                 "Address of the cell's TopoDS_Shape (gmsh importShapesNativePointer); valid while the cell lives.")
-            .def("add", [](PS &s, const ShapeHandle &h) { return s.add(h.topods()); }, "shape"_a)
+            .def(
+                "add", [](PS &s, const ShapeHandle &h) { return s.add(h.topods()); }, "shape"_a)
             .def("remove", &PS::remove, "id"_a)
             .def(
                 "replace",
@@ -7257,8 +7261,10 @@ void cad_module(nb::module_ &m) {
             .def("restore", &pc::ToleranceSnapshot::restore);
         nb::class_<pc::SolidClassifier>(m, "SolidClassifier",
                                         "Point classification against one solid, set up once and asked many times.")
-            .def("__init__", [](pc::SolidClassifier *t, const ShapeHandle &h) { new (t) pc::SolidClassifier(h.topods()); },
-                 "solid"_a)
+            .def(
+                "__init__",
+                [](pc::SolidClassifier *t, const ShapeHandle &h) { new (t) pc::SolidClassifier(h.topods()); },
+                "solid"_a)
             .def("states", &pc::SolidClassifier::states, "points"_a, "tol"_a = 1e-7,
                  "TopAbs_State per point: 0 IN, 1 OUT, 2 ON, 3 UNKNOWN.");
         m.def(
@@ -7280,8 +7286,9 @@ void cad_module(nb::module_ &m) {
                 return o;
             },
             "face"_a, "solid"_a, "The faces of `face` clipped to the solid (their parts inside it).");
-        m.def("shape_from_brep", [](const std::string &text) { return ShapeHandle(pc::read_brep(text)); }, "text"_a,
-              "The shape of a BREP text.");
+        m.def(
+            "shape_from_brep", [](const std::string &text) { return ShapeHandle(pc::read_brep(text)); }, "text"_a,
+            "The shape of a BREP text.");
         m.def(
             "plane_section",
             [](const ShapeHandle &solid, std::array<double, 3> p0, std::array<double, 3> n, bool copy_solid) {
@@ -7294,18 +7301,20 @@ void cad_module(nb::module_ &m) {
             },
             "solid"_a, "point"_a, "normal"_a, "copy_solid"_a = true,
             "The plane through point with normal, clipped to the solid: its section faces (empty when it misses).");
-        m.def("shape_bbox", [](const ShapeHandle &h) { return pc::bbox_of(h.topods()); }, "shape"_a,
-              "Bounding box (xmin, ymin, zmin, xmax, ymax, zmax), tolerances included.");
+        m.def(
+            "shape_bbox", [](const ShapeHandle &h) { return pc::bbox_of(h.topods()); }, "shape"_a,
+            "Bounding box (xmin, ymin, zmin, xmax, ymax, zmax), tolerances included.");
         m.def("shape_centroid", [](const ShapeHandle &h) { return pc::centroid_of(h.topods()); }, "shape"_a);
-        m.def("shapes_from_brep",
-              [](const std::string &text) {
-                  std::vector<ShapeHandle> o;
-                  TopoDS_Shape s = pc::read_brep(text);
-                  for (TopExp_Explorer x(s, TopAbs_SOLID); x.More(); x.Next())
-                      o.emplace_back(x.Current());
-                  return o;
-              },
-              "text"_a, "The solids of a BREP text, in order.");
+        m.def(
+            "shapes_from_brep",
+            [](const std::string &text) {
+                std::vector<ShapeHandle> o;
+                TopoDS_Shape s = pc::read_brep(text);
+                for (TopExp_Explorer x(s, TopAbs_SOLID); x.More(); x.Next())
+                    o.emplace_back(x.Current());
+                return o;
+            },
+            "text"_a, "The solids of a BREP text, in order.");
     }
     m.def("boolean", &boolean_impl, "op"_a, "a"_a, "b"_a,
           "CSG of two shapes. op is one of 'UNION', 'INTERSECTION', "

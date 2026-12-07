@@ -179,7 +179,8 @@ inline std::vector<TopoDS_Shape> faces_of_result(const TopoDS_Shape &s) {
 }
 
 // The common of a face and a solid: the face pieces inside the solid (empty when they miss).
-inline std::vector<TopoDS_Shape> clip_face(const TopoDS_Shape &face, const TopoDS_Shape &solid, bool copy_solid = true) {
+inline std::vector<TopoDS_Shape> clip_face(const TopoDS_Shape &face, const TopoDS_Shape &solid,
+                                           bool copy_solid = true) {
     try {
         BRepAlgoAPI_Common op;
         TopTools_ListOfShape a, t;
@@ -243,7 +244,7 @@ struct SplitOut {
     std::string why;         // why a split was refused
     int sections = 0;        // section faces used
     double volume_lost = 0.0;
-    bool lost = false; // the adopted fragment changed the volume beyond the tolerance
+    bool lost = false;                            // the adopted fragment changed the volume beyond the tolerance
     std::array<double, 3> section_point{0, 0, 0}; // centre of the largest section face
     std::vector<int> touched;                     // ids replaced or created (caches to drop)
 };

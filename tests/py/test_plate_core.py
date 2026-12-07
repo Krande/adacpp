@@ -50,17 +50,17 @@ def test_split_plane_imprints_the_neighbours_and_keeps_the_volume():
 
 
 def test_numbering_follows_the_highest_id_left():
-    ps, (a, b, c) = _state()
+    ps, (_a, _b, _c) = _state()
     top = max(ps.ids())
     r = ps.split_plane(top, list(ps.centroid(top)), [0.0, 0.0, 1.0], 0.0, 0.0, 1, 5e-5)
     assert r.pieces == [top, top + 1]  # the highest id is handed on to the first piece
-    mid = sorted(ps.ids())[0]
+    mid = min(ps.ids())
     r2 = ps.split_plane(mid, list(ps.centroid(mid)), [0.0, 1.0, 0.0], 0.0, 0.0, 1, 5e-5)
     assert r2.pieces == [top + 2, top + 3]
 
 
 def test_refused_and_missing_sections():
-    ps, (a, b, c) = _state()
+    ps, (_a, b, _c) = _state()
     before = [(i, ps.volume(i), len(cad.faces(ps.shape(i)))) for i in ps.ids()]
     # a plane that misses the cell: no section
     assert ps.split_plane(b, [1.5, 5.0, 0.5], [0.0, 1.0, 0.0]).status == "nosec"
@@ -72,7 +72,7 @@ def test_refused_and_missing_sections():
 
 
 def test_general_fuse_replace_and_tolerance_snapshot():
-    ps, (a, b, c) = _state()
+    ps, (_a, b, _c) = _state()
     tool = cad.make_box(0.2, 0.2, 3.0)  # a post through the middle cell
     tool = cad.transform(tool, [1.0, 0.0, 0.0, 1.5, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0, 1.0, 0.5])
     snap = cad.ToleranceSnapshot([ps.shape(b)])
