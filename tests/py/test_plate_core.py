@@ -68,7 +68,7 @@ def test_refused_and_missing_sections():
     # a sliver piece under min_rel: refused, nothing changes
     r = ps.split_plane(b, [1.5, 0.9999, 0.5], [0.0, 1.0, 0.0], 1e-3, 0.0, 1, 5e-5)
     assert r.status == "refused" and "smallest piece" in r.why
-    # (the trial is the real fuse, run in place: a refusal puts the tolerances back; only pcurves may remain)
+    # (exact_trial: the trial runs non-destructively, so a refusal leaves the cells untouched)
     assert [(i, ps.volume(i), len(cad.faces(ps.shape(i)))) for i in ps.ids()] == before
 
 

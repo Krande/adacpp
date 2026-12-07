@@ -299,6 +299,7 @@ public:
     PlateState() = default;
 
     bool closed_check = true; // split trials also refuse pieces with an open shell (shell_closed)
+    bool exact_trial = true;  // split trials leave the cells untouched (one more fuse per adopted split)
 
     static PlateState from_brep(const std::string &text) {
         PlateState st;
@@ -508,13 +509,13 @@ public:
         for (int t : objs)
             v0 += volume(t);
         const double vc = volume(id);
-        auto run = [&](size_t nobj) {
+        auto run = [&](size_t nobj, bool nd) {
             std::vector<TopoDS_Shape> args;
             for (size_t k = 0; k < nobj; ++k)
                 args.push_back(get(objs[k]));
             for (const auto &f : sec)
                 args.push_back(f);
-            return general_fuse(args, fuzzy);
+            return general_fuse(args, fuzzy, nd);
         };
         // the checks of a trial over its first nobj arguments
         auto check = [&](const GFResult &g, size_t nobj, double vref, std::string &why) {
@@ -562,22 +563,25 @@ public:
             std::vector<TopoDS_Shape> ts;
             for (size_t k = 0; k < nt; ++k)
                 ts.push_back(get(objs[k]));
-            ToleranceSnapshot snap(ts); // (a refused trial leaves no trace, as a trial on copies)
-            GFResult tr = run(nt);
+            // exact_trial: the trial runs non-destructively (the cells are not touched at all, as a trial on copies),
+            // then the adopted fuse runs again in place: two fuses, the same results as a kernel that tries on
+            // copies. Else one fuse in place, the tolerances put back when it is refused (only pcurves remain).
+            ToleranceSnapshot snap(ts);
+            GFResult tr = run(nt, exact_trial);
             std::string why;
             const bool ok = tr.ok && check(tr, nt, safe == 1 ? v0 : vc, why);
-            if (!ok || safe == 2)
+            if (!exact_trial && (!ok || safe == 2))
                 snap.restore();
             if (!ok) {
                 o.status = "refused";
                 o.why = tr.ok ? why : tr.error.substr(0, 60);
                 return o;
             }
-            if (safe == 1)
+            if (safe == 1 && !exact_trial)
                 g = std::move(tr);
         }
         if (!g.ok) {
-            g = run(objs.size());
+            g = run(objs.size(), false);
             if (!g.ok)
                 throw std::runtime_error("split_cell: " + g.error);
         }

@@ -7155,6 +7155,10 @@ void cad_module(nb::module_ &m) {
             .def("to_brep", &PS::to_brep, "order"_a = std::vector<int>{},
                  "BREP text of the cells in `order` (all, in id order, when empty).")
             .def_rw("closed_check", &PS::closed_check, "Split trials also refuse pieces with an open shell.")
+            .def_rw(
+                "exact_trial", &PS::exact_trial,
+                "Split trials run non-destructively and the adopted fuse again in place (the results of a kernel that "
+                "tries on copies); False: one fuse in place.")
             .def("ids", &PS::ids)
             .def("__len__", &PS::size)
             .def("has", &PS::has, "id"_a)
