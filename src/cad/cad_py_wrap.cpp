@@ -7223,14 +7223,14 @@ void cad_module(nb::module_ &m) {
                 "As split_plane, the section being the rectangle swept by segment [a, b] along v.");
         m.def(
             "general_fuse",
-            [](const std::vector<ShapeHandle> &args, double fuzzy) {
+            [](const std::vector<ShapeHandle> &args, double fuzzy, bool simplify) {
                 std::vector<TopoDS_Shape> a;
                 for (const auto &h : args)
                     a.push_back(h.topods());
                 pc::GFResult g;
                 {
                     nb::gil_scoped_release release;
-                    g = pc::general_fuse(a, fuzzy);
+                    g = pc::general_fuse(a, fuzzy, false, simplify);
                 }
                 if (!g.ok)
                     throw std::runtime_error(g.error);
@@ -7246,7 +7246,7 @@ void cad_module(nb::module_ &m) {
                     shapes.emplace_back(um(k));
                 return std::make_pair(shapes, idx);
             },
-            "args"_a, "fuzzy"_a = 0.0,
+            "args"_a, "fuzzy"_a = 0.0, "simplify"_a = false,
             "General fuse of shapes (non-destructive). Returns (the distinct image solids, per argument the "
             "indices of the solids it became - itself when unchanged). Raises when the builder fails.");
         nb::class_<pc::ToleranceSnapshot>(m, "ToleranceSnapshot",

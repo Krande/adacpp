@@ -117,8 +117,11 @@ struct GFResult {
 // Destructive (the default): sub-shapes whose tolerance grows are updated in place, so a face the
 // arguments share with cells outside the operation stays shared (non-destructive mode would copy it,
 // and the cell next door would keep the old face: the partition would no longer be conformal there).
-// Callers that may drop the result restore the tolerances (ToleranceGuard).
-inline GFResult general_fuse(const std::vector<TopoDS_Shape> &args, double fuzzy, bool non_destructive = false) {
+// Callers that may drop the result restore the tolerances (ToleranceSnapshot) or work on copies.
+// simplify: same-domain faces and edges of the result unified (SimplifyResult; off: the splits were checked to
+// match the reference kernel's results without it). Inverted solids are always checked.
+inline GFResult general_fuse(const std::vector<TopoDS_Shape> &args, double fuzzy, bool non_destructive = false,
+                             bool simplify = false) {
     GFResult r;
     r.images.resize(args.size());
     try {
@@ -129,6 +132,7 @@ inline GFResult general_fuse(const std::vector<TopoDS_Shape> &args, double fuzzy
         op.SetArguments(L);
         op.SetRunParallel(Standard_False);
         op.SetNonDestructive(non_destructive ? Standard_True : Standard_False);
+        op.SetCheckInverted(Standard_True);
         if (fuzzy > 0.0)
             op.SetFuzzyValue(fuzzy);
         op.Build();
@@ -136,6 +140,8 @@ inline GFResult general_fuse(const std::vector<TopoDS_Shape> &args, double fuzzy
             r.error = "general fuse failed";
             return r;
         }
+        if (simplify)
+            op.SimplifyResult();
         TopTools_IndexedMapOfShape inres;
         TopExp::MapShapes(op.Shape(), TopAbs_SOLID, inres);
         for (int i = 1; i <= inres.Extent(); ++i)
@@ -230,6 +236,7 @@ inline std::vector<TopoDS_Shape> clip_face(const TopoDS_Shape &face, const TopoD
         op.SetTools(t);
         op.SetRunParallel(Standard_False);
         op.SetNonDestructive(Standard_True);
+        op.SetCheckInverted(Standard_True);
         op.Build();
         if (!op.IsDone() || op.HasErrors())
             return {};
