@@ -159,6 +159,17 @@ solids = _cad.solids
 solids_from_meshes_batch = _cad.solids_from_meshes_batch
 solids_from_polygons_batch = _cad.solids_from_polygons_batch
 split_plates = _cad.split_plates
+PlateState = _cad.PlateState
+general_fuse = _cad.general_fuse
+fuse_unify = _cad.fuse_unify
+shape_bbox = _cad.shape_bbox
+shape_centroid = _cad.shape_centroid
+shapes_from_brep = _cad.shapes_from_brep
+plane_section = _cad.plane_section
+clip_face = _cad.clip_face
+shape_from_brep = _cad.shape_from_brep
+SolidClassifier = _cad.SolidClassifier
+ToleranceSnapshot = _cad.ToleranceSnapshot
 step_bytes_to_glb_bytes = _cad.step_bytes_to_glb_bytes
 step_emit_ifc_brep = _cad.step_emit_ifc_brep
 step_parity = _cad.step_parity
@@ -319,6 +330,17 @@ __all__ = [
     "solids_from_meshes_batch",
     "solids_from_polygons_batch",
     "split_plates",
+    "PlateState",
+    "general_fuse",
+    "fuse_unify",
+    "shape_bbox",
+    "shape_centroid",
+    "shapes_from_brep",
+    "plane_section",
+    "clip_face",
+    "shape_from_brep",
+    "SolidClassifier",
+    "ToleranceSnapshot",
     "step_bytes_to_glb_bytes",
     "step_emit_ifc_brep",
     "step_parity",
