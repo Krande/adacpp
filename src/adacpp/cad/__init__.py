@@ -164,6 +164,7 @@ shape_centroid = _cad.shape_centroid
 shape_from_brep = _cad.shape_from_brep
 shape_type = _cad.shape_type
 shapes_from_brep = _cad.shapes_from_brep
+shares_face = _cad.shares_face
 shell_closed = _cad.shell_closed
 shells = _cad.shells
 solid_from_mesh = _cad.solid_from_mesh
@@ -338,6 +339,7 @@ __all__ = [
     "shape_from_brep",
     "shape_type",
     "shapes_from_brep",
+    "shares_face",
     "shell_closed",
     "shells",
     "solid_from_mesh",

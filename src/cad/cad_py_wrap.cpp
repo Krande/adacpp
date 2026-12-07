@@ -7288,6 +7288,19 @@ void cad_module(nb::module_ &m) {
             },
             "face"_a, "solid"_a, "The faces of `face` clipped to the solid (their parts inside it).");
         m.def(
+            "shares_face",
+            [](const std::vector<ShapeHandle> &a, const std::vector<ShapeHandle> &b) {
+                TopTools_IndexedMapOfShape fa;
+                for (const auto &h : a)
+                    TopExp::MapShapes(h.topods(), TopAbs_FACE, fa);
+                for (const auto &h : b)
+                    for (TopExp_Explorer x(h.topods(), TopAbs_FACE); x.More(); x.Next())
+                        if (fa.Contains(x.Current()))
+                            return true;
+                return false;
+            },
+            "a"_a, "b"_a, "Whether a shape of `a` and a shape of `b` share a face (the same face, not a copy).");
+        m.def(
             "copy_shapes",
             [](const std::vector<ShapeHandle> &shapes) {
                 std::vector<ShapeHandle> o;
