@@ -74,6 +74,7 @@
 #include "mem_tune.h"
 #include "effective_concurrency.h"
 #include "faceted_solid.h"
+#include "edge_analysis.h" // per-edge geometric validity (gaps, duplicates, back-tracks, open shells)
 
 #include <Bnd_Box.hxx>
 #include <Bnd_OBB.hxx>
@@ -3508,6 +3509,115 @@ void write_step_impl(const std::vector<ShapeHandle> &shapes, const std::vector<s
         cs.emplace_back(static_cast<float>(c[0]), static_cast<float>(c[1]), static_cast<float>(c[2]), 1.0f);
     }
     write_shapes_to_step(filename, tshapes, names, cs, unit, schema, "Assembly");
+}
+
+void write_step_solids_impl(const std::vector<ShapeHandle> &shapes, const std::vector<std::string> &names,
+                            const std::string &filename, const std::string &unit,
+                            const std::optional<std::vector<std::array<double, 3>>> &colors,
+                            const std::string &file_name, const std::string &description, const std::string &author,
+                            const std::string &organization, const std::optional<std::string> &assembly_name,
+                            const std::string &schema) {
+    std::vector<TopoDS_Shape> tshapes;
+    tshapes.reserve(shapes.size());
+    for (const auto &s : shapes)
+        tshapes.push_back(s.topods());
+    std::vector<Color> cs;
+    if (colors) {
+        for (const auto &c : *colors)
+            cs.emplace_back(static_cast<float>(c[0]), static_cast<float>(c[1]), static_cast<float>(c[2]), 1.0f);
+    }
+    nb::gil_scoped_release release;
+    write_named_solids_to_step(filename, tshapes, names, cs, unit, file_name, description, author, organization,
+                               assembly_name.value_or(std::string()), schema);
+}
+
+nb::list analyze_edge_validity_impl(const ShapeHandle &sh, int n_shortest, double short_factor, double width_factor,
+                                    int samples) {
+    namespace ea = adacpp::edge_analysis;
+    ea::Options opt;
+    opt.n_shortest = n_shortest;
+    opt.short_factor = short_factor;
+    opt.width_factor = width_factor;
+    opt.samples = std::max(samples, 2);
+    std::vector<ea::BodyReport> reports;
+    {
+        nb::gil_scoped_release release;
+        reports = ea::analyze(sh.topods(), opt);
+    }
+    auto ints = [](const std::vector<int> &v) {
+        nb::list l;
+        for (const int i : v)
+            l.append(i);
+        return l;
+    };
+    nb::list out;
+    for (const ea::BodyReport &r : reports) {
+        nb::dict d;
+        d["index"] = r.index;
+        d["kind"] = r.kind;
+        d["n_faces"] = r.n_faces;
+        d["n_edges"] = r.n_edges;
+        d["n_vertices"] = r.n_vertices;
+        d["valid"] = r.valid;
+        nb::dict status;
+        for (const auto &[name, count] : r.check_status)
+            status[name.c_str()] = count;
+        d["check_status"] = status;
+        nb::list edges;
+        for (const ea::EdgeInfo &e : r.edges) {
+            nb::dict ed;
+            ed["index"] = e.index;
+            ed["length"] = e.length;
+            ed["tolerance"] = e.tolerance;
+            ed["max_deviation"] = e.max_deviation;
+            ed["n_faces"] = e.n_faces;
+            ed["n_uses"] = e.n_uses;
+            ed["degenerated"] = e.degenerated;
+            ed["midpoint"] = nb::make_tuple(e.midpoint[0], e.midpoint[1], e.midpoint[2]);
+            edges.append(ed);
+        }
+        d["edges"] = edges;
+        d["max_deviation"] = r.max_deviation;
+        d["deviation_over_tolerance"] = ints(r.deviation_over_tolerance);
+        d["shortest_edges"] = ints(r.shortest_edges);
+        d["short_edges"] = ints(r.short_edges);
+        nb::list dups;
+        for (const ea::DuplicateEdge &x : r.duplicate_edges) {
+            nb::dict dd;
+            dd["edges"] = nb::make_tuple(x.a, x.b);
+            dd["shared_vertices"] = x.shared_vertices;
+            dd["max_distance"] = x.max_distance;
+            dups.append(dd);
+        }
+        d["duplicate_edges"] = dups;
+        nb::list backs;
+        for (const ea::Backtrack &x : r.backtracking_loops) {
+            nb::dict bd;
+            bd["face"] = x.face;
+            bd["wire"] = x.wire;
+            bd["edges"] = nb::make_tuple(x.edge_a, x.edge_b);
+            bd["same_edge"] = x.same_edge;
+            backs.append(bd);
+        }
+        d["backtracking_loops"] = backs;
+        nb::list widths;
+        for (const ea::FaceWidth &x : r.zero_width_faces) {
+            nb::dict wd;
+            wd["face"] = x.face;
+            wd["area"] = x.area;
+            wd["perimeter"] = x.perimeter;
+            wd["width"] = x.width;
+            wd["tolerance"] = x.tolerance;
+            widths.append(wd);
+        }
+        d["zero_width_faces"] = widths;
+        d["min_face_width"] = r.min_face_width;
+        d["min_width_face"] = r.min_width_face;
+        d["odd_edges"] = ints(r.odd_edges);
+        d["closed"] = r.closed;
+        out.append(d);
+    }
+    return out;
 }
 
 // Native RevolvedAreaSolid (pipe-shell elbows): port of adapy's
@@ -7465,6 +7575,29 @@ void cad_module(nb::module_ &m) {
           "schema"_a = "AP214",
           "Write shapes (with per-shape name + RGB color) to a STEP file with "
           "OCAF names/colors via adacpp's bundled OCCT (no pythonocc needed).");
+
+    m.def("write_step_solids", &write_step_solids_impl, "shapes"_a, "names"_a, "filename"_a, "unit"_a = "m",
+          "colors"_a = nb::none(), "file_name"_a = "", "description"_a = "", "author"_a = "", "organization"_a = "",
+          "assembly_name"_a = nb::none(), "schema"_a = "AP214",
+          "Write each shape (in metres) as its own named STEP product, with no assembly root unless "
+          "`assembly_name` is given. `unit` ('m' or 'mm') is the length unit the file declares; 'mm' "
+          "scales the geometry by 1000 so the numbers match it. `colors` is None or one RGB (0..1) per "
+          "shape. `file_name` (default: the file's name) and `description` fill FILE_NAME and "
+          "FILE_DESCRIPTION; `author` and `organization` go into FILE_NAME too. `schema` is AP214, "
+          "AP203 or AP242. Read back with read_step_shapes (shape + product name).");
+
+    m.def("analyze_edge_validity", &analyze_edge_validity_impl, "shape"_a, "n_shortest"_a = 5, "short_factor"_a = 10.0,
+          "width_factor"_a = 10.0, "samples"_a = 23,
+          "Per-edge geometric validity of each solid of `shape` (each shell when it has no solids, else "
+          "the whole shape), as a list of plain dicts. Per body: `edges` (per edge: length, tolerance, "
+          "max_deviation = max 3D-curve-to-pcurve distance over its faces, as ShapeAnalysis_Edge measures "
+          "it, n_faces, n_uses, midpoint), `deviation_over_tolerance`, `shortest_edges` (the n_shortest "
+          "shortest), `short_edges` (length < short_factor * tolerance), `duplicate_edges` (two "
+          "single-use edges along the same curve between the same points), `backtracking_loops` "
+          "(consecutive wire edges that run back along each other), `zero_width_faces` (2*area/perimeter "
+          "<= width_factor * face tolerance) and `min_face_width`, `odd_edges` / `closed` (an edge used "
+          "an odd number of times leaves the shell open), and `valid` + `check_status` (BRepCheck status "
+          "name -> count). Edge and face indices are 0-based in TopExp::MapShapes order of the body.");
 
     m.def("serialize_brep", &serialize_brep_impl, "shape"_a,
           "Serialize a shape to OCCT BRepTools_ShapeSet text (FormatNb 2) — the "
