@@ -28,11 +28,84 @@ manifold::Manifold to_manifold(const TessMesh &m) {
     return manifold::Manifold(gl);
 }
 
+// Unit normal and first corner of triangle `t` (an index into m.indices); false when degenerate.
+bool tri_plane(const TessMesh &m, size_t t, std::array<double, 3> &n, std::array<double, 3> &p0) {
+    const float *q0 = &m.positions[3 * m.indices[t]], *q1 = &m.positions[3 * m.indices[t + 1]],
+                *q2 = &m.positions[3 * m.indices[t + 2]];
+    const double u[3] = {double(q1[0]) - q0[0], double(q1[1]) - q0[1], double(q1[2]) - q0[2]};
+    const double v[3] = {double(q2[0]) - q0[0], double(q2[1]) - q0[1], double(q2[2]) - q0[2]};
+    n = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
+    const double ln = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    if (!(ln > 0))
+        return false;
+    for (double &x : n)
+        x /= ln;
+    p0 = {q0[0], q0[1], q0[2]};
+    return true;
+}
+
+// Whether some face of the cutter `b` lies NEAR a face of the host `a` without lying ON it: the two
+// face the same way and every corner of the host's face is within `band` of the cutter face's plane,
+// but not all of them within `exact` (float rounding of one plane meshed twice). That is the cutter
+// the sliver tolerance is for: a snipe tessellated from its own frame meets the plate's end face
+// only to a few micrometres. A cutter none of whose faces is like that -- a tube's bore, its wall
+// concentric with the tube's and 20 mm off it, its ends run past the tube's -- has nothing to leave
+// a sliver against, and growing it only distorts it: it widened the bore, and the ring of bore
+// vertices lying exactly in the tube's end plane (the bore's sweep station there) moved a
+// micrometre off it, so the cut left the tube's ends with degenerate triangles, not watertight.
+bool cutter_near_host(const TessMesh &a, const TessMesh &b, double band, double exact) {
+    using V = std::array<double, 3>;
+    // host triangles bucketed by quantized unit normal; a cutter face looks in the 27 cells around its
+    // own (a cell, 1/64, is far wider than the parallel tolerance)
+    constexpr double Q = 64.0;
+    auto key = [](const V &n) {
+        return std::array<int, 3>{(int) std::lround(n[0] * Q), (int) std::lround(n[1] * Q),
+                                  (int) std::lround(n[2] * Q)};
+    };
+    std::map<std::array<int, 3>, std::vector<size_t>> cells;
+    std::vector<V> hn(a.indices.size() / 3);
+    for (size_t t = 0; t + 2 < a.indices.size(); t += 3) {
+        V n, p;
+        if (!tri_plane(a, t, n, p))
+            continue;
+        hn[t / 3] = n;
+        cells[key(n)].push_back(t);
+    }
+    for (size_t t = 0; t + 2 < b.indices.size(); t += 3) {
+        V n, p0;
+        if (!tri_plane(b, t, n, p0))
+            continue;
+        const auto k = key(n);
+        for (int i = -1; i <= 1; ++i)
+            for (int j = -1; j <= 1; ++j)
+                for (int l = -1; l <= 1; ++l) {
+                    const auto it = cells.find({k[0] + i, k[1] + j, k[2] + l});
+                    if (it == cells.end())
+                        continue;
+                    for (size_t h : it->second) {
+                        const V &m = hn[h / 3];
+                        if (m[0] * n[0] + m[1] * n[1] + m[2] * n[2] < 1.0 - 1e-6)
+                            continue;
+                        double dmax = 0;
+                        for (int c = 0; c < 3; ++c) {
+                            const float *q = &a.positions[3 * a.indices[h + c]];
+                            dmax = std::max(
+                                dmax, std::abs((q[0] - p0[0]) * n[0] + (q[1] - p0[1]) * n[1] + (q[2] - p0[2]) * n[2]));
+                        }
+                        if (dmax <= band && dmax > exact)
+                            return true;
+                    }
+                }
+    }
+    return false;
+}
+
 // `b` offset outward by `rel` of `a`'s bounding-box diagonal: every vertex moved so that each of the
 // distinct planes meeting at it moves out by that distance (the least-squares solution of
 // n_i . u = d over its faces' unit normals) -- an exact offset at the corners of a convex polyhedral
 // cutter, sharp wedges included, where a moved-along-the-average-normal vertex barely moves the
-// faces of an acute corner. False when either mesh is degenerate (the caller then cuts with `b`).
+// faces of an acute corner. False when either mesh is degenerate, or when no face of `b` lies near
+// but not on a face of `a` (cutter_near_host); the caller then cuts with `b` as it is.
 bool grow_cutter(const TessMesh &a, const TessMesh &b, double rel, TessMesh &out) {
     double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
     for (size_t i = 0; i + 2 < a.positions.size(); i += 3)
@@ -45,6 +118,14 @@ bool grow_cutter(const TessMesh &a, const TessMesh &b, double rel, TessMesh &out
     if (!std::isfinite(diag) || diag <= 0)
         return false;
     const double d = rel * diag;
+    // `exact`: a few float ulps of the largest coordinate (both meshes are about the root's local
+    // origin, so it stays small far from the world origin)
+    double big = 0;
+    for (const TessMesh *m : {&a, &b})
+        for (float x : m->positions)
+            big = std::max(big, (double) std::abs(x));
+    if (!cutter_near_host(a, b, 2 * d, 4 * big * std::ldexp(1.0, -23)))
+        return false;
     // weld by exact position (a soup repeats its corners per triangle); per vertex, its distinct planes
     using N = std::array<double, 3>;
     std::map<std::array<float, 3>, std::vector<N>> planes;
@@ -122,7 +203,8 @@ bool mesh_boolean(int op, const TessMesh &a, const TessMesh &b, TessMesh &out) {
     // pushed out along its vertex normal by 5e-6 of the host's size (4 um on a 0.8 m plate), which
     // moves each face of a convex cutter out by about that much: slivers thinner than it go, as a
     // CAD kernel's tolerance merges them, and a cut that really leaves material leaves all of it
-    // but that.
+    // but that. Only a cutter with a face near (not on) a host face is grown: a tube's bore, say,
+    // is cut as it is (see cutter_near_host).
     TessMesh grown;
     const TessMesh *cut = &b;
     if (op != 1 && op != 2)
