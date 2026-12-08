@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.55.0 (2026-12-08)
+
+### Features
+
+- Native plate partition core, exact IFC sweeps and tolerance/boolean robustness
+  ([#103](https://github.com/Krande/adacpp/pull/103),
+  [`a48df8d`](https://github.com/Krande/adacpp/commit/a48df8df379cf600682951e4cc7765c07cea0eff))
+
+
 ## v0.54.1 (2026-12-04)
 
 ### Bug Fixes
