@@ -122,6 +122,21 @@ jobs:
       - name: build + smoke-test the extrusion expander embind module
         run: pixi run -e wasm test-extrude-wasm
 
+      # The per-element mesh quality module (adacpp_meshq): every element type against the mesher's numpy
+      # reference fixture, element by element, plus the error contract. Standalone from Pyodide.
+      - name: build + test the mesh quality embind module
+        run: pixi run -e wasm test-meshq-wasm
+
+      - name: upload the adacpp_meshq module (for the viewer's mesh inspector)
+        uses: actions/upload-artifact@v7
+        with:
+          name: adacpp_meshq-wasm
+          path: |
+            build-wasm-meshq/wasm_output/adacpp_meshq.js
+            build-wasm-meshq/wasm_output/adacpp_meshq.wasm
+            build-wasm-meshq/wasm_output/adacpp_meshq.d.ts
+          if-no-files-found: error
+
       # The FEA kernels (load combinations, derived components, envelopes). The node harness checks
       # every output byte against an exact JS reference, and the same C++ compiled to wasm+SIMD runs
       # the native unit tests too -- the browser engine must agree with the server to the bit.

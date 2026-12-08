@@ -135,6 +135,43 @@ if(BUILD_CLASH_WASM)
     return() # standalone target
 endif()
 
+# Per-element mesh quality (scaled Jacobian, aspect ratio, inverted) as a STANDALONE embind wasm
+# module, independent of Pyodide: mesh_quality.h is header-only arithmetic, so nothing else links.
+# The browser's mesh inspector loads it next to the viewer; the worker runs the same code through
+# adacpp.cad.mesh_quality. JS contract: wasm-types/README.md.
+if(BUILD_MESHQ_WASM)
+    add_executable(
+        adacpp_meshq
+        ${CMAKE_SOURCE_DIR}/src/geom/neutral/meshq_wasm.cpp
+    )
+    set_target_properties(
+        adacpp_meshq
+        PROPERTIES OUTPUT_NAME "adacpp_meshq" SUFFIX ".js"
+    )
+    # bad input -> a JS Error with the message (real EH, as adacpp_fea); no fused multiply-add, so
+    # the arithmetic rounds as the numpy reference and the native build do.
+    target_compile_options(
+        adacpp_meshq
+        PRIVATE -ffp-contract=off -fwasm-exceptions
+    )
+    target_link_options(
+        adacpp_meshq
+        PRIVATE
+            "-lembind"
+            "-fwasm-exceptions"
+            "-sALLOW_MEMORY_GROWTH=1"
+            "-sMAXIMUM_MEMORY=4294967296"
+            "-sMODULARIZE=1"
+            "-sEXPORT_ES6=1"
+            "-sEXPORT_NAME=createAdacppMeshq"
+            "-sENVIRONMENT=web,worker,node"
+            "--emit-tsd"
+            "adacpp_meshq.d.ts"
+            "-sSTACK_SIZE=1048576"
+    )
+    return() # standalone target
+endif()
+
 # Prismatic extrusion expansion as a STANDALONE embind wasm module. The leanest of the set: the
 # expander in ngeom_extrude.h is header-only, so this links no libtess2, no meshoptimizer, no
 # manifold and no OCCT — just the arithmetic that turns a section table plus per-instance frames

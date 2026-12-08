@@ -57,10 +57,17 @@ ImprintedFace = _cad.ImprintedFace
 Mesh = _cad.Mesh
 MeshType = _cad.MeshType
 PcurveData = _cad.PcurveData
+PlateSplit = _cad.PlateSplit
+PlateSplitOut = _cad.PlateSplitOut
+PlateState = _cad.PlateState
 ShapeHandle = _cad.ShapeHandle
+SolidClassifier = _cad.SolidClassifier
 StepNgeomStream = _cad.StepNgeomStream
 StepRootMeta = _cad.StepRootMeta
 StepShapeData = _cad.StepShapeData
+SweepCutResult = _cad.SweepCutResult
+ToleranceSnapshot = _cad.ToleranceSnapshot
+TopoIndex = _cad.TopoIndex
 area = _cad.area
 bbox = _cad.bbox
 blobs_to_ifc = _cad.blobs_to_ifc
@@ -89,6 +96,9 @@ build_swept_disk_solid = _cad.build_swept_disk_solid
 build_torus = _cad.build_torus
 build_wire = _cad.build_wire
 center_of_mass = _cad.center_of_mass
+clip_face = _cad.clip_face
+copy_shapes = _cad.copy_shapes
+cut_cell_by_edge_extrusion = _cad.cut_cell_by_edge_extrusion
 cut_surfaces = _cad.cut_surfaces
 distance = _cad.distance
 edges = _cad.edges
@@ -99,10 +109,16 @@ face_plane = _cad.face_plane
 face_surface_type = _cad.face_surface_type
 face_to_advanced_face = _cad.face_to_advanced_face
 faces = _cad.faces
+fill_and_recut = _cad.fill_and_recut
+fill_and_recut_bodies = _cad.fill_and_recut_bodies
+fill_and_recut_extrude = _cad.fill_and_recut_extrude
 find_beam_joints = _cad.find_beam_joints
 fit_bspline_face_from_grid = _cad.fit_bspline_face_from_grid
 free_faces = _cad.free_faces
 from_topods_pointer = _cad.from_topods_pointer
+fuse_conformal = _cad.fuse_conformal
+fuse_unify = _cad.fuse_unify
+general_fuse = _cad.general_fuse
 ifc_member_records_version = _cad.ifc_member_records_version
 ifc_schema_entity = _cad.ifc_schema_entity
 ifc_schema_enum = _cad.ifc_schema_enum
@@ -112,6 +128,7 @@ imprint_advanced_faces = _cad.imprint_advanced_faces
 imprint_planar_faces = _cad.imprint_planar_faces
 is_planar_face = _cad.is_planar_face
 is_valid = _cad.is_valid
+last_stream_ifc_to_glb_report = _cad.last_stream_ifc_to_glb_report
 loft_profiles = _cad.loft_profiles
 make_box = _cad.make_box
 make_cylinder = _cad.make_cylinder
@@ -120,7 +137,9 @@ make_halfspace = _cad.make_halfspace
 make_sphere = _cad.make_sphere
 make_volumes_from_faces = _cad.make_volumes_from_faces
 make_wire = _cad.make_wire
+max_tolerance = _cad.max_tolerance
 merge_cells = _cad.merge_cells
+mesh_quality = _cad.mesh_quality
 mesh_spike_stats = _cad.mesh_spike_stats
 meshopt_decode_index_sequence = _cad.meshopt_decode_index_sequence
 meshopt_decode_vertex_buffer = _cad.meshopt_decode_vertex_buffer
@@ -131,6 +150,7 @@ ngeom_mesh_record_tags = _cad.ngeom_mesh_record_tags
 ngeom_to_ifc_body_spf = _cad.ngeom_to_ifc_body_spf
 non_manifold_merge = _cad.non_manifold_merge
 obb = _cad.obb
+plane_section = _cad.plane_section
 point_in_solid = _cad.point_in_solid
 polygon_face = _cad.polygon_face
 read_step_bytes = _cad.read_step_bytes
@@ -140,7 +160,13 @@ section_with_plane = _cad.section_with_plane
 serialize = _cad.serialize
 serialize_brep = _cad.serialize_brep
 sew_faces = _cad.sew_faces
+shape_bbox = _cad.shape_bbox
+shape_centroid = _cad.shape_centroid
+shape_from_brep = _cad.shape_from_brep
 shape_type = _cad.shape_type
+shapes_from_brep = _cad.shapes_from_brep
+shares_face = _cad.shares_face
+shell_closed = _cad.shell_closed
 shells = _cad.shells
 solid_from_mesh = _cad.solid_from_mesh
 solid_from_polygons = _cad.solid_from_polygons
@@ -148,6 +174,7 @@ solid_from_polygons_route = _cad.solid_from_polygons_route
 solids = _cad.solids
 solids_from_meshes_batch = _cad.solids_from_meshes_batch
 solids_from_polygons_batch = _cad.solids_from_polygons_batch
+split_plates = _cad.split_plates
 step_bytes_to_glb_bytes = _cad.step_bytes_to_glb_bytes
 step_emit_ifc_brep = _cad.step_emit_ifc_brep
 step_parity = _cad.step_parity
@@ -164,11 +191,13 @@ stream_step_to_mesh = _cad.stream_step_to_mesh
 stream_step_to_meshes = _cad.stream_step_to_meshes
 stream_step_to_ngeom = _cad.stream_step_to_ngeom
 stream_step_to_step = _cad.stream_step_to_step
+sweep_cut = _cad.sweep_cut
 tess_tracks = _cad.tess_tracks
 tessellate = _cad.tessellate
 tessellate_batch = _cad.tessellate_batch
 tessellate_box = _cad.tessellate_box
 tessellate_stream = _cad.tessellate_stream
+tighten_tolerance = _cad.tighten_tolerance
 to_topods_pointer = _cad.to_topods_pointer
 transform = _cad.transform
 triangulate_polygon = _cad.triangulate_polygon
@@ -179,6 +208,7 @@ wire_points = _cad.wire_points
 wires = _cad.wires
 write_glb_bytes = _cad.write_glb_bytes
 write_step = _cad.write_step
+write_topo_glb = _cad.write_topo_glb
 
 # Compiled only in the native build (the #ifndef __EMSCRIPTEN__ guards in
 # cad_py_wrap.cpp). Bound to a stub rather than skipped, so this module's surface and
@@ -203,10 +233,17 @@ __all__ = [
     "Mesh",
     "MeshType",
     "PcurveData",
+    "PlateSplit",
+    "PlateSplitOut",
+    "PlateState",
     "ShapeHandle",
+    "SolidClassifier",
     "StepNgeomStream",
     "StepRootMeta",
     "StepShapeData",
+    "SweepCutResult",
+    "ToleranceSnapshot",
+    "TopoIndex",
     "area",
     "bbox",
     "blobs_to_ifc",
@@ -235,6 +272,9 @@ __all__ = [
     "build_torus",
     "build_wire",
     "center_of_mass",
+    "clip_face",
+    "copy_shapes",
+    "cut_cell_by_edge_extrusion",
     "cut_surfaces",
     "distance",
     "edges",
@@ -245,10 +285,16 @@ __all__ = [
     "face_surface_type",
     "face_to_advanced_face",
     "faces",
+    "fill_and_recut",
+    "fill_and_recut_bodies",
+    "fill_and_recut_extrude",
     "find_beam_joints",
     "fit_bspline_face_from_grid",
     "free_faces",
     "from_topods_pointer",
+    "fuse_conformal",
+    "fuse_unify",
+    "general_fuse",
     "glb_diff",
     "ifc_member_records_version",
     "ifc_schema_entity",
@@ -259,6 +305,7 @@ __all__ = [
     "imprint_planar_faces",
     "is_planar_face",
     "is_valid",
+    "last_stream_ifc_to_glb_report",
     "loft_profiles",
     "make_box",
     "make_cylinder",
@@ -267,7 +314,9 @@ __all__ = [
     "make_sphere",
     "make_volumes_from_faces",
     "make_wire",
+    "max_tolerance",
     "merge_cells",
+    "mesh_quality",
     "mesh_spike_stats",
     "meshopt_decode_index_sequence",
     "meshopt_decode_vertex_buffer",
@@ -278,6 +327,7 @@ __all__ = [
     "ngeom_to_ifc_body_spf",
     "non_manifold_merge",
     "obb",
+    "plane_section",
     "point_in_solid",
     "polygon_face",
     "read_step_bytes",
@@ -287,7 +337,13 @@ __all__ = [
     "serialize",
     "serialize_brep",
     "sew_faces",
+    "shape_bbox",
+    "shape_centroid",
+    "shape_from_brep",
     "shape_type",
+    "shapes_from_brep",
+    "shares_face",
+    "shell_closed",
     "shells",
     "solid_from_mesh",
     "solid_from_polygons",
@@ -295,6 +351,7 @@ __all__ = [
     "solids",
     "solids_from_meshes_batch",
     "solids_from_polygons_batch",
+    "split_plates",
     "step_bytes_to_glb_bytes",
     "step_emit_ifc_brep",
     "step_parity",
@@ -311,11 +368,13 @@ __all__ = [
     "stream_step_to_meshes",
     "stream_step_to_ngeom",
     "stream_step_to_step",
+    "sweep_cut",
     "tess_tracks",
     "tessellate",
     "tessellate_batch",
     "tessellate_box",
     "tessellate_stream",
+    "tighten_tolerance",
     "to_topods_pointer",
     "transform",
     "triangulate_polygon",
@@ -326,4 +385,5 @@ __all__ = [
     "wires",
     "write_glb_bytes",
     "write_step",
+    "write_topo_glb",
 ]

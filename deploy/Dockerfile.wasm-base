@@ -20,6 +20,8 @@
 #   wasm/adacpp_ifc_glb.{js,wasm}      no-pyodide IFC->GLB embind module (viewer in-browser convert)
 #   wasm/adacpp_brep_writer.{js,wasm}  no-pyodide STEP<->IFC B-rep writer embind module
 #   wasm/adacpp_extrude.{js,wasm}      prismatic-extrusion expander embind module
+#   wasm/adacpp_meshq.{js,wasm}        per-element mesh quality embind module (sj / ar / inverted)
+#   wasm/adacpp_meshq.{js,wasm}        per-element mesh quality embind module (sj / ar / inverted)
 #   wasm/adacpp_fea.{js,wasm}          FEA kernels embind module (load combinations, derived
 #                                      components, envelopes over AFBL/AFEL strides; WASMFS + OPFS)
 #   wasm/adacpp_clash.{js,wasm}        convex-contact clash embind module (coal: contacts between

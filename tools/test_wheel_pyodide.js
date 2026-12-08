@@ -119,6 +119,27 @@ async function main() {
             check("every name in __all__ resolves", unresolvable.length === 0, JSON.stringify(unresolvable));
     }
 
+    // ---- ada.topo@1: the locator the browser resolves journal entries with is the native one ----
+    console.log("\n[topo] TopoIndex.locate in the wheel");
+    {
+        const py = await fresh(wheel);
+        py.runPython(`
+import adacpp.cad as cad
+q = [(0,0,0),(1,0,0),(1,1,0),(0,1,0),(0,0,1),(1,0,1),(1,1,1),(0,1,1)]
+quads = [(0,3,2,1),(4,5,6,7),(0,1,5,4),(2,3,7,6),(1,2,6,5),(0,4,7,3)]
+faces = [(i, [c for t in ((a,b,cc),(a,cc,d)) for k in t for c in q[k]]) for i,(a,b,cc,d) in enumerate(quads)]
+topo = {"cells": [{"point": [0.5,0.5,0.5], "centroid": [0.5,0.5,0.5], "volume": 1.0, "faces": faces}],
+        "faces": [], "edges": [], "vertices": [{"id": i, "p": list(p)} for i, p in enumerate(q)]}
+ix = cad.TopoIndex(topo)
+`);
+        const r = pyjson(
+            py, "TopoIndex.locate",
+            "[ix.locate('cell', (0.5,0.5,0.5))['status'], ix.locate('cell', (2,0,0))['status'], ix.locate('vertex', (1,1,1))['id']]");
+        if (r)
+            check("cell inside ok, outside none, vertex by point",
+                  JSON.stringify(r) === JSON.stringify([ "ok", "none", 6 ]), JSON.stringify(r));
+    }
+
     // ---- group 2: bindings compiled out of wasm degrade at the CALL, with a reason ----
     console.log("\n[optional] native-only bindings degrade gracefully");
     {

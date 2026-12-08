@@ -957,6 +957,17 @@ public:
             return std::string(p->args[0].s);
         return {};
     }
+    // The product's Name (arg 2 of an IfcRoot) and entity type, for reports. Empty when absent.
+    std::string product_name(long pid) {
+        const Instance *p = inst(pid);
+        if (p && p->args.size() > 2 && p->args[2].kind == adacpp::step::Kind::Str)
+            return std::string(p->args[2].s);
+        return {};
+    }
+    std::string product_type(long pid) {
+        const Instance *p = inst(pid);
+        return p ? std::string(p->type) : std::string();
+    }
 
     // What a product IS, without building what it looks like (see MemberInfo).
     //

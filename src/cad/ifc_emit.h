@@ -1,16 +1,17 @@
 // Native IFC4 advanced-B-rep emitter (Phase 1 of the native streaming STEP->IFC writer;
 // see dap plan/v3/spec_native_streaming_ifc.md). Emits the SPF lines for ONE solid's geometry
 // from the C++ neutral form (ng::NgeomRoot) into a string buffer, allocating entity ids from a
-// running counter starting at `start_id`. Children-before-parents, IFC4 positional schema order —
+// running counter starting at `start_id`. Children-before-parents, IFC4 positional schema order â€”
 // a port of adapy's ada/cadit/step/write/stream_step_to_ifc.py `_IfcBrepEmitter`, but consuming
 // ng:: (not ada.geom), so it is the SAME geometry the mesh/glb streamers already read.
 //
 // ng:: is tessellation-oriented and lossy for IFC metadata (flat knot vectors, dropped
-// curve_form/self_intersect/knot_spec) — so this re-compacts U->(knots,mults) and defaults the
+// curve_form/self_intersect/knot_spec) â€” so this re-compacts U->(knots,mults) and defaults the
 // dropped enums. Geometrically faithful (IfcOpenShell loads + tessellates from degree+ctrl+U+w),
 // NOT byte-identical to the STEP-derived Python output. See the spec's "Phase 1 finding".
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -66,6 +67,7 @@ inline void compact_knots(const std::vector<double> &U, std::vector<double> &kno
 struct EmitStats {
     long faces_in = 0, faces_out = 0, faces_dropped = 0;
     long edges_analytic = 0, edges_polyline_approx = 0, edges_degenerate = 0;
+    long sweeps_faceted = 0;                            // sweeps with no fixed reference, written as an IfcFacetedBrep
     std::unordered_map<std::string, long> drop_reasons; // e.g. "surface:unknown", "loop:empty"
     void drop(const std::string &why) {
         ++faces_dropped;
@@ -77,7 +79,7 @@ class BrepEmitter {
 public:
     // `tf` = optional row-major 4x4 baked into every point/dir (instance world placement); null =
     // identity. deflection/angular drive the discretize->IfcPolyline fallback for curves with no
-    // analytic IFC entity (hyperbola/parabola/composite/trimmed) — faithful to tolerance, never a
+    // analytic IFC entity (hyperbola/parabola/composite/trimmed) â€” faithful to tolerance, never a
     // wrong straight chord.
     explicit BrepEmitter(long start_id, const double *tf = nullptr, double deflection = 2.0, double angular_deg = 20.0)
         : nid_(start_id), tf_(tf), deflection_(deflection), angular_(angular_deg * PI / 180.0) {}
@@ -103,9 +105,9 @@ public:
         return emit_faces_brep(out, root.faces);
     }
 
-    // Emit a NgeomRoot as its native IFC solid — advanced-brep for face sets, else the ANALYTIC form
+    // Emit a NgeomRoot as its native IFC solid â€” advanced-brep for face sets, else the ANALYTIC form
     // (IfcExtrudedAreaSolid / IfcRevolvedAreaSolid / IfcSweptDiskSolid / IfcCsgSolid(sphere) /
-    // IfcBooleanResult) — the inverse of the IFC reader, so a native round-trip keeps the CSG analytic
+    // IfcBooleanResult) â€” the inverse of the IFC reader, so a native round-trip keeps the CSG analytic
     // (never tessellated). Sets `rep_type` to the matching IfcShapeRepresentation.RepresentationType.
     // Returns the solid item id, or 0 if unrepresentable.
     long emit_solid(std::string &out, const NgeomRoot &root, std::string &rep_type) {
@@ -132,7 +134,7 @@ public:
         }
         if (root.sweep) {
             rep_type = "AdvancedSweptSolid";
-            return emit_swept_disk(out, *root.sweep);
+            return emit_sweep(out, *root.sweep, &rep_type);
         }
         if (root.trimesh) {
             rep_type = "Tessellation";
@@ -211,10 +213,18 @@ private:
         return emit(out, "IfcPolyline(" + refs(ids) + ")");
     }
     // planar profile face -> IfcArbitraryClosedProfileDef (+ voids). 0 if no usable outer loop.
-    long profile_def(std::string &out, const FaceSurfaceN &pf) {
+    // `rot90`: the outline turned a quarter (u, v) -> (v, -u), for a sweep whose fixed reference is
+    // the profile's local y rather than its x (see emit_sweep).
+    long profile_def(std::string &out, const FaceSurfaceN &pf, bool rot90 = false) {
         if (pf.bounds.empty() || !pf.bounds[0].loop)
             return 0;
-        std::vector<Vec3> outer = pf.bounds[0].loop->discretize(deflection_, angular_);
+        auto turned = [rot90](std::vector<Vec3> pts) {
+            if (rot90)
+                for (Vec3 &p : pts)
+                    p = Vec3{p.y, -p.x, p.z};
+            return pts;
+        };
+        std::vector<Vec3> outer = turned(pf.bounds[0].loop->discretize(deflection_, angular_));
         if (outer.size() < 3)
             return 0;
         long curve = polyline2d(out, outer);
@@ -222,7 +232,7 @@ private:
         for (size_t i = 1; i < pf.bounds.size(); ++i) {
             if (!pf.bounds[i].loop)
                 continue;
-            std::vector<Vec3> h = pf.bounds[i].loop->discretize(deflection_, angular_);
+            std::vector<Vec3> h = turned(pf.bounds[i].loop->discretize(deflection_, angular_));
             if (h.size() >= 3)
                 holes.push_back(polyline2d(out, h));
         }
@@ -257,35 +267,203 @@ private:
         long prim = emit(out, "IfcSphere(#" + std::to_string(pos) + "," + ifc_real(sp.radius) + ")");
         return emit(out, "IfcCsgSolid(#" + std::to_string(prim) + ")");
     }
-    // A disk/annulus swept along a directrix -> IfcSweptDiskSolid(Directrix, Radius, InnerRadius). The
-    // radius is recovered from the circular profile; origin[] (frame-applied) is the directrix.
-    long emit_swept_disk(std::string &out, const SweepN &sw) {
+    // Radius of a ring of points about `c` when they sample one circle (every point on it, relative
+    // 1e-6, and no gap over 45 degrees between neighbours), else -1. The gap test matters: a centred
+    // rectangle's four corners are on a circle too.
+    static double ring_radius(const std::vector<Vec3> &ring, const Vec3 &c) {
+        if (ring.size() < 3)
+            return -1.0;
+        double r0 = (ring[0] - c).norm();
+        if (r0 <= 1e-12)
+            return -1.0;
+        for (size_t i = 0; i < ring.size(); ++i) {
+            const Vec3 a = ring[i] - c, b = ring[(i + 1) % ring.size()] - c;
+            if (std::abs(a.norm() - r0) > 1e-6 * std::max(1.0, r0))
+                return -1.0;
+            double cosg = a.dot(b) / (a.norm() * b.norm());
+            if (cosg < std::cos(PI / 4.0) - 1e-12)
+                return -1.0;
+        }
+        return r0;
+    }
+
+    // A profile swept along a directrix. Two IFC forms, each read back by IfcResolver to the same
+    // SweepN, so the round trip is exact:
+    //  * a disk / concentric annulus -> IfcSweptDiskSolid(Directrix, Radius, InnerRadius);
+    //  * any other profile whose stations follow ONE fixed reference direction (the profile's local x,
+    //    or its local y: then the outline is written turned a quarter) ->
+    //    IfcFixedReferenceSweptAreaSolid(SweptArea, $, Directrix, $, $, FixedReference).
+    // A sweep that fits neither (its section frame twists off any fixed reference) is written as an
+    // IfcFacetedBrep of its stations (rep_type "Brep", counted in stats().sweeps_faceted), never
+    // dropped and never a disk of the wrong section (a 40 x 420 flat bar used to come out as a 211 mm
+    // round bar).
+    long emit_sweep(std::string &out, const SweepN &sw, std::string *rep_type = nullptr) {
         if (sw.origin.size() < 2 || !sw.profile || sw.profile->bounds.empty() || !sw.profile->bounds[0].loop)
             return 0;
         std::vector<Vec3> ring = sw.profile->bounds[0].loop->discretize(deflection_, angular_);
         if (ring.size() < 3)
             return 0;
-        Vec3 c{0, 0, 0};
-        for (const Vec3 &p : ring)
-            c = c + p;
-        c = c * (1.0 / (double) ring.size());
-        double radius = (ring[0] - c).norm();
-        if (radius <= 1e-9)
-            return 0;
-        double inner = 0.0;
-        if (sw.profile->bounds.size() > 1 && sw.profile->bounds[1].loop) {
-            std::vector<Vec3> ih = sw.profile->bounds[1].loop->discretize(deflection_, angular_);
-            if (ih.size() >= 3)
-                inner = (ih[0] - c).norm();
-        }
         std::vector<Vec3> dpts;
         dpts.reserve(sw.origin.size());
         for (const Vec3 &o : sw.origin)
             dpts.push_back(sw.frame.to_world(o.x, o.y, o.z));
+
+        // A swept disk is centred on its directrix: the profile must be a circle about the local origin.
+        const Vec3 c{0, 0, 0};
+        double radius = ring_radius(ring, c);
+        double inner = 0.0;
+        // a polygon outline is a polygon (written exactly below), never read as a circle
+        bool disk = radius > 1e-9 && !sw.profile->bounds[0].loop->is_poly;
+        if (disk && sw.profile->bounds.size() > 1) {
+            inner = -1.0;
+            if (sw.profile->bounds.size() == 2 && sw.profile->bounds[1].loop)
+                inner = ring_radius(sw.profile->bounds[1].loop->discretize(deflection_, angular_), c);
+            disk = inner > 1e-9 && inner < radius;
+        }
+        if (disk) {
+            long directrix = polyline3d(out, dpts);
+            std::string inner_s = inner > 1e-9 ? ("," + ifc_real(inner)) : ",$";
+            return emit(out,
+                        "IfcSweptDiskSolid(#" + std::to_string(directrix) + "," + ifc_real(radius) + inner_s + ",$,$)");
+        }
+
+        const size_t n = sw.origin.size();
+        if (sw.dir_x.size() != n || sw.dir_y.size() != n)
+            return 0;
+        auto rot = [&](const Vec3 &v) { return sw.frame.x * v.x + sw.frame.y * v.y + sw.frame.z * v.z; };
+        auto angle = [](const Vec3 &u, const Vec3 &v) { return std::atan2(u.cross(v).norm(), u.dot(v)); };
+        // unit chord directions of the directrix (a zero-length chord borrows its neighbour's)
+        std::vector<Vec3> chord(n - 1);
+        for (size_t i = 0; i + 1 < n; ++i) {
+            Vec3 d = dpts[i + 1] - dpts[i];
+            chord[i] = d.norm() > 1e-12 ? d.normalized() : (i ? chord[i - 1] : Vec3{0, 0, 0});
+        }
+        // Each station's own tangent is its section normal x cross y (the producer's exact path tangent,
+        // or the reader's central difference: either is fine). It must point along the path: inside
+        // the corner between the chords into and out of the station, or at an end within the next
+        // chord's turn of its one chord. A tangent ESTIMATE is never compared with an exact one, so
+        // a straight run meeting an arc (exact tangent != central difference there) is no failure.
+        const double tol = 1e-4;
+        auto along_path = [&](size_t i, const Vec3 &t) {
+            if (n == 2)
+                return angle(t, chord[0]) <= tol;
+            if (i == 0)
+                return angle(t, chord[0]) <= angle(chord[0], chord[1]) + tol;
+            if (i == n - 1)
+                return angle(t, chord[n - 2]) <= angle(chord[n - 3], chord[n - 2]) + tol;
+            const Vec3 &din = chord[i - 1], &dout = chord[i];
+            return angle(t, din) + angle(t, dout) <= angle(din, dout) + tol;
+        };
+        // Is every station's (a, b) axis pair the fixed reference projected off the station's tangent
+        // (and t x that)? A planar path with the reference along its plane normal always is: the
+        // projection is the normal itself, whatever the in-plane tangent.
+        auto fixed_ref = [&](const std::vector<Vec3> &a, const std::vector<Vec3> &b, double sb, Vec3 &fr) {
+            fr = rot(a[0]).normalized();
+            for (size_t i = 0; i < n; ++i) {
+                const Vec3 A = rot(a[i]).normalized(), B = rot(b[i]).normalized() * sb;
+                Vec3 t = A.cross(B);
+                if (std::abs(t.norm() - 1.0) > tol || !along_path(i, t.normalized()))
+                    return false;
+                t = t.normalized();
+                Vec3 dx = fr - t * t.dot(fr);
+                if (dx.norm() < 1e-9)
+                    return false;
+                dx = dx.normalized();
+                if ((dx - A).norm() > tol || (t.cross(dx) - B).norm() > tol)
+                    return false;
+            }
+            return true;
+        };
+        Vec3 fr;
+        bool rot90 = false;
+        if (!fixed_ref(sw.dir_x, sw.dir_y, 1.0, fr)) {
+            // x' = y, y' = t x y = -x: the same solid with the outline turned (u, v) -> (v, -u)
+            if (!fixed_ref(sw.dir_y, sw.dir_x, -1.0, fr)) {
+                // no fixed reference (the section twists about the path): keep the solid, faceted
+                ++stats_.sweeps_faceted;
+                if (rep_type)
+                    *rep_type = "Brep";
+                return emit_sweep_faceted(out, sw, dpts);
+            }
+            rot90 = true;
+        }
+        long prof = profile_def(out, *sw.profile, rot90);
+        if (!prof)
+            return 0;
         long directrix = polyline3d(out, dpts);
-        std::string inner_s = inner > 1e-9 ? ("," + ifc_real(inner)) : ",$";
-        return emit(out,
-                    "IfcSweptDiskSolid(#" + std::to_string(directrix) + "," + ifc_real(radius) + inner_s + ",$,$)");
+        return emit(out, "IfcFixedReferenceSweptAreaSolid(#" + std::to_string(prof) + ",$,#" +
+                             std::to_string(directrix) + ",$,$,#" + std::to_string(dir(out, fr)) + ")");
+    }
+    // A sweep with no fixed reference, as the solid its stations bound: each profile loop placed at
+    // every station (origin + u dir_x + v dir_y), consecutive rings joined by triangles (a twisted
+    // quad is not planar), the end sections as polygon faces with their holes. Every face's normal
+    // points out of the material (into a hole for a hole's walls).
+    long emit_sweep_faceted(std::string &out, const SweepN &sw, const std::vector<Vec3> &dpts) {
+        const size_t ns = dpts.size();
+        std::vector<std::vector<Vec3>> loops;
+        for (const FaceBoundN &b : sw.profile->bounds) {
+            if (!b.loop)
+                continue;
+            std::vector<Vec3> r = b.loop->discretize(deflection_, angular_);
+            if (r.size() > 1 && (r.front() - r.back()).norm() < 1e-12)
+                r.pop_back();
+            if (r.size() < 3)
+                continue;
+            double area2 = 0.0;
+            for (size_t i = 0; i < r.size(); ++i)
+                area2 += r[i].x * r[(i + 1) % r.size()].y - r[(i + 1) % r.size()].x * r[i].y;
+            if (area2 < 0.0) // every ring CCW: a hole's faces are wound the other way below
+                std::reverse(r.begin(), r.end());
+            loops.push_back(std::move(r));
+        }
+        if (loops.empty())
+            return 0;
+        auto rot = [&](const Vec3 &v) { return sw.frame.x * v.x + sw.frame.y * v.y + sw.frame.z * v.z; };
+        // point ids per loop, station, ring index
+        std::vector<std::vector<std::vector<long>>> ids(loops.size(), std::vector<std::vector<long>>(ns));
+        for (size_t l = 0; l < loops.size(); ++l)
+            for (size_t j = 0; j < ns; ++j) {
+                const Vec3 ax = rot(sw.dir_x[j]), ay = rot(sw.dir_y[j]);
+                for (const Vec3 &q : loops[l])
+                    ids[l][j].push_back(pt(out, dpts[j] + ax * q.x + ay * q.y));
+            }
+        auto ref = [](long id) { return "#" + std::to_string(id); };
+        auto poly = [&](const std::vector<long> &p) { return emit(out, "IfcPolyLoop(" + refs(p) + ")"); };
+        std::vector<long> faces;
+        auto tri = [&](long a, long b, long c) {
+            long ob = emit(out, "IfcFaceOuterBound(" + ref(poly({a, b, c})) + ",.T.)");
+            faces.push_back(emit(out, "IfcFace((" + ref(ob) + "))"));
+        };
+        for (size_t l = 0; l < loops.size(); ++l) {
+            const size_t m = loops[l].size();
+            for (size_t j = 0; j + 1 < ns; ++j)
+                for (size_t i = 0; i < m; ++i) {
+                    // the mesh tessellator's diagonals (a twisted quad's volume depends on them)
+                    const size_t i2 = (i + 1) % m;
+                    const long a = ids[l][j][i], b = ids[l][j][i2], c = ids[l][j + 1][i2], d = ids[l][j + 1][i];
+                    if (l) { // a hole's walls face into the hole
+                        tri(a, c, b);
+                        tri(a, d, c);
+                    } else {
+                        tri(a, b, c);
+                        tri(a, c, d);
+                    }
+                }
+        }
+        for (size_t end = 0; end < 2; ++end) { // start section faces back along the path, the end forward
+            const size_t j = end ? ns - 1 : 0;
+            std::vector<long> bounds;
+            for (size_t l = 0; l < loops.size(); ++l) {
+                std::vector<long> p = ids[l][j];
+                if ((end == 0) != (l > 0)) // outer CCW at the end, holes CW; all reversed at the start
+                    std::reverse(p.begin(), p.end());
+                const char *kind = l ? "IfcFaceBound(" : "IfcFaceOuterBound(";
+                bounds.push_back(emit(out, kind + ref(poly(p)) + ",.T.)"));
+            }
+            faces.push_back(emit(out, "IfcFace(" + refs(bounds) + ")"));
+        }
+        long shell = emit(out, "IfcClosedShell(" + refs(faces) + ")");
+        return emit(out, "IfcFacetedBrep(" + ref(shell) + ")");
     }
     long emit_solid_operand(std::string &out, const SolidItemN &it) {
         if (it.extrusion)
@@ -293,7 +471,7 @@ private:
         if (it.revolve)
             return emit_revolve(out, *it.revolve);
         if (it.sweep)
-            return emit_swept_disk(out, *it.sweep);
+            return emit_sweep(out, *it.sweep);
         if (it.boolean)
             return emit_boolean(out, *it.boolean);
         if (!it.faces.empty())
@@ -457,7 +635,7 @@ private:
             return emit(out, "IfcOrientedEdge(*,*,#" + std::to_string(ec) + "," + ifc_bool(oe.orientation) + ")");
         }
         // No analytic IFC entity (hyperbola/parabola/composite/trimmed/...): discretize the edge to a
-        // faithful IfcPolyline (tolerance-bounded) with orientation BAKED IN — never a wrong straight
+        // faithful IfcPolyline (tolerance-bounded) with orientation BAKED IN â€” never a wrong straight
         // chord, never silently dropped. NOTHING LEFT BEHIND. The oriented endpoints + .T./.T. then
         // match the baked traversal.
         std::vector<Vec3> pts = oe.discretize(deflection_, angular_);
@@ -577,7 +755,7 @@ private:
             // IFC4/IFC4X3 have NO conical-surface entity -> represent the cone losslessly as an
             // IfcSurfaceOfRevolution of its straight slant generator about the cone axis. The
             // generator must be a BOUNDED curve (IfcArbitraryOpenProfileDef.Curve is IfcBoundedCurve),
-            // and the ng:: cone is unbounded — so size the slant segment to the face's axial extent
+            // and the ng:: cone is unbounded â€” so size the slant segment to the face's axial extent
             // (project the face vertices onto the axis), with a margin. Generator local: along v,
             // radius r0 + v*tan(semi_angle), point (rr,0,v); axis = (f.o, f.z).
             double ta = std::tan(co->semi_angle);
@@ -609,7 +787,7 @@ private:
         return 0;
     }
 
-    // Gather a face's boundary vertices (world, pre-instance-transform) — used to size unbounded
+    // Gather a face's boundary vertices (world, pre-instance-transform) â€” used to size unbounded
     // surfaces' generators (the cone-of-revolution) to the actual face extent.
     static void gather_loop_pts(const LoopN &lp, std::vector<Vec3> &out) {
         if (lp.is_poly) {
@@ -718,7 +896,7 @@ struct FileStats {
     long instances_out = 0;
     double unit_scale = 1.0; // metres per file length-unit (declared in the IFC header)
     // IFC->STEP coverage: roots seen vs roots that yielded no resolvable B-rep (non-advanced-brep
-    // geometry — extrusion/CSG/tessellated — which the analytic reader can't represent). Non-zero
+    // geometry â€” extrusion/CSG/tessellated â€” which the analytic reader can't represent). Non-zero
     // skipped => the native path is INCOMPLETE; the caller falls back to OCC to avoid silent loss.
     long products_total = 0, products_skipped = 0;
     EmitStats geom;

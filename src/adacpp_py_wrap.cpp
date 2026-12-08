@@ -4,6 +4,8 @@
 #include "clash/clash_py_wrap.h"
 #include "fea/fea_py_wrap.h"
 #include "geom/neutral/extrude_py_wrap.h"
+#include "geom/neutral/meshq_py_wrap.h"
+#include "geom/neutral/topo_py_wrap.h"
 #include "occt_compat.h"
 
 #include <exception>
@@ -47,6 +49,10 @@ NB_MODULE(_ada_cpp_ext_impl, m) {
     cad_module(cad_sub_module);
     // OCC-free, so it belongs on the submodule that exists in every build, not the native-only ones.
     extrude_module(cad_sub_module);
+    // ada.topo@1 locators + topology GLB: OCC-free, so in every build including Pyodide.
+    topo_module(cad_sub_module);
+    // Per-element mesh quality: OCC-free, the same code as the adacpp_meshq wasm module.
+    meshq_module(cad_sub_module);
     // FEA result kernels: OCC-free too, and the same C++ as the adacpp_fea wasm module.
     auto fea_sub_module = m.def_submodule("fea", "Format-neutral FEA result kernels");
     fea_module(fea_sub_module);

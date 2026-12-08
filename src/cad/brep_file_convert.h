@@ -649,6 +649,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_
                 fs.geom.faces_dropped += s.faces_dropped;
                 fs.geom.edges_analytic += s.edges_analytic;
                 fs.geom.edges_polyline_approx += s.edges_polyline_approx;
+                fs.geom.sweeps_faceted += s.sweeps_faceted;
                 fs.geom.edges_degenerate += s.edges_degenerate;
                 for (const auto &[rk, rv] : s.drop_reasons)
                     fs.geom.drop_reasons[rk] += rv;

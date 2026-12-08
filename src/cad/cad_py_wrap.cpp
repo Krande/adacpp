@@ -32,6 +32,9 @@
 #include "../geom/neutral/ngeom_tessellate.h"
 #include "../geom/neutral/ngeom_meshopt.h"
 #include "../cadit/step/step_reader.h"
+#include "sweep_cut.h"    // conformal general fuse of bodies + cut tools, for hex-sweep partitioning
+#include "split_plates.h" // batch per-plate split (threaded natively)
+#include "plate_core.h"   // per-plate partition state: cells, face adjacency, checked splits
 
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/array.h>
@@ -4074,6 +4077,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
             L.stats.faces_dropped += s.faces_dropped;
             L.stats.edges_analytic += s.edges_analytic;
             L.stats.edges_polyline_approx += s.edges_polyline_approx;
+            L.stats.sweeps_faceted += s.sweeps_faceted;
             L.stats.edges_degenerate += s.edges_degenerate;
             for (const auto &[k, v] : s.drop_reasons)
                 L.stats.drop_reasons[k] += v;
@@ -4129,6 +4133,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
         fs.geom.faces_dropped += L.stats.faces_dropped;
         fs.geom.edges_analytic += L.stats.edges_analytic;
         fs.geom.edges_polyline_approx += L.stats.edges_polyline_approx;
+        fs.geom.sweeps_faceted += L.stats.sweeps_faceted;
         fs.geom.edges_degenerate += L.stats.edges_degenerate;
         for (const auto &[k, v] : L.stats.drop_reasons)
             fs.geom.drop_reasons[k] += v;
@@ -4267,6 +4272,7 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
                     L.stats.faces_dropped += s.faces_dropped;
                     L.stats.edges_analytic += s.edges_analytic;
                     L.stats.edges_polyline_approx += s.edges_polyline_approx;
+                    L.stats.sweeps_faceted += s.sweeps_faceted;
                     L.stats.edges_degenerate += s.edges_degenerate;
                     for (const auto &[rk, rv] : s.drop_reasons)
                         L.stats.drop_reasons[rk] += rv;
@@ -4309,6 +4315,7 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
                         L.stats.faces_dropped += s.faces_dropped;
                         L.stats.edges_analytic += s.edges_analytic;
                         L.stats.edges_polyline_approx += s.edges_polyline_approx;
+                        L.stats.sweeps_faceted += s.sweeps_faceted;
                         L.stats.edges_degenerate += s.edges_degenerate;
                         for (const auto &[rk, rv] : s.drop_reasons)
                             L.stats.drop_reasons[rk] += rv;
@@ -4387,6 +4394,7 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
         fs.geom.faces_dropped += L.stats.faces_dropped;
         fs.geom.edges_analytic += L.stats.edges_analytic;
         fs.geom.edges_polyline_approx += L.stats.edges_polyline_approx;
+        fs.geom.sweeps_faceted += L.stats.sweeps_faceted;
         fs.geom.edges_degenerate += L.stats.edges_degenerate;
         for (const auto &[k, v] : L.stats.drop_reasons)
             fs.geom.drop_reasons[k] += v;
@@ -4419,6 +4427,7 @@ struct ParityFormat {
         geom.faces_dropped += o.geom.faces_dropped;
         geom.edges_analytic += o.geom.edges_analytic;
         geom.edges_polyline_approx += o.geom.edges_polyline_approx;
+        geom.sweeps_faceted += o.geom.sweeps_faceted;
         geom.edges_degenerate += o.geom.edges_degenerate;
         for (const auto &[k, v] : o.geom.drop_reasons)
             geom.drop_reasons[k] += v;
@@ -4431,6 +4440,7 @@ static void accum_geom(adacpp::ifc_emit::EmitStats &dst, const adacpp::ifc_emit:
     dst.faces_dropped += s.faces_dropped;
     dst.edges_analytic += s.edges_analytic;
     dst.edges_polyline_approx += s.edges_polyline_approx;
+    dst.sweeps_faceted += s.sweeps_faceted;
     dst.edges_degenerate += s.edges_degenerate;
     for (const auto &[k, v] : s.drop_reasons)
         dst.drop_reasons[k] += v;
@@ -6145,6 +6155,7 @@ static nb::dict ngeom_emit_stats_dict(const adacpp::ifc_emit::FileStats &fs) {
     d["edges_analytic"] = fs.geom.edges_analytic;
     d["edges_polyline_approx"] = fs.geom.edges_polyline_approx;
     d["edges_degenerate"] = fs.geom.edges_degenerate;
+    d["sweeps_faceted"] = fs.geom.sweeps_faceted;
     nb::dict reasons;
     for (const auto &[k, v] : fs.geom.drop_reasons)
         reasons[k.c_str()] = v;
@@ -6306,6 +6317,23 @@ void cad_module(nb::module_ &m) {
         .def_ro("normal", &ImprintedFace::normal)
         .def_ro("ref_direction", &ImprintedFace::ref_direction)
         .def_ro("loops", &ImprintedFace::loops);
+
+    nb::class_<adacpp::sweepcut::Result>(m, "SweepCutResult")
+        .def_ro("brep", &adacpp::sweepcut::Result::brep)
+        .def_ro("owners", &adacpp::sweepcut::Result::owners)
+        .def_ro("cell_volume", &adacpp::sweepcut::Result::cell_volume)
+        .def_ro("body_volume_in", &adacpp::sweepcut::Result::body_volume_in)
+        .def_ro("body_volume_out", &adacpp::sweepcut::Result::body_volume_out)
+        .def_ro("body_volume_given", &adacpp::sweepcut::Result::body_volume_given)
+        .def_ro("invalid_bodies", &adacpp::sweepcut::Result::invalid_bodies)
+        .def_ro("uncut_cells", &adacpp::sweepcut::Result::uncut_cells)
+        .def_ro("conformal", &adacpp::sweepcut::Result::conformal)
+        .def_ro("heal_report", &adacpp::sweepcut::Result::heal_report)
+        .def_ro("tools_built", &adacpp::sweepcut::Result::tools_built)
+        .def_ro("tools_failed", &adacpp::sweepcut::Result::tools_failed)
+        .def_ro("overlaps_absorbed", &adacpp::sweepcut::Result::overlaps_absorbed)
+        .def_ro("result_valid", &adacpp::sweepcut::Result::result_valid)
+        .def_ro("warnings", &adacpp::sweepcut::Result::warnings);
 
     nb::class_<ImprintResult>(m, "ImprintResult")
         .def_ro("vertices", &ImprintResult::vertices)
@@ -6792,7 +6820,32 @@ void cad_module(nb::module_ &m) {
           "builds one branch of a spatial tree without slicing a subset file first. GlobalIds that "
           "match no body (containers, curve-only axes, ids absent from the file) are reported on "
           "stderr and skipped; a filter matching NOTHING returns -1 rather than writing an empty "
-          "GLB as if it had succeeded.");
+          "GLB as if it had succeeded. Products whose body tessellates to nothing are named on "
+          "stderr ([IFC-DROPPED]) and in last_stream_ifc_to_glb_report().");
+
+    m.def(
+        "last_stream_ifc_to_glb_report",
+        []() {
+            adacpp::IfcGlbReport r = adacpp::last_ifc_glb_report();
+            nb::dict d;
+            d["total"] = r.total;
+            d["written"] = r.written;
+            d["curve_only"] = r.curve_only;
+            nb::list dropped;
+            for (const auto &p : r.dropped) {
+                nb::dict e;
+                e["id"] = p.id;
+                e["guid"] = p.guid;
+                e["name"] = p.name;
+                e["type"] = p.type;
+                dropped.append(e);
+            }
+            d["dropped"] = dropped;
+            return d;
+        },
+        "Accounting of the last stream_ifc_to_glb in this process: total products attempted, written, "
+        "curve_only (left out by design) and dropped ([{id, guid, name, type}] -- bodies that "
+        "tessellated to nothing, e.g. a failed boolean). total == written + curve_only + len(dropped).");
 
     m.def("stream_step_to_mesh", &stream_step_to_mesh_impl, "in_path"_a, "out_path"_a, "fmt"_a, "deflection"_a = 2.0,
           "angular_deg"_a = 20.0, "num_threads"_a = 0, "model_scale"_a = 0.0,
@@ -7001,6 +7054,322 @@ void cad_module(nb::module_ &m) {
 
     // --- shape-algebra verbs (mirror adapy's CadBackend) ---
 
+    m.def(
+        "fill_and_recut",
+        [](const std::string &body, const std::vector<double> &region, double tol) {
+            TopoDS_Shape s = adacpp::sweepcut::read_brep(body);
+            Bnd_Box box;
+            if (region.size() == 6)
+                box.Update(region[0], region[1], region[2], region[3], region[4], region[5]);
+            std::string note;
+            TopoDS_Shape r = adacpp::sweepcut::fill_and_recut(s, region.size() == 6 ? &box : nullptr, tol, note);
+            return std::make_pair(adacpp::sweepcut::write_brep(r), note);
+        },
+        "body"_a, "region"_a = std::vector<double>{}, "tol"_a = 0.0,
+        "Fill and re-cut: the region (xmin, ymin, zmin, xmax, ymax, zmax; empty: the whole body) is "
+        "filled with a fresh box and cut back to the body, giving it new topology with the same "
+        "geometry. Kept only if valid, free of self-interference and volume-preserving (1e-6). "
+        "Returns (BREP text, note on what was replaced or why not).");
+
+    m.def(
+        "fill_and_recut_extrude",
+        [](const std::string &body, const std::vector<double> &direction, double s0, double s1, double tol) {
+            if (direction.size() != 3)
+                throw std::invalid_argument("direction needs 3 values");
+            std::string note;
+            TopoDS_Shape r = adacpp::sweepcut::fill_and_recut_extrude(
+                adacpp::sweepcut::read_brep(body), gp_Dir(direction[0], direction[1], direction[2]), s0, s1, tol, note);
+            return std::make_pair(adacpp::sweepcut::write_brep(r), note);
+        },
+        "body"_a, "direction"_a, "s0"_a, "s1"_a, "tol"_a = 0.0,
+        "Fill and re-cut, extrude mode: the body rebuilt from its slab (its footprint across `direction`, "
+        "extruded from s0 to s1 along it) cut back to its shape. Returns (BREP text, note).");
+    m.def(
+        "fill_and_recut_bodies",
+        [](const std::vector<std::string> &bodies, const std::vector<double> &region, double tol) {
+            if (region.size() != 6)
+                throw std::invalid_argument("region needs 6 values");
+            std::vector<TopoDS_Shape> in;
+            for (const auto &b : bodies)
+                in.push_back(adacpp::sweepcut::read_brep(b));
+            Bnd_Box box;
+            box.Update(region[0], region[1], region[2], region[3], region[4], region[5]);
+            std::vector<std::string> notes, out;
+            for (const auto &s : adacpp::sweepcut::fill_and_recut_bodies(in, box, tol, notes))
+                out.push_back(adacpp::sweepcut::write_brep(s));
+            return std::make_pair(out, notes);
+        },
+        "bodies"_a, "region"_a, "tol"_a = 0.0,
+        "Fill and re-cut a group of bodies over one region from one fill box (a \"clay\" merge of the "
+        "region, re-cut to each body's shape). Returns (BREP texts, notes).");
+    m.def(
+        "cut_cell_by_edge_extrusion",
+        [](const std::string &cell, const std::vector<double> &edge, const std::vector<double> &direction,
+           const std::vector<std::string> &neighbours) {
+            if (direction.size() != 3)
+                throw std::invalid_argument("direction needs 3 values");
+            std::vector<TopoDS_Shape> nb;
+            for (const auto &b : neighbours)
+                nb.push_back(adacpp::sweepcut::read_brep(b));
+            std::string note;
+            auto res = adacpp::sweepcut::cut_by_edge_extrusion(adacpp::sweepcut::read_brep(cell), nb, edge,
+                                                               gp_Vec(direction[0], direction[1], direction[2]), note);
+            std::vector<std::string> out;
+            for (const auto &s : res)
+                out.push_back(adacpp::sweepcut::write_brep(s));
+            return std::make_pair(out, note);
+        },
+        "cell"_a, "edge"_a, "direction"_a, "neighbours"_a = std::vector<std::string>{},
+        "Cut a cell by extruding an edge (segment: 6 values, arc: 9 values a, mid, b) along `direction` "
+        "across the cell to its opposite face, splitting it there; the neighbours given get the same "
+        "cut so the new edges are imprinted on their shared faces. Returns (BREP texts: the cell, then "
+        "the neighbours; note).");
+    nb::class_<adacpp::sweepcut::PlateSplit>(m, "PlateSplit")
+        .def_ro("brep", &adacpp::sweepcut::PlateSplit::brep)
+        .def_ro("ok", &adacpp::sweepcut::PlateSplit::ok)
+        .def_ro("cells", &adacpp::sweepcut::PlateSplit::cells)
+        .def_ro("tools_failed", &adacpp::sweepcut::PlateSplit::tools_failed)
+        .def_ro("seconds", &adacpp::sweepcut::PlateSplit::seconds)
+        .def_ro("note", &adacpp::sweepcut::PlateSplit::note);
+    m.def(
+        "split_plates",
+        [](const std::vector<std::string> &bodies, const std::vector<std::vector<std::array<double, 9>>> &lines,
+           const std::vector<std::vector<std::array<double, 12>>> &arcs, int threads) {
+            nb::gil_scoped_release release;
+            return adacpp::sweepcut::split_plates(bodies, lines, arcs, threads);
+        },
+        "bodies"_a, "lines"_a, "arcs"_a, "threads"_a = 0,
+        "Split each body (BREP text) on its own by its own cut tools (segments [a, b, v] and arcs "
+        "[a, mid, b, v]; one list of each per body), bodies in parallel (threads 0: all cores; serial "
+        "under wasm). Each split is sweep_cut's per-cell path: exact, fuzzy, fill-and-re-cut, then the "
+        "tools in halves. A result whose volume changes is rejected and the body returned unsplit.");
+    {
+        namespace pc = adacpp::platecore;
+        using PS = pc::PlateState;
+        nb::class_<pc::SplitOut>(m, "PlateSplitOut")
+            .def_ro("status", &pc::SplitOut::status)
+            .def_ro("pieces", &pc::SplitOut::pieces)
+            .def_ro("why", &pc::SplitOut::why)
+            .def_ro("sections", &pc::SplitOut::sections)
+            .def_ro("lost", &pc::SplitOut::lost)
+            .def_ro("volume_lost", &pc::SplitOut::volume_lost)
+            .def_ro("section_point", &pc::SplitOut::section_point)
+            .def_ro("touched", &pc::SplitOut::touched);
+        nb::class_<PS>(m, "PlateState",
+                       "One plate's cells as solids under stable ids, with a face -> cells table. Operations "
+                       "touch a cell and its face neighbours only (no global model).")
+            .def(nb::init<>())
+            .def_static("from_brep", &PS::from_brep, "text"_a, "Cells = the solids of the BREP, ids 1.. in order.")
+            .def("to_brep", &PS::to_brep, "order"_a = std::vector<int>{},
+                 "BREP text of the cells in `order` (all, in id order, when empty).")
+            .def_rw("closed_check", &PS::closed_check, "Split trials also refuse pieces with an open shell.")
+            .def_rw(
+                "exact_trial", &PS::exact_trial,
+                "Split trials run non-destructively and the adopted fuse again in place (the results of a kernel that "
+                "tries on copies); False: one fuse in place.")
+            .def("ids", &PS::ids)
+            .def("__len__", &PS::size)
+            .def("has", &PS::has, "id"_a)
+            .def("volume", &PS::volume, "id"_a)
+            .def(
+                "centroid", [](const PS &s, int id) { return pc::centroid_of(s.get(id)); }, "id"_a)
+            .def(
+                "bbox", [](const PS &s, int id) { return pc::bbox_of(s.get(id)); }, "id"_a)
+            .def("face_neighbours", &PS::face_neighbours, "id"_a)
+            .def("face_count", &PS::face_count, "which"_a = std::vector<int>{})
+            .def("face_area", &PS::face_area, "which"_a = std::vector<int>{},
+                 "Area of the distinct faces of the cells (a shared face counts once).")
+            .def("shared_face_area", &PS::shared_face_area, "id"_a,
+                 "{neighbour id: area of the faces the cell shares with it}.")
+            .def(
+                "shape", [](const PS &s, int id) { return ShapeHandle(s.get(id)); }, "id"_a)
+            .def(
+                "pointer", [](const PS &s, int id) { return reinterpret_cast<uintptr_t>(&s.get(id)); }, "id"_a,
+                "Address of the cell's TopoDS_Shape (gmsh importShapesNativePointer); valid while the cell lives.")
+            .def(
+                "add", [](PS &s, const ShapeHandle &h) { return s.add(h.topods()); }, "shape"_a)
+            .def("remove", &PS::remove, "id"_a)
+            .def(
+                "replace",
+                [](PS &s, const std::vector<int> &olds, const std::vector<std::vector<ShapeHandle>> &ims) {
+                    std::vector<std::vector<TopoDS_Shape>> v(ims.size());
+                    for (size_t i = 0; i < ims.size(); ++i)
+                        for (const auto &h : ims[i])
+                            v[i].push_back(h.topods());
+                    return s.replace(olds, v);
+                },
+                "olds"_a, "images"_a,
+                "Adopt general-fuse images: a cell with one unshared image keeps its id, other images get new "
+                "ids in order. Returns the ids per old cell.")
+            .def(
+                "split_plane",
+                [](PS &s, int id, std::array<double, 3> p0, std::array<double, 3> n, double min_rel, double fuzzy,
+                   int safe, double rtol) {
+                    nb::gil_scoped_release release;
+                    return s.split_plane(id, p0, n, min_rel, fuzzy, safe, rtol);
+                },
+                "id"_a, "point"_a, "normal"_a, "min_rel"_a = 0.0, "fuzzy"_a = 0.0, "safe"_a = 1, "rtol"_a = 5e-5,
+                "Split a cell (with its face neighbours, which take the imprint) by the plane clipped to it. "
+                "safe 1: checked on the cell and its neighbours; 2: trial on the cell alone; 0: none.")
+            .def(
+                "split_faces",
+                [](PS &s, int id, const std::vector<ShapeHandle> &faces, double min_rel, double fuzzy, int safe,
+                   double rtol) {
+                    std::vector<TopoDS_Shape> f;
+                    for (const auto &h : faces)
+                        for (TopExp_Explorer x(h.topods(), TopAbs_FACE); x.More(); x.Next())
+                            f.push_back(x.Current());
+                    nb::gil_scoped_release release;
+                    return s.split_cell(id, f, min_rel, fuzzy, safe, rtol);
+                },
+                "id"_a, "faces"_a, "min_rel"_a = 0.0, "fuzzy"_a = 0.0, "safe"_a = 1, "rtol"_a = 5e-5,
+                "As split_plane, with the section faces given (e.g. computed elsewhere).")
+            .def(
+                "split_rect",
+                [](PS &s, int id, std::array<double, 3> a, std::array<double, 3> b, std::array<double, 3> v,
+                   double min_rel, double fuzzy, int safe, double rtol) {
+                    nb::gil_scoped_release release;
+                    return s.split_rect(id, a, b, v, min_rel, fuzzy, safe, rtol);
+                },
+                "id"_a, "a"_a, "b"_a, "v"_a, "min_rel"_a = 0.0, "fuzzy"_a = 0.0, "safe"_a = 1, "rtol"_a = 5e-5,
+                "As split_plane, the section being the rectangle swept by segment [a, b] along v.");
+        m.def(
+            "general_fuse",
+            [](const std::vector<ShapeHandle> &args, double fuzzy, bool simplify) {
+                std::vector<TopoDS_Shape> a;
+                for (const auto &h : args)
+                    a.push_back(h.topods());
+                pc::GFResult g;
+                {
+                    nb::gil_scoped_release release;
+                    g = pc::general_fuse(a, fuzzy, false, simplify);
+                }
+                if (!g.ok)
+                    throw std::runtime_error(g.error);
+                // the distinct image solids, and per argument the indices of its images among them (a piece
+                // two arguments share - an overlap - has one index)
+                TopTools_IndexedMapOfShape um;
+                std::vector<std::vector<int>> idx(g.images.size());
+                for (size_t i = 0; i < g.images.size(); ++i)
+                    for (const auto &x : g.images[i])
+                        idx[i].push_back(um.Add(x) - 1);
+                std::vector<ShapeHandle> shapes;
+                for (int k = 1; k <= um.Extent(); ++k)
+                    shapes.emplace_back(um(k));
+                return std::make_pair(shapes, idx);
+            },
+            "args"_a, "fuzzy"_a = 0.0, "simplify"_a = false,
+            "General fuse of shapes (non-destructive). Returns (the distinct image solids, per argument the "
+            "indices of the solids it became - itself when unchanged). Raises when the builder fails.");
+        nb::class_<pc::ToleranceSnapshot>(m, "ToleranceSnapshot",
+                                          "The tolerances of the vertices, edges and faces of some shapes, to put "
+                                          "back after a general fuse whose result is dropped.")
+            .def("__init__",
+                 [](pc::ToleranceSnapshot *t, const std::vector<ShapeHandle> &shapes) {
+                     std::vector<TopoDS_Shape> v;
+                     for (const auto &h : shapes)
+                         v.push_back(h.topods());
+                     new (t) pc::ToleranceSnapshot(v);
+                 })
+            .def("restore", &pc::ToleranceSnapshot::restore);
+        nb::class_<pc::SolidClassifier>(m, "SolidClassifier",
+                                        "Point classification against one solid, set up once and asked many times.")
+            .def(
+                "__init__",
+                [](pc::SolidClassifier *t, const ShapeHandle &h) { new (t) pc::SolidClassifier(h.topods()); },
+                "solid"_a)
+            .def("states", &pc::SolidClassifier::states, "points"_a, "tol"_a = 1e-7,
+                 "TopAbs_State per point: 0 IN, 1 OUT, 2 ON, 3 UNKNOWN.");
+        m.def(
+            "fuse_unify",
+            [](const ShapeHandle &a, const ShapeHandle &b) -> std::optional<ShapeHandle> {
+                TopoDS_Shape s = pc::fuse_unify(a.topods(), b.topods());
+                if (s.IsNull())
+                    return std::nullopt;
+                return ShapeHandle(s);
+            },
+            "a"_a, "b"_a, "Copies of a and b fused into one solid (same domains unified), or None.");
+        m.def(
+            "clip_face",
+            [](const ShapeHandle &face, const ShapeHandle &solid) {
+                std::vector<ShapeHandle> o;
+                for (TopExp_Explorer x(face.topods(), TopAbs_FACE); x.More(); x.Next())
+                    for (const auto &y : pc::clip_face(x.Current(), solid.topods()))
+                        o.emplace_back(y);
+                return o;
+            },
+            "face"_a, "solid"_a, "The faces of `face` clipped to the solid (their parts inside it).");
+        m.def(
+            "shares_face",
+            [](const std::vector<ShapeHandle> &a, const std::vector<ShapeHandle> &b) {
+                TopTools_IndexedMapOfShape fa;
+                for (const auto &h : a)
+                    TopExp::MapShapes(h.topods(), TopAbs_FACE, fa);
+                for (const auto &h : b)
+                    for (TopExp_Explorer x(h.topods(), TopAbs_FACE); x.More(); x.Next())
+                        if (fa.Contains(x.Current()))
+                            return true;
+                return false;
+            },
+            "a"_a, "b"_a, "Whether a shape of `a` and a shape of `b` share a face (the same face, not a copy).");
+        m.def(
+            "copy_shapes",
+            [](const std::vector<ShapeHandle> &shapes) {
+                std::vector<ShapeHandle> o;
+                for (const auto &h : shapes)
+                    o.emplace_back(BRepBuilderAPI_Copy(h.topods()).Shape());
+                return o;
+            },
+            "shapes"_a,
+            "Deep copies (BRepBuilderAPI_Copy), one per shape: a general fuse on them leaves the originals as they "
+            "were.");
+        m.def(
+            "shape_from_brep", [](const std::string &text) { return ShapeHandle(pc::read_brep(text)); }, "text"_a,
+            "The shape of a BREP text.");
+        m.def(
+            "plane_section",
+            [](const ShapeHandle &solid, std::array<double, 3> p0, std::array<double, 3> n, bool copy_solid) {
+                const TopoDS_Shape &s = solid.topods();
+                TopoDS_Shape f = pc::plane_cover(pc::bbox_of(s), gp_Pnt(p0[0], p0[1], p0[2]), gp_Dir(n[0], n[1], n[2]));
+                std::vector<ShapeHandle> o;
+                for (const auto &x : pc::clip_face(f, s, copy_solid))
+                    o.emplace_back(x);
+                return o;
+            },
+            "solid"_a, "point"_a, "normal"_a, "copy_solid"_a = true,
+            "The plane through point with normal, clipped to the solid: its section faces (empty when it misses).");
+        m.def(
+            "shape_bbox", [](const ShapeHandle &h) { return pc::bbox_of(h.topods()); }, "shape"_a,
+            "Bounding box (xmin, ymin, zmin, xmax, ymax, zmax), tolerances included.");
+        m.def(
+            "shell_closed", [](const ShapeHandle &h) { return pc::shell_closed(h.topods()); }, "shape"_a,
+            "Every edge used an even number of times by the boundary faces (a seam twice): no free edge.");
+        m.def(
+            "max_tolerance", [](const ShapeHandle &h) { return pc::max_tolerance(h.topods()); }, "shape"_a,
+            "The largest tolerance of a vertex, edge or face of the shape.");
+        m.def(
+            "tighten_tolerance",
+            [](const ShapeHandle &h, double tmin) {
+                bool valid = false;
+                TopoDS_Shape r = pc::tighten_tolerance(h.topods(), tmin, valid);
+                return std::make_pair(ShapeHandle(r), valid);
+            },
+            "shape"_a, "tmin"_a = 1e-7,
+            "(a copy with the tolerances recomputed from the geometry, whether that copy is valid): every tolerance "
+            "is set to `tmin`, then the edges, vertices and faces get what they need. Left-over tolerances of fuzzy "
+            "booleans make later booleans lose pieces silently.");
+        m.def("shape_centroid", [](const ShapeHandle &h) { return pc::centroid_of(h.topods()); }, "shape"_a);
+        m.def(
+            "shapes_from_brep",
+            [](const std::string &text) {
+                std::vector<ShapeHandle> o;
+                TopoDS_Shape s = pc::read_brep(text);
+                for (TopExp_Explorer x(s, TopAbs_SOLID); x.More(); x.Next())
+                    o.emplace_back(x.Current());
+                return o;
+            },
+            "text"_a, "The solids of a BREP text, in order.");
+    }
     m.def("boolean", &boolean_impl, "op"_a, "a"_a, "b"_a,
           "CSG of two shapes. op is one of 'UNION', 'INTERSECTION', "
           "'DIFFERENCE' (a - b).");
@@ -7352,6 +7721,28 @@ void cad_module(nb::module_ &m) {
           "already built from their surface and pcurves. "
           "sub_faces[i] EMPTY means face i was NOT imprinted -- nothing touched it, or the fuse "
           "declined -- and the caller should author it whole. It never means the face vanished.");
+
+    m.def("sweep_cut", &adacpp::sweepcut::sweep_cut, "bodies"_a, "lines"_a, "arcs"_a, "fuzzy"_a = 0.0, "glue"_a = 0,
+          "absorb"_a = 0.0, "non_destructive"_a = true, "check_inverted"_a = true, "per_cell"_a = false, "heal"_a = 0.0,
+          "Conformal general fuse of solid bodies (BREP text each) with cut tools given as data -- "
+          "segments [a, b, v] and arcs [a, mid, b, v], each swept along v into a face. Default: the bodies "
+          "and all tools in one BOPAlgo_Splitter pass (fuzzy value, glue 0 off / 1 shift / 2 full); overlap "
+          "cells thinner than `absorb` belong to their larger owner. per_cell: the bodies are fused first "
+          "(BOPAlgo_CellsBuilder), each cell is split on its own by the tools near it (a cell whose split "
+          "fails or loses volume stays whole: uncut_cells), and the pieces are glued back into shared faces "
+          "(`conformal` is false when that glue would lose volume and the pieces come back unglued). Returns "
+          "heal > 0 heals each body first (ShapeFix, small edges, UnifySameDomain; kept only if valid and "
+          "volume-preserving; heal_report says what changed). Returns the cells as one BREP compound, the bodies of "
+          "every cell (from the history) and each body's "
+          "volume before and after.");
+    m.def(
+        "fuse_conformal",
+        [](const std::vector<std::string> &bodies, double fuzzy, int glue, double absorb, double heal) {
+            return adacpp::sweepcut::sweep_cut(bodies, {}, {}, fuzzy, glue, absorb, true, true, false, heal);
+        },
+        "bodies"_a, "fuzzy"_a = 0.0, "glue"_a = 0, "absorb"_a = 0.0, "heal"_a = 0.0,
+        "sweep_cut without tools: the bodies fused into conformal cells, with the cell owners and the "
+        "per-body volume check.");
 
     m.def("merge_cells", &merge_cells_impl, "solids"_a, "tolerance"_a = 0.0,
           "Faithful port of topologic Topology::Merge over solids "
