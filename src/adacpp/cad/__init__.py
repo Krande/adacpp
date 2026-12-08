@@ -68,6 +68,7 @@ StepShapeData = _cad.StepShapeData
 SweepCutResult = _cad.SweepCutResult
 ToleranceSnapshot = _cad.ToleranceSnapshot
 TopoIndex = _cad.TopoIndex
+analyze_edge_validity = _cad.analyze_edge_validity
 area = _cad.area
 bbox = _cad.bbox
 blobs_to_ifc = _cad.blobs_to_ifc
@@ -208,6 +209,7 @@ wire_points = _cad.wire_points
 wires = _cad.wires
 write_glb_bytes = _cad.write_glb_bytes
 write_step = _cad.write_step
+write_step_solids = _cad.write_step_solids
 write_topo_glb = _cad.write_topo_glb
 
 # Compiled only in the native build (the #ifndef __EMSCRIPTEN__ guards in
@@ -244,6 +246,7 @@ __all__ = [
     "SweepCutResult",
     "ToleranceSnapshot",
     "TopoIndex",
+    "analyze_edge_validity",
     "area",
     "bbox",
     "blobs_to_ifc",
@@ -385,5 +388,6 @@ __all__ = [
     "wires",
     "write_glb_bytes",
     "write_step",
+    "write_step_solids",
     "write_topo_glb",
 ]
