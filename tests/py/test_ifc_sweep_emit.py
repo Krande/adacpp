@@ -4,8 +4,9 @@ The NGEOM -> IFC emitter wrote EVERY sweep as an IfcSweptDiskSolid, radius = the
 profile's first point from its centroid: a 40 x 420 mm flat bar swept along a bent path came back as a
 round bar of radius 211 mm (eight times the volume). Now a disk/annulus profile is a swept disk, any
 other profile whose stations follow one fixed reference direction is an
-IfcFixedReferenceSweptAreaSolid (read back by IfcResolver to the same sweep), and a sweep that twists
-off any fixed reference is refused (body 0: the caller falls back) instead of written wrong.
+IfcFixedReferenceSweptAreaSolid (read back by IfcResolver to the same sweep), whether its frames use
+chord-estimated or exact path tangents, and a sweep that twists off any fixed reference is kept as an
+IfcFacetedBrep of its stations instead of dropped or written wrong.
 """
 
 import json
@@ -88,6 +89,18 @@ def tangents(p):
     return t / np.linalg.norm(t, axis=1)[:, None]
 
 
+def exact_tangents(p):
+    """The path's own tangents (what a beam-sweep producer writes), not chord estimates: along x on
+    the straight run, d/da (cos a, 0, sin a) on the arc, along z on the last run."""
+    t = np.zeros_like(p)
+    t[0] = (1.0, 0.0, 0.0)
+    for k in range(10):
+        a = math.radians(-90 + 9 * k)
+        t[k + 1] = (-math.sin(a), 0.0, math.cos(a))
+    t[11:] = (0.0, 0.0, 1.0)
+    return t
+
+
 def rect(w, h):
     return [(-w / 2, -h / 2), (w / 2, -h / 2), (w / 2, h / 2), (-w / 2, h / 2)]
 
@@ -95,9 +108,9 @@ def rect(w, h):
 NORMAL = np.array([0.0, 1.0, 0.0])  # the bend plane's normal
 
 
-def flat_bar_blob(frame: str) -> bytes:
+def flat_bar_blob(frame: str, exact: bool = False, hollow: bool = False, scale: float = 1.0) -> bytes:
     p = bent_path()
-    t = tangents(p)
+    t = exact_tangents(p) if exact else tangents(p)
     g = Ngeom()
     if frame == "x-fixed":  # profile x = the plane normal (a fixed reference), y = t x x
         dx = np.tile(NORMAL, (len(p), 1))
@@ -113,7 +126,10 @@ def flat_bar_blob(frame: str) -> bytes:
         l0 = np.cross(t, n0)
         dx = np.cos(ang)[:, None] * n0 + np.sin(ang)[:, None] * l0
         dy = np.cross(t, dx)
-        prof = g.profile([g.poly_bound(rect(T_BAR, W_BAR))])
+        bounds = [g.poly_bound(rect(T_BAR * scale, W_BAR * scale))]
+        if hollow:  # a rectangular tube: the hole's walls must face into the hole
+            bounds.append(g.poly_bound(rect(T_BAR / 2, W_BAR / 2)[::-1]))
+        prof = g.profile(bounds)
     return g.blob(g.sweep(prof, p, dx, dy))
 
 
@@ -218,7 +234,37 @@ def test_disk_sweep_stays_a_swept_disk(tmp_path):
     assert "0.05" in spf.split("IfcSweptDiskSolid")[1].split(")")[0] + ")"
 
 
-def test_twisted_sweep_is_refused_not_written_as_a_disk(tmp_path):
-    ifc, spf = ifc_of(flat_bar_blob("twisted"), tmp_path)
-    assert ifc is None
-    assert "IfcSweptDiskSolid" not in spf
+@pytest.mark.parametrize("frame", ["x-fixed", "y-fixed"])
+def test_exact_tangent_planar_sweep_is_a_fixed_reference_sweep(frame, tmp_path):
+    """A straight run meeting an arc: the producer's exact tangent there differs from the chord
+    estimate by half a chord's turn, which used to fail the 1e-4 frame check and drop the body."""
+    blob = flat_bar_blob(frame, exact=True)
+    ifc, spf = ifc_of(blob, tmp_path)
+    assert ifc is not None, "the planar sweep was dropped"
+    assert "IfcFixedReferenceSweptAreaSolid" in spf and "IfcFacetedBrep" not in spf
+    # the fixed reference is the bend plane's normal (x-fixed: +normal; y-fixed: t x (t x n) = -n)
+    ref = spf.split("IfcFixedReferenceSweptAreaSolid")[1].split(")")[0].split(",")[-1].strip("#")
+    line = next(ln for ln in spf.splitlines() if ln.startswith(f"#{ref}="))
+    vals = [float(v) for v in line.split("((")[1].split("))")[0].split(",")]
+    assert np.allclose(vals, NORMAL if frame == "x-fixed" else -NORMAL, atol=1e-9)
+    exact = T_BAR * W_BAR * float(np.linalg.norm(np.diff(bent_path(), axis=0), axis=1).sum())
+    glb = tmp_path / "sweep.glb"
+    assert cad.stream_ifc_to_glb(str(ifc), str(glb), meshopt=False) == 1
+    assert glb_volume(glb) == pytest.approx(exact, rel=1e-3)
+
+
+@pytest.mark.parametrize("hollow", [False, True])
+def test_twisted_sweep_is_kept_as_a_faceted_brep_not_a_disk(hollow, tmp_path):
+    blob = flat_bar_blob("twisted", hollow=hollow)
+    ifc, spf = ifc_of(blob, tmp_path)
+    assert ifc is not None, "a sweep with no fixed reference must not be dropped"
+    assert "IfcFacetedBrep" in spf
+    assert "IfcSweptDiskSolid" not in spf and "IfcFixedReferenceSweptAreaSolid" not in spf
+    assert cad.ngeom_to_ifc_body_spf(blob, 100)[3] == "Brep"
+    # the same stations' solid (outer minus the hole's own solid), from the NGEOM tessellator
+    expected = blob_volume(flat_bar_blob("twisted"))
+    if hollow:
+        expected -= blob_volume(flat_bar_blob("twisted", scale=0.5))
+    glb = tmp_path / "sweep.glb"
+    assert cad.stream_ifc_to_glb(str(ifc), str(glb), meshopt=False) == 1
+    assert glb_volume(glb) == pytest.approx(expected, rel=1e-4)

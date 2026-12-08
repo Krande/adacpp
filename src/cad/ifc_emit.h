@@ -11,6 +11,7 @@
 // NOT byte-identical to the STEP-derived Python output. See the spec's "Phase 1 finding".
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -66,6 +67,7 @@ inline void compact_knots(const std::vector<double> &U, std::vector<double> &kno
 struct EmitStats {
     long faces_in = 0, faces_out = 0, faces_dropped = 0;
     long edges_analytic = 0, edges_polyline_approx = 0, edges_degenerate = 0;
+    long sweeps_faceted = 0;                            // sweeps with no fixed reference, written as an IfcFacetedBrep
     std::unordered_map<std::string, long> drop_reasons; // e.g. "surface:unknown", "loop:empty"
     void drop(const std::string &why) {
         ++faces_dropped;
@@ -132,7 +134,7 @@ public:
         }
         if (root.sweep) {
             rep_type = "AdvancedSweptSolid";
-            return emit_sweep(out, *root.sweep);
+            return emit_sweep(out, *root.sweep, &rep_type);
         }
         if (root.trimesh) {
             rep_type = "Tessellation";
@@ -291,10 +293,11 @@ private:
     //  * any other profile whose stations follow ONE fixed reference direction (the profile's local x,
     //    or its local y: then the outline is written turned a quarter) ->
     //    IfcFixedReferenceSweptAreaSolid(SweptArea, $, Directrix, $, $, FixedReference).
-    // A sweep that fits neither (its section frame twists off any fixed reference) returns 0: the
-    // product is skipped and counted by the caller, never written as a disk of the wrong section (a
-    // 40 x 420 flat bar used to come out as a 211 mm round bar).
-    long emit_sweep(std::string &out, const SweepN &sw) {
+    // A sweep that fits neither (its section frame twists off any fixed reference) is written as an
+    // IfcFacetedBrep of its stations (rep_type "Brep", counted in stats().sweeps_faceted), never
+    // dropped and never a disk of the wrong section (a 40 x 420 flat bar used to come out as a 211 mm
+    // round bar).
+    long emit_sweep(std::string &out, const SweepN &sw, std::string *rep_type = nullptr) {
         if (sw.origin.size() < 2 || !sw.profile || sw.profile->bounds.empty() || !sw.profile->bounds[0].loop)
             return 0;
         std::vector<Vec3> ring = sw.profile->bounds[0].loop->discretize(deflection_, angular_);
@@ -328,22 +331,45 @@ private:
         if (sw.dir_x.size() != n || sw.dir_y.size() != n)
             return 0;
         auto rot = [&](const Vec3 &v) { return sw.frame.x * v.x + sw.frame.y * v.y + sw.frame.z * v.z; };
-        // the reader's station tangents: central differences of the directrix points
-        auto tangent = [&](size_t i) {
-            Vec3 tv = i == 0 ? dpts[1] - dpts[0] : i == n - 1 ? dpts[n - 1] - dpts[n - 2] : dpts[i + 1] - dpts[i - 1];
-            return tv.norm() > 1e-12 ? tv.normalized() : Vec3{1, 0, 0};
+        auto angle = [](const Vec3 &u, const Vec3 &v) { return std::atan2(u.cross(v).norm(), u.dot(v)); };
+        // unit chord directions of the directrix (a zero-length chord borrows its neighbour's)
+        std::vector<Vec3> chord(n - 1);
+        for (size_t i = 0; i + 1 < n; ++i) {
+            Vec3 d = dpts[i + 1] - dpts[i];
+            chord[i] = d.norm() > 1e-12 ? d.normalized() : (i ? chord[i - 1] : Vec3{0, 0, 0});
+        }
+        // Each station's own tangent is its section normal x cross y (the producer's exact path tangent,
+        // or the reader's central difference: either is fine). It must point along the path: inside
+        // the corner between the chords into and out of the station, or at an end within the next
+        // chord's turn of its one chord. A tangent ESTIMATE is never compared with an exact one, so
+        // a straight run meeting an arc (exact tangent != central difference there) is no failure.
+        const double tol = 1e-4;
+        auto along_path = [&](size_t i, const Vec3 &t) {
+            if (n == 2)
+                return angle(t, chord[0]) <= tol;
+            if (i == 0)
+                return angle(t, chord[0]) <= angle(chord[0], chord[1]) + tol;
+            if (i == n - 1)
+                return angle(t, chord[n - 2]) <= angle(chord[n - 3], chord[n - 2]) + tol;
+            const Vec3 &din = chord[i - 1], &dout = chord[i];
+            return angle(t, din) + angle(t, dout) <= angle(din, dout) + tol;
         };
-        // Does every station's (a, b) axis pair equal (projection of a[0], t x that) within 1e-4?
+        // Is every station's (a, b) axis pair the fixed reference projected off the station's tangent
+        // (and t x that)? A planar path with the reference along its plane normal always is: the
+        // projection is the normal itself, whatever the in-plane tangent.
         auto fixed_ref = [&](const std::vector<Vec3> &a, const std::vector<Vec3> &b, double sb, Vec3 &fr) {
             fr = rot(a[0]).normalized();
             for (size_t i = 0; i < n; ++i) {
-                Vec3 t = tangent(i);
+                const Vec3 A = rot(a[i]).normalized(), B = rot(b[i]).normalized() * sb;
+                Vec3 t = A.cross(B);
+                if (std::abs(t.norm() - 1.0) > tol || !along_path(i, t.normalized()))
+                    return false;
+                t = t.normalized();
                 Vec3 dx = fr - t * t.dot(fr);
                 if (dx.norm() < 1e-9)
                     return false;
                 dx = dx.normalized();
-                if ((dx - rot(a[i]).normalized()).norm() > 1e-4 ||
-                    (t.cross(dx) - rot(b[i]).normalized() * sb).norm() > 1e-4)
+                if ((dx - A).norm() > tol || (t.cross(dx) - B).norm() > tol)
                     return false;
             }
             return true;
@@ -352,8 +378,13 @@ private:
         bool rot90 = false;
         if (!fixed_ref(sw.dir_x, sw.dir_y, 1.0, fr)) {
             // x' = y, y' = t x y = -x: the same solid with the outline turned (u, v) -> (v, -u)
-            if (!fixed_ref(sw.dir_y, sw.dir_x, -1.0, fr))
-                return 0;
+            if (!fixed_ref(sw.dir_y, sw.dir_x, -1.0, fr)) {
+                // no fixed reference (the section twists about the path): keep the solid, faceted
+                ++stats_.sweeps_faceted;
+                if (rep_type)
+                    *rep_type = "Brep";
+                return emit_sweep_faceted(out, sw, dpts);
+            }
             rot90 = true;
         }
         long prof = profile_def(out, *sw.profile, rot90);
@@ -362,6 +393,77 @@ private:
         long directrix = polyline3d(out, dpts);
         return emit(out, "IfcFixedReferenceSweptAreaSolid(#" + std::to_string(prof) + ",$,#" +
                              std::to_string(directrix) + ",$,$,#" + std::to_string(dir(out, fr)) + ")");
+    }
+    // A sweep with no fixed reference, as the solid its stations bound: each profile loop placed at
+    // every station (origin + u dir_x + v dir_y), consecutive rings joined by triangles (a twisted
+    // quad is not planar), the end sections as polygon faces with their holes. Every face's normal
+    // points out of the material (into a hole for a hole's walls).
+    long emit_sweep_faceted(std::string &out, const SweepN &sw, const std::vector<Vec3> &dpts) {
+        const size_t ns = dpts.size();
+        std::vector<std::vector<Vec3>> loops;
+        for (const FaceBoundN &b : sw.profile->bounds) {
+            if (!b.loop)
+                continue;
+            std::vector<Vec3> r = b.loop->discretize(deflection_, angular_);
+            if (r.size() > 1 && (r.front() - r.back()).norm() < 1e-12)
+                r.pop_back();
+            if (r.size() < 3)
+                continue;
+            double area2 = 0.0;
+            for (size_t i = 0; i < r.size(); ++i)
+                area2 += r[i].x * r[(i + 1) % r.size()].y - r[(i + 1) % r.size()].x * r[i].y;
+            if (area2 < 0.0) // every ring CCW: a hole's faces are wound the other way below
+                std::reverse(r.begin(), r.end());
+            loops.push_back(std::move(r));
+        }
+        if (loops.empty())
+            return 0;
+        auto rot = [&](const Vec3 &v) { return sw.frame.x * v.x + sw.frame.y * v.y + sw.frame.z * v.z; };
+        // point ids per loop, station, ring index
+        std::vector<std::vector<std::vector<long>>> ids(loops.size(), std::vector<std::vector<long>>(ns));
+        for (size_t l = 0; l < loops.size(); ++l)
+            for (size_t j = 0; j < ns; ++j) {
+                const Vec3 ax = rot(sw.dir_x[j]), ay = rot(sw.dir_y[j]);
+                for (const Vec3 &q : loops[l])
+                    ids[l][j].push_back(pt(out, dpts[j] + ax * q.x + ay * q.y));
+            }
+        auto ref = [](long id) { return "#" + std::to_string(id); };
+        auto poly = [&](const std::vector<long> &p) { return emit(out, "IfcPolyLoop(" + refs(p) + ")"); };
+        std::vector<long> faces;
+        auto tri = [&](long a, long b, long c) {
+            long ob = emit(out, "IfcFaceOuterBound(" + ref(poly({a, b, c})) + ",.T.)");
+            faces.push_back(emit(out, "IfcFace((" + ref(ob) + "))"));
+        };
+        for (size_t l = 0; l < loops.size(); ++l) {
+            const size_t m = loops[l].size();
+            for (size_t j = 0; j + 1 < ns; ++j)
+                for (size_t i = 0; i < m; ++i) {
+                    // the mesh tessellator's diagonals (a twisted quad's volume depends on them)
+                    const size_t i2 = (i + 1) % m;
+                    const long a = ids[l][j][i], b = ids[l][j][i2], c = ids[l][j + 1][i2], d = ids[l][j + 1][i];
+                    if (l) { // a hole's walls face into the hole
+                        tri(a, c, b);
+                        tri(a, d, c);
+                    } else {
+                        tri(a, b, c);
+                        tri(a, c, d);
+                    }
+                }
+        }
+        for (size_t end = 0; end < 2; ++end) { // start section faces back along the path, the end forward
+            const size_t j = end ? ns - 1 : 0;
+            std::vector<long> bounds;
+            for (size_t l = 0; l < loops.size(); ++l) {
+                std::vector<long> p = ids[l][j];
+                if ((end == 0) != (l > 0)) // outer CCW at the end, holes CW; all reversed at the start
+                    std::reverse(p.begin(), p.end());
+                const char *kind = l ? "IfcFaceBound(" : "IfcFaceOuterBound(";
+                bounds.push_back(emit(out, kind + ref(poly(p)) + ",.T.)"));
+            }
+            faces.push_back(emit(out, "IfcFace(" + refs(bounds) + ")"));
+        }
+        long shell = emit(out, "IfcClosedShell(" + refs(faces) + ")");
+        return emit(out, "IfcFacetedBrep(" + ref(shell) + ")");
     }
     long emit_solid_operand(std::string &out, const SolidItemN &it) {
         if (it.extrusion)

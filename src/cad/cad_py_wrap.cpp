@@ -4077,6 +4077,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
             L.stats.faces_dropped += s.faces_dropped;
             L.stats.edges_analytic += s.edges_analytic;
             L.stats.edges_polyline_approx += s.edges_polyline_approx;
+            L.stats.sweeps_faceted += s.sweeps_faceted;
             L.stats.edges_degenerate += s.edges_degenerate;
             for (const auto &[k, v] : s.drop_reasons)
                 L.stats.drop_reasons[k] += v;
@@ -4132,6 +4133,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
         fs.geom.faces_dropped += L.stats.faces_dropped;
         fs.geom.edges_analytic += L.stats.edges_analytic;
         fs.geom.edges_polyline_approx += L.stats.edges_polyline_approx;
+        fs.geom.sweeps_faceted += L.stats.sweeps_faceted;
         fs.geom.edges_degenerate += L.stats.edges_degenerate;
         for (const auto &[k, v] : L.stats.drop_reasons)
             fs.geom.drop_reasons[k] += v;
@@ -4270,6 +4272,7 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
                     L.stats.faces_dropped += s.faces_dropped;
                     L.stats.edges_analytic += s.edges_analytic;
                     L.stats.edges_polyline_approx += s.edges_polyline_approx;
+                    L.stats.sweeps_faceted += s.sweeps_faceted;
                     L.stats.edges_degenerate += s.edges_degenerate;
                     for (const auto &[rk, rv] : s.drop_reasons)
                         L.stats.drop_reasons[rk] += rv;
@@ -4312,6 +4315,7 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
                         L.stats.faces_dropped += s.faces_dropped;
                         L.stats.edges_analytic += s.edges_analytic;
                         L.stats.edges_polyline_approx += s.edges_polyline_approx;
+                        L.stats.sweeps_faceted += s.sweeps_faceted;
                         L.stats.edges_degenerate += s.edges_degenerate;
                         for (const auto &[rk, rv] : s.drop_reasons)
                             L.stats.drop_reasons[rk] += rv;
@@ -4390,6 +4394,7 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
         fs.geom.faces_dropped += L.stats.faces_dropped;
         fs.geom.edges_analytic += L.stats.edges_analytic;
         fs.geom.edges_polyline_approx += L.stats.edges_polyline_approx;
+        fs.geom.sweeps_faceted += L.stats.sweeps_faceted;
         fs.geom.edges_degenerate += L.stats.edges_degenerate;
         for (const auto &[k, v] : L.stats.drop_reasons)
             fs.geom.drop_reasons[k] += v;
@@ -4422,6 +4427,7 @@ struct ParityFormat {
         geom.faces_dropped += o.geom.faces_dropped;
         geom.edges_analytic += o.geom.edges_analytic;
         geom.edges_polyline_approx += o.geom.edges_polyline_approx;
+        geom.sweeps_faceted += o.geom.sweeps_faceted;
         geom.edges_degenerate += o.geom.edges_degenerate;
         for (const auto &[k, v] : o.geom.drop_reasons)
             geom.drop_reasons[k] += v;
@@ -4434,6 +4440,7 @@ static void accum_geom(adacpp::ifc_emit::EmitStats &dst, const adacpp::ifc_emit:
     dst.faces_dropped += s.faces_dropped;
     dst.edges_analytic += s.edges_analytic;
     dst.edges_polyline_approx += s.edges_polyline_approx;
+    dst.sweeps_faceted += s.sweeps_faceted;
     dst.edges_degenerate += s.edges_degenerate;
     for (const auto &[k, v] : s.drop_reasons)
         dst.drop_reasons[k] += v;
@@ -6148,6 +6155,7 @@ static nb::dict ngeom_emit_stats_dict(const adacpp::ifc_emit::FileStats &fs) {
     d["edges_analytic"] = fs.geom.edges_analytic;
     d["edges_polyline_approx"] = fs.geom.edges_polyline_approx;
     d["edges_degenerate"] = fs.geom.edges_degenerate;
+    d["sweeps_faceted"] = fs.geom.sweeps_faceted;
     nb::dict reasons;
     for (const auto &[k, v] : fs.geom.drop_reasons)
         reasons[k.c_str()] = v;
