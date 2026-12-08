@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.56.0 (2026-12-08)
+
+### Features
+
+- Named-solid STEP writer and per-edge validity analysis
+  ([#104](https://github.com/Krande/adacpp/pull/104),
+  [`e9123c3`](https://github.com/Krande/adacpp/commit/e9123c3f5f14be8c6c248a38b4202c3f94fd144d))
+
+
 ## v0.55.0 (2026-12-08)
 
 ### Features
