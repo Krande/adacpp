@@ -7336,6 +7336,20 @@ void cad_module(nb::module_ &m) {
         m.def(
             "shell_closed", [](const ShapeHandle &h) { return pc::shell_closed(h.topods()); }, "shape"_a,
             "Every edge used an even number of times by the boundary faces (a seam twice): no free edge.");
+        m.def(
+            "max_tolerance", [](const ShapeHandle &h) { return pc::max_tolerance(h.topods()); }, "shape"_a,
+            "The largest tolerance of a vertex, edge or face of the shape.");
+        m.def(
+            "tighten_tolerance",
+            [](const ShapeHandle &h, double tmin) {
+                bool valid = false;
+                TopoDS_Shape r = pc::tighten_tolerance(h.topods(), tmin, valid);
+                return std::make_pair(ShapeHandle(r), valid);
+            },
+            "shape"_a, "tmin"_a = 1e-7,
+            "(a copy with the tolerances recomputed from the geometry, whether that copy is valid): every tolerance "
+            "is set to `tmin`, then the edges, vertices and faces get what they need. Left-over tolerances of fuzzy "
+            "booleans make later booleans lose pieces silently.");
         m.def("shape_centroid", [](const ShapeHandle &h) { return pc::centroid_of(h.topods()); }, "shape"_a);
         m.def(
             "shapes_from_brep",

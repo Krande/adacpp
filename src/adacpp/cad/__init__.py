@@ -137,6 +137,7 @@ make_halfspace = _cad.make_halfspace
 make_sphere = _cad.make_sphere
 make_volumes_from_faces = _cad.make_volumes_from_faces
 make_wire = _cad.make_wire
+max_tolerance = _cad.max_tolerance
 merge_cells = _cad.merge_cells
 mesh_quality = _cad.mesh_quality
 mesh_spike_stats = _cad.mesh_spike_stats
@@ -196,6 +197,7 @@ tessellate = _cad.tessellate
 tessellate_batch = _cad.tessellate_batch
 tessellate_box = _cad.tessellate_box
 tessellate_stream = _cad.tessellate_stream
+tighten_tolerance = _cad.tighten_tolerance
 to_topods_pointer = _cad.to_topods_pointer
 transform = _cad.transform
 triangulate_polygon = _cad.triangulate_polygon
@@ -312,6 +314,7 @@ __all__ = [
     "make_sphere",
     "make_volumes_from_faces",
     "make_wire",
+    "max_tolerance",
     "merge_cells",
     "mesh_quality",
     "mesh_spike_stats",
@@ -371,6 +374,7 @@ __all__ = [
     "tessellate_batch",
     "tessellate_box",
     "tessellate_stream",
+    "tighten_tolerance",
     "to_topods_pointer",
     "transform",
     "triangulate_polygon",

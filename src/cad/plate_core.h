@@ -18,6 +18,7 @@
 #include "sweep_cut.h"
 
 #include <BRepAlgoAPI_BuilderAlgo.hxx>
+#include <BRepLib.hxx>
 #include <BRep_TEdge.hxx>
 #include <BRep_TFace.hxx>
 #include <BRep_TVertex.hxx>
@@ -102,6 +103,32 @@ inline bool shell_closed(const TopoDS_Shape &s) {
         if (it.Value() % 2)
             return false;
     return true;
+}
+
+// The largest tolerance of a vertex, edge or face of the shape. Booleans with a fuzzy value leave tolerances
+// behind that are far larger than the geometry needs; a later boolean treats everything within such a tolerance
+// as coincident and loses or misplaces pieces without reporting an error.
+inline double max_tolerance(const TopoDS_Shape &s) {
+    double t = 0.0;
+    for (TopExp_Explorer x(s, TopAbs_VERTEX); x.More(); x.Next())
+        t = std::max(t, BRep_Tool::Tolerance(TopoDS::Vertex(x.Current())));
+    for (TopExp_Explorer x(s, TopAbs_EDGE); x.More(); x.Next())
+        t = std::max(t, BRep_Tool::Tolerance(TopoDS::Edge(x.Current())));
+    for (TopExp_Explorer x(s, TopAbs_FACE); x.More(); x.Next())
+        t = std::max(t, BRep_Tool::Tolerance(TopoDS::Face(x.Current())));
+    return t;
+}
+
+// A copy of the shape with its tolerances recomputed from the geometry: every tolerance is set to `tmin`, then
+// the edges get what their curves need (SameParameter) and the vertices and faces what covers their edges
+// (UpdateTolerances). `valid` tells whether the copy passes BRepCheck; the caller keeps the original otherwise.
+inline TopoDS_Shape tighten_tolerance(const TopoDS_Shape &s, double tmin, bool &valid) {
+    TopoDS_Shape r = BRepBuilderAPI_Copy(s).Shape();
+    ShapeFix_ShapeTolerance().SetTolerance(r, tmin);
+    BRepLib::SameParameter(r, tmin, Standard_True);
+    BRepLib::UpdateTolerances(r, Standard_True);
+    valid = BRepCheck_Analyzer(r).IsValid();
+    return r;
 }
 
 // The general fuse of `args` (objects first, then tools: the order matters for the images' order).

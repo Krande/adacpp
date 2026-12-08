@@ -87,3 +87,20 @@ def test_general_fuse_replace_and_tolerance_snapshot():
     assert cad.fuse_unify(ps.shape(got[0][0]), ps.shape(got[0][1])) is not None
     (cp,) = cad.copy_shapes([ps.shape(got[0][0])])
     assert cad.volume(cp) == pytest.approx(ps.volume(got[0][0]))
+
+
+def test_tighten_tolerance_after_a_fuzzy_fuse():
+    """A fuzzy general fuse leaves tolerances of the size of its fuzzy value on the pieces; tighten_tolerance
+    recomputes them from the geometry: a valid copy, the same volume, tolerances far below the fuzzy value."""
+    a = cad.make_box(1.0, 1.0, 1.0)
+    b = cad.transform(cad.make_box(1.0, 1.0, 1.0), [1.0, 0.0, 0.0, 1.0 + 2e-4, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    assert cad.max_tolerance(a) < 1e-6
+    shapes, images = cad.general_fuse([a, b], 1e-3)  # the 0.2 mm gap is inside the fuzzy value: one shared face
+    piece = shapes[images[0][0]]
+    loose = cad.max_tolerance(piece)
+    assert loose > 5e-5
+    tight, valid = cad.tighten_tolerance(piece, 1e-7)
+    assert valid and cad.shell_closed(tight)
+    assert cad.volume(tight) == pytest.approx(cad.volume(piece))
+    assert cad.max_tolerance(tight) < loose
+    assert cad.max_tolerance(piece) == pytest.approx(loose)  # the original is left as it was
