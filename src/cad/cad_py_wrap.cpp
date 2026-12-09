@@ -1771,6 +1771,87 @@ std::vector<std::array<double, 3>> vertex_points_impl(const ShapeHandle &sh) {
 }
 
 // ----------------------------------------------------------------------------
+// Curve evaluation: exact points on an edge's 3D curve (BRepAdaptor_Curve, so
+// lines, circles, ellipses, B-splines, offset curves alike), in the edge's own
+// parameter space and with its Location applied. A degenerated edge (no 3D
+// curve, e.g. a cone apex) evaluates to its vertex.
+// ----------------------------------------------------------------------------
+
+// The single edge `sh` is or holds; raises if it holds none or several.
+static TopoDS_Edge single_edge(const ShapeHandle &sh, const char *what) {
+    if (sh.topods().ShapeType() == TopAbs_EDGE)
+        return TopoDS::Edge(sh.topods());
+    TopTools_IndexedMapOfShape emap;
+    TopExp::MapShapes(sh.topods(), TopAbs_EDGE, emap);
+    if (emap.Extent() != 1)
+        throw std::invalid_argument(std::string(what) + ": expected one edge, the shape holds " +
+                                    std::to_string(emap.Extent()));
+    return TopoDS::Edge(emap(1));
+}
+
+static std::array<double, 3> edge_vertex_point(const TopoDS_Edge &e) {
+    TopoDS_Vertex v0, v1;
+    TopExp::Vertices(e, v0, v1);
+    const gp_Pnt p = v0.IsNull() ? gp_Pnt() : BRep_Tool::Pnt(v0);
+    return {p.X(), p.Y(), p.Z()};
+}
+
+static std::vector<std::array<double, 3>> edge_eval(const TopoDS_Edge &e, const std::vector<double> &params) {
+    std::vector<std::array<double, 3>> out;
+    out.reserve(params.size());
+    if (BRep_Tool::Degenerated(e)) {
+        out.assign(params.size(), edge_vertex_point(e));
+        return out;
+    }
+    BRepAdaptor_Curve c(e);
+    for (double u : params) {
+        const gp_Pnt p = c.Value(u);
+        out.push_back({p.X(), p.Y(), p.Z()});
+    }
+    return out;
+}
+
+static std::vector<double> edge_steps(const TopoDS_Edge &e, int n) {
+    double u0 = 0.0, u1 = 0.0;
+    if (!BRep_Tool::Degenerated(e)) {
+        BRepAdaptor_Curve c(e);
+        u0 = c.FirstParameter();
+        u1 = c.LastParameter();
+    }
+    std::vector<double> us(static_cast<size_t>(n));
+    const int div = std::max(n - 1, 1);
+    for (int k = 0; k < n; ++k)
+        us[static_cast<size_t>(k)] = (k == n - 1 && n > 1) ? u1 : u0 + (u1 - u0) * k / div;
+    return us;
+}
+
+std::pair<double, double> edge_parameter_range_impl(const ShapeHandle &sh) {
+    const TopoDS_Edge e = single_edge(sh, "edge_parameter_range");
+    if (BRep_Tool::Degenerated(e))
+        return {0.0, 0.0};
+    BRepAdaptor_Curve c(e);
+    return {c.FirstParameter(), c.LastParameter()};
+}
+
+std::vector<std::array<double, 3>> edge_values_impl(const ShapeHandle &sh, const std::vector<double> &params) {
+    return edge_eval(single_edge(sh, "edge_values"), params);
+}
+
+std::vector<std::vector<std::array<double, 3>>> edge_samples_impl(const ShapeHandle &sh, int n) {
+    if (n < 1)
+        throw std::invalid_argument("edge_samples: n must be >= 1");
+    std::vector<std::vector<std::array<double, 3>>> out;
+    TopTools_IndexedMapOfShape emap;
+    TopExp::MapShapes(sh.topods(), TopAbs_EDGE, emap);
+    out.reserve(static_cast<size_t>(emap.Extent()));
+    for (Standard_Integer i = 1; i <= emap.Extent(); ++i) {
+        const TopoDS_Edge e = TopoDS::Edge(emap(i));
+        out.push_back(edge_eval(e, edge_steps(e, n)));
+    }
+    return out;
+}
+
+// ----------------------------------------------------------------------------
 // Topology-kernel ops — the non-manifold core: build solids from a face soup,
 // non-manifold merge keeping shared internal faces, free-face (envelope)
 // extraction, point-in-solid classification, centre of mass. Native OCCT
@@ -7521,6 +7602,20 @@ void cad_module(nb::module_ &m) {
           "only while the ShapeHandle is alive.");
 
     m.def("vertex_points", &vertex_points_impl, "shape"_a, "List of unique vertex coordinates as (x, y, z) tuples.");
+
+    m.def("edge_parameter_range", &edge_parameter_range_impl, "edge"_a,
+          "(first, last) parameter of the edge's 3D curve (BRepAdaptor_Curve). `edge` is an edge or a "
+          "shape holding exactly one. A degenerated edge gives (0, 0).");
+
+    m.def("edge_values", &edge_values_impl, "edge"_a, "params"_a,
+          "Exact points (x, y, z) on the edge's 3D curve at the given curve parameters "
+          "(BRepAdaptor_Curve::Value, Location applied; any curve type). `edge` is an edge or a shape "
+          "holding exactly one. A degenerated edge evaluates to its vertex.");
+
+    m.def("edge_samples", &edge_samples_impl, "shape"_a, "n"_a = 5,
+          "Per edge of `shape` (the `edges` order), n exact points at equal parameter steps from the "
+          "first to the last curve parameter (both included; n == 1 gives the first). Works for every "
+          "curve type (line, circle, ellipse, B-spline, ...).");
 
     m.def("face_plane", &face_plane_impl, "face"_a,
           "Planar face's (origin, normal) as ((x,y,z),(x,y,z)), or None if "
