@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.57.0 (2026-12-09)
+
+### Features
+
+- Exact curve evaluation on edges (edge_samples, edge_values, edge_parameter_range)
+  ([#105](https://github.com/Krande/adacpp/pull/105),
+  [`8819e43`](https://github.com/Krande/adacpp/commit/8819e43a84c8558f07ad2abdedd539ef26d49d69))
+
+
 ## v0.56.0 (2026-12-08)
 
 ### Features
