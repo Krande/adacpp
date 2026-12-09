@@ -102,6 +102,9 @@ copy_shapes = _cad.copy_shapes
 cut_cell_by_edge_extrusion = _cad.cut_cell_by_edge_extrusion
 cut_surfaces = _cad.cut_surfaces
 distance = _cad.distance
+edge_parameter_range = _cad.edge_parameter_range
+edge_samples = _cad.edge_samples
+edge_values = _cad.edge_values
 edges = _cad.edges
 expand_beam_solids = _cad.expand_beam_solids
 extrude_face_along_normal = _cad.extrude_face_along_normal
@@ -280,6 +283,9 @@ __all__ = [
     "cut_cell_by_edge_extrusion",
     "cut_surfaces",
     "distance",
+    "edge_parameter_range",
+    "edge_samples",
+    "edge_values",
     "edges",
     "expand_beam_solids",
     "extrude_face_along_normal",
