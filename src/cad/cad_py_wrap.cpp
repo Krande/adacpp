@@ -32,9 +32,10 @@
 #include "../geom/neutral/ngeom_tessellate.h"
 #include "../geom/neutral/ngeom_meshopt.h"
 #include "../cadit/step/step_reader.h"
-#include "sweep_cut.h"    // conformal general fuse of bodies + cut tools, for hex-sweep partitioning
-#include "split_plates.h" // batch per-plate split (threaded natively)
-#include "plate_core.h"   // per-plate partition state: cells, face adjacency, checked splits
+#include "sweep_cut.h"          // conformal general fuse of bodies + cut tools, for hex-sweep partitioning
+#include "split_plates.h"       // batch per-plate split (threaded natively)
+#include "plate_core.h"         // per-plate partition state: cells, face adjacency, checked splits
+#include "replace_face_plane.h" // move planar faces onto exact planes, re-intersecting the neighbours
 
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/array.h>
@@ -1902,6 +1903,53 @@ ShapeHandle sew_faces_impl(const std::vector<ShapeHandle> &faces, double toleran
     if (sewn.IsNull())
         throw std::runtime_error("sew_faces: sewing produced a null shape");
     return ShapeHandle(sewn);
+}
+
+// replace_face_plane(s): (new solid, report dict). See replace_face_plane.h.
+std::pair<ShapeHandle, nb::dict> replace_face_planes_impl(const ShapeHandle &sh,
+                                                          const std::vector<adacpp::rfp::FaceMove> &moves, double tol,
+                                                          double max_tol) {
+    const adacpp::rfp::Result r = adacpp::rfp::replace_face_planes(sh.topods(), moves, tol, max_tol);
+    nb::dict d;
+    d["volume_before"] = r.volume_before;
+    d["volume_after"] = r.volume_after;
+    d["volume_change"] = r.volume_after - r.volume_before;
+    d["max_vertex_shift"] = r.max_vertex_shift;
+    d["max_plane_deviation"] = r.max_plane_deviation;
+    d["max_tolerance"] = r.max_tolerance;
+    d["n_faces"] = r.n_faces;
+    d["n_moved_faces"] = r.n_moved_faces;
+    d["n_changed_edges"] = r.n_changed_edges;
+    d["n_moved_vertices"] = r.n_moved_vertices;
+    d["valid"] = true;
+    return {ShapeHandle(r.shape), d};
+}
+
+std::pair<ShapeHandle, nb::dict> replace_face_plane_impl(const ShapeHandle &sh, const std::vector<int> &faces,
+                                                         const std::array<double, 3> &origin,
+                                                         const std::array<double, 3> &normal, double tol,
+                                                         double max_tol) {
+    std::vector<adacpp::rfp::FaceMove> moves;
+    for (int f : faces)
+        moves.push_back({f, origin, normal});
+    return replace_face_planes_impl(sh, moves, tol, max_tol);
+}
+
+std::pair<ShapeHandle, nb::dict>
+replace_face_planes_py(const ShapeHandle &sh,
+                       const std::vector<std::tuple<int, std::array<double, 3>, std::array<double, 3>>> &moves,
+                       double tol, double max_tol) {
+    std::vector<adacpp::rfp::FaceMove> mv;
+    for (const auto &[f, o, n] : moves)
+        mv.push_back({f, o, n});
+    return replace_face_planes_impl(sh, mv, tol, max_tol);
+}
+
+ShapeHandle sew_solid_impl(const std::vector<ShapeHandle> &faces, double tol) {
+    std::vector<TopoDS_Shape> fs;
+    for (const auto &f : faces)
+        fs.push_back(f.topods());
+    return ShapeHandle(adacpp::rfp::sew_solid(fs, tol));
 }
 
 std::vector<ShapeHandle> make_volumes_from_faces_impl(const std::vector<ShapeHandle> &faces, double tolerance) {
@@ -7910,6 +7958,30 @@ void cad_module(nb::module_ &m) {
           "Sew faces into one connected shell (BRepBuilderAPI_Sewing). For OPEN "
           "surface models (IfcShellBasedSurfaceModel / open shell) that don't "
           "bound a volume, where make_volumes_from_faces would yield nothing.");
+
+    m.def("replace_face_plane", &replace_face_plane_impl, "shape"_a, "faces"_a, "plane_origin"_a, "plane_normal"_a,
+          "tol"_a = 1e-6, "max_tol"_a = 0.0,
+          "Move the planar faces `faces` (indices in the `faces(shape)` order) of the one solid in `shape` onto "
+          "the plane (plane_origin, plane_normal; either normal sense) and re-intersect their neighbours: "
+          "the other faces keep their surfaces (planar or curved), the edges and vertices of the moved faces "
+          "are recomputed as surface/surface and curve/surface intersections (a circle on a tilted face "
+          "becomes an ellipse). The face count and order are kept. The result is checked (BRepCheck valid, one "
+          "solid with one closed shell, same face count, positive volume, moved vertices on the plane, "
+          "tolerances <= max_tol, default 1000*tol). Returns (solid, report) with report keys volume_before, "
+          "volume_after, volume_change, max_vertex_shift, max_plane_deviation, max_tolerance, n_faces, "
+          "n_moved_faces, n_changed_edges, n_moved_vertices, valid. Raises IndexError for a bad face index, "
+          "ValueError for a non-planar face or a bad plane, RuntimeError when the rebuild fails or its checks "
+          "do (e.g. a face tangent to a moved face, such as a fillet).");
+
+    m.def("replace_face_planes", &replace_face_planes_py, "shape"_a, "moves"_a, "tol"_a = 1e-6, "max_tol"_a = 0.0,
+          "replace_face_plane with a plane per face: `moves` is a list of (face_index, plane_origin, "
+          "plane_normal). All the faces move in one rebuild, so neighbouring moved faces are intersected with "
+          "each other's new planes. Returns (solid, report) like replace_face_plane.");
+
+    m.def("sew_solid", &sew_solid_impl, "faces"_a, "tol"_a = 1e-6,
+          "Sew faces (BRepBuilderAPI_Sewing) into exactly one closed solid holding all of them, oriented "
+          "outward and BRepCheck valid; raises RuntimeError otherwise (free or multiple edges, several "
+          "shells, dropped faces).");
 
     m.def("polygon_face", &polygon_face_impl, "points"_a,
           "Planar face from a closed polygon of >=3 points (auto-closed). Divider "

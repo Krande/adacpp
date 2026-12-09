@@ -159,11 +159,14 @@ point_in_solid = _cad.point_in_solid
 polygon_face = _cad.polygon_face
 read_step_bytes = _cad.read_step_bytes
 read_step_shapes = _cad.read_step_shapes
+replace_face_plane = _cad.replace_face_plane
+replace_face_planes = _cad.replace_face_planes
 scan_ifc_members_to_jsonl = _cad.scan_ifc_members_to_jsonl
 section_with_plane = _cad.section_with_plane
 serialize = _cad.serialize
 serialize_brep = _cad.serialize_brep
 sew_faces = _cad.sew_faces
+sew_solid = _cad.sew_solid
 shape_bbox = _cad.shape_bbox
 shape_centroid = _cad.shape_centroid
 shape_from_brep = _cad.shape_from_brep
@@ -341,11 +344,14 @@ __all__ = [
     "polygon_face",
     "read_step_bytes",
     "read_step_shapes",
+    "replace_face_plane",
+    "replace_face_planes",
     "scan_ifc_members_to_jsonl",
     "section_with_plane",
     "serialize",
     "serialize_brep",
     "sew_faces",
+    "sew_solid",
     "shape_bbox",
     "shape_centroid",
     "shape_from_brep",
