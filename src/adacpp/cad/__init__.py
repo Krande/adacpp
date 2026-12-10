@@ -97,6 +97,7 @@ build_sphere = _cad.build_sphere
 build_swept_disk_solid = _cad.build_swept_disk_solid
 build_torus = _cad.build_torus
 build_wire = _cad.build_wire
+cap_repair = _cad.cap_repair
 center_of_mass = _cad.center_of_mass
 classify_points_batch = _cad.classify_points_batch
 clip_face = _cad.clip_face
@@ -110,6 +111,7 @@ edge_values = _cad.edge_values
 edges = _cad.edges
 expand_beam_solids = _cad.expand_beam_solids
 extract_cell_topology = _cad.extract_cell_topology
+extract_mesh_skin = _cad.extract_mesh_skin
 extrude_face_along_normal = _cad.extrude_face_along_normal
 face_id = _cad.face_id
 face_plane = _cad.face_plane
@@ -184,6 +186,7 @@ solid_from_polygons_route = _cad.solid_from_polygons_route
 solids = _cad.solids
 solids_from_meshes_batch = _cad.solids_from_meshes_batch
 solids_from_polygons_batch = _cad.solids_from_polygons_batch
+solve_laplace = _cad.solve_laplace
 split_plates = _cad.split_plates
 step_bytes_to_glb_bytes = _cad.step_bytes_to_glb_bytes
 step_emit_ifc_brep = _cad.step_emit_ifc_brep
@@ -285,6 +288,7 @@ __all__ = [
     "build_swept_disk_solid",
     "build_torus",
     "build_wire",
+    "cap_repair",
     "center_of_mass",
     "classify_points_batch",
     "clip_face",
@@ -298,6 +302,7 @@ __all__ = [
     "edges",
     "expand_beam_solids",
     "extract_cell_topology",
+    "extract_mesh_skin",
     "extrude_face_along_normal",
     "face_id",
     "face_plane",
@@ -373,6 +378,7 @@ __all__ = [
     "solids",
     "solids_from_meshes_batch",
     "solids_from_polygons_batch",
+    "solve_laplace",
     "split_plates",
     "step_bytes_to_glb_bytes",
     "step_emit_ifc_brep",

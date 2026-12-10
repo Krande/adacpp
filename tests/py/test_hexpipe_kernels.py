@@ -4,6 +4,9 @@
 - ``classify_points_batch``
 - ``balance_sweep_seeds``
 - ``vt_on_segment_batch``
+- ``extract_mesh_skin``
+- ``solve_laplace``
+- ``cap_repair``
 """
 
 from __future__ import annotations
@@ -622,3 +625,316 @@ def test_vt_on_segment_batch_small_anisotropic_and_empty():
     assert cad.vt_on_segment_batch(np.zeros((0, 3), dtype=np.float64), np.zeros((0, 2), dtype=np.int32), 1e-3) == []
     assert cad.vt_on_segment_batch(rep_small, np.zeros((0, 2), dtype=np.int32), 1e-3) == []
     assert cad.vt_on_segment_batch(rep_small, segs_small, 0.0) == [[], []]
+
+
+# ---------------------------------------------------------------------------
+# 5. extract_mesh_skin
+# ---------------------------------------------------------------------------
+
+
+def _make_hex_grid(nx: int, ny: int, nz: int, one_based: bool = False):
+    offset = 1 if one_based else 0
+    xs = np.arange(nx + 1, dtype=np.float64)
+    ys = np.arange(ny + 1, dtype=np.float64)
+    zs = np.arange(nz + 1, dtype=np.float64)
+    pts = []
+    if one_based:
+        pts.append([np.nan, np.nan, np.nan])
+    for k in range(nz + 1):
+        for j in range(ny + 1):
+            for i in range(nx + 1):
+                pts.append([xs[i], ys[j], zs[k]])
+    nodes = np.asarray(pts, dtype=np.float64)
+
+    def nid(i: int, j: int, k: int) -> int:
+        return offset + (k * (ny + 1) + j) * (nx + 1) + i
+
+    hexes = []
+    cids = []
+    cid = 100
+    for k in range(nz):
+        for j in range(ny):
+            for i in range(nx):
+                hexes.append(
+                    [
+                        nid(i, j, k),
+                        nid(i + 1, j, k),
+                        nid(i + 1, j + 1, k),
+                        nid(i, j + 1, k),
+                        nid(i, j, k + 1),
+                        nid(i + 1, j, k + 1),
+                        nid(i + 1, j + 1, k + 1),
+                        nid(i, j + 1, k + 1),
+                    ]
+                )
+                cids.append(cid)
+                cid += 1
+    return nodes, np.asarray(hexes, dtype=np.int64), np.asarray(cids, dtype=np.int64)
+
+
+def test_extract_mesh_skin_single_hex_and_2x2x2_grid():
+    # Single unit hex with 1-based node indexing (row 0 is dummy NaN).
+    nodes1, hex1, cids1 = _make_hex_grid(1, 1, 1, one_based=True)
+    empty_w = np.zeros((0, 6), dtype=np.int64)
+    empty_wc = np.zeros(0, dtype=np.int64)
+
+    res1 = cad.extract_mesh_skin(nodes1, hex1, cids1, empty_w, empty_wc)
+    assert res1["centres"].shape == (6, 3)
+    assert res1["normals"].shape == (6, 3)
+    assert res1["owners"].shape == (6,)
+    assert np.all(res1["owners"] == 100)
+    assert res1["skin_area"] == pytest.approx(6.0, rel=1e-12)
+    # Every normal must be unit length and point outward from cube center (0.5, 0.5, 0.5).
+    norms1 = np.linalg.norm(res1["normals"], axis=1)
+    np.testing.assert_allclose(norms1, 1.0, atol=1e-12)
+    outward1 = np.einsum("ij,ij->i", res1["centres"] - 0.5, res1["normals"])
+    np.testing.assert_allclose(outward1, 0.5, atol=1e-12)
+
+    # 2x2x2 shared-face hex grid: 8 unit cubes -> 24 exterior faces, internal faces cancel.
+    nodes8, hex8, cids8 = _make_hex_grid(2, 2, 2, one_based=False)
+    res8 = cad.extract_mesh_skin(nodes8, hex8, cids8, empty_w, empty_wc)
+    assert res8["centres"].shape == (24, 3)
+    assert res8["normals"].shape == (24, 3)
+    assert res8["owners"].shape == (24,)
+    assert res8["skin_area"] == pytest.approx(24.0, rel=1e-12)
+    norms8 = np.linalg.norm(res8["normals"], axis=1)
+    np.testing.assert_allclose(norms8, 1.0, atol=1e-12)
+    # Every skin face centre lies on one of the 6 outer planes (coord == 0 or 2),
+    # and its normal points strictly away from the grid centre (1, 1, 1).
+    outward8 = np.einsum("ij,ij->i", res8["centres"] - 1.0, res8["normals"])
+    np.testing.assert_allclose(outward8, 1.0, atol=1e-12)
+    assert set(res8["owners"].tolist()) == set(cids8.tolist())
+
+
+def test_extract_mesh_skin_wedges_and_validation():
+    # Two right-triangular prisms sharing their diagonal quad face -> forms a unit cube [0,1]^3.
+    nodes = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    wedges = np.array(
+        [
+            [0, 1, 2, 4, 5, 6],
+            [0, 2, 3, 4, 6, 7],
+        ],
+        dtype=np.int64,
+    )
+    wcids = np.array([10, 20], dtype=np.int64)
+    empty_h = np.zeros((0, 8), dtype=np.int64)
+    empty_hc = np.zeros(0, dtype=np.int64)
+
+    res = cad.extract_mesh_skin(nodes, empty_h, empty_hc, wedges, wcids)
+    # Shared diagonal quad cancels: 4 outer quads + 4 outer tris = 8 skin faces, total area = 6.0.
+    assert res["centres"].shape == (8, 3)
+    assert res["normals"].shape == (8, 3)
+    assert res["owners"].shape == (8,)
+    assert res["skin_area"] == pytest.approx(6.0, rel=1e-12)
+    np.testing.assert_allclose(np.linalg.norm(res["normals"], axis=1), 1.0, atol=1e-12)
+    outward = np.einsum("ij,ij->i", res["centres"] - 0.5, res["normals"])
+    np.testing.assert_allclose(outward, 0.5, atol=1e-12)
+    assert set(res["owners"].tolist()) == {10, 20}
+
+    # Empty mesh
+    res_empty = cad.extract_mesh_skin(
+        nodes, empty_h, empty_hc, np.zeros((0, 6), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    )
+    assert res_empty["centres"].shape == (0, 3)
+    assert res_empty["normals"].shape == (0, 3)
+    assert res_empty["owners"].shape == (0,)
+    assert res_empty["skin_area"] == 0.0
+
+    # Out-of-bounds node index raises IndexError (std::out_of_range)
+    bad_wedge = np.array([[0, 1, 2, 4, 5, 99]], dtype=np.int64)
+    with pytest.raises(IndexError):
+        cad.extract_mesh_skin(nodes, empty_h, empty_hc, bad_wedge, np.array([1], dtype=np.int64))
+
+
+# ---------------------------------------------------------------------------
+# 6. solve_laplace
+# ---------------------------------------------------------------------------
+
+
+def _build_grid_laplace(nx: int, ny: int):
+    """Build interior 5-point graph Laplacian for an (nx+2) x (ny+2) grid with Dirichlet boundary."""
+    n_int = nx * ny
+    edges_ii = []
+    edges_ib = []
+    deg = np.zeros(n_int, dtype=np.float64)
+    bnd_map: dict[tuple[int, int], int] = {}
+    bnd_coords = []
+
+    def bnd_id(gx: int, gy: int) -> int:
+        key = (gx, gy)
+        if key not in bnd_map:
+            bnd_map[key] = len(bnd_coords)
+            bnd_coords.append((gx / (nx + 1.0), gy / (ny + 1.0)))
+        return bnd_map[key]
+
+    def iid(ix: int, iy: int) -> int:
+        return iy * nx + ix
+
+    for iy in range(ny):
+        for ix in range(nx):
+            u = iid(ix, iy)
+            deg[u] = 4.0
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx_, ny_ = ix + dx, iy + dy
+                if 0 <= nx_ < nx and 0 <= ny_ < ny:
+                    v = iid(nx_, ny_)
+                    if u < v:
+                        edges_ii.append((u, v))
+                else:
+                    edges_ib.append((u, bnd_id(nx_ + 1, ny_ + 1)))
+
+    bc = np.asarray(bnd_coords, dtype=np.float64)
+    # 3 RHS columns: linear harmonic, quadratic harmonic (x^2 - y^2), and constant zero
+    rhs_b = np.column_stack([2.0 * bc[:, 0] - 3.0 * bc[:, 1] + 1.0, bc[:, 0] ** 2 - bc[:, 1] ** 2, np.zeros(len(bc))])
+    return (
+        n_int,
+        np.asarray(edges_ii, dtype=np.int64).reshape(-1, 2),
+        np.asarray(edges_ib, dtype=np.int64).reshape(-1, 2),
+        deg,
+        rhs_b,
+    )
+
+
+def _reference_dense_laplace(n_int, edges_ii, edges_ib, deg, rhs_b):
+    A = np.diag(deg.astype(np.float64))
+    if len(edges_ii):
+        np.add.at(A, (edges_ii[:, 0], edges_ii[:, 1]), -1.0)
+        np.add.at(A, (edges_ii[:, 1], edges_ii[:, 0]), -1.0)
+    b = np.zeros((n_int, rhs_b.shape[1]), dtype=np.float64)
+    if len(edges_ib):
+        np.add.at(b, edges_ib[:, 0], rhs_b[edges_ib[:, 1]])
+    return np.linalg.solve(A, b)
+
+
+def test_solve_laplace_small_cholesky_and_large_pcg():
+    # Small system: n_int = 16 (4x4 interior grid) -> dense Cholesky path
+    n_s, eii_s, eib_s, deg_s, rhs_s = _build_grid_laplace(4, 4)
+    got_s = cad.solve_laplace(n_s, eii_s, eib_s, deg_s, rhs_s)
+    ref_s = _reference_dense_laplace(n_s, eii_s, eib_s, deg_s, rhs_s)
+    assert got_s.shape == (16, 3)
+    np.testing.assert_allclose(got_s, ref_s, atol=1e-12)
+
+    # Large system: n_int = 400 (20x20 interior grid) -> CSR Jacobi-PCG path
+    n_l, eii_l, eib_l, deg_l, rhs_l = _build_grid_laplace(20, 20)
+    got_l = cad.solve_laplace(n_l, eii_l, eib_l, deg_l, rhs_l, tol=1e-10)
+    ref_l = _reference_dense_laplace(n_l, eii_l, eib_l, deg_l, rhs_l)
+    assert got_l.shape == (400, 3)
+    np.testing.assert_allclose(got_l, ref_l, atol=1e-9)
+
+    # Skinny ill-conditioned 1D strip: n_int = 120 (120x1)
+    n_1d, eii_1d, eib_1d, deg_1d, rhs_1d = _build_grid_laplace(120, 1)
+    got_1d = cad.solve_laplace(n_1d, eii_1d, eib_1d, deg_1d, rhs_1d, tol=1e-11)
+    ref_1d = _reference_dense_laplace(n_1d, eii_1d, eib_1d, deg_1d, rhs_1d)
+    np.testing.assert_allclose(got_1d, ref_1d, atol=1e-9)
+
+    # Empty n_int = 0 edge case
+    got_empty = cad.solve_laplace(
+        0,
+        np.zeros((0, 2), dtype=np.int64),
+        np.zeros((0, 2), dtype=np.int64),
+        np.zeros(0, dtype=np.float64),
+        np.zeros((0, 3), dtype=np.float64),
+    )
+    assert got_empty.shape == (0, 3)
+
+
+# ---------------------------------------------------------------------------
+# 7. cap_repair
+# ---------------------------------------------------------------------------
+
+
+def _ref_q2_fast(xs, ys) -> float:
+    m = len(xs)
+    csum = 0.0
+    vals = []
+    for i in range(m):
+        ip = i - 1
+        in_ = 0 if i + 1 == m else i + 1
+        ax = xs[i] - xs[ip]
+        ay = ys[i] - ys[ip]
+        bx = xs[in_] - xs[i]
+        by = ys[in_] - ys[i]
+        cr = ax * by - ay * bx
+        csum += cr
+        den = math.hypot(ax, ay) * math.hypot(bx, by)
+        vals.append(cr / max(1e-300, den))
+    return min(vals) if csum >= 0.0 else min(-v for v in vals)
+
+
+def test_cap_repair_smoothing_and_flat_quad_split():
+    # 1) Distorted 2x2 quad patch on [0, 2] x [0, 2] with movable interior node 4 pushed near (0.05, 0.05).
+    xy = np.array(
+        [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [2.0, 0.0],
+            [0.0, 1.0],
+            [0.05, 0.05],  # interior node (badly distorted)
+            [2.0, 1.0],
+            [0.0, 2.0],
+            [1.0, 2.0],
+            [2.0, 2.0],
+        ],
+        dtype=np.float64,
+    )
+    quads = np.array(
+        [
+            [0, 1, 4, 3],
+            [1, 2, 5, 4],
+            [3, 4, 7, 6],
+            [4, 5, 8, 7],
+        ],
+        dtype=np.int32,
+    )
+    tris = np.zeros((0, 3), dtype=np.int32)
+    fixed = np.array([1, 1, 1, 1, 0, 1, 1, 1, 1], dtype=np.uint8)
+
+    q_before = min(_ref_q2_fast(xy[q, 0].tolist(), xy[q, 1].tolist()) for q in quads)
+    assert q_before < 0.2
+
+    res = cad.cap_repair(quads, tris, xy, fixed, qmin=0.4)
+    assert res["nsplit"] == 0
+    assert res["quads"].shape == (4, 4)
+    assert res["tris"].shape == (0, 3)
+    assert res["moved"].tolist() == [4]
+
+    xy_new = res["xy"]
+    # Boundary nodes must remain unchanged; interior node moves close to (1, 1).
+    np.testing.assert_allclose(xy_new[fixed == 1], xy[fixed == 1], atol=0.0)
+    q_after = min(_ref_q2_fast(xy_new[q, 0].tolist(), xy_new[q, 1].tolist()) for q in res["quads"])
+    assert q_after > 0.9
+
+    # 2) Flat-corner quad with 3 collinear vertices on a fixed boundary -> must split into 2 good triangles.
+    xy_flat = np.array(
+        [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [2.0, 0.0],  # 0-1-2 collinear -> corner 1 has sine = 0.0
+            [1.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    quads_flat = np.array([[0, 1, 2, 3]], dtype=np.int32)
+    fixed_flat = np.ones(4, dtype=np.uint8)
+
+    res_split = cad.cap_repair(quads_flat, tris, xy_flat, fixed_flat, qmin=0.3)
+    assert res_split["nsplit"] == 1
+    assert res_split["quads"].shape == (0, 4)
+    assert res_split["tris"].shape == (2, 3)
+    assert res_split["moved"].tolist() == []
+
+    # Best diagonal is (1, 3), yielding triangles (1, 2, 3) and (1, 3, 0), both right isosceles (sin = sqrt(2)/2).
+    q_tris = min(_ref_q2_fast(xy_flat[t, 0].tolist(), xy_flat[t, 1].tolist()) for t in res_split["tris"])
+    assert q_tris == pytest.approx(math.sqrt(0.5), rel=1e-12)

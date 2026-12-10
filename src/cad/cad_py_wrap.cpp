@@ -38,6 +38,7 @@
 #include "replace_face_plane.h" // move planar faces onto exact planes, re-intersecting the neighbours
 #include "cell_topology.h"      // batched shared-topology extraction and point-in-solid classification
 #include "seed_balance.h"       // OCC-free sweep seed balancing and batched segment-vertex incidence
+#include "mesh_kernels.h"       // OCC-free mesh skin extraction, Laplace solver, and 2D cap repair
 
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/array.h>
@@ -6730,6 +6731,176 @@ static std::vector<std::vector<int>> vt_on_segment_batch_impl(nb::object rep_obj
     return out;
 }
 
+// ----------------------------------------------------------------------------
+// OCC-free mesh acceleration kernels (mesh_kernels.h)
+// ----------------------------------------------------------------------------
+
+template <typename T> static nb::ndarray<nb::numpy, T, nb::ndim<1>> vec_to_np1d(std::vector<T> &&v) {
+    auto *heap = new std::vector<T>(std::move(v));
+    nb::capsule owner(heap, [](void *p) noexcept { delete static_cast<std::vector<T> *>(p); });
+    size_t shape[1] = {heap->size()};
+    return nb::ndarray<nb::numpy, T, nb::ndim<1>>(heap->data(), 1, shape, owner);
+}
+
+template <typename T>
+static nb::ndarray<nb::numpy, T, nb::ndim<2>> vec_to_np2d(std::vector<T> &&v, size_t rows, size_t cols) {
+    auto *heap = new std::vector<T>(std::move(v));
+    nb::capsule owner(heap, [](void *p) noexcept { delete static_cast<std::vector<T> *>(p); });
+    size_t shape[2] = {rows, cols};
+    return nb::ndarray<nb::numpy, T, nb::ndim<2>>(heap->data(), 2, shape, owner);
+}
+
+template <typename T> struct Contig2D {
+    nb::object keep;
+    const T *ptr = nullptr;
+    size_t rows = 0;
+    size_t cols = 0;
+};
+
+template <typename T> struct Contig1D {
+    nb::object keep;
+    const T *ptr = nullptr;
+    size_t len = 0;
+};
+
+template <typename T>
+static Contig2D<T> coerce_contig_2d(nb::object obj, size_t expected_cols, const char *dtype_name,
+                                    const std::string &err_msg) {
+    using Arr2 = nb::ndarray<const T, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+    Contig2D<T> out;
+    out.keep = std::move(obj);
+    Arr2 arr;
+    if (!nb::try_cast(out.keep, arr)) {
+        nb::module_ np = nb::module_::import_("numpy");
+        out.keep = np.attr("ascontiguousarray")(out.keep, "dtype"_a = np.attr(dtype_name));
+        if (!nb::try_cast(out.keep, arr)) {
+            nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cpu> arr1;
+            if (expected_cols > 0 && nb::try_cast(out.keep, arr1) && arr1.shape(0) == 0) {
+                out.rows = 0;
+                out.cols = expected_cols;
+                out.ptr = nullptr;
+                return out;
+            }
+            throw std::invalid_argument(err_msg);
+        }
+    }
+    if (expected_cols > 0 && arr.shape(1) != expected_cols)
+        throw std::invalid_argument(err_msg);
+    out.rows = arr.shape(0);
+    out.cols = arr.shape(1);
+    out.ptr = arr.data();
+    return out;
+}
+
+template <typename T>
+static Contig1D<T> coerce_contig_1d(nb::object obj, const char *dtype_name, const std::string &err_msg) {
+    using Arr1 = nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+    Contig1D<T> out;
+    out.keep = std::move(obj);
+    Arr1 arr;
+    if (!nb::try_cast(out.keep, arr)) {
+        nb::module_ np = nb::module_::import_("numpy");
+        out.keep = np.attr("ascontiguousarray")(out.keep, "dtype"_a = np.attr(dtype_name));
+        if (!nb::try_cast(out.keep, arr))
+            throw std::invalid_argument(err_msg);
+    }
+    out.len = arr.shape(0);
+    out.ptr = arr.data();
+    return out;
+}
+
+static nb::dict extract_mesh_skin_impl(nb::object nodes_obj, nb::object hex_conn_obj, nb::object hex_cids_obj,
+                                       nb::object wedge_conn_obj, nb::object wedge_cids_obj) {
+    auto nodes =
+        coerce_contig_2d<double>(std::move(nodes_obj), 3, "float64", "extract_mesh_skin: nodes must have shape (N, 3)");
+    auto hex_conn = coerce_contig_2d<int64_t>(std::move(hex_conn_obj), 8, "int64",
+                                              "extract_mesh_skin: hex_conn must have shape (Nh, 8)");
+    auto hex_cids =
+        coerce_contig_1d<int64_t>(std::move(hex_cids_obj), "int64", "extract_mesh_skin: hex_cids must be 1D int64");
+    auto wedge_conn = coerce_contig_2d<int64_t>(std::move(wedge_conn_obj), 6, "int64",
+                                                "extract_mesh_skin: wedge_conn must have shape (Nw, 6)");
+    auto wedge_cids =
+        coerce_contig_1d<int64_t>(std::move(wedge_cids_obj), "int64", "extract_mesh_skin: wedge_cids must be 1D int64");
+
+    if (hex_cids.len != hex_conn.rows)
+        throw std::invalid_argument("extract_mesh_skin: hex_cids length must match hex_conn rows");
+    if (wedge_cids.len != wedge_conn.rows)
+        throw std::invalid_argument("extract_mesh_skin: wedge_cids length must match wedge_conn rows");
+
+    adacpp::mesh_kernels::MeshSkinResult res;
+    {
+        nb::gil_scoped_release release;
+        res = adacpp::mesh_kernels::extract_mesh_skin(nodes.ptr, nodes.rows, hex_conn.ptr, hex_cids.ptr, hex_conn.rows,
+                                                      wedge_conn.ptr, wedge_cids.ptr, wedge_conn.rows);
+    }
+
+    const size_t n_skin = res.owners.size();
+    nb::dict out;
+    out["centres"] = vec_to_np2d<double>(std::move(res.centres), n_skin, 3);
+    out["normals"] = vec_to_np2d<double>(std::move(res.normals), n_skin, 3);
+    out["owners"] = vec_to_np1d<int64_t>(std::move(res.owners));
+    out["skin_area"] = res.skin_area;
+    return out;
+}
+
+static nb::ndarray<nb::numpy, double, nb::ndim<2>> solve_laplace_impl(int n_int, nb::object edges_ii_obj,
+                                                                      nb::object edges_ib_obj, nb::object deg_obj,
+                                                                      nb::object rhs_b_obj, double tol, int max_iter) {
+    if (n_int < 0)
+        throw std::invalid_argument("solve_laplace: n_int must be >= 0");
+
+    auto edges_ii = coerce_contig_2d<int64_t>(std::move(edges_ii_obj), 2, "int64",
+                                              "solve_laplace: edges_ii must have shape (M, 2)");
+    auto edges_ib = coerce_contig_2d<int64_t>(std::move(edges_ib_obj), 2, "int64",
+                                              "solve_laplace: edges_ib must have shape (K, 2)");
+    auto deg = coerce_contig_1d<double>(std::move(deg_obj), "float64", "solve_laplace: deg must be 1D float64");
+    auto rhs_b =
+        coerce_contig_2d<double>(std::move(rhs_b_obj), 0, "float64", "solve_laplace: rhs_b must have shape (Nb, C)");
+
+    const size_t n = static_cast<size_t>(n_int);
+    if (deg.len != n)
+        throw std::invalid_argument("solve_laplace: deg length must match n_int");
+
+    std::vector<double> sol;
+    {
+        nb::gil_scoped_release release;
+        sol = adacpp::mesh_kernels::solve_laplace(n, edges_ii.ptr, edges_ii.rows, edges_ib.ptr, edges_ib.rows, deg.ptr,
+                                                  rhs_b.ptr, rhs_b.rows, rhs_b.cols, tol, max_iter);
+    }
+
+    return vec_to_np2d<double>(std::move(sol), n, rhs_b.cols);
+}
+
+static nb::dict cap_repair_impl(nb::object quads_obj, nb::object tris_obj, nb::object xy_obj, nb::object fixed_mask_obj,
+                                double qmin) {
+    auto quads =
+        coerce_contig_2d<int32_t>(std::move(quads_obj), 4, "int32", "cap_repair: quads must have shape (Nq, 4)");
+    auto tris = coerce_contig_2d<int32_t>(std::move(tris_obj), 3, "int32", "cap_repair: tris must have shape (Nt, 3)");
+    auto xy = coerce_contig_2d<double>(std::move(xy_obj), 2, "float64", "cap_repair: xy must have shape (Nn, 2)");
+    auto fixed_mask =
+        coerce_contig_1d<uint8_t>(std::move(fixed_mask_obj), "uint8", "cap_repair: fixed_mask must be 1D uint8");
+
+    if (fixed_mask.len != xy.rows)
+        throw std::invalid_argument("cap_repair: fixed_mask length must match xy rows");
+
+    adacpp::mesh_kernels::CapRepairResult res;
+    {
+        nb::gil_scoped_release release;
+        res = adacpp::mesh_kernels::cap_repair(quads.ptr, quads.rows, tris.ptr, tris.rows, xy.ptr, xy.rows,
+                                               fixed_mask.ptr, qmin);
+    }
+
+    const size_t nq_out = res.quads.size() / 4;
+    const size_t nt_out = res.tris.size() / 3;
+    nb::dict out;
+    out["quads"] = vec_to_np2d<int32_t>(std::move(res.quads), nq_out, 4);
+    out["tris"] = vec_to_np2d<int32_t>(std::move(res.tris), nt_out, 3);
+    out["xy"] = vec_to_np2d<double>(std::move(res.xy), xy.rows, 2);
+    out["moved"] = vec_to_np1d<int32_t>(std::move(res.moved));
+    out["nsplit"] = res.nsplit;
+    return out;
+}
+
 void cad_module(nb::module_ &m) {
     // Kernel-agnostic mesh / color / group types live in cad — they're the
     // surface every backend (native OCCT, wasm OCCT, future CGAL) speaks.
@@ -8381,4 +8552,18 @@ void cad_module(nb::module_ &m) {
     m.def("vt_on_segment_batch", &vt_on_segment_batch_impl, "rep"_a, "segs"_a, "tol"_a,
           "Batched segment-vertex incidence query: for each segment (s, e), return cluster indices k "
           "(k != s, e) with 0 < t < L and perpendicular distance < tol, sorted by (t, k).");
+
+    m.def("extract_mesh_skin", &extract_mesh_skin_impl, "nodes"_a, "hex_conn"_a, "hex_cids"_a, "wedge_conn"_a,
+          "wedge_cids"_a,
+          "Extract boundary (skin) faces of a hex8/wedge6 volume mesh, returning centres, outward unit normals, "
+          "owner cell ids, and total triangle-fan skin area.");
+
+    m.def("solve_laplace", &solve_laplace_impl, "n_int"_a, "edges_ii"_a, "edges_ib"_a, "deg"_a, "rhs_b"_a,
+          "tol"_a = 1e-10, "max_iter"_a = 0,
+          "Solve the discrete graph Laplace system deg_i x_i - sum_j x_j = sum_b rhs_b for interior unknowns "
+          "(in-place Cholesky for n_int <= 64, CSR Jacobi-PCG for larger systems).");
+
+    m.def("cap_repair", &cap_repair_impl, "quads"_a, "tris"_a, "xy"_a, "fixed_mask"_a, "qmin"_a,
+          "Repair low-quality 2D cap mesh elements (worst corner sine < qmin) via pattern-search interior node "
+          "smoothing followed by best-diagonal quad-to-triangle splitting.");
 }
