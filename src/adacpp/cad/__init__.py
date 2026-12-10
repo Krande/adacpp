@@ -70,6 +70,7 @@ ToleranceSnapshot = _cad.ToleranceSnapshot
 TopoIndex = _cad.TopoIndex
 analyze_edge_validity = _cad.analyze_edge_validity
 area = _cad.area
+balance_sweep_seeds = _cad.balance_sweep_seeds
 bbox = _cad.bbox
 blobs_to_ifc = _cad.blobs_to_ifc
 boolean = _cad.boolean
@@ -97,6 +98,7 @@ build_swept_disk_solid = _cad.build_swept_disk_solid
 build_torus = _cad.build_torus
 build_wire = _cad.build_wire
 center_of_mass = _cad.center_of_mass
+classify_points_batch = _cad.classify_points_batch
 clip_face = _cad.clip_face
 copy_shapes = _cad.copy_shapes
 cut_cell_by_edge_extrusion = _cad.cut_cell_by_edge_extrusion
@@ -107,6 +109,7 @@ edge_samples = _cad.edge_samples
 edge_values = _cad.edge_values
 edges = _cad.edges
 expand_beam_solids = _cad.expand_beam_solids
+extract_cell_topology = _cad.extract_cell_topology
 extrude_face_along_normal = _cad.extrude_face_along_normal
 face_id = _cad.face_id
 face_plane = _cad.face_plane
@@ -211,6 +214,7 @@ triangulate_polygon = _cad.triangulate_polygon
 unify_coplanar_faces = _cad.unify_coplanar_faces
 vertex_points = _cad.vertex_points
 volume = _cad.volume
+vt_on_segment_batch = _cad.vt_on_segment_batch
 wire_points = _cad.wire_points
 wires = _cad.wires
 write_glb_bytes = _cad.write_glb_bytes
@@ -254,6 +258,7 @@ __all__ = [
     "TopoIndex",
     "analyze_edge_validity",
     "area",
+    "balance_sweep_seeds",
     "bbox",
     "blobs_to_ifc",
     "boolean",
@@ -281,6 +286,7 @@ __all__ = [
     "build_torus",
     "build_wire",
     "center_of_mass",
+    "classify_points_batch",
     "clip_face",
     "copy_shapes",
     "cut_cell_by_edge_extrusion",
@@ -291,6 +297,7 @@ __all__ = [
     "edge_values",
     "edges",
     "expand_beam_solids",
+    "extract_cell_topology",
     "extrude_face_along_normal",
     "face_id",
     "face_plane",
@@ -396,6 +403,7 @@ __all__ = [
     "unify_coplanar_faces",
     "vertex_points",
     "volume",
+    "vt_on_segment_batch",
     "wire_points",
     "wires",
     "write_glb_bytes",
