@@ -6642,12 +6642,13 @@ static nb::dict balance_sweep_seeds_impl(
     const std::vector<std::vector<std::vector<int>>> &cell_rails,
     const std::vector<std::vector<std::pair<std::vector<int>, std::vector<int>>>> &cell_rail_pairs,
     const std::vector<std::vector<std::tuple<int, std::vector<int>, std::vector<int>>>> &cell_sides,
-    const std::vector<int> &cell_nlmin, int max_rounds, int max_cap) {
+    const std::vector<int> &cell_nlmin, int max_rounds, int max_cap, int step) {
     adacpp::seed_balance::BalanceResult r;
     {
         nb::gil_scoped_release release;
         r = adacpp::seed_balance::balance_sweep_seeds(n_edges, base_ndiv, edge_len, cell_ids, cell_vols, cell_rails,
-                                                      cell_rail_pairs, cell_sides, cell_nlmin, max_rounds, max_cap);
+                                                      cell_rail_pairs, cell_sides, cell_nlmin, max_rounds, max_cap,
+                                                      step);
     }
     nb::dict out;
     out["ndiv"] = std::move(r.ndiv);
@@ -8545,7 +8546,7 @@ void cad_module(nb::module_ &m) {
 
     m.def("balance_sweep_seeds", &balance_sweep_seeds_impl, "n_edges"_a, "base_ndiv"_a, "edge_len"_a, "cell_ids"_a,
           "cell_vols"_a, "cell_rails"_a, "cell_rail_pairs"_a, "cell_sides"_a, "cell_nlmin"_a, "max_rounds"_a = 80,
-          "max_cap"_a = 600,
+          "max_cap"_a = 600, "step"_a = 2,
           "Balance hex-sweep edge seed counts across cells, dropping impossible side-face cells and "
           "breaking amplifying feedback cycles via Kosaraju SCC.");
 

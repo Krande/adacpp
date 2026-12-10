@@ -173,10 +173,12 @@ balance_sweep_seeds(int n_edges, const std::vector<int> &base_ndiv, const std::v
                     const std::vector<std::vector<std::vector<int>>> &cell_rails,
                     const std::vector<std::vector<std::pair<std::vector<int>, std::vector<int>>>> &cell_rail_pairs,
                     const std::vector<std::vector<std::tuple<int, std::vector<int>, std::vector<int>>>> &cell_sides,
-                    const std::vector<int> &cell_nlmin, int max_rounds = 80, int max_cap = 600) {
+                    const std::vector<int> &cell_nlmin, int max_rounds = 80, int max_cap = 600, int step = 2) {
 
     if (n_edges < 0)
         throw std::invalid_argument("balance_sweep_seeds: n_edges must be >= 0");
+    if (step != 1 && step != 2)
+        throw std::invalid_argument("balance_sweep_seeds: step must be 1 or 2");
     if (static_cast<int>(base_ndiv.size()) != n_edges || static_cast<int>(edge_len.size()) != n_edges)
         throw std::invalid_argument("balance_sweep_seeds: base_ndiv and edge_len must have length n_edges");
 
@@ -251,7 +253,7 @@ balance_sweep_seeds(int n_edges, const std::vector<int> &base_ndiv, const std::v
         if (rem <= 0)
             return;
         if (ch.size() == 1) {
-            ndiv[static_cast<size_t>(ch[0])] += static_cast<int>(rem + (rem % 2));
+            ndiv[static_cast<size_t>(ch[0])] += static_cast<int>(step == 2 ? (rem + (rem % 2)) : rem);
             return;
         }
         if (rem > static_cast<int64_t>(4 * ch.size())) {
@@ -262,8 +264,8 @@ balance_sweep_seeds(int n_edges, const std::vector<int> &base_ndiv, const std::v
                 const double le = std::max(edge_len[static_cast<size_t>(e)], 1e-12);
                 const int64_t add = static_cast<int64_t>(static_cast<double>(target) * le / ltot) -
                                     static_cast<int64_t>(ndiv[static_cast<size_t>(e)]);
-                if (add >= 2)
-                    ndiv[static_cast<size_t>(e)] += static_cast<int>(add - (add % 2));
+                if (add >= step)
+                    ndiv[static_cast<size_t>(e)] += static_cast<int>(step == 2 ? (add - (add % 2)) : add);
             }
         }
         while (total(ch) < target) {
@@ -278,7 +280,7 @@ balance_sweep_seeds(int n_edges, const std::vector<int> &base_ndiv, const std::v
                     best_e = e;
                 }
             }
-            ndiv[static_cast<size_t>(best_e)] += 2;
+            ndiv[static_cast<size_t>(best_e)] += step;
         }
     };
 

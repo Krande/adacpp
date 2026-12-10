@@ -413,9 +413,15 @@ def test_classify_points_batch_parity():
         cad.make_sphere(3.0),
     ]
     pts_lists = [
-        np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [5.0, 0.0, 0.0], [-0.5, 0.5, -0.5]], dtype=np.float64),
+        np.array(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [5.0, 0.0, 0.0], [-0.5, 0.5, -0.5]],
+            dtype=np.float64,
+        ),
         np.array([[10.0, 0.0, 0.0], [12.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64),
-        np.array([[0.0, 0.0, 2.5], [2.0, 0.0, 2.5], [0.0, 0.0, -1.0], [1.0, 1.0, 1.0]], dtype=np.float64),
+        np.array(
+            [[0.0, 0.0, 2.5], [2.0, 0.0, 2.5], [0.0, 0.0, -1.0], [1.0, 1.0, 1.0]],
+            dtype=np.float64,
+        ),
         np.zeros((0, 3), dtype=np.float64),
     ]
 
@@ -465,10 +471,26 @@ def test_balance_sweep_seeds_normal_chains():
     cell_nlmin = [26, 4]  # triggers bulk proportional lift on [3, 4] (rem > 4 * 2)
 
     got = cad.balance_sweep_seeds(
-        n_edges, base_ndiv, edge_len, cell_ids, cell_vols, cell_rails, cell_rail_pairs, cell_sides, cell_nlmin
+        n_edges,
+        base_ndiv,
+        edge_len,
+        cell_ids,
+        cell_vols,
+        cell_rails,
+        cell_rail_pairs,
+        cell_sides,
+        cell_nlmin,
     )
     ref = _reference_balance_sweep_seeds(
-        n_edges, base_ndiv, edge_len, cell_ids, cell_vols, cell_rails, cell_rail_pairs, cell_sides, cell_nlmin
+        n_edges,
+        base_ndiv,
+        edge_len,
+        cell_ids,
+        cell_vols,
+        cell_rails,
+        cell_rail_pairs,
+        cell_sides,
+        cell_nlmin,
     )
 
     assert got == ref
@@ -486,7 +508,10 @@ def test_balance_sweep_seeds_strict_subset_side_dropped():
     base_ndiv = [4, 4, 4, 4]
     edge_len = [1.0, 1.0, 1.0, 1.0]
     cell_ids = [7, 8]
-    cell_vols = [100.0, 1.0]  # cell 0 is much larger, still dropped immediately in pre-pass
+    cell_vols = [
+        100.0,
+        1.0,
+    ]  # cell 0 is much larger, still dropped immediately in pre-pass
     cell_rails = [[[2], [3]], [[2], [3]]]
     cell_rail_pairs = [[], []]
     cell_sides = [
@@ -496,10 +521,26 @@ def test_balance_sweep_seeds_strict_subset_side_dropped():
     cell_nlmin = [4, 4]
 
     got = cad.balance_sweep_seeds(
-        n_edges, base_ndiv, edge_len, cell_ids, cell_vols, cell_rails, cell_rail_pairs, cell_sides, cell_nlmin
+        n_edges,
+        base_ndiv,
+        edge_len,
+        cell_ids,
+        cell_vols,
+        cell_rails,
+        cell_rail_pairs,
+        cell_sides,
+        cell_nlmin,
     )
     ref = _reference_balance_sweep_seeds(
-        n_edges, base_ndiv, edge_len, cell_ids, cell_vols, cell_rails, cell_rail_pairs, cell_sides, cell_nlmin
+        n_edges,
+        base_ndiv,
+        edge_len,
+        cell_ids,
+        cell_vols,
+        cell_rails,
+        cell_rail_pairs,
+        cell_sides,
+        cell_nlmin,
     )
 
     assert got == ref
@@ -534,10 +575,26 @@ def test_balance_sweep_seeds_3cell_amplifying_cycle_picks_scc_culprit():
     cell_nlmin = [2, 2, 2, 2]
 
     got = cad.balance_sweep_seeds(
-        n_edges, base_ndiv, edge_len, cell_ids, cell_vols, cell_rails, cell_rail_pairs, cell_sides, cell_nlmin
+        n_edges,
+        base_ndiv,
+        edge_len,
+        cell_ids,
+        cell_vols,
+        cell_rails,
+        cell_rail_pairs,
+        cell_sides,
+        cell_nlmin,
     )
     ref = _reference_balance_sweep_seeds(
-        n_edges, base_ndiv, edge_len, cell_ids, cell_vols, cell_rails, cell_rail_pairs, cell_sides, cell_nlmin
+        n_edges,
+        base_ndiv,
+        edge_len,
+        cell_ids,
+        cell_vols,
+        cell_rails,
+        cell_rail_pairs,
+        cell_sides,
+        cell_nlmin,
     )
 
     assert got == ref
@@ -604,7 +661,13 @@ def test_vt_on_segment_batch_parity_random_and_collinear():
 def test_vt_on_segment_batch_small_anisotropic_and_empty():
     # Small point set (direct scan path, V <= 64)
     rep_small = np.array(
-        [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 0.0, 0.0], [2.0, 1e-5, 0.0], [7.0, 1.0, 0.0]],
+        [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0],
+            [2.0, 1e-5, 0.0],
+            [7.0, 1.0, 0.0],
+        ],
         dtype=np.float64,
     )
     segs_small = np.array([[0, 1], [1, 0]], dtype=np.int32)
@@ -745,7 +808,11 @@ def test_extract_mesh_skin_wedges_and_validation():
 
     # Empty mesh
     res_empty = cad.extract_mesh_skin(
-        nodes, empty_h, empty_hc, np.zeros((0, 6), dtype=np.int64), np.zeros(0, dtype=np.int64)
+        nodes,
+        empty_h,
+        empty_hc,
+        np.zeros((0, 6), dtype=np.int64),
+        np.zeros(0, dtype=np.int64),
     )
     assert res_empty["centres"].shape == (0, 3)
     assert res_empty["normals"].shape == (0, 3)
@@ -797,7 +864,13 @@ def _build_grid_laplace(nx: int, ny: int):
 
     bc = np.asarray(bnd_coords, dtype=np.float64)
     # 3 RHS columns: linear harmonic, quadratic harmonic (x^2 - y^2), and constant zero
-    rhs_b = np.column_stack([2.0 * bc[:, 0] - 3.0 * bc[:, 1] + 1.0, bc[:, 0] ** 2 - bc[:, 1] ** 2, np.zeros(len(bc))])
+    rhs_b = np.column_stack(
+        [
+            2.0 * bc[:, 0] - 3.0 * bc[:, 1] + 1.0,
+            bc[:, 0] ** 2 - bc[:, 1] ** 2,
+            np.zeros(len(bc)),
+        ]
+    )
     return (
         n_int,
         np.asarray(edges_ii, dtype=np.int64).reshape(-1, 2),
@@ -938,3 +1011,68 @@ def test_cap_repair_smoothing_and_flat_quad_split():
     # Best diagonal is (1, 3), yielding triangles (1, 2, 3) and (1, 3, 0), both right isosceles (sin = sqrt(2)/2).
     q_tris = min(_ref_q2_fast(xy_flat[t, 0].tolist(), xy_flat[t, 1].tolist()) for t in res_split["tris"])
     assert q_tris == pytest.approx(math.sqrt(0.5), rel=1e-12)
+
+
+def test_balance_sweep_seeds_step_one_vs_two():
+    # Cell 0 has a 3-segment rail [0, 1, 2] opposite a 1-segment rail [3].
+    # With base_ndiv = [1, 1, 1, 2] and step=1, rail [3] lifts by +1 to 3 (not +2 to 4).
+    base_ndiv = np.array([1, 1, 1, 2], dtype=np.int32)
+    edge_len = np.array([0.008, 0.024, 0.008, 0.040], dtype=np.float64)
+    cell_ids = np.array([0], dtype=np.int32)
+    cell_vols = np.array([0.001], dtype=np.float64)
+    cell_rails = [[[0, 1, 2], [3]]]
+    cell_rail_pairs = [[]]
+    cell_sides = [[]]
+    cell_nlmin = np.array([2], dtype=np.int32)
+
+    res1 = cad.balance_sweep_seeds(
+        4,
+        base_ndiv,
+        edge_len,
+        cell_ids,
+        cell_vols,
+        cell_rails,
+        cell_rail_pairs,
+        cell_sides,
+        cell_nlmin,
+        80,
+        600,
+        1,
+    )
+    assert list(res1["dropped_cells"]) == []
+    assert list(res1["ndiv"]) == [1, 1, 1, 3]
+
+    res2 = cad.balance_sweep_seeds(
+        4,
+        base_ndiv,
+        edge_len,
+        cell_ids,
+        cell_vols,
+        cell_rails,
+        cell_rail_pairs,
+        cell_sides,
+        cell_nlmin,
+        80,
+        600,
+        2,
+    )
+    # With step=2, an odd 3-segment rail (sum=3) vs even 1-segment rail (2) cannot parity-match -> dropped.
+    assert list(res2["dropped_cells"]) == [0]
+
+    # With even base_ndiv, step=2 converges cleanly to 6 layers.
+    res2_even = cad.balance_sweep_seeds(
+        4,
+        np.array([2, 2, 2, 2], dtype=np.int32),
+        edge_len,
+        cell_ids,
+        cell_vols,
+        cell_rails,
+        cell_rail_pairs,
+        cell_sides,
+        cell_nlmin,
+        80,
+        600,
+        2,
+    )
+    assert list(res2_even["dropped_cells"]) == []
+    assert list(res2_even["ndiv"]) == [2, 2, 2, 6]
