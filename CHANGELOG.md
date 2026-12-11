@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.58.0 (2026-12-11)
+
+### Features
+
+- Replace_face_plane (move planar faces onto an exact plane)
+  ([#106](https://github.com/Krande/adacpp/pull/106),
+  [`f663ded`](https://github.com/Krande/adacpp/commit/f663ded13643825a9991d1e127dd5576b465ac2d))
+
+
 ## v0.57.0 (2026-12-09)
 
 ### Features
