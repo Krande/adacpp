@@ -1338,11 +1338,17 @@ struct Renderer::Impl {
     // never caps keeps the plain depth format, and its memory.
     void set_section_caps(bool enabled) {
         caps_enabled = enabled;
-        if (!enabled || has_stencil())
-            return;
-        depth_format = wgpuDeviceHasFeature(device, WGPUFeatureName_Depth32FloatStencil8) ? kDepthStencilFormat
-                                                                                          : kDepthStencilFallback;
-        msaa_tex.reset(); // ensure_targets() makes the targets again, in the new format
+        if (enabled) {
+            if (has_stencil())
+                return;
+            depth_format = wgpuDeviceHasFeature(device, WGPUFeatureName_Depth32FloatStencil8) ? kDepthStencilFormat
+                                                                                              : kDepthStencilFallback;
+            msaa_tex.reset(); // ensure_targets() makes the targets again, in the new format
+        } else if (depth_format == kDepthStencilFallback) {
+            // Restore 32-bit float depth when leaving the 24-bit fixed-point fallback.
+            depth_format = kDepthFormat;
+            msaa_tex.reset();
+        }
     }
 
     bool has_stencil() const {
@@ -1353,11 +1359,11 @@ struct Renderer::Impl {
         return caps_enabled && !clip_planes.empty();
     }
 
-    // The instance's cut is capped: a single-sided solid the section planes cut.
+    // The instance's cut is capped: an opaque, single-sided solid the section planes cut.
     bool cap_source(const Instance &inst, const Geometry &g) const {
         const uint32_t f = inst.desc.flags;
         return caps_active() && g.topology == Topology::Triangles && (f & kCapped) && (f & kClipped) &&
-               !(f & (kDoubleSided | kHidden | kOnTop));
+               !(f & (kDoubleSided | kHidden | kOnTop | kTransparent));
     }
 
     BindGroupRef make_frame_bind(WGPUBuffer frame, WGPUBuffer vis, const char *label) {
@@ -2679,6 +2685,7 @@ struct Renderer::Impl {
         if (!caps_active())
             return;
         ensure_cap_binds();
+        bool stencil_dirty = false;
         for (uint32_t k = 0; k < clip_planes.size() / 4; ++k) {
             const float *pl = &clip_planes[k * 4];
             const float len = std::sqrt(pl[0] * pl[0] + pl[1] * pl[1] + pl[2] * pl[2]);
@@ -2699,6 +2706,14 @@ struct Renderer::Impl {
                     wgpuRenderPassEncoderSetBindGroup(d.pass, 0, cap_binds[k].get(), 0, nullptr);
                     any = true;
                 }
+                if (stencil_dirty) {
+                    // Clear any unbalanced stencil left outside the previous instance's cap quad so open
+                    // or grazing geometry can never leak into a subsequent instance or plane.
+                    d.use(MainPipe::CapReset);
+                    wgpuRenderPassEncoderDraw(d.pass, 3, 1, 0, 0);
+                    d.st.draw_calls++;
+                    stencil_dirty = false;
+                }
                 d.use_geom(g);
                 d.use(MainPipe::CapCount);
                 wgpuRenderPassEncoderDraw(d.pass, inst->vis_count * kClusterMaxTriangles * 3, 1,
@@ -2706,11 +2721,7 @@ struct Renderer::Impl {
                 d.use(MainPipe::CapFill);
                 wgpuRenderPassEncoderDraw(d.pass, 6, 1, 0, inst->gpu_index);
                 d.st.draw_calls += 2;
-            }
-            if (any) {
-                d.use(MainPipe::CapReset);
-                wgpuRenderPassEncoderDraw(d.pass, 3, 1, 0, 0);
-                d.st.draw_calls++;
+                stencil_dirty = true;
             }
         }
     }

@@ -477,7 +477,7 @@ fn vs_cap(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) -> 
     let n = pl.xyz / len;
     let dist = (dot(pl.xyz, inst.bounds.xyz) + pl.w) / len;
     // The plane cuts the bounding sphere in a disc of this radius around the centre's projection.
-    let half = sqrt(max(inst.bounds.w * inst.bounds.w - dist * dist, 0.0));
+    let half = sqrt(max(inst.bounds.w * inst.bounds.w - dist * dist, 0.0)) * 1.01;
     let centre = inst.bounds.xyz - dist * n;
     let u = normalize(cross(n, select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.7)));
     let v = cross(n, u);
@@ -485,11 +485,21 @@ fn vs_cap(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) -> 
     let x = select(-1.0, 1.0, corner == 1u || corner == 2u || corner == 4u);
     let y = select(-1.0, 1.0, corner == 2u || corner == 4u || corner == 5u);
     let wp = centre + (x * u + y * v) * half;
+    var cap_rgb = inst.color.rgb;
+    if (frame.cap_color.a > 0.0) {
+        cap_rgb = frame.cap_color.rgb;
+    } else if (dot(cap_rgb, cap_rgb) < 1e-8) {
+        // Uncoloured black material overridden per segment: fall back to its non-selection override colour.
+        let ov = unpack4x8unorm(segstate[inst.seg_base * 2u]);
+        if (ov.a > 0.0 && (segstate[inst.seg_base * 2u + 1u] & SEGMENT_MATTE) == 0u) {
+            cap_rgb = ov.rgb;
+        }
+    }
     var out: VOut;
     out.pos = frame.view_proj * vec4<f32>(wp, 1.0);
     out.world = wp;
     out.normal = n;
-    out.color = vec4<f32>(select(inst.color.rgb, frame.cap_color.rgb, frame.cap_color.a > 0.0), 1.0);
+    out.color = vec4<f32>(cap_rgb, 1.0);
     out.flags = FLAG_CLIPPED | FLAG_CAP;
     out.material = vec4<f32>(0.1, 0.75, 1.0, 0.0);
     return out;

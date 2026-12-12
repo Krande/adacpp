@@ -1077,29 +1077,110 @@ void test_occlusion(NativeDevice &dev) {
     CHECK(stats.clusters_drawn < stats.clusters_total * 3 / 4);
 }
 
-// Section caps (stencil counting) fill the cut through a closed solid, depth-tested against the rest.
+// Section caps (stencil counting) fill the cut through a closed solid, depth-tested against the rest,
+// using either a uniform override colour or each sliced solid's own colour, with per-instance stencil
+// isolation and transparent solids excluded.
 void test_section_caps(NativeDevice &dev) {
-    Stage s(dev, -2, 2, -2, 2);
     const std::vector<float> cube = {-1, -1, -1, 1, -1, -1, 1, 1, -1, -1, 1, -1,
                                      -1, -1, 1,  1, -1, 1,  1, 1, 1,  -1, 1, 1};
     const std::vector<uint32_t> faces = {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
                                          3, 7, 6, 3, 6, 2, 0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5};
-    add_shape(s.r, Topology::Triangles, cube, faces, {0.5f, 0.5f, 0.5f, 1}, kUnlit | kClipped | kCapped);
-    // Over the cube's left part, below the cut: a green plate, in front of the cap there.
-    add_rect(s.r, -1.5f, -1.5f, -0.5f, 1.5f, 0.25f, {0, 1, 0, 1}, kUnlit | kDoubleSided);
-    const float plane[4] = {0, 0, -1, 0}; // keeps z < 0
-    s.r.set_clip_planes(plane, 1);
-    s.draw();
-    CHECK(s.background(0.5f, 0)); // looking into the cut solid: its inside faces are back faces
-    s.r.set_section_caps(true);
-    s.r.set_section_cap_color(1, 0, 0);
-    s.draw();
-    const auto c = s.at(0.5f, 0);
-    CHECK(c[0] > 100 && c[1] < 40 && c[2] < 40); // the cap, lit
-    CHECK(s.shows(-1, 0, 0, 255, 0) && s.background(1.5f, 0));
-    s.r.set_section_caps(false);
-    s.draw();
-    CHECK(s.background(0.5f, 0) && s.shows(-1, 0, 0, 255, 0));
+    {
+        Stage s(dev, -2, 2, -2, 2);
+        add_shape(s.r, Topology::Triangles, cube, faces, {0.5f, 0.5f, 0.5f, 1}, kUnlit | kClipped | kCapped);
+        // Over the cube's left part, below the cut: a green plate, in front of the cap there.
+        add_rect(s.r, -1.5f, -1.5f, -0.5f, 1.5f, 0.25f, {0, 1, 0, 1}, kUnlit | kDoubleSided);
+        const float plane[4] = {0, 0, -1, 0}; // keeps z < 0
+        s.r.set_clip_planes(plane, 1);
+        s.draw();
+        CHECK(s.background(0.5f, 0)); // looking into the cut solid: its inside faces are back faces
+        s.r.set_section_caps(true);
+        s.r.set_section_cap_color(1, 0, 0);
+        s.draw();
+        const auto c = s.at(0.5f, 0);
+        CHECK(c[0] > 100 && c[1] < 40 && c[2] < 40); // the cap, lit
+        CHECK(s.shows(-1, 0, 0, 255, 0) && s.background(1.5f, 0));
+        s.r.set_section_caps(false);
+        s.draw();
+        CHECK(s.background(0.5f, 0) && s.shows(-1, 0, 0, 255, 0));
+    }
+
+    // Geometry-coloured caps (alpha 0): two solids of different colours keep their own colours on the cut,
+    // and an uncoloured black solid with a non-selection segment override uses that override colour.
+    {
+        Stage s(dev, -4, 4, -2, 2);
+        auto add_cube = [&](float tx, std::array<float, 4> col, uint32_t flags) {
+            const uint32_t inst = add_shape(s.r, Topology::Triangles, cube, faces, col, flags);
+            InstanceDesc d = s.r.instance_desc(inst);
+            d.model[12] = tx;
+            s.r.set_instance(inst, d);
+            return inst;
+        };
+        add_cube(-2.2f, {1, 0, 0, 1}, kClipped | kCapped);
+        add_cube(0.0f, {0, 0, 1, 1}, kClipped | kCapped);
+        const uint32_t black_inst = add_cube(2.2f, {0, 0, 0, 1}, kClipped | kCapped);
+        const uint32_t green_ov[2] = {0xff00ff00u, 0}; // linear green, non-matte
+        s.r.set_segment_states(black_inst, green_ov, 1);
+
+        const float plane[4] = {0, 0, -1, 0}; // keeps z < 0
+        s.r.set_clip_planes(plane, 1);
+        s.r.set_section_caps(true);
+        s.r.set_section_cap_color(0, 0, 0, 0); // per-instance geometry colour
+        s.draw();
+        const auto red_cap = s.at(-2.2f, 0), blue_cap = s.at(0.0f, 0), ov_cap = s.at(2.2f, 0);
+        CHECK(red_cap[0] > 100 && red_cap[1] < 40 && red_cap[2] < 40);
+        CHECK(blue_cap[2] > 100 && blue_cap[0] < 40 && blue_cap[1] < 40);
+        CHECK(ov_cap[1] > 100 && ov_cap[0] < 40 && ov_cap[2] < 40);
+
+        // Switching to a uniform cap colour overrides all three.
+        s.r.set_section_cap_color(1, 1, 0, 1);
+        s.draw();
+        const auto y0 = s.at(-2.2f, 0), y1 = s.at(0.0f, 0);
+        CHECK(y0[0] > 100 && y0[1] > 100 && y0[2] < 40);
+        CHECK(y1[0] > 100 && y1[1] > 100 && y1[2] < 40);
+    }
+
+    // Per-instance stencil isolation and transparent exclusion: an open single-sided mesh whose unbalanced
+    // stencil extends outside its own cap quad must not leak into a subsequent solid's cap, and a transparent
+    // kCapped solid must not draw an opaque cap.
+    {
+        Stage s(dev, -3, 3, -3, 3);
+        // Open single-sided back-facing plate at z = -1.0 spanning x in [0.8, 2.2], with a tiny vertex at z = +0.02
+        // so its bounding sphere just grazes z = 0: its own cap disc (half ~ 0.25 around x = 1.5) does NOT reach
+        // x = 1.0, leaving unbalanced stencil there outside its cap quad.
+        const std::vector<float> open_pos = {0.8f,  -0.4f, -1.0f, 2.2f,  -0.4f, -1.0f, 2.2f,  0.4f, -1.0f, 0.8f, 0.4f,
+                                             -1.0f, 1.5f,  0.0f,  0.02f, 1.51f, 0.0f,  0.02f, 1.5f, 0.01f, 0.02f};
+        const std::vector<uint32_t> open_idx = {0, 2, 1, 0, 3, 2, 4, 6, 5}; // back-facing (+1 stencil)
+        add_shape(s.r, Topology::Triangles, open_pos, open_idx, {1, 0, 0, 1}, kClipped | kCapped);
+        // Closed blue solid at x in [-0.5, 0.5], y in [-2.5, 2.5], z in [-1, 1]: its cap quad covers x in [-2.7, 2.7],
+        // overlapping x = 1.0 where open_pos left unbalanced stencil.
+        const std::vector<float> wide_cube = {-0.5f, -2.5f, -1, 0.5f, -2.5f, -1, 0.5f, 2.5f, -1, -0.5f, 2.5f, -1,
+                                              -0.5f, -2.5f, 1,  0.5f, -2.5f, 1,  0.5f, 2.5f, 1,  -0.5f, 2.5f, 1};
+        add_shape(s.r, Topology::Triangles, wide_cube, faces, {0, 0, 1, 1}, kClipped | kCapped);
+        // Transparent capped cube at x = -2.0, y = 2.0: must NOT produce an opaque cap.
+        const uint32_t trans =
+            add_shape(s.r, Topology::Triangles, cube, faces, {1, 1, 0, 0.2f}, kClipped | kCapped | kTransparent);
+        InstanceDesc td = s.r.instance_desc(trans);
+        td.model[0] = td.model[5] = td.model[10] = 0.4f;
+        td.model[12] = -2.0f;
+        td.model[13] = 2.0f;
+        s.r.set_instance(trans, td);
+
+        const float plane[4] = {0, 0, -1, 0};
+        s.r.set_clip_planes(plane, 1);
+        s.r.set_section_caps(true);
+        s.r.set_section_cap_color(0, 0, 0, 0);
+        s.draw();
+        // Inside the closed blue solid: blue cap.
+        const auto in_cube = s.at(0.0f, 0.0f);
+        CHECK(in_cube[2] > 100 && in_cube[0] < 40);
+        // At (1.0, 0) where the open mesh left unbalanced stencil outside its own cap quad: must NOT be blue.
+        const auto leak = s.at(1.0f, 0.0f);
+        CHECK(leak[2] < 60);
+        // At (-2.0, 2.0) inside the transparent yellow cube: must stay background (no opaque yellow cap).
+        const auto trans_px = s.at(-2.0f, 2.0f);
+        CHECK(trans_px[0] < 100 && trans_px[1] < 100);
+    }
 }
 
 // A ground grid (kUnderlay lines) in the plane z = 0 under a box standing on it, with the viewer's clip range
