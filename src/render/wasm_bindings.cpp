@@ -68,7 +68,7 @@ template <typename Get> emscripten::val string_array(const std::vector<GlbObject
 // is drawable). For choosing loadGlb's `offset` before the load.
 emscripten::val glb_bounds(uintptr_t bytes, uint32_t length, bool y_up) {
     const auto *p = ptr<unsigned char>(bytes);
-    const std::array<double, 6> b = glb_bounds_bytes(std::vector<unsigned char>(p, p + length), y_up);
+    const std::array<double, 6> b = glb_bounds_span(p, length, y_up);
     emscripten::val out = emscripten::val::array();
     for (double v : b)
         out.call<void>("push", v);
@@ -196,7 +196,7 @@ public:
                     o.offset[i] = offset[i].as<double>();
         }
         const auto *p = ptr<unsigned char>(bytes);
-        GlbLoadResult r = load_glb_bytes(*renderer_, std::vector<unsigned char>(p, p + length), o);
+        GlbLoadResult r = load_glb_span(*renderer_, p, length, o);
         emscripten::val out = emscripten::val::object();
         emscripten::val bounds = emscripten::val::array();
         for (float b : r.bounds)
@@ -698,24 +698,35 @@ public:
     // `triangle`. `vertex` / `edge`: the hit triangle's corner / point on its sides nearest to `world` (a
     // point's own position for a point), what a snap takes.
     void pick(uint32_t x, uint32_t y, uint32_t width, uint32_t height, emscripten::val callback) {
-        renderer_->pick(x, y, width, height, [callback](const PickResult &r) {
-            auto o = emscripten::val::object();
-            o.set("hit", r.hit);
-            o.set("instance", r.instance);
-            o.set("segment", r.segment);
-            o.set("triangle", r.triangle);
-            o.set("topology", r.topology);
-            auto vec = [](const float *v) {
-                auto a = emscripten::val::array();
-                for (int i = 0; i < 3; ++i)
-                    a.call<void>("push", v[i]);
-                return a;
-            };
-            o.set("world", vec(r.world));
-            o.set("vertex", vec(r.vertex));
-            o.set("edge", vec(r.edge));
-            callback(o);
-        });
+        pick_impl(x, y, width, height, std::move(callback), true);
+    }
+    // Faster pick skipping the 2nd pick_corner render pass when vertex/edge snap coordinates are not needed.
+    void pick_fast(uint32_t x, uint32_t y, uint32_t width, uint32_t height, emscripten::val callback) {
+        pick_impl(x, y, width, height, std::move(callback), false);
+    }
+
+    void pick_impl(uint32_t x, uint32_t y, uint32_t width, uint32_t height, emscripten::val callback, bool snap) {
+        renderer_->pick(
+            x, y, width, height,
+            [callback](const PickResult &r) {
+                auto o = emscripten::val::object();
+                o.set("hit", r.hit);
+                o.set("instance", r.instance);
+                o.set("segment", r.segment);
+                o.set("triangle", r.triangle);
+                o.set("topology", r.topology);
+                auto vec = [](const float *v) {
+                    auto a = emscripten::val::array();
+                    for (int i = 0; i < 3; ++i)
+                        a.call<void>("push", v[i]);
+                    return a;
+                };
+                o.set("world", vec(r.world));
+                o.set("vertex", vec(r.vertex));
+                o.set("edge", vec(r.edge));
+                callback(o);
+            },
+            snap);
     }
 
     emscripten::val stats() const {
@@ -878,6 +889,7 @@ EMSCRIPTEN_BINDINGS(adacpp_render) {
         .function("setEmitter", &WebRenderer::set_emitter)
         .function("removeEmitter", &WebRenderer::remove_emitter)
         .function("pick", &WebRenderer::pick)
+        .function("pickFast", &WebRenderer::pick_fast)
         .function("stats", &WebRenderer::stats)
         .function("readCullStats", &WebRenderer::read_cull_stats);
 }

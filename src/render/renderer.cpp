@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -19,6 +20,7 @@ namespace adacpp::render {
 namespace {
 
 constexpr uint32_t kHasMorph = 1u << 6;         // internal: set when the instance's geometry carries a morph target
+constexpr uint32_t kAnySegHidden = 1u << 7;     // internal: >= 1 segment of the instance is hidden
 constexpr uint32_t kConeOk = 1u << 9;           // internal: cone culling is exact for this instance (GPU culling)
 constexpr uint32_t kPoints = 1u << 10;          // internal: a points instance, for vs_wide
 constexpr uint32_t kDashed = 1u << 13;          // internal: a dashed lines instance (material.y dash, .z gap)
@@ -132,7 +134,8 @@ float det3(const Mat4 &m) {
 
 // The unit normal of the plane all `count` points lie in, with 1 in w; all zeros when they do not lie in
 // one (within 1e-5 of their extent) or span no plane (one point, a straight line).
-std::array<float, 4> flat_plane(const float *p, size_t count) {
+// `aabb_extent` (optional precomputed AABB diagonal) enables O(1) early rejection on 3D non-planar wireframes.
+std::array<float, 4> flat_plane(const float *p, size_t count, double aabb_extent = 0.0) {
     if (!p || count < 3)
         return {0, 0, 0, 0};
     auto at = [&](size_t i) { return std::array<double, 3>{p[i * 3], p[i * 3 + 1], p[i * 3 + 2]}; };
@@ -144,12 +147,57 @@ std::array<float, 4> flat_plane(const float *p, size_t count) {
         return std::array<double, 3>{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
     };
     const auto p0 = at(0);
+    // Fast rejection for 3D wireframes: find a well-conditioned triple early and bail on the first off-plane vertex.
+    if (count > 16 && aabb_extent > 0.0) {
+        const double min_d1_sq = (0.01 * aabb_extent) * (0.01 * aabb_extent);
+        size_t q1 = 0;
+        for (size_t i = 1; i < count; ++i) {
+            const auto d = sub(at(i), p0);
+            if (dot(d, d) >= min_d1_sq) {
+                q1 = i;
+                break;
+            }
+        }
+        if (q1 != 0) {
+            const auto d1 = sub(at(q1), p0);
+            const double d1_len = std::sqrt(dot(d1, d1));
+            const double min_area_sq = (1e-4 * d1_len * aabb_extent) * (1e-4 * d1_len * aabb_extent);
+            std::array<double, 3> qn{0, 0, 0};
+            double qlen = 0.0;
+            size_t q2 = 0;
+            for (size_t i = 1; i < count; ++i) {
+                if (i == q1)
+                    continue;
+                const auto c = cross(d1, sub(at(i), p0));
+                const double l2 = dot(c, c);
+                if (l2 >= min_area_sq) {
+                    qlen = std::sqrt(l2);
+                    qn = {c[0] / qlen, c[1] / qlen, c[2] / qlen};
+                    q2 = i;
+                    break;
+                }
+            }
+            if (q2 != 0) {
+                const double reject_tol = 1e-3 * aabb_extent;
+                for (size_t i = 1; i < count; ++i) {
+                    if (std::fabs(dot(qn, sub(at(i), p0))) > reject_tol)
+                        return {0, 0, 0, 0};
+                }
+            }
+        }
+    }
     size_t i1 = 0;
-    for (size_t i = 1; i < count; ++i)
-        if (dot(sub(at(i), p0), sub(at(i), p0)) > dot(sub(at(i1), p0), sub(at(i1), p0)))
+    double best_d1 = 0.0;
+    for (size_t i = 1; i < count; ++i) {
+        const auto d = sub(at(i), p0);
+        const double l2 = dot(d, d);
+        if (l2 > best_d1) {
+            best_d1 = l2;
             i1 = i;
+        }
+    }
     const auto d1 = sub(at(i1), p0);
-    const double extent = std::sqrt(dot(d1, d1));
+    const double extent = std::sqrt(best_d1);
     if (!(extent > 0))
         return {0, 0, 0, 0};
     std::array<double, 3> n{0, 0, 0};
@@ -286,6 +334,697 @@ constexpr WGPUTextureFormat kPickIdFormat = WGPUTextureFormat_RGBA32Uint;
 constexpr WGPUTextureFormat kPickPosFormat = WGPUTextureFormat_RGBA32Float;
 constexpr size_t kPickReadback = 4 * 256; // id, world, corner, edge: a 256-byte row each
 
+enum class MainPipe : uint8_t {
+    TriDouble = 0,
+    TriSingle,
+    TriDoubleBack,
+    TriSingleBack,
+    TriDoubleFront,
+    TriSingleFront,
+    TriBlendCull,
+    TriBlendCullBack,
+    TriBlendCullFront,
+    TriBlendInner,
+    TriBlendInnerBack,
+    TriBlendInnerFront,
+    Lines,
+    LinesBlend,
+    Points,
+    Wide,
+    WideBlend,
+    TopDouble,
+    TopSingle,
+    TopBlendCull,
+    TopBlendInner,
+    TopLines,
+    TopLinesBlend,
+    TopPoints,
+    TopWide,
+    TopWideBlend,
+    CapCount,
+    CapFill,
+    CapReset,
+};
+
+enum class SpritePipe : uint8_t {
+    SpriteTested = 0,
+    SpriteUntested,
+    QuadTested,
+    QuadFront,
+    QuadUntested,
+};
+
+enum class PickPipe : uint8_t {
+    Double = 0,
+    Single,
+    Points,
+    CornerDouble,
+    CornerSingle,
+};
+
+MainPipe opaque_tri_pipe(uint32_t flags) {
+    const bool front = (flags & kDepthOffset) != 0;
+    const bool back = !front && (flags & kDepthBack) != 0;
+    if (flags & kDoubleSided)
+        return front ? MainPipe::TriDoubleFront : back ? MainPipe::TriDoubleBack : MainPipe::TriDouble;
+    return front ? MainPipe::TriSingleFront : back ? MainPipe::TriSingleBack : MainPipe::TriSingle;
+}
+
+// Shared per-WGPUDevice cache of bind group layouts, pipeline layouts, shader modules, samplers, and
+// lazily-compiled render/compute pipelines. Multiple Renderer instances on the same device (e.g., multi-pane
+// Partition viewports) share every compiled shader and pipeline, and unused pipelines are never compiled.
+struct DeviceCache {
+    WGPUDevice device; // non-owning; every Renderer::Impl holds a device ref and drops cache before releasing device
+    std::mutex mu;
+
+    BindGroupLayoutRef frame_layout, geom_layout, env_layout;
+    PipelineLayoutRef pipeline_layout;
+    ShaderModuleRef shader;
+
+    BindGroupLayoutRef sprite_frame_layout, sprite_texture_layout;
+    PipelineLayoutRef sprite_pipeline_layout;
+    SamplerRef sprite_sampler, nearest_sampler;
+    ShaderModuleRef sprite_shader, quad_shader;
+
+    BindGroupLayoutRef cull_layout, hzb_init_layout, hzb_reduce_layout;
+    PipelineLayoutRef cull_pipeline_layout, hzb_init_pipeline_layout, hzb_reduce_pipeline_layout;
+    ShaderModuleRef cull_shader;
+    ComputePipelineRef cull_early, cull_late, hzb_init, hzb_reduce;
+
+    std::unordered_map<uint64_t, RenderPipelineRef> main_pipes;
+    std::unordered_map<uint64_t, RenderPipelineRef> sprite_pipes;
+    RenderPipelineRef pick_pipes[5];
+
+    static std::shared_ptr<DeviceCache> acquire(WGPUDevice dev) {
+        static std::mutex map_mu;
+        static std::unordered_map<WGPUDevice, std::weak_ptr<DeviceCache>> cache_map;
+        std::lock_guard<std::mutex> lock(map_mu);
+        auto it = cache_map.find(dev);
+        if (it != cache_map.end()) {
+            if (auto existing = it->second.lock())
+                return existing;
+        }
+        auto deleter = [](DeviceCache *p) {
+            WGPUDevice d = p->device;
+            delete p;
+            std::lock_guard<std::mutex> g(map_mu);
+            auto found = cache_map.find(d);
+            if (found != cache_map.end() && found->second.expired())
+                cache_map.erase(found);
+        };
+        std::shared_ptr<DeviceCache> created(new DeviceCache(dev), deleter);
+        cache_map[dev] = created;
+        return created;
+    }
+
+    explicit DeviceCache(WGPUDevice dev) : device(dev) {
+        // Group 0: frame, instances, segment states, visible clusters, emissive ramps.
+        WGPUBindGroupLayoutEntry fe[5] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+        for (uint32_t i = 0; i < 5; ++i) {
+            fe[i].binding = i;
+            fe[i].visibility = i == 0 ? (WGPUShaderStage_Vertex | WGPUShaderStage_Fragment) : WGPUShaderStage_Vertex;
+            fe[i].buffer.type = i == 0 ? WGPUBufferBindingType_Uniform : WGPUBufferBindingType_ReadOnlyStorage;
+        }
+        WGPUBindGroupLayoutDescriptor fd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        fd.label = sv("adacpp.frame_layout");
+        fd.entryCount = 5;
+        fd.entries = fe;
+        frame_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &fd));
+
+        // Group 1: geometry buffers.
+        WGPUBindGroupLayoutEntry ge[4] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+        for (uint32_t i = 0; i < 4; ++i) {
+            ge[i].binding = i;
+            ge[i].visibility = WGPUShaderStage_Vertex;
+            ge[i].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        }
+        WGPUBindGroupLayoutDescriptor gd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        gd.label = sv("adacpp.geometry_layout");
+        gd.entryCount = 4;
+        gd.entries = ge;
+        geom_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &gd));
+
+        // Group 2: environment (shared with detail::Environment).
+        WGPUBindGroupLayoutEntry ee[4] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+        for (uint32_t i = 0; i < 4; ++i) {
+            ee[i].binding = i;
+            ee[i].visibility = WGPUShaderStage_Fragment;
+            if (i == 0) {
+                ee[i].sampler.type = WGPUSamplerBindingType_Filtering;
+            } else {
+                ee[i].texture.sampleType = WGPUTextureSampleType_Float;
+                ee[i].texture.viewDimension = WGPUTextureViewDimension_2D;
+            }
+        }
+        WGPUBindGroupLayoutDescriptor ed = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        ed.label = sv("adacpp.env_layout");
+        ed.entryCount = 4;
+        ed.entries = ee;
+        env_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &ed));
+
+        WGPUBindGroupLayout layouts[3] = {frame_layout.get(), geom_layout.get(), env_layout.get()};
+        WGPUPipelineLayoutDescriptor pd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+        pd.label = sv("adacpp.pipeline_layout");
+        pd.bindGroupLayoutCount = 3;
+        pd.bindGroupLayouts = layouts;
+        pipeline_layout.reset(wgpuDeviceCreatePipelineLayout(device, &pd));
+
+        std::string shader_source = kShaderWGSL;
+        const std::string token = "{{CLUSTER_VERTS}}";
+        shader_source.replace(shader_source.find(token), token.size(),
+                              std::to_string(Renderer::kClusterMaxTriangles * 3));
+        WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+        src.code = sv(shader_source);
+        WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+        sd.nextInChain = &src.chain;
+        sd.label = sv("adacpp.shader");
+        shader.reset(wgpuDeviceCreateShaderModule(device, &sd));
+
+        // Sprite / quad shared layouts & default filtering sampler.
+        WGPUBindGroupLayoutEntry sfe[3] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+                                           WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+        sfe[0].binding = 0;
+        sfe[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
+        sfe[0].buffer.type = WGPUBufferBindingType_Uniform;
+        sfe[1].binding = 1;
+        sfe[1].visibility = WGPUShaderStage_Vertex;
+        sfe[1].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        sfe[2].binding = 2;
+        sfe[2].visibility = WGPUShaderStage_Fragment;
+        sfe[2].sampler.type = WGPUSamplerBindingType_Filtering;
+        WGPUBindGroupLayoutDescriptor sfd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        sfd.label = sv("adacpp.sprite_frame_layout");
+        sfd.entryCount = 3;
+        sfd.entries = sfe;
+        sprite_frame_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &sfd));
+
+        WGPUBindGroupLayoutEntry ste = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        ste.binding = 0;
+        ste.visibility = WGPUShaderStage_Fragment;
+        ste.texture.sampleType = WGPUTextureSampleType_Float;
+        ste.texture.viewDimension = WGPUTextureViewDimension_2D;
+        WGPUBindGroupLayoutDescriptor std_ = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        std_.label = sv("adacpp.sprite_texture_layout");
+        std_.entryCount = 1;
+        std_.entries = &ste;
+        sprite_texture_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &std_));
+
+        WGPUBindGroupLayout slayouts[2] = {sprite_frame_layout.get(), sprite_texture_layout.get()};
+        WGPUPipelineLayoutDescriptor spd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+        spd.label = sv("adacpp.sprite_pipeline_layout");
+        spd.bindGroupLayoutCount = 2;
+        spd.bindGroupLayouts = slayouts;
+        sprite_pipeline_layout.reset(wgpuDeviceCreatePipelineLayout(device, &spd));
+
+        WGPUSamplerDescriptor smp = WGPU_SAMPLER_DESCRIPTOR_INIT;
+        smp.label = sv("adacpp.sprite_sampler");
+        smp.addressModeU = WGPUAddressMode_ClampToEdge;
+        smp.addressModeV = WGPUAddressMode_ClampToEdge;
+        smp.magFilter = WGPUFilterMode_Linear;
+        smp.minFilter = WGPUFilterMode_Linear;
+        smp.mipmapFilter = WGPUMipmapFilterMode_Linear;
+        sprite_sampler.reset(wgpuDeviceCreateSampler(device, &smp));
+    }
+
+    enum class Stencil { None, Count, Fill, Reset };
+
+    WGPURenderPipeline get_main(MainPipe kind, WGPUTextureFormat color_fmt, WGPUTextureFormat depth_fmt, bool fx_on) {
+        const uint64_t key = (uint64_t(kind) << 40) | (uint64_t(fx_on ? 1 : 0) << 32) |
+                             (uint64_t(uint32_t(color_fmt) & 0xFFFFu) << 16) | uint64_t(uint32_t(depth_fmt) & 0xFFFFu);
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = main_pipes.find(key);
+        if (it != main_pipes.end())
+            return it->second.get();
+
+        const char *label = "adacpp.pipe";
+        const char *vs = "vs_tri";
+        WGPUPrimitiveTopology topo = WGPUPrimitiveTopology_TriangleList;
+        WGPUCullMode cull = WGPUCullMode_None;
+        bool blend = false;
+        int depth_bias = 0;
+        Stencil stencil = Stencil::None;
+        bool on_top = false;
+        switch (kind) {
+        case MainPipe::TriDouble:
+            label = "adacpp.tri_double";
+            break;
+        case MainPipe::TriSingle:
+            label = "adacpp.tri_single";
+            cull = WGPUCullMode_Back;
+            break;
+        case MainPipe::TriDoubleBack:
+            label = "adacpp.tri_double_back";
+            depth_bias = 1;
+            break;
+        case MainPipe::TriSingleBack:
+            label = "adacpp.tri_single_back";
+            cull = WGPUCullMode_Back;
+            depth_bias = 1;
+            break;
+        case MainPipe::TriDoubleFront:
+            label = "adacpp.tri_double_front";
+            depth_bias = -1;
+            break;
+        case MainPipe::TriSingleFront:
+            label = "adacpp.tri_single_front";
+            cull = WGPUCullMode_Back;
+            depth_bias = -1;
+            break;
+        case MainPipe::TriBlendCull:
+            label = "adacpp.tri_blend_cull";
+            cull = WGPUCullMode_Back;
+            blend = true;
+            break;
+        case MainPipe::TriBlendCullBack:
+            label = "adacpp.tri_blend_cull_back";
+            cull = WGPUCullMode_Back;
+            blend = true;
+            depth_bias = 1;
+            break;
+        case MainPipe::TriBlendCullFront:
+            label = "adacpp.tri_blend_cull_front";
+            cull = WGPUCullMode_Back;
+            blend = true;
+            depth_bias = -1;
+            break;
+        case MainPipe::TriBlendInner:
+            label = "adacpp.tri_blend_inner";
+            cull = WGPUCullMode_Front;
+            blend = true;
+            break;
+        case MainPipe::TriBlendInnerBack:
+            label = "adacpp.tri_blend_inner_back";
+            cull = WGPUCullMode_Front;
+            blend = true;
+            depth_bias = 1;
+            break;
+        case MainPipe::TriBlendInnerFront:
+            label = "adacpp.tri_blend_inner_front";
+            cull = WGPUCullMode_Front;
+            blend = true;
+            depth_bias = -1;
+            break;
+        case MainPipe::Lines:
+            label = "adacpp.lines";
+            vs = "vs_list";
+            topo = WGPUPrimitiveTopology_LineList;
+            break;
+        case MainPipe::LinesBlend:
+            label = "adacpp.lines_blend";
+            vs = "vs_list";
+            topo = WGPUPrimitiveTopology_LineList;
+            blend = true;
+            break;
+        case MainPipe::Points:
+            label = "adacpp.points";
+            vs = "vs_list";
+            topo = WGPUPrimitiveTopology_PointList;
+            break;
+        case MainPipe::Wide:
+            label = "adacpp.wide";
+            vs = "vs_wide";
+            break;
+        case MainPipe::WideBlend:
+            label = "adacpp.wide_blend";
+            vs = "vs_wide";
+            blend = true;
+            break;
+        case MainPipe::TopDouble:
+            label = "adacpp.top_double";
+            on_top = true;
+            break;
+        case MainPipe::TopSingle:
+            label = "adacpp.top_single";
+            cull = WGPUCullMode_Back;
+            on_top = true;
+            break;
+        case MainPipe::TopBlendCull:
+            label = "adacpp.top_blend_cull";
+            cull = WGPUCullMode_Back;
+            blend = true;
+            on_top = true;
+            break;
+        case MainPipe::TopBlendInner:
+            label = "adacpp.top_blend_inner";
+            cull = WGPUCullMode_Front;
+            blend = true;
+            on_top = true;
+            break;
+        case MainPipe::TopLines:
+            label = "adacpp.top_lines";
+            vs = "vs_list";
+            topo = WGPUPrimitiveTopology_LineList;
+            on_top = true;
+            break;
+        case MainPipe::TopLinesBlend:
+            label = "adacpp.top_lines_blend";
+            vs = "vs_list";
+            topo = WGPUPrimitiveTopology_LineList;
+            blend = true;
+            on_top = true;
+            break;
+        case MainPipe::TopPoints:
+            label = "adacpp.top_points";
+            vs = "vs_list";
+            topo = WGPUPrimitiveTopology_PointList;
+            on_top = true;
+            break;
+        case MainPipe::TopWide:
+            label = "adacpp.top_wide";
+            vs = "vs_wide";
+            on_top = true;
+            break;
+        case MainPipe::TopWideBlend:
+            label = "adacpp.top_wide_blend";
+            vs = "vs_wide";
+            blend = true;
+            on_top = true;
+            break;
+        case MainPipe::CapCount:
+            label = "adacpp.cap_count";
+            stencil = Stencil::Count;
+            break;
+        case MainPipe::CapFill:
+            label = "adacpp.cap_fill";
+            vs = "vs_cap";
+            stencil = Stencil::Fill;
+            break;
+        case MainPipe::CapReset:
+            label = "adacpp.cap_reset";
+            vs = "vs_reset";
+            stencil = Stencil::Reset;
+            break;
+        }
+
+        WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
+        bs.color.srcFactor = WGPUBlendFactor_SrcAlpha;
+        bs.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+        bs.color.operation = WGPUBlendOperation_Add;
+        bs.alpha.srcFactor = WGPUBlendFactor_One;
+        bs.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+        bs.alpha.operation = WGPUBlendOperation_Add;
+
+        WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT;
+        ct.format = color_fmt;
+        ct.blend = blend ? &bs : nullptr;
+        const bool stencil_only = stencil == Stencil::Count || stencil == Stencil::Reset;
+        ct.writeMask = stencil_only ? WGPUColorWriteMask_None : WGPUColorWriteMask_All;
+
+        WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
+        fs.module = shader.get();
+        fs.entryPoint = sv(stencil_only ? "fs_stencil" : "fs_main");
+        fs.targetCount = 1;
+        fs.targets = &ct;
+
+        WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+        ds.format = depth_fmt;
+        const bool no_depth = stencil_only || on_top;
+        ds.depthWriteEnabled = blend || no_depth ? WGPUOptionalBool_False : WGPUOptionalBool_True;
+        ds.depthCompare = no_depth ? WGPUCompareFunction_Always : kDepthNearerOrEqual;
+        auto ops = [](WGPUStencilFaceState &f, WGPUCompareFunction compare, WGPUStencilOperation op) {
+            f.compare = compare;
+            f.failOp = op;
+            f.depthFailOp = op;
+            f.passOp = op;
+        };
+        if (stencil == Stencil::Count) {
+            ops(ds.stencilFront, WGPUCompareFunction_Always, WGPUStencilOperation_DecrementWrap);
+            ops(ds.stencilBack, WGPUCompareFunction_Always, WGPUStencilOperation_IncrementWrap);
+        } else if (stencil == Stencil::Fill) {
+            ops(ds.stencilFront, WGPUCompareFunction_NotEqual, WGPUStencilOperation_Zero);
+            ops(ds.stencilBack, WGPUCompareFunction_NotEqual, WGPUStencilOperation_Zero);
+        } else if (stencil == Stencil::Reset) {
+            ops(ds.stencilFront, WGPUCompareFunction_Always, WGPUStencilOperation_Zero);
+            ops(ds.stencilBack, WGPUCompareFunction_Always, WGPUStencilOperation_Zero);
+        }
+        set_depth_bias(ds, depth_bias);
+
+        WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        d.label = sv(label);
+        d.layout = pipeline_layout.get();
+        d.vertex.module = shader.get();
+        d.vertex.entryPoint = sv(vs);
+        d.primitive.topology = topo;
+        d.primitive.frontFace = WGPUFrontFace_CCW;
+        d.primitive.cullMode = cull;
+        d.depthStencil = &ds;
+        d.multisample.count = Renderer::kSampleCount;
+        d.multisample.mask = 0xFFFFFFFFu;
+        d.fragment = &fs;
+        WGPUConstantEntry fx = WGPU_CONSTANT_ENTRY_INIT;
+        fx.key = sv("FX");
+        fx.value = fx_on ? 1.0 : 0.0;
+        d.vertex.constantCount = 1;
+        d.vertex.constants = &fx;
+        fs.constantCount = 1;
+        fs.constants = &fx;
+        RenderPipelineRef p(wgpuDeviceCreateRenderPipeline(device, &d));
+        WGPURenderPipeline raw = p.get();
+        main_pipes.emplace(key, std::move(p));
+        return raw;
+    }
+
+    WGPUSampler get_nearest_sampler() {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!nearest_sampler) {
+            WGPUSamplerDescriptor smp = WGPU_SAMPLER_DESCRIPTOR_INIT;
+            smp.label = sv("adacpp.nearest_sampler");
+            smp.addressModeU = WGPUAddressMode_ClampToEdge;
+            smp.addressModeV = WGPUAddressMode_ClampToEdge;
+            smp.magFilter = WGPUFilterMode_Nearest;
+            smp.minFilter = WGPUFilterMode_Nearest;
+            smp.mipmapFilter = WGPUMipmapFilterMode_Nearest;
+            smp.lodMaxClamp = 0.0f;
+            nearest_sampler.reset(wgpuDeviceCreateSampler(device, &smp));
+        }
+        return nearest_sampler.get();
+    }
+
+    WGPURenderPipeline get_sprite(SpritePipe kind, WGPUTextureFormat color_fmt, WGPUTextureFormat depth_fmt) {
+        const uint64_t key = (uint64_t(kind) << 32) | (uint64_t(uint32_t(color_fmt) & 0xFFFFu) << 16) |
+                             uint64_t(uint32_t(depth_fmt) & 0xFFFFu);
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = sprite_pipes.find(key);
+        if (it != sprite_pipes.end())
+            return it->second.get();
+
+        const bool is_quad =
+            kind == SpritePipe::QuadTested || kind == SpritePipe::QuadFront || kind == SpritePipe::QuadUntested;
+        WGPUShaderModule mod = nullptr;
+        if (is_quad) {
+            if (!quad_shader) {
+                WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+                src.code = sv(kQuadWGSL);
+                WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+                sd.nextInChain = &src.chain;
+                sd.label = sv("adacpp.quad_shader");
+                quad_shader.reset(wgpuDeviceCreateShaderModule(device, &sd));
+            }
+            mod = quad_shader.get();
+        } else {
+            if (!sprite_shader) {
+                WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+                src.code = sv(kSpriteWGSL);
+                WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+                sd.nextInChain = &src.chain;
+                sd.label = sv("adacpp.sprite_shader");
+                sprite_shader.reset(wgpuDeviceCreateShaderModule(device, &sd));
+            }
+            mod = sprite_shader.get();
+        }
+        const char *label =
+            is_quad ? (kind == SpritePipe::QuadUntested ? "adacpp.quad_untested"
+                       : kind == SpritePipe::QuadFront  ? "adacpp.quad_front"
+                                                        : "adacpp.quad_tested")
+                    : (kind == SpritePipe::SpriteTested ? "adacpp.sprite_tested" : "adacpp.sprite_untested");
+        const char *vs = is_quad ? "vs_quad" : "vs_sprite";
+        const char *frag = is_quad ? "fs_quad" : "fs_sprite";
+        const bool depth_test = kind != SpritePipe::SpriteUntested && kind != SpritePipe::QuadUntested;
+        const int depth_bias = kind == SpritePipe::QuadFront ? -1 : 0;
+
+        WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
+        bs.color.srcFactor = WGPUBlendFactor_SrcAlpha;
+        bs.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+        bs.color.operation = WGPUBlendOperation_Add;
+        bs.alpha.srcFactor = WGPUBlendFactor_One;
+        bs.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+        bs.alpha.operation = WGPUBlendOperation_Add;
+        WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT;
+        ct.format = color_fmt;
+        ct.blend = &bs;
+        ct.writeMask = WGPUColorWriteMask_All;
+        WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
+        fs.module = mod;
+        fs.entryPoint = sv(frag);
+        fs.targetCount = 1;
+        fs.targets = &ct;
+        WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+        ds.format = depth_fmt;
+        ds.depthWriteEnabled = WGPUOptionalBool_False;
+        ds.depthCompare = depth_test ? kDepthNearerOrEqual : WGPUCompareFunction_Always;
+        set_depth_bias(ds, depth_bias);
+        WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        d.label = sv(label);
+        d.layout = sprite_pipeline_layout.get();
+        d.vertex.module = mod;
+        d.vertex.entryPoint = sv(vs);
+        d.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        d.primitive.frontFace = WGPUFrontFace_CCW;
+        d.primitive.cullMode = WGPUCullMode_None;
+        d.depthStencil = &ds;
+        d.multisample.count = Renderer::kSampleCount;
+        d.multisample.mask = 0xFFFFFFFFu;
+        d.fragment = &fs;
+        RenderPipelineRef p(wgpuDeviceCreateRenderPipeline(device, &d));
+        WGPURenderPipeline raw = p.get();
+        sprite_pipes.emplace(key, std::move(p));
+        return raw;
+    }
+
+    WGPURenderPipeline get_pick(PickPipe kind) {
+        std::lock_guard<std::mutex> lock(mu);
+        auto &slot = pick_pipes[size_t(kind)];
+        if (slot)
+            return slot.get();
+        const char *label = "adacpp.pick";
+        const char *vs = "vs_tri_pick";
+        const char *frag = "fs_pick";
+        WGPUCullMode cull = WGPUCullMode_None;
+        switch (kind) {
+        case PickPipe::Double:
+            label = "adacpp.pick_double";
+            break;
+        case PickPipe::Single:
+            label = "adacpp.pick_single";
+            cull = WGPUCullMode_Back;
+            break;
+        case PickPipe::Points:
+            label = "adacpp.pick_points";
+            vs = "vs_wide_pick";
+            break;
+        case PickPipe::CornerDouble:
+            label = "adacpp.pick_corner_double";
+            vs = "vs_tri_corners";
+            frag = "fs_pick_corner";
+            break;
+        case PickPipe::CornerSingle:
+            label = "adacpp.pick_corner_single";
+            cull = WGPUCullMode_Back;
+            vs = "vs_tri_corners";
+            frag = "fs_pick_corner";
+            break;
+        }
+        WGPUColorTargetState ct[2] = {WGPU_COLOR_TARGET_STATE_INIT, WGPU_COLOR_TARGET_STATE_INIT};
+        ct[0].format = kPickIdFormat;
+        ct[0].writeMask = WGPUColorWriteMask_All;
+        ct[1].format = kPickPosFormat;
+        ct[1].writeMask = WGPUColorWriteMask_All;
+        WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
+        fs.module = shader.get();
+        fs.entryPoint = sv(frag);
+        fs.targetCount = 2;
+        fs.targets = ct;
+        WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+        ds.format = kDepthFormat;
+        ds.depthWriteEnabled = WGPUOptionalBool_True;
+        ds.depthCompare = kDepthNearer;
+        WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        d.label = sv(label);
+        d.layout = pipeline_layout.get();
+        d.vertex.module = shader.get();
+        d.vertex.entryPoint = sv(vs);
+        d.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        d.primitive.frontFace = WGPUFrontFace_CCW;
+        d.primitive.cullMode = cull;
+        d.depthStencil = &ds;
+        d.multisample.count = 1;
+        d.multisample.mask = 0xFFFFFFFFu;
+        d.fragment = &fs;
+        WGPUConstantEntry fx = WGPU_CONSTANT_ENTRY_INIT;
+        fx.key = sv("FX");
+        fx.value = 0.0;
+        d.vertex.constantCount = 1;
+        d.vertex.constants = &fx;
+        fs.constantCount = 1;
+        fs.constants = &fx;
+        slot.reset(wgpuDeviceCreateRenderPipeline(device, &d));
+        return slot.get();
+    }
+
+    void ensure_cull() {
+        std::lock_guard<std::mutex> lock(mu);
+        if (cull_shader)
+            return;
+        auto make_layout = [&](const char *label, std::vector<WGPUBindGroupLayoutEntry> entries) {
+            for (uint32_t i = 0; i < entries.size(); ++i) {
+                entries[i].binding = i;
+                entries[i].visibility = WGPUShaderStage_Compute;
+            }
+            WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+            d.label = sv(label);
+            d.entryCount = entries.size();
+            d.entries = entries.data();
+            return BindGroupLayoutRef(wgpuDeviceCreateBindGroupLayout(device, &d));
+        };
+        auto make_compute = [&](const char *entry, const BindGroupLayoutRef &layout, PipelineLayoutRef &pl) {
+            if (!pl) {
+                WGPUBindGroupLayout l = layout.get();
+                WGPUPipelineLayoutDescriptor pd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+                pd.bindGroupLayoutCount = 1;
+                pd.bindGroupLayouts = &l;
+                pl.reset(wgpuDeviceCreatePipelineLayout(device, &pd));
+            }
+            WGPUComputePipelineDescriptor d = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+            d.label = sv(entry);
+            d.layout = pl.get();
+            d.compute.module = cull_shader.get();
+            d.compute.entryPoint = sv(entry);
+            return ComputePipelineRef(wgpuDeviceCreateComputePipeline(device, &d));
+        };
+        auto buffer = [](WGPUBufferBindingType type) {
+            WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+            e.buffer.type = type;
+            return e;
+        };
+        auto texture = [](WGPUTextureSampleType type, bool multisampled) {
+            WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+            e.texture.sampleType = type;
+            e.texture.viewDimension = WGPUTextureViewDimension_2D;
+            e.texture.multisampled = multisampled;
+            return e;
+        };
+        WGPUBindGroupLayoutEntry store = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        store.storageTexture.access = WGPUStorageTextureAccess_WriteOnly;
+        store.storageTexture.format = WGPUTextureFormat_R32Float;
+        store.storageTexture.viewDimension = WGPUTextureViewDimension_2D;
+        const auto ro = WGPUBufferBindingType_ReadOnlyStorage, rw = WGPUBufferBindingType_Storage;
+        cull_layout = make_layout("adacpp.cull_layout", {buffer(WGPUBufferBindingType_Uniform), buffer(ro), buffer(ro),
+                                                         buffer(ro), buffer(rw), buffer(rw), buffer(rw), buffer(rw),
+                                                         texture(WGPUTextureSampleType_UnfilterableFloat, false)});
+        hzb_init_layout = make_layout("adacpp.hzb_init_layout", {texture(WGPUTextureSampleType_Depth, true), store});
+        hzb_reduce_layout =
+            make_layout("adacpp.hzb_reduce_layout", {texture(WGPUTextureSampleType_UnfilterableFloat, false), store});
+
+        std::string src_text = kCullWGSL;
+        const std::string token = "{{CLUSTER_VERTS}}";
+        src_text.replace(src_text.find(token), token.size(), std::to_string(Renderer::kClusterMaxTriangles * 3));
+        WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+        src.code = sv(src_text);
+        WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+        sd.nextInChain = &src.chain;
+        sd.label = sv("adacpp.cull_shader");
+        cull_shader.reset(wgpuDeviceCreateShaderModule(device, &sd));
+        cull_early = make_compute("cs_early", cull_layout, cull_pipeline_layout);
+        cull_late = make_compute("cs_late", cull_layout, cull_pipeline_layout);
+        hzb_init = make_compute("hzb_init", hzb_init_layout, hzb_init_pipeline_layout);
+        hzb_reduce = make_compute("hzb_reduce", hzb_reduce_layout, hzb_reduce_pipeline_layout);
+    }
+};
+
 } // namespace
 
 struct Renderer::Impl {
@@ -309,7 +1048,13 @@ struct Renderer::Impl {
         InstanceDesc desc;
         std::vector<uint32_t> segstate; // 2 per segment
         std::vector<uint8_t> seg_ramp;  // per segment: its own emissive ramp slot (0 = none), see set_segment_emissive
-        uint32_t id = 0, gpu_index = 0, seg_base = 0, vis_base = 0, vis_count = 0;
+        std::vector<uint8_t> cluster_hidden; // per cluster (only allocated when any_seg_hidden)
+        bool any_seg_hidden = false;
+        bool cluster_hidden_dirty = false;
+        bool inst_dirty = true;
+        bool seg_dirty = true;
+        bool has_emissive = false;
+        uint32_t id = 0, gpu_index = 0, seg_base = 0, vis_base = 0, vis_draw_base = 0, vis_count = 0;
     };
 
     struct Texture {
@@ -323,53 +1068,22 @@ struct Renderer::Impl {
     WGPUDevice device;
     WGPUQueue queue;
     WGPUTextureFormat color_format;
+    std::shared_ptr<DeviceCache> cache;
+    std::shared_ptr<bool> alive = std::make_shared<bool>(true);
 
-    BindGroupLayoutRef frame_layout, geom_layout;
-    PipelineLayoutRef pipeline_layout;
-    ShaderModuleRef shader;
-    std::string shader_source;
-    RenderPipelineRef tri_double, tri_single, tri_blend, lines, lines_blend, points;
-    // three.js' polygonOffset: kDepthBack faces pushed behind the edges drawn on them, kDepthOffset
-    // overlays pulled in front of the faces and lines they lie on. Plain faces have no bias, as in three.js.
-    RenderPipelineRef tri_double_back, tri_single_back, tri_blend_back;
-    RenderPipelineRef tri_double_front, tri_single_front, tri_blend_front;
-    RenderPipelineRef wide, wide_blend; // lines / points wider than a pixel, as quads (vs_wide)
-    // kOnTop instances: the same without a depth test or write.
-    RenderPipelineRef top_double, top_single, top_blend, top_lines, top_lines_blend, top_points, top_wide,
-        top_wide_blend;
-    // kCullBack: transparent, back faces culled. A double-sided transparent instance is drawn with these after
-    // the `inner` ones, which cull its front faces: its far side first, then its near side, as three.js does.
-    RenderPipelineRef tri_blend_cull, tri_blend_cull_back, tri_blend_cull_front, top_blend_cull;
-    RenderPipelineRef tri_blend_inner, tri_blend_inner_back, tri_blend_inner_front, top_blend_inner;
-    RenderPipelineRef pick_double, pick_single; // id + world-position targets, 1 sample
-    RenderPipelineRef pick_points;              // points as squares (vs_wide)
-    // The pick's second pass, the same triangles again: the hit triangle's nearest corner and edge point.
-    RenderPipelineRef pick_corner_double, pick_corner_single;
-    // Section caps (see vs_cap): made with the stencil depth format, the first time caps are switched on.
-    RenderPipelineRef cap_count, cap_fill, cap_reset;
     WGPUTextureFormat depth_format = kDepthFormat;
     bool caps_enabled = false;
     float cap_color[4] = {0, 0, 0, 0};
-    BufferRef cap_frame_bufs[kMaxClipPlanes]; // the Frame of each plane's cap draws
+    BufferRef cap_frame_bufs[kMaxClipPlanes]; // lazily created on first cap draw
     BindGroupRef cap_binds[kMaxClipPlanes];
 
-    // Sprites: their own shader and layouts (a texture per draw), see kSpriteWGSL.
-    BindGroupLayoutRef sprite_frame_layout, sprite_texture_layout;
-    PipelineLayoutRef sprite_pipeline_layout;
-    ShaderModuleRef sprite_shader;
-    RenderPipelineRef sprite_tested, sprite_untested; // with / without the depth test
-    SamplerRef sprite_sampler;
+    // Sprites & quads: lazily initialized when first used.
     BufferRef sprite_frame_buf, sprite_buf;
     size_t sprite_cap = 0;
     BindGroupRef sprite_bind;
-    Texture white; // what a kNoTexture sprite samples
+    Texture white; // what a kNoTexture sprite/quad samples (lazy)
     std::vector<std::unique_ptr<Texture>> textures;
     std::vector<std::unique_ptr<SpriteDesc>> sprites;
-    // Quads (QuadDesc): the sprites' layouts with their own shader, made when the first quad is drawn, so a
-    // scene without quads pays nothing for them.
-    ShaderModuleRef quad_shader;
-    RenderPipelineRef quad_tested, quad_front, quad_untested; // depth-tested, the same pulled forward, kOnTop
-    SamplerRef nearest_sampler;
     BufferRef quad_buf;
     size_t quad_cap = 0;
     BindGroupRef quad_bind, quad_bind_nearest;
@@ -380,26 +1094,24 @@ struct Renderer::Impl {
     };
     std::vector<QuadItem> quad_items; // this frame's quads in draw order: the depth-tested, then the kOnTop
     size_t quad_tested_count = 0;
+    bool sprite_frame_written = false;
     BufferRef dummy;
 
-    // GPU culling: per-(instance, cluster) items, last frame's visibility, the early / late visible lists and
-    // their indirect draw args, and a depth pyramid (HZB) of the early pass.
-    BindGroupLayoutRef cull_layout, hzb_init_layout, hzb_reduce_layout;
-    PipelineLayoutRef cull_pipeline_layout, hzb_init_pipeline_layout, hzb_reduce_pipeline_layout;
-    ShaderModuleRef cull_shader;
-    ComputePipelineRef cull_early, cull_late, hzb_init, hzb_reduce;
+    // GPU culling (2M+ triangles only): lazily allocated on first GPU-culled frame.
     BufferRef cull_frame_buf, items_buf, history_buf, vis_early_buf, vis_late_buf, args_early_buf, args_late_buf;
     BufferRef counters_buf;
     size_t items_cap = 0, history_cap = 0, vis_gpu_cap = 0, args_cap = 0;
     std::vector<uint32_t> args_template;
     uint32_t item_count = 0;
+    uint32_t tri_inst_count = 0;
     uint64_t scene_triangles = 0;
     BindGroupRef frame_bind_early, frame_bind_late, cull_bind_early, cull_bind_late, hzb_init_bind;
     std::vector<BindGroupRef> hzb_reduce_binds;
     TextureRef hzb_tex;
     TextureViewRef hzb_view;
     std::vector<TextureViewRef> hzb_mips;
-    uint32_t hzb_levels = 0;
+    uint32_t hzb_levels = 0, hzb_w = 0, hzb_h = 0;
+    bool gpu_cull_dirty = true;
     bool cull_binds_dirty = true;
 
     BufferRef frame_buf, instance_buf, segstate_buf, visible_buf;
@@ -408,6 +1120,7 @@ struct Renderer::Impl {
     BufferRef pick_frame_buf;
     TextureRef pick_id_tex, pick_pos_tex, pick_depth_tex, pick_corner_tex, pick_edge_tex;
     TextureViewRef pick_id_view, pick_pos_view, pick_depth_view, pick_corner_view, pick_edge_view;
+    std::vector<BufferRef> pick_readback_pool, stats_readback_pool;
 
     TextureRef msaa_tex, depth_tex;
     TextureViewRef msaa_view, depth_view;
@@ -416,11 +1129,33 @@ struct Renderer::Impl {
 
     std::vector<std::unique_ptr<Geometry>> geometries;
     std::vector<std::unique_ptr<Instance>> instances;
-    std::vector<Instance *> order;                  // live instances in GPU order
+    std::vector<Instance *> order;                  // live instances in GPU order (triangles first, then lines/points)
+    std::vector<Instance *> opaque_tri_order;       // opaque triangle instances sorted by (pipeline, geometry, id)
     std::vector<Instance *> blend_order, top_order; // this frame's sorted draws, see sort_draw_order()
     std::vector<uint32_t> visible;
 
-    bool structure_dirty = true, instances_dirty = true, segstate_dirty = true;
+    // Reusable scratch vectors (avoid per-frame heap alloc/free).
+    struct SortItem {
+        float order, z;
+        bool blend;
+        Instance *inst;
+    };
+    struct SpriteItem {
+        float order, depth;
+        uint32_t id;
+    };
+    std::vector<SortItem> sort_blend_scratch, sort_top_scratch;
+    std::vector<SpriteItem> sprite_items_scratch;
+    std::vector<uint32_t> upload_scratch, quad_data_scratch, sprite_data_scratch;
+    std::vector<const EmitterDesc *> particle_emitters_scratch;
+    std::vector<char> in_view_scratch;
+
+    bool structure_dirty = true, tri_structure_dirty = true;
+    bool instances_dirty = true, instances_all_dirty = true;
+    bool segstate_dirty = true, segstate_all_dirty = true;
+    bool opaque_order_dirty = true;
+    mutable std::array<float, 6> cached_bounds{0, 0, 0, 0, 0, 0};
+    mutable bool bounds_dirty = true;
 
     Mat4 view{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     // In the renderer's clip space: WebGPU's, depth reversed (near 1, far 0). See set_camera_gl().
@@ -458,9 +1193,6 @@ struct Renderer::Impl {
                 return true;
         return false;
     }
-    // The main pipelines are made with the shader's effects compiled in (FX) only while something uses them, so
-    // a scene without them runs exactly the shader it did before they existed: a larger shader alone cost a
-    // 2.9M-triangle scene ~30% of its frame time.
     bool fx_variant = false;
     bool any_emissive = false; // an instance with InstanceDesc::emissive (upload_instances)
     bool effects_in_use() const {
@@ -474,26 +1206,24 @@ struct Renderer::Impl {
 
     Impl(WGPUDevice dev, WGPUTextureFormat fmt) : device(dev), queue(wgpuDeviceGetQueue(dev)), color_format(fmt) {
         wgpuDeviceAddRef(device);
-        environment = std::make_unique<detail::Environment>(device, queue);
+        cache = DeviceCache::acquire(device);
+        environment = std::make_unique<detail::Environment>(device, queue, cache->env_layout.get());
         ramps_buf =
             make_buffer(kRampSlots * kRampBytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.ramps");
-        create_layouts();
-        create_sprite_resources();
-        create_pipelines();
-        create_pick_pipelines();
         dummy = make_buffer(16, WGPUBufferUsage_Storage, "adacpp.dummy");
         frame_buf = make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.frame");
-        pick_frame_buf =
-            make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.pick_frame");
-        for (auto &b : cap_frame_bufs)
-            b = make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.cap_frame");
-        create_pick_targets();
-        create_cull();
     }
     ~Impl() {
+        *alive = false;
+        pick_readback_pool.clear();
+        stats_readback_pool.clear();
         geometries.clear();
         instances.clear();
         textures.clear();
+        particles.reset();
+        post_chain.reset();
+        environment.reset();
+        cache.reset();
         wgpuQueueRelease(queue);
         wgpuDeviceRelease(device);
     }
@@ -513,235 +1243,15 @@ struct Renderer::Impl {
         return b;
     }
 
-    void create_layouts() {
-        // 0 frame, 1 instances, 2 segment states, 3 visible clusters, 4 emissive ramps.
-        WGPUBindGroupLayoutEntry fe[5] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
-                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
-                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
-        for (uint32_t i = 0; i < 5; ++i) {
-            fe[i].binding = i;
-            fe[i].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
-            fe[i].buffer.type = i == 0 ? WGPUBufferBindingType_Uniform : WGPUBufferBindingType_ReadOnlyStorage;
+    void ensure_sprite_frame() {
+        if (!sprite_frame_buf) {
+            sprite_frame_buf = make_buffer(kSpriteFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst,
+                                           "adacpp.sprite_frame");
         }
-        for (uint32_t i = 1; i < 5; ++i)
-            fe[i].visibility = WGPUShaderStage_Vertex;
-        WGPUBindGroupLayoutDescriptor fd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-        fd.label = sv("adacpp.frame_layout");
-        fd.entryCount = 5;
-        fd.entries = fe;
-        frame_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &fd));
-
-        WGPUBindGroupLayoutEntry ge[4] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
-                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
-        for (uint32_t i = 0; i < 4; ++i) {
-            ge[i].binding = i;
-            ge[i].visibility = WGPUShaderStage_Vertex;
-            ge[i].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        if (!white.tex) {
+            const uint8_t texel[4] = {255, 255, 255, 255};
+            set_texture(white, texel, 1, 1);
         }
-        WGPUBindGroupLayoutDescriptor gd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-        gd.label = sv("adacpp.geometry_layout");
-        gd.entryCount = 4;
-        gd.entries = ge;
-        geom_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &gd));
-
-        // Group 2: the environment (image-based lighting), stand-ins until there is one.
-        WGPUBindGroupLayout layouts[3] = {frame_layout.get(), geom_layout.get(), environment->layout()};
-        WGPUPipelineLayoutDescriptor pd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-        pd.label = sv("adacpp.pipeline_layout");
-        pd.bindGroupLayoutCount = 3;
-        pd.bindGroupLayouts = layouts;
-        pipeline_layout.reset(wgpuDeviceCreatePipelineLayout(device, &pd));
-
-        shader_source = kShaderWGSL;
-        const std::string token = "{{CLUSTER_VERTS}}";
-        shader_source.replace(shader_source.find(token), token.size(), std::to_string(kClusterMaxTriangles * 3));
-        WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
-        src.code = sv(shader_source);
-        WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-        sd.nextInChain = &src.chain;
-        sd.label = sv("adacpp.shader");
-        shader.reset(wgpuDeviceCreateShaderModule(device, &sd));
-    }
-
-    // `depth_bias`: +1 pushes faces back (so feature edges drawn on them win), -1 pulls them forward
-    // (kDepthOffset overlays, in front of both the faces and lines they lie on), 0 none.
-    // What a pipeline does with the stencil: nothing, or one of the section-cap steps (see vs_cap).
-    enum class Stencil { None, Count, Fill, Reset };
-
-    RenderPipelineRef make_pipeline(const char *label, const char *vs, WGPUPrimitiveTopology topo, WGPUCullMode cull,
-                                    bool blend, int depth_bias, Stencil stencil = Stencil::None, bool on_top = false) {
-        WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
-        bs.color.srcFactor = WGPUBlendFactor_SrcAlpha;
-        bs.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-        bs.color.operation = WGPUBlendOperation_Add;
-        bs.alpha.srcFactor = WGPUBlendFactor_One;
-        bs.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-        bs.alpha.operation = WGPUBlendOperation_Add;
-
-        WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT;
-        ct.format = scene_format();
-        ct.blend = blend ? &bs : nullptr;
-        const bool stencil_only = stencil == Stencil::Count || stencil == Stencil::Reset;
-        ct.writeMask = stencil_only ? WGPUColorWriteMask_None : WGPUColorWriteMask_All;
-
-        WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
-        fs.module = shader.get();
-        fs.entryPoint = sv(stencil_only ? "fs_stencil" : "fs_main");
-        fs.targetCount = 1;
-        fs.targets = &ct;
-
-        WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
-        ds.format = depth_format;
-        const bool no_depth = stencil_only || on_top;
-        ds.depthWriteEnabled = blend || no_depth ? WGPUOptionalBool_False : WGPUOptionalBool_True;
-        ds.depthCompare = no_depth ? WGPUCompareFunction_Always : kDepthNearerOrEqual;
-        auto ops = [](WGPUStencilFaceState &f, WGPUCompareFunction compare, WGPUStencilOperation op) {
-            f.compare = compare;
-            f.failOp = op;
-            f.depthFailOp = op;
-            f.passOp = op;
-        };
-        if (stencil == Stencil::Count) {
-            // Every face counts, hidden behind another or not: no depth test.
-            ops(ds.stencilFront, WGPUCompareFunction_Always, WGPUStencilOperation_DecrementWrap);
-            ops(ds.stencilBack, WGPUCompareFunction_Always, WGPUStencilOperation_IncrementWrap);
-        } else if (stencil == Stencil::Fill) {
-            ops(ds.stencilFront, WGPUCompareFunction_NotEqual, WGPUStencilOperation_Zero);
-            ops(ds.stencilBack, WGPUCompareFunction_NotEqual, WGPUStencilOperation_Zero);
-        } else if (stencil == Stencil::Reset) {
-            ops(ds.stencilFront, WGPUCompareFunction_Always, WGPUStencilOperation_Zero);
-            ops(ds.stencilBack, WGPUCompareFunction_Always, WGPUStencilOperation_Zero);
-        }
-        // three.js' polygonOffset: faces pushed back so the feature edges on them win the depth test
-        // (the CAD materials), or an overlay pulled in front of what it lies on (negative offsets).
-        // polygonOffset(1, 1), as the viewer's FEA materials set it. A larger slope term pushed a
-        // face seen at a grazing angle back by more than a thin plate's thickness at poster
-        // resolution, and the hidden edge under it (an I-beam's web-flange junction) broke through
-        // as a dashed line.
-        set_depth_bias(ds, depth_bias);
-
-        WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        d.label = sv(label);
-        d.layout = pipeline_layout.get();
-        d.vertex.module = shader.get();
-        d.vertex.entryPoint = sv(vs);
-        d.primitive.topology = topo;
-        d.primitive.frontFace = WGPUFrontFace_CCW;
-        d.primitive.cullMode = cull;
-        d.depthStencil = &ds;
-        d.multisample.count = kSampleCount;
-        d.multisample.mask = 0xFFFFFFFFu;
-        d.fragment = &fs;
-        // The shader's FX override: the effects' lighting in, or compiled out (see effects_in_use).
-        WGPUConstantEntry fx = WGPU_CONSTANT_ENTRY_INIT;
-        fx.key = sv("FX");
-        fx.value = fx_variant ? 1.0 : 0.0;
-        d.vertex.constantCount = 1;
-        d.vertex.constants = &fx;
-        fs.constantCount = 1;
-        fs.constants = &fx;
-        return RenderPipelineRef(wgpuDeviceCreateRenderPipeline(device, &d));
-    }
-
-    void create_sprite_resources() {
-        WGPUBindGroupLayoutEntry fe[3] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
-                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
-        fe[0].binding = 0;
-        fe[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
-        fe[0].buffer.type = WGPUBufferBindingType_Uniform;
-        fe[1].binding = 1;
-        fe[1].visibility = WGPUShaderStage_Vertex;
-        fe[1].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
-        fe[2].binding = 2;
-        fe[2].visibility = WGPUShaderStage_Fragment;
-        fe[2].sampler.type = WGPUSamplerBindingType_Filtering;
-        WGPUBindGroupLayoutDescriptor fd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-        fd.label = sv("adacpp.sprite_frame_layout");
-        fd.entryCount = 3;
-        fd.entries = fe;
-        sprite_frame_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &fd));
-
-        WGPUBindGroupLayoutEntry te = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-        te.binding = 0;
-        te.visibility = WGPUShaderStage_Fragment;
-        te.texture.sampleType = WGPUTextureSampleType_Float;
-        te.texture.viewDimension = WGPUTextureViewDimension_2D;
-        WGPUBindGroupLayoutDescriptor td = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-        td.label = sv("adacpp.sprite_texture_layout");
-        td.entryCount = 1;
-        td.entries = &te;
-        sprite_texture_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &td));
-
-        WGPUBindGroupLayout layouts[2] = {sprite_frame_layout.get(), sprite_texture_layout.get()};
-        WGPUPipelineLayoutDescriptor pd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-        pd.label = sv("adacpp.sprite_pipeline_layout");
-        pd.bindGroupLayoutCount = 2;
-        pd.bindGroupLayouts = layouts;
-        sprite_pipeline_layout.reset(wgpuDeviceCreatePipelineLayout(device, &pd));
-
-        WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
-        src.code = sv(kSpriteWGSL);
-        WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-        sd.nextInChain = &src.chain;
-        sd.label = sv("adacpp.sprite_shader");
-        sprite_shader.reset(wgpuDeviceCreateShaderModule(device, &sd));
-
-        // As three.js samples a CanvasTexture: trilinear, clamped.
-        WGPUSamplerDescriptor smp = WGPU_SAMPLER_DESCRIPTOR_INIT;
-        smp.label = sv("adacpp.sprite_sampler");
-        smp.addressModeU = WGPUAddressMode_ClampToEdge;
-        smp.addressModeV = WGPUAddressMode_ClampToEdge;
-        smp.magFilter = WGPUFilterMode_Linear;
-        smp.minFilter = WGPUFilterMode_Linear;
-        smp.mipmapFilter = WGPUMipmapFilterMode_Linear;
-        sprite_sampler.reset(wgpuDeviceCreateSampler(device, &smp));
-
-        sprite_frame_buf =
-            make_buffer(kSpriteFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.sprite_frame");
-        const uint8_t texel[4] = {255, 255, 255, 255};
-        set_texture(white, texel, 1, 1);
-    }
-
-    RenderPipelineRef make_sprite_pipeline(const char *label, bool depth_test) {
-        return make_sprite_pipeline(label, depth_test, sprite_shader.get(), "vs_sprite", "fs_sprite", 0);
-    }
-
-    RenderPipelineRef make_sprite_pipeline(const char *label, bool depth_test, WGPUShaderModule module, const char *vs,
-                                           const char *fragment, int depth_bias) {
-        WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
-        bs.color.srcFactor = WGPUBlendFactor_SrcAlpha;
-        bs.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-        bs.color.operation = WGPUBlendOperation_Add;
-        bs.alpha.srcFactor = WGPUBlendFactor_One;
-        bs.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-        bs.alpha.operation = WGPUBlendOperation_Add;
-        WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT;
-        ct.format = scene_format();
-        ct.blend = &bs;
-        ct.writeMask = WGPUColorWriteMask_All;
-        WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
-        fs.module = module;
-        fs.entryPoint = sv(fragment);
-        fs.targetCount = 1;
-        fs.targets = &ct;
-        WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
-        ds.format = depth_format;
-        ds.depthWriteEnabled = WGPUOptionalBool_False;
-        ds.depthCompare = depth_test ? kDepthNearerOrEqual : WGPUCompareFunction_Always;
-        set_depth_bias(ds, depth_bias);
-        WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        d.label = sv(label);
-        d.layout = sprite_pipeline_layout.get();
-        d.vertex.module = module;
-        d.vertex.entryPoint = sv(vs);
-        d.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-        d.primitive.frontFace = WGPUFrontFace_CCW;
-        d.primitive.cullMode = WGPUCullMode_None;
-        d.depthStencil = &ds;
-        d.multisample.count = kSampleCount;
-        d.multisample.mask = 0xFFFFFFFFu;
-        d.fragment = &fs;
-        return RenderPipelineRef(wgpuDeviceCreateRenderPipeline(device, &d));
     }
 
     // (Re)fill a texture, with its mip chain when it has one; a new size makes a new texture.
@@ -760,7 +1270,7 @@ struct Renderer::Impl {
             d.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
             t.tex.reset(wgpuDeviceCreateTexture(device, &d));
             t.view.reset(wgpuTextureCreateView(t.tex.get(), nullptr));
-            t.bind = make_bind(sprite_texture_layout, {view_entry(t.view.get())}, "adacpp.sprite_texture");
+            t.bind = make_bind(cache->sprite_texture_layout, {view_entry(t.view.get())}, "adacpp.sprite_texture");
             t.width = w;
             t.height = h;
         }
@@ -786,47 +1296,11 @@ struct Renderer::Impl {
         }
     }
 
-    RenderPipelineRef make_pick_pipeline(const char *label, WGPUCullMode cull, const char *vs = "vs_tri",
-                                         const char *fragment = "fs_pick") {
-        WGPUColorTargetState ct[2] = {WGPU_COLOR_TARGET_STATE_INIT, WGPU_COLOR_TARGET_STATE_INIT};
-        ct[0].format = kPickIdFormat;
-        ct[0].writeMask = WGPUColorWriteMask_All;
-        ct[1].format = kPickPosFormat;
-        ct[1].writeMask = WGPUColorWriteMask_All;
-        WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
-        fs.module = shader.get();
-        fs.entryPoint = sv(fragment);
-        fs.targetCount = 2;
-        fs.targets = ct;
-        WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
-        ds.format = kDepthFormat;
-        ds.depthWriteEnabled = WGPUOptionalBool_True;
-        ds.depthCompare = kDepthNearer;
-        WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        d.label = sv(label);
-        d.layout = pipeline_layout.get();
-        d.vertex.module = shader.get();
-        d.vertex.entryPoint = sv(vs);
-        d.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-        d.primitive.frontFace = WGPUFrontFace_CCW;
-        d.primitive.cullMode = cull;
-        d.depthStencil = &ds;
-        d.multisample.count = 1;
-        d.multisample.mask = 0xFFFFFFFFu;
-        d.fragment = &fs;
-        WGPUConstantEntry fx = WGPU_CONSTANT_ENTRY_INIT; // picking needs none of the effects
-        fx.key = sv("FX");
-        fx.value = 0.0;
-        d.vertex.constantCount = 1;
-        d.vertex.constants = &fx;
-        fs.constantCount = 1;
-        fs.constants = &fx;
-        return RenderPipelineRef(wgpuDeviceCreateRenderPipeline(device, &d));
-    }
-
-    void create_pick_targets() {
+    void ensure_pick_targets(bool need_snap) {
         auto make = [&](WGPUTextureFormat fmt, WGPUTextureUsage usage, TextureRef &tex, TextureViewRef &view,
                         const char *label) {
+            if (tex)
+                return;
             WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
             d.label = sv(label);
             d.size = {1, 1, 1};
@@ -835,84 +1309,46 @@ struct Renderer::Impl {
             tex.reset(wgpuDeviceCreateTexture(device, &d));
             view.reset(wgpuTextureCreateView(tex.get(), nullptr));
         };
+        if (!pick_frame_buf)
+            pick_frame_buf =
+                make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.pick_frame");
+        if (!pick_frame_bind && instance_buf && segstate_buf && visible_buf)
+            pick_frame_bind = make_frame_bind(pick_frame_buf.get(), visible_buf.get(), "adacpp.pick_frame");
         const auto readable = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
         make(kPickIdFormat, readable, pick_id_tex, pick_id_view, "adacpp.pick_id");
         make(kPickPosFormat, readable, pick_pos_tex, pick_pos_view, "adacpp.pick_pos");
-        make(kPickIdFormat, readable, pick_corner_tex, pick_corner_view, "adacpp.pick_corner");
-        make(kPickPosFormat, readable, pick_edge_tex, pick_edge_view, "adacpp.pick_edge");
         make(kDepthFormat, WGPUTextureUsage_RenderAttachment, pick_depth_tex, pick_depth_view, "adacpp.pick_depth");
-    }
-
-    void create_pipelines() {
-        const auto tri = WGPUPrimitiveTopology_TriangleList;
-        tri_double = make_pipeline("adacpp.tri_double", "vs_tri", tri, WGPUCullMode_None, false, 0);
-        tri_single = make_pipeline("adacpp.tri_single", "vs_tri", tri, WGPUCullMode_Back, false, 0);
-        tri_blend = make_pipeline("adacpp.tri_blend", "vs_tri", tri, WGPUCullMode_None, true, 0);
-        tri_double_back = make_pipeline("adacpp.tri_double_back", "vs_tri", tri, WGPUCullMode_None, false, 1);
-        tri_single_back = make_pipeline("adacpp.tri_single_back", "vs_tri", tri, WGPUCullMode_Back, false, 1);
-        tri_blend_back = make_pipeline("adacpp.tri_blend_back", "vs_tri", tri, WGPUCullMode_None, true, 1);
-        tri_double_front = make_pipeline("adacpp.tri_double_front", "vs_tri", tri, WGPUCullMode_None, false, -1);
-        tri_single_front = make_pipeline("adacpp.tri_single_front", "vs_tri", tri, WGPUCullMode_Back, false, -1);
-        tri_blend_front = make_pipeline("adacpp.tri_blend_front", "vs_tri", tri, WGPUCullMode_None, true, -1);
-        tri_blend_cull = make_pipeline("adacpp.tri_blend_cull", "vs_tri", tri, WGPUCullMode_Back, true, 0);
-        tri_blend_cull_back = make_pipeline("adacpp.tri_blend_cull_back", "vs_tri", tri, WGPUCullMode_Back, true, 1);
-        tri_blend_cull_front = make_pipeline("adacpp.tri_blend_cull_front", "vs_tri", tri, WGPUCullMode_Back, true, -1);
-        tri_blend_inner = make_pipeline("adacpp.tri_blend_inner", "vs_tri", tri, WGPUCullMode_Front, true, 0);
-        tri_blend_inner_back = make_pipeline("adacpp.tri_blend_inner_back", "vs_tri", tri, WGPUCullMode_Front, true, 1);
-        tri_blend_inner_front =
-            make_pipeline("adacpp.tri_blend_inner_front", "vs_tri", tri, WGPUCullMode_Front, true, -1);
-        lines = make_pipeline("adacpp.lines", "vs_list", WGPUPrimitiveTopology_LineList, WGPUCullMode_None, false, 0);
-        lines_blend =
-            make_pipeline("adacpp.lines_blend", "vs_list", WGPUPrimitiveTopology_LineList, WGPUCullMode_None, true, 0);
-        points =
-            make_pipeline("adacpp.points", "vs_list", WGPUPrimitiveTopology_PointList, WGPUCullMode_None, false, 0);
-        wide = make_pipeline("adacpp.wide", "vs_wide", tri, WGPUCullMode_None, false, 0);
-        wide_blend = make_pipeline("adacpp.wide_blend", "vs_wide", tri, WGPUCullMode_None, true, 0);
-        const auto top = [&](const char *label, const char *vs, WGPUPrimitiveTopology topo, WGPUCullMode cull,
-                             bool blend) {
-            return make_pipeline(label, vs, topo, cull, blend, 0, Stencil::None, true);
-        };
-        top_double = top("adacpp.top_double", "vs_tri", tri, WGPUCullMode_None, false);
-        top_single = top("adacpp.top_single", "vs_tri", tri, WGPUCullMode_Back, false);
-        top_blend = top("adacpp.top_blend", "vs_tri", tri, WGPUCullMode_None, true);
-        top_blend_cull = top("adacpp.top_blend_cull", "vs_tri", tri, WGPUCullMode_Back, true);
-        top_blend_inner = top("adacpp.top_blend_inner", "vs_tri", tri, WGPUCullMode_Front, true);
-        top_lines = top("adacpp.top_lines", "vs_list", WGPUPrimitiveTopology_LineList, WGPUCullMode_None, false);
-        top_lines_blend =
-            top("adacpp.top_lines_blend", "vs_list", WGPUPrimitiveTopology_LineList, WGPUCullMode_None, true);
-        top_points = top("adacpp.top_points", "vs_list", WGPUPrimitiveTopology_PointList, WGPUCullMode_None, false);
-        top_wide = top("adacpp.top_wide", "vs_wide", tri, WGPUCullMode_None, false);
-        top_wide_blend = top("adacpp.top_wide_blend", "vs_wide", tri, WGPUCullMode_None, true);
-        sprite_tested = make_sprite_pipeline("adacpp.sprite_tested", true);
-        sprite_untested = make_sprite_pipeline("adacpp.sprite_untested", false);
-        quad_tested.reset(); // made again, for this depth format, by the next frame that draws a quad
-        if (has_stencil()) {
-            cap_count = make_pipeline("adacpp.cap_count", "vs_tri", tri, WGPUCullMode_None, false, 0, Stencil::Count);
-            cap_fill = make_pipeline("adacpp.cap_fill", "vs_cap", tri, WGPUCullMode_None, false, 0, Stencil::Fill);
-            cap_reset = make_pipeline("adacpp.cap_reset", "vs_reset", tri, WGPUCullMode_None, false, 0, Stencil::Reset);
+        if (need_snap) {
+            make(kPickIdFormat, readable, pick_corner_tex, pick_corner_view, "adacpp.pick_corner");
+            make(kPickPosFormat, readable, pick_edge_tex, pick_edge_view, "adacpp.pick_edge");
         }
     }
 
-    void create_pick_pipelines() {
-        pick_double = make_pick_pipeline("adacpp.pick_double", WGPUCullMode_None);
-        pick_single = make_pick_pipeline("adacpp.pick_single", WGPUCullMode_Back);
-        pick_points = make_pick_pipeline("adacpp.pick_points", WGPUCullMode_None, "vs_wide");
-        pick_corner_double =
-            make_pick_pipeline("adacpp.pick_corner_double", WGPUCullMode_None, "vs_tri_corners", "fs_pick_corner");
-        pick_corner_single =
-            make_pick_pipeline("adacpp.pick_corner_single", WGPUCullMode_Back, "vs_tri_corners", "fs_pick_corner");
+    void ensure_cap_binds() {
+        for (size_t k = 0; k < kMaxClipPlanes; ++k) {
+            if (!cap_frame_bufs[k])
+                cap_frame_bufs[k] =
+                    make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.cap_frame");
+            if (!cap_binds[k])
+                cap_binds[k] = make_frame_bind(cap_frame_bufs[k].get(), visible_buf.get(), "adacpp.cap_frame");
+        }
     }
 
     // Section caps need a stencil, which the depth target only gets once they are asked for: a viewer that
     // never caps keeps the plain depth format, and its memory.
     void set_section_caps(bool enabled) {
         caps_enabled = enabled;
-        if (!enabled || has_stencil())
-            return;
-        depth_format = wgpuDeviceHasFeature(device, WGPUFeatureName_Depth32FloatStencil8) ? kDepthStencilFormat
-                                                                                          : kDepthStencilFallback;
-        create_pipelines();
-        msaa_tex.reset(); // ensure_targets() makes the targets again, in the new format
+        if (enabled) {
+            if (has_stencil())
+                return;
+            depth_format = wgpuDeviceHasFeature(device, WGPUFeatureName_Depth32FloatStencil8) ? kDepthStencilFormat
+                                                                                              : kDepthStencilFallback;
+            msaa_tex.reset(); // ensure_targets() makes the targets again, in the new format
+        } else if (depth_format == kDepthStencilFallback) {
+            // Restore 32-bit float depth when leaving the 24-bit fixed-point fallback.
+            depth_format = kDepthFormat;
+            msaa_tex.reset();
+        }
     }
 
     bool has_stencil() const {
@@ -923,11 +1359,11 @@ struct Renderer::Impl {
         return caps_enabled && !clip_planes.empty();
     }
 
-    // The instance's cut is capped: a single-sided solid the section planes cut.
+    // The instance's cut is capped: an opaque, single-sided solid the section planes cut.
     bool cap_source(const Instance &inst, const Geometry &g) const {
         const uint32_t f = inst.desc.flags;
         return caps_active() && g.topology == Topology::Triangles && (f & kCapped) && (f & kClipped) &&
-               !(f & (kDoubleSided | kHidden | kOnTop));
+               !(f & (kDoubleSided | kHidden | kOnTop | kTransparent));
     }
 
     BindGroupRef make_frame_bind(WGPUBuffer frame, WGPUBuffer vis, const char *label) {
@@ -941,84 +1377,10 @@ struct Renderer::Impl {
         }
         WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
         d.label = sv(label);
-        d.layout = frame_layout.get();
+        d.layout = cache->frame_layout.get();
         d.entryCount = 5;
         d.entries = e;
         return BindGroupRef(wgpuDeviceCreateBindGroup(device, &d));
-    }
-
-    BindGroupLayoutRef make_layout(const char *label, std::vector<WGPUBindGroupLayoutEntry> entries) {
-        for (uint32_t i = 0; i < entries.size(); ++i) {
-            entries[i].binding = i;
-            entries[i].visibility = WGPUShaderStage_Compute;
-        }
-        WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-        d.label = sv(label);
-        d.entryCount = entries.size();
-        d.entries = entries.data();
-        return BindGroupLayoutRef(wgpuDeviceCreateBindGroupLayout(device, &d));
-    }
-
-    ComputePipelineRef make_compute(const char *entry, const BindGroupLayoutRef &layout, PipelineLayoutRef &pl) {
-        if (!pl) {
-            WGPUBindGroupLayout l = layout.get();
-            WGPUPipelineLayoutDescriptor pd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-            pd.bindGroupLayoutCount = 1;
-            pd.bindGroupLayouts = &l;
-            pl.reset(wgpuDeviceCreatePipelineLayout(device, &pd));
-        }
-        WGPUComputePipelineDescriptor d = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
-        d.label = sv(entry);
-        d.layout = pl.get();
-        d.compute.module = cull_shader.get();
-        d.compute.entryPoint = sv(entry);
-        return ComputePipelineRef(wgpuDeviceCreateComputePipeline(device, &d));
-    }
-
-    void create_cull() {
-        auto buffer = [](WGPUBufferBindingType type) {
-            WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-            e.buffer.type = type;
-            return e;
-        };
-        auto texture = [](WGPUTextureSampleType type, bool multisampled) {
-            WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-            e.texture.sampleType = type;
-            e.texture.viewDimension = WGPUTextureViewDimension_2D;
-            e.texture.multisampled = multisampled;
-            return e;
-        };
-        WGPUBindGroupLayoutEntry store = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-        store.storageTexture.access = WGPUStorageTextureAccess_WriteOnly;
-        store.storageTexture.format = WGPUTextureFormat_R32Float;
-        store.storageTexture.viewDimension = WGPUTextureViewDimension_2D;
-        const auto ro = WGPUBufferBindingType_ReadOnlyStorage, rw = WGPUBufferBindingType_Storage;
-        cull_layout = make_layout("adacpp.cull_layout", {buffer(WGPUBufferBindingType_Uniform), buffer(ro), buffer(ro),
-                                                         buffer(ro), buffer(rw), buffer(rw), buffer(rw), buffer(rw),
-                                                         texture(WGPUTextureSampleType_UnfilterableFloat, false)});
-        hzb_init_layout = make_layout("adacpp.hzb_init_layout", {texture(WGPUTextureSampleType_Depth, true), store});
-        hzb_reduce_layout =
-            make_layout("adacpp.hzb_reduce_layout", {texture(WGPUTextureSampleType_UnfilterableFloat, false), store});
-
-        std::string src_text = kCullWGSL;
-        const std::string token = "{{CLUSTER_VERTS}}";
-        src_text.replace(src_text.find(token), token.size(), std::to_string(kClusterMaxTriangles * 3));
-        WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
-        src.code = sv(src_text);
-        WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-        sd.nextInChain = &src.chain;
-        sd.label = sv("adacpp.cull_shader");
-        cull_shader.reset(wgpuDeviceCreateShaderModule(device, &sd));
-        cull_early = make_compute("cs_early", cull_layout, cull_pipeline_layout);
-        cull_late = make_compute("cs_late", cull_layout, cull_pipeline_layout);
-        hzb_init = make_compute("hzb_init", hzb_init_layout, hzb_init_pipeline_layout);
-        hzb_reduce = make_compute("hzb_reduce", hzb_reduce_layout, hzb_reduce_pipeline_layout);
-
-        cull_frame_buf =
-            make_buffer(kCullFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.cull_frame");
-        counters_buf =
-            make_buffer(kCounters * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc,
-                        "adacpp.cull_counters");
     }
 
     BindGroupRef make_bind(const BindGroupLayoutRef &layout, std::vector<WGPUBindGroupEntry> e, const char *label) {
@@ -1044,7 +1406,12 @@ struct Renderer::Impl {
     }
 
     // The depth pyramid for a w x h target: level 0 at full resolution, halving (rounded down) to 1 x 1.
-    void create_hzb(uint32_t w, uint32_t h) {
+    // Lazily created only when GPU occlusion culling runs (2M+ triangles).
+    void ensure_hzb(uint32_t w, uint32_t h) {
+        if (hzb_tex && hzb_w == w && hzb_h == h)
+            return;
+        hzb_w = w;
+        hzb_h = h;
         hzb_levels = 1;
         while ((std::max(w, h) >> hzb_levels) > 0)
             ++hzb_levels;
@@ -1063,18 +1430,20 @@ struct Renderer::Impl {
             vd.mipLevelCount = 1;
             hzb_mips.emplace_back(wgpuTextureCreateView(hzb_tex.get(), &vd));
         }
-        hzb_init_bind = make_bind(hzb_init_layout, {view_entry(depth_only_view.get()), view_entry(hzb_mips[0].get())},
-                                  "adacpp.hzb_init");
+        hzb_init_bind =
+            make_bind(cache->hzb_init_layout, {view_entry(depth_only_view.get()), view_entry(hzb_mips[0].get())},
+                      "adacpp.hzb_init");
         hzb_reduce_binds.clear();
         for (uint32_t l = 1; l < hzb_levels; ++l)
-            hzb_reduce_binds.push_back(make_bind(
-                hzb_reduce_layout, {view_entry(hzb_mips[l - 1].get()), view_entry(hzb_mips[l].get())}, "adacpp.hzb"));
+            hzb_reduce_binds.push_back(make_bind(cache->hzb_reduce_layout,
+                                                 {view_entry(hzb_mips[l - 1].get()), view_entry(hzb_mips[l].get())},
+                                                 "adacpp.hzb"));
         cull_binds_dirty = true;
     }
 
     void create_cull_binds() {
         auto make = [&](const BufferRef &vis, const BufferRef &args, const char *label) {
-            return make_bind(cull_layout,
+            return make_bind(cache->cull_layout,
                              {buffer_entry(cull_frame_buf.get()), buffer_entry(instance_buf.get()),
                               buffer_entry(segstate_buf.get()), buffer_entry(items_buf.get()),
                               buffer_entry(history_buf.get()), buffer_entry(vis.get()), buffer_entry(args.get()),
@@ -1099,7 +1468,7 @@ struct Renderer::Impl {
         }
         WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
         d.label = sv("adacpp.geometry");
-        d.layout = geom_layout.get();
+        d.layout = cache->geom_layout.get();
         d.entryCount = 4;
         d.entries = e;
         g.bind.reset(wgpuDeviceCreateBindGroup(device, &d));
@@ -1301,7 +1670,7 @@ struct Renderer::Impl {
             }
             // Then the plane the geometry lies in, if it is flat (normal xyz, 1; else all 0): what a kUnderlay
             // instance (a ground grid) is pushed back from by its depth slope, see underlay() in the shader.
-            const auto plane = flat_plane(desc.positions, desc.vertex_count);
+            const auto plane = flat_plane(desc.positions, desc.vertex_count, double(g->sphere[3]) * 2.0);
             for (float v : plane)
                 prim.push_back(std::bit_cast<uint32_t>(v));
         }
@@ -1340,7 +1709,7 @@ struct Renderer::Impl {
             d.size = {w, h, 1};
             d.format = fmt;
             d.sampleCount = kSampleCount;
-            // Depth also feeds the occlusion pyramid.
+            // Depth also feeds the occlusion pyramid when GPU culling is active.
             d.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
             tex.reset(wgpuDeviceCreateTexture(device, &d));
             view.reset(wgpuTextureCreateView(tex.get(), nullptr));
@@ -1350,65 +1719,126 @@ struct Renderer::Impl {
         WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
         vd.aspect = WGPUTextureAspect_DepthOnly;
         depth_only_view.reset(wgpuTextureCreateView(depth_tex.get(), &vd));
-        create_hzb(w, h);
+        // HZB is lazily allocated in encode_gpu_culled() only when 2M+ triangles trigger GPU culling.
+        hzb_tex.reset();
+        hzb_view.reset();
+        hzb_mips.clear();
+        hzb_init_bind.reset();
+        hzb_reduce_binds.clear();
+        hzb_w = hzb_h = hzb_levels = 0;
+        cull_binds_dirty = true;
+    }
+
+    bool grow_buffer(BufferRef &buf, size_t &cap, size_t need, WGPUBufferUsage usage, const char *label) {
+        if (need <= cap && buf)
+            return false;
+        cap = std::max<size_t>(need + need / 2, 256);
+        buf = make_buffer(cap, usage, label);
+        return true;
     }
 
     void rebuild_structure() {
         order.clear();
         uint32_t seg_total = 0, vis_total = 0;
+        uint64_t tris_total = 0;
+        // Place triangle instances first so adding/removing line/point overlays never shifts any
+        // triangle instance's gpu_index, seg_base, vis_base, GPU cull items, or occlusion history.
         for (auto &inst : instances) {
             if (!inst)
                 continue;
             Geometry &g = geometry(inst->geometry);
+            if (g.topology != Topology::Triangles)
+                continue;
             inst->gpu_index = uint32_t(order.size());
             inst->seg_base = seg_total;
             inst->vis_base = vis_total;
             seg_total += uint32_t(g.segments.size());
             vis_total += uint32_t(g.clusters.size());
+            tris_total += g.triangles;
             order.push_back(inst.get());
         }
-        visible.assign(size_t(vis_total) * 2, 0);
+        tri_inst_count = uint32_t(order.size());
+        for (auto &inst : instances) {
+            if (!inst)
+                continue;
+            Geometry &g = geometry(inst->geometry);
+            if (g.topology == Topology::Triangles)
+                continue;
+            inst->gpu_index = uint32_t(order.size());
+            inst->seg_base = seg_total;
+            inst->vis_base = vis_total;
+            seg_total += uint32_t(g.segments.size());
+            order.push_back(inst.get());
+        }
+        visible.resize(size_t(vis_total) * 2);
 
-        auto grow = [&](BufferRef &buf, size_t &cap, size_t need, WGPUBufferUsage usage, const char *label) {
-            if (need <= cap && buf)
-                return false;
-            cap = std::max<size_t>(need + need / 2, 256);
-            buf = make_buffer(cap, usage, label);
-            return true;
-        };
         const auto st = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
         bool rebind = !frame_bind;
-        rebind |= grow(instance_buf, instance_cap, order.size() * kInstanceBytes, st, "adacpp.instances");
-        rebind |= grow(segstate_buf, segstate_cap, size_t(seg_total) * 8, st, "adacpp.segstate");
-        rebind |= grow(visible_buf, visible_cap, size_t(vis_total) * 8, st, "adacpp.visible");
-        rebind |= grow(items_buf, items_cap, size_t(vis_total) * kItemWords * 4, st, "adacpp.cull_items");
-        rebind |= grow(history_buf, history_cap, size_t(vis_total) * 4, st, "adacpp.cull_history");
-        // Early / late pairs share a capacity.
-        if (grow(vis_late_buf, vis_gpu_cap, size_t(vis_total) * 8, st, "adacpp.visible_late")) {
+        rebind |= grow_buffer(instance_buf, instance_cap, order.size() * kInstanceBytes, st, "adacpp.instances");
+        rebind |= grow_buffer(segstate_buf, segstate_cap, size_t(seg_total) * 8, st, "adacpp.segstate");
+        rebind |= grow_buffer(visible_buf, visible_cap, size_t(vis_total) * 8, st, "adacpp.visible");
+        if (rebind) {
+            frame_bind = make_frame_bind(frame_buf.get(), visible_buf.get(), "adacpp.frame");
+            pick_frame_bind.reset(); // lazily recreated if/when pick() runs
+            for (auto &cb : cap_binds)
+                cb.reset(); // lazily recreated if/when caps draw
+            if (vis_early_buf)
+                frame_bind_early = make_frame_bind(frame_buf.get(), vis_early_buf.get(), "adacpp.frame_early");
+            if (vis_late_buf)
+                frame_bind_late = make_frame_bind(frame_buf.get(), vis_late_buf.get(), "adacpp.frame_late");
+            cull_binds_dirty = true;
+        }
+
+        item_count = vis_total;
+        scene_triangles = tris_total;
+        if (tri_structure_dirty) {
+            gpu_cull_dirty = true;
+            tri_structure_dirty = false;
+        }
+        structure_dirty = false;
+        instances_dirty = true;
+        instances_all_dirty = true;
+        segstate_dirty = true;
+        segstate_all_dirty = true;
+        opaque_order_dirty = true;
+    }
+
+    // Lazily allocate & populate GPU-culling buffers only on scenes that actually run GPU culling (>= 2M tris).
+    void ensure_gpu_cull_data() {
+        cache->ensure_cull();
+        if (!cull_frame_buf)
+            cull_frame_buf =
+                make_buffer(kCullFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.cull_frame");
+        if (!counters_buf)
+            counters_buf =
+                make_buffer(kCounters * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc,
+                            "adacpp.cull_counters");
+        if (!gpu_cull_dirty && items_buf)
+            return;
+
+        const auto st = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+        const auto args_usage = st | WGPUBufferUsage_Indirect;
+        bool rebind = !frame_bind_early || !frame_bind_late;
+        rebind |= grow_buffer(items_buf, items_cap, size_t(item_count) * kItemWords * 4, st, "adacpp.cull_items");
+        rebind |= grow_buffer(history_buf, history_cap, size_t(item_count) * 4, st, "adacpp.cull_history");
+        if (grow_buffer(vis_late_buf, vis_gpu_cap, size_t(item_count) * 8, st, "adacpp.visible_late")) {
             vis_early_buf = make_buffer(vis_gpu_cap, st, "adacpp.visible_early");
             rebind = true;
         }
-        const auto args_usage = st | WGPUBufferUsage_Indirect;
-        if (grow(args_late_buf, args_cap, order.size() * 16, args_usage, "adacpp.args_late")) {
+        if (grow_buffer(args_late_buf, args_cap, size_t(tri_inst_count) * 16, args_usage, "adacpp.args_late")) {
             args_early_buf = make_buffer(args_cap, args_usage, "adacpp.args_early");
             rebind = true;
         }
         if (rebind) {
-            frame_bind = make_frame_bind(frame_buf.get(), visible_buf.get(), "adacpp.frame");
-            pick_frame_bind = make_frame_bind(pick_frame_buf.get(), visible_buf.get(), "adacpp.pick_frame");
             frame_bind_early = make_frame_bind(frame_buf.get(), vis_early_buf.get(), "adacpp.frame_early");
             frame_bind_late = make_frame_bind(frame_buf.get(), vis_late_buf.get(), "adacpp.frame_late");
-            for (size_t k = 0; k < kMaxClipPlanes; ++k)
-                cap_binds[k] = make_frame_bind(cap_frame_bufs[k].get(), visible_buf.get(), "adacpp.cap_frame");
             cull_binds_dirty = true;
         }
 
-        // Cull items, one per (instance, cluster) in visible-region order, and the draw args each frame
-        // starts from. Last frame's visibility no longer lines up: start from "nothing drawn", so the first
-        // frame after a change is drawn by the late pass alone.
-        std::vector<uint32_t> items(size_t(vis_total) * kItemWords, 0);
-        args_template.assign(order.size() * 4, 0);
-        for (Instance *inst : order) {
+        std::vector<uint32_t> items(size_t(item_count) * kItemWords, 0);
+        args_template.assign(size_t(tri_inst_count) * 4, 0);
+        for (uint32_t i = 0; i < tri_inst_count; ++i) {
+            Instance *inst = order[i];
             const Geometry &g = geometry(inst->geometry);
             uint32_t *a = args_template.data() + inst->gpu_index * 4;
             a[1] = 1;
@@ -1428,68 +1858,113 @@ struct Renderer::Impl {
                 rec[13] = cl.seg_last;
             }
         }
-        item_count = vis_total;
-        scene_triangles = 0;
-        for (Instance *inst : order)
-            scene_triangles += geometry(inst->geometry).triangles;
         if (!items.empty()) {
             wgpuQueueWriteBuffer(queue, items_buf.get(), 0, items.data(), items.size() * 4);
-            const std::vector<uint32_t> zeros(vis_total, 0);
+            const std::vector<uint32_t> zeros(item_count, 0);
             wgpuQueueWriteBuffer(queue, history_buf.get(), 0, zeros.data(), zeros.size() * 4);
         }
-        structure_dirty = false;
-        instances_dirty = true;
-        segstate_dirty = true;
+        gpu_cull_dirty = false;
+    }
+
+    void pack_instance(Instance *inst, uint32_t *rec) {
+        const Geometry &g = geometry(inst->geometry);
+        std::memset(rec, 0, kInstanceBytes);
+        std::memcpy(rec, inst->desc.model.data(), 64);
+        std::memcpy(rec + 16, inst->desc.color.data(), 16);
+        uint32_t flags = inst->desc.flags;
+        if (g.has_morph && inst->desc.morph_influence != 0.0f)
+            flags |= kHasMorph;
+        if (inst->any_seg_hidden)
+            flags |= kAnySegHidden;
+        if (g.topology != Topology::Triangles)
+            flags |= kUnlit;
+        if (!g.has_colors)
+            flags &= ~uint32_t(kVertexColors);
+        if (!(flags & kVertexColors))
+            flags &= ~uint32_t(kVertexColorsSrgb);
+        if (cone_exact(*inst, g))
+            flags |= kConeOk;
+        rec[20] = flags;
+        rec[21] = inst->seg_base;
+        std::memcpy(rec + 22, &inst->desc.morph_influence, 4);
+        rec[23] = inst->vis_base;
+        float material[3] = {inst->desc.metalness, inst->desc.roughness, inst->desc.specular ? 1.0f : 0.0f};
+        if (g.topology != Topology::Triangles) {
+            material[0] = inst->desc.line_width;
+            if (g.topology == Topology::Points)
+                rec[20] |= kPoints;
+            if (g.topology == Topology::Lines && inst->desc.dash > 0.0f) {
+                material[1] = inst->desc.dash;
+                material[2] = std::max(inst->desc.gap, 0.0f);
+                rec[20] |= kDashed;
+            }
+        }
+        std::memcpy(rec + 24, material, 12);
+        rec[27] = g.list_count; // lines/points: where the per-index segment ids start in `prim`
+        float sphere[4];
+        sphere[3] = world_sphere(*inst, sphere);
+        std::memcpy(rec + 28, sphere, 16);
+        std::memcpy(rec + 32, inst->desc.emissive.data(), 12);
+        rec[35] = ramp_slot(inst->desc.emissive_ramp);
+        inst->has_emissive = inst->desc.emissive[0] > 0.0f || inst->desc.emissive[1] > 0.0f ||
+                             inst->desc.emissive[2] > 0.0f || rec[35] != 0;
+        inst->inst_dirty = false;
     }
 
     void upload_instances() {
-        any_emissive = false;
         constexpr size_t words = kInstanceBytes / 4;
-        std::vector<uint32_t> data(order.size() * words, 0);
-        for (Instance *inst : order) {
-            const Geometry &g = geometry(inst->geometry);
-            uint32_t *rec = data.data() + inst->gpu_index * words;
-            std::memcpy(rec, inst->desc.model.data(), 64);
-            std::memcpy(rec + 16, inst->desc.color.data(), 16);
-            uint32_t flags = inst->desc.flags;
-            if (g.has_morph && inst->desc.morph_influence != 0.0f)
-                flags |= kHasMorph;
-            if (g.topology != Topology::Triangles)
-                flags |= kUnlit;
-            if (!g.has_colors)
-                flags &= ~uint32_t(kVertexColors);
-            if (!(flags & kVertexColors))
-                flags &= ~uint32_t(kVertexColorsSrgb);
-            if (cone_exact(*inst, g))
-                flags |= kConeOk;
-            rec[20] = flags;
-            rec[21] = inst->seg_base;
-            std::memcpy(rec + 22, &inst->desc.morph_influence, 4);
-            rec[23] = inst->vis_base;
-            float material[3] = {inst->desc.metalness, inst->desc.roughness, inst->desc.specular ? 1.0f : 0.0f};
-            if (g.topology != Topology::Triangles) {
-                material[0] = inst->desc.line_width;
-                if (g.topology == Topology::Points)
-                    rec[20] |= kPoints;
-                if (g.topology == Topology::Lines && inst->desc.dash > 0.0f) {
-                    material[1] = inst->desc.dash;
-                    material[2] = std::max(inst->desc.gap, 0.0f);
-                    rec[20] |= kDashed;
+        if (instances_all_dirty) {
+            upload_scratch.resize(order.size() * words);
+            for (Instance *inst : order)
+                pack_instance(inst, upload_scratch.data() + inst->gpu_index * words);
+            if (!upload_scratch.empty())
+                wgpuQueueWriteBuffer(queue, instance_buf.get(), 0, upload_scratch.data(), upload_scratch.size() * 4);
+            instances_all_dirty = false;
+        } else {
+            // Sub-range dirty upload: coalesce contiguous dirty runs in GPU order.
+            size_t i = 0;
+            while (i < order.size()) {
+                if (!order[i]->inst_dirty) {
+                    ++i;
+                    continue;
                 }
+                const size_t start = i;
+                while (i < order.size() && order[i]->inst_dirty)
+                    ++i;
+                const size_t count = i - start;
+                upload_scratch.resize(count * words);
+                for (size_t k = 0; k < count; ++k)
+                    pack_instance(order[start + k], upload_scratch.data() + k * words);
+                wgpuQueueWriteBuffer(queue, instance_buf.get(), uint64_t(start) * kInstanceBytes, upload_scratch.data(),
+                                     count * kInstanceBytes);
             }
-            std::memcpy(rec + 24, material, 12);
-            rec[27] = g.list_count; // lines/points: where the per-index segment ids start in `prim`
-            float sphere[4];
-            sphere[3] = world_sphere(*inst, sphere);
-            std::memcpy(rec + 28, sphere, 16);
-            std::memcpy(rec + 32, inst->desc.emissive.data(), 12);
-            rec[35] = ramp_slot(inst->desc.emissive_ramp);
-            any_emissive |= inst->desc.emissive[0] > 0.0f || inst->desc.emissive[1] > 0.0f ||
-                            inst->desc.emissive[2] > 0.0f || rec[35] != 0;
         }
-        if (!data.empty())
-            wgpuQueueWriteBuffer(queue, instance_buf.get(), 0, data.data(), data.size() * 4);
+        any_emissive = false;
+        for (Instance *inst : order)
+            any_emissive |= inst->has_emissive;
         instances_dirty = false;
+    }
+
+    void rebuild_opaque_order() {
+        opaque_tri_order.clear();
+        opaque_tri_order.reserve(tri_inst_count);
+        for (uint32_t i = 0; i < tri_inst_count; ++i) {
+            Instance *inst = order[i];
+            const Geometry &g = geometry(inst->geometry);
+            if ((inst->desc.flags & (kHidden | kOnTop | kTransparent)) || g.clusters.empty())
+                continue;
+            opaque_tri_order.push_back(inst);
+        }
+        std::sort(opaque_tri_order.begin(), opaque_tri_order.end(), [](const Instance *a, const Instance *b) {
+            const uint32_t pa = uint32_t(opaque_tri_pipe(a->desc.flags));
+            const uint32_t pb = uint32_t(opaque_tri_pipe(b->desc.flags));
+            if (pa != pb)
+                return pa < pb;
+            if (a->geometry != b->geometry)
+                return a->geometry < b->geometry;
+            return a->gpu_index < b->gpu_index;
+        });
+        opaque_order_dirty = false;
     }
 
     // Cone culling on the GPU tests in world space, which is exact only for single-sided, unmorphed geometry
@@ -1555,26 +2030,50 @@ struct Renderer::Impl {
         ramps_dirty = false;
     }
 
+    void append_segstate(Instance *inst, std::vector<uint32_t> &out) {
+        const size_t at = out.size();
+        out.insert(out.end(), inst->segstate.begin(), inst->segstate.end());
+        // A segment's own emissive ramp in bits 8..15 of its flags (the shader's segstate contract).
+        for (size_t s = 0; 2 * s + 1 < inst->segstate.size(); ++s) {
+            uint32_t &flags = out[at + 2 * s + 1];
+            flags &= ~0xff00u;
+            if (s < inst->seg_ramp.size() && inst->seg_ramp[s] && ramp_slot(inst->seg_ramp[s] - 1u))
+                flags |= uint32_t(inst->seg_ramp[s]) << 8;
+        }
+        inst->seg_dirty = false;
+    }
+
     void upload_segstate() {
-        std::vector<uint32_t> data;
-        for (Instance *inst : order) {
-            const size_t at = data.size();
-            data.insert(data.end(), inst->segstate.begin(), inst->segstate.end());
-            // A segment's own emissive ramp in bits 8..15 of its flags (the shader's segstate contract).
-            for (size_t s = 0; 2 * s + 1 < inst->segstate.size(); ++s) {
-                uint32_t &flags = data[at + 2 * s + 1];
-                flags &= ~0xff00u;
-                if (s < inst->seg_ramp.size() && inst->seg_ramp[s] && ramp_slot(inst->seg_ramp[s] - 1u))
-                    flags |= uint32_t(inst->seg_ramp[s]) << 8;
+        if (segstate_all_dirty) {
+            upload_scratch.clear();
+            for (Instance *inst : order)
+                append_segstate(inst, upload_scratch);
+            if (!upload_scratch.empty())
+                wgpuQueueWriteBuffer(queue, segstate_buf.get(), 0, upload_scratch.data(), upload_scratch.size() * 4);
+            segstate_all_dirty = false;
+        } else {
+            size_t i = 0;
+            while (i < order.size()) {
+                if (!order[i]->seg_dirty) {
+                    ++i;
+                    continue;
+                }
+                const uint32_t run_seg_base = order[i]->seg_base;
+                upload_scratch.clear();
+                while (i < order.size() && order[i]->seg_dirty) {
+                    append_segstate(order[i], upload_scratch);
+                    ++i;
+                }
+                if (!upload_scratch.empty())
+                    wgpuQueueWriteBuffer(queue, segstate_buf.get(), uint64_t(run_seg_base) * 8, upload_scratch.data(),
+                                         upload_scratch.size() * 4);
             }
         }
-        if (!data.empty())
-            wgpuQueueWriteBuffer(queue, segstate_buf.get(), 0, data.data(), data.size() * 4);
         segstate_dirty = false;
     }
 
-    // Cull one triangle instance's clusters into its region of `visible`.
-    void cull(Instance &inst, const Mat4 &view_proj, const float cam_world[3], RenderStats &st) {
+    // Cull one triangle instance's clusters contiguously into `visible` starting at `vis_cursor`.
+    void cull(Instance &inst, const Mat4 &view_proj, const float cam_world[3], uint32_t &vis_cursor, RenderStats &st) {
         const Geometry &g = geometry(inst.geometry);
         const Mat4 &model = inst.desc.model;
         const Mat4 mvp = mul(view_proj, model);
@@ -1609,17 +2108,27 @@ struct Renderer::Impl {
                         inv[k] * cam_world[0] + inv[4 + k] * cam_world[1] + inv[8 + k] * cam_world[2] + inv[12 + k];
             }
         }
-        const uint32_t *seg = inst.segstate.data();
-        uint32_t *out = visible.data() + size_t(inst.vis_base) * 2;
+        // Precompute per-cluster hidden bit only when >= 1 segment is hidden and segstate changed.
+        if (inst.any_seg_hidden && inst.cluster_hidden_dirty) {
+            const uint32_t *seg = inst.segstate.data();
+            inst.cluster_hidden.resize(g.clusters.size());
+            for (uint32_t c = 0; c < g.clusters.size(); ++c) {
+                const ClusterCull &cl = g.clusters[c];
+                bool any_visible = false;
+                for (uint32_t sg = cl.seg_first; sg <= cl.seg_last && !any_visible; ++sg)
+                    any_visible = !(seg[sg * 2 + 1] & kSegmentHidden);
+                inst.cluster_hidden[c] = any_visible ? 0 : 1;
+            }
+            inst.cluster_hidden_dirty = false;
+        }
+        const uint8_t *cl_hidden = inst.any_seg_hidden ? inst.cluster_hidden.data() : nullptr;
+        inst.vis_draw_base = vis_cursor;
+        uint32_t *out = visible.data() + size_t(vis_cursor) * 2;
         uint32_t n = 0;
         for (uint32_t c = 0; c < g.clusters.size(); ++c) {
-            const ClusterCull &cl = g.clusters[c];
-            // Culled only when every segment in it is hidden; the shader drops hidden triangles of the rest.
-            bool any_visible = false;
-            for (uint32_t sg = cl.seg_first; sg <= cl.seg_last && !any_visible; ++sg)
-                any_visible = !(seg[sg * 2 + 1] & kSegmentHidden);
-            if (!any_visible)
+            if (cl_hidden && cl_hidden[c])
                 continue;
+            const ClusterCull &cl = g.clusters[c];
             if (cull_frustum && !all_inside) {
                 const float r = cl.radius + morph_scale * cl.morph_extent;
                 bool out_of_view = false;
@@ -1644,6 +2153,7 @@ struct Renderer::Impl {
             st.triangles_drawn += cl.triangles;
         }
         inst.vis_count = n;
+        vis_cursor += n;
         st.clusters_drawn += n;
     }
 
@@ -1697,6 +2207,8 @@ struct Renderer::Impl {
 
     // The effects' part of the Frame uniform (from `fx` on): time, flags, environment rotation, point lights.
     void write_effects(float *f) const {
+        if (!effects_in_use() && !hdr())
+            return; // caller zero-initialized `frame`
         const bool ibl = env.enabled && environment->built();
         f[0] = float(time);
         f[1] = ibl ? std::max(env.intensity, 0.0f) : 0.0f;
@@ -1779,12 +2291,16 @@ struct Renderer::Impl {
     mutable std::array<float, 4> hdr_clear{0, 0, 0, 1};
 
     struct PendingPick {
+        Impl *impl = nullptr;
+        std::shared_ptr<bool> alive;
         BufferRef readback;
+        bool snap = true;
         std::vector<uint32_t> ids; // instance id by GPU index, as of the pick
         std::function<void(const PickResult &)> done;
     };
 
-    void pick(uint32_t px, uint32_t py, uint32_t w, uint32_t h, std::function<void(const PickResult &)> done) {
+    void pick(uint32_t px, uint32_t py, uint32_t w, uint32_t h, std::function<void(const PickResult &)> done,
+              bool snap) {
         if (w == 0 || h == 0 || px >= w || py >= h) {
             done(PickResult{});
             return;
@@ -1795,6 +2311,7 @@ struct Renderer::Impl {
             upload_instances();
         if (segstate_dirty)
             upload_segstate();
+        ensure_pick_targets(snap);
 
         // Pick matrix: scale + shift clip space so the clicked pixel fills the 1x1 target.
         const float cx = 2.0f * (float(px) + 0.5f) / float(w) - 1.0f;
@@ -1809,15 +2326,16 @@ struct Renderer::Impl {
         write_frame(pick_frame_buf.get(), view_proj, cam, 0, true);
 
         RenderStats scratch;
-        for (Instance *inst : order) {
+        uint32_t vis_cursor = 0;
+        for (uint32_t i = 0; i < tri_inst_count; ++i) {
+            Instance *inst = order[i];
             inst->vis_count = 0;
-            const Geometry &g = geometry(inst->geometry);
-            if (g.topology == Topology::Triangles && !(inst->desc.flags & (kHidden | kNoPick)))
-                cull(*inst, view_proj, cam, scratch);
+            if (!(inst->desc.flags & (kHidden | kNoPick)))
+                cull(*inst, view_proj, cam, vis_cursor, scratch);
         }
-        // The main pass that used this buffer is already submitted; the next render re-culls into it.
-        if (!visible.empty())
-            wgpuQueueWriteBuffer(queue, visible_buf.get(), 0, visible.data(), visible.size() * 4);
+        // Upload only the clusters actually intersecting the 1x1 pick frustum.
+        if (vis_cursor > 0)
+            wgpuQueueWriteBuffer(queue, visible_buf.get(), 0, visible.data(), size_t(vis_cursor) * 8);
 
         WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
         WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, &ed);
@@ -1847,33 +2365,40 @@ struct Renderer::Impl {
             return pass;
         };
         // The pickable triangles, with `single` / `both` for one-sided / double-sided instances.
-        auto triangles = [&](WGPURenderPassEncoder pass, WGPURenderPipeline single, WGPURenderPipeline both) {
+        auto triangles = [&](WGPURenderPassEncoder pass, PickPipe single_k, PickPipe both_k) {
             WGPURenderPipeline bound = nullptr;
-            for (Instance *inst : order) {
+            WGPUBindGroup bound_geom = nullptr;
+            for (uint32_t i = 0; i < tri_inst_count; ++i) {
+                Instance *inst = order[i];
                 if (inst->vis_count == 0)
                     continue;
                 const Geometry &g = geometry(inst->geometry);
-                WGPURenderPipeline p = (inst->desc.flags & (kDoubleSided | kTransparent)) ? both : single;
+                WGPURenderPipeline p =
+                    cache->get_pick((inst->desc.flags & (kDoubleSided | kTransparent)) ? both_k : single_k);
                 if (p != bound) {
                     wgpuRenderPassEncoderSetPipeline(pass, p);
                     bound = p;
                 }
-                wgpuRenderPassEncoderSetBindGroup(pass, 1, g.bind.get(), 0, nullptr);
+                if (g.bind.get() != bound_geom) {
+                    wgpuRenderPassEncoderSetBindGroup(pass, 1, g.bind.get(), 0, nullptr);
+                    bound_geom = g.bind.get();
+                }
                 wgpuRenderPassEncoderDraw(pass, inst->vis_count * kClusterMaxTriangles * 3, 1,
-                                          inst->vis_base * kClusterMaxTriangles * 3, 0);
+                                          inst->vis_draw_base * kClusterMaxTriangles * 3, 0);
             }
         };
         WGPURenderPassEncoder pass = begin(pick_id_view.get(), pick_pos_view.get(), "adacpp.pick");
-        triangles(pass, pick_single.get(), pick_double.get());
+        triangles(pass, PickPipe::Single, PickPipe::Double);
         // Points, as the squares they are drawn as (never smaller than kPickPointPixels), against the
         // triangles' depth.
         bool points_bound = false;
-        for (Instance *inst : order) {
+        for (size_t i = tri_inst_count; i < order.size(); ++i) {
+            Instance *inst = order[i];
             const Geometry &g = geometry(inst->geometry);
             if (g.topology != Topology::Points || (inst->desc.flags & (kHidden | kNoPick)) || g.list_count == 0)
                 continue;
             if (!points_bound) {
-                wgpuRenderPassEncoderSetPipeline(pass, pick_points.get());
+                wgpuRenderPassEncoderSetPipeline(pass, cache->get_pick(PickPipe::Points));
                 points_bound = true;
             }
             wgpuRenderPassEncoderSetBindGroup(pass, 1, g.bind.get(), 0, nullptr);
@@ -1881,31 +2406,39 @@ struct Renderer::Impl {
         }
         wgpuRenderPassEncoderEnd(pass);
         wgpuRenderPassEncoderRelease(pass);
-        // The same triangles again, drawn the same way so the same one is in front: where its nearest corner and
-        // edge point are. One pixel, so a second pass costs next to nothing; a third target in the first would
-        // pass WebGPU's 32 bytes of colour per sample.
-        pass = begin(pick_corner_view.get(), pick_edge_view.get(), "adacpp.pick_corner");
-        triangles(pass, pick_corner_single.get(), pick_corner_double.get());
-        wgpuRenderPassEncoderEnd(pass);
-        wgpuRenderPassEncoderRelease(pass);
+        if (snap && vis_cursor > 0) {
+            // Optional 2nd pass: hit triangle's nearest corner and edge point for measurement/snapping.
+            pass = begin(pick_corner_view.get(), pick_edge_view.get(), "adacpp.pick_corner");
+            triangles(pass, PickPipe::CornerSingle, PickPipe::CornerDouble);
+            wgpuRenderPassEncoderEnd(pass);
+            wgpuRenderPassEncoderRelease(pass);
+        }
 
         auto *pending = new PendingPick();
+        pending->impl = this;
+        pending->alive = alive;
+        pending->snap = snap && vis_cursor > 0;
         pending->done = std::move(done);
         pending->ids.reserve(order.size());
         for (Instance *inst : order)
             pending->ids.push_back(inst->id);
-        // Four texels, each in its own 256-byte row (bytesPerRow must be a multiple of 256).
-        pending->readback =
-            make_buffer(kPickReadback, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead, "adacpp.pick_readback");
+        if (!pick_readback_pool.empty()) {
+            pending->readback = std::move(pick_readback_pool.back());
+            pick_readback_pool.pop_back();
+        } else {
+            pending->readback =
+                make_buffer(kPickReadback, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead, "adacpp.pick_readback");
+        }
         WGPUExtent3D one = {1, 1, 1};
         WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
         WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
         dst.buffer = pending->readback.get();
         dst.layout.bytesPerRow = 256;
         dst.layout.rowsPerImage = 1;
+        const uint32_t copy_count = pending->snap ? 4u : 2u;
         const WGPUTexture texels[4] = {pick_id_tex.get(), pick_pos_tex.get(), pick_corner_tex.get(),
                                        pick_edge_tex.get()};
-        for (uint32_t k = 0; k < 4; ++k) {
+        for (uint32_t k = 0; k < copy_count; ++k) {
             src.texture = texels[k];
             dst.layout.offset = k * 256;
             wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &one);
@@ -1916,6 +2449,7 @@ struct Renderer::Impl {
         wgpuCommandBufferRelease(cmd);
         wgpuCommandEncoderRelease(enc);
 
+        const size_t map_bytes = pending->snap ? kPickReadback : 2 * 256;
         WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
 #ifdef __EMSCRIPTEN__
         cb.mode = WGPUCallbackMode_AllowSpontaneous;
@@ -1926,14 +2460,17 @@ struct Renderer::Impl {
             std::unique_ptr<PendingPick> p(static_cast<PendingPick *>(ud1));
             PickResult r;
             if (status == WGPUMapAsyncStatus_Success) {
+                const size_t bytes_len = p->snap ? kPickReadback : 2 * 256;
                 const auto *bytes =
-                    static_cast<const uint8_t *>(wgpuBufferGetConstMappedRange(p->readback.get(), 0, kPickReadback));
-                uint32_t id[4], corner[4];
-                float pos[4], edge[4];
+                    static_cast<const uint8_t *>(wgpuBufferGetConstMappedRange(p->readback.get(), 0, bytes_len));
+                uint32_t id[4], corner[4] = {0, 0, 0, 0};
+                float pos[4], edge[4] = {0, 0, 0, 0};
                 std::memcpy(id, bytes, 16);
                 std::memcpy(pos, bytes + 256, 16);
-                std::memcpy(corner, bytes + 512, 16);
-                std::memcpy(edge, bytes + 768, 16);
+                if (p->snap) {
+                    std::memcpy(corner, bytes + 512, 16);
+                    std::memcpy(edge, bytes + 768, 16);
+                }
                 wgpuBufferUnmap(p->readback.get());
                 if (id[0] != 0 && id[0] - 1 < p->ids.size()) {
                     r.hit = true;
@@ -1941,19 +2478,20 @@ struct Renderer::Impl {
                     r.triangle = id[1];
                     r.segment = id[2];
                     r.topology = id[3];
+                    const bool triangle = p->snap && r.topology == uint32_t(Topology::Triangles) && corner[3] == 1;
                     for (int k = 0; k < 3; ++k) {
                         r.world[k] = pos[k];
-                        // A point (drawn after the triangles, not in the second pass) is its own corner.
-                        const bool triangle = r.topology == uint32_t(Topology::Triangles) && corner[3] == 1;
                         r.vertex[k] = triangle ? std::bit_cast<float>(corner[k]) : pos[k];
                         r.edge[k] = triangle ? edge[k] : pos[k];
                     }
                 }
+                if (*p->alive && p->impl->pick_readback_pool.size() < 4)
+                    p->impl->pick_readback_pool.push_back(std::move(p->readback));
             }
             p->done(r);
         };
         cb.userdata1 = pending;
-        wgpuBufferMapAsync(pending->readback.get(), WGPUMapMode_Read, 0, kPickReadback, cb);
+        wgpuBufferMapAsync(pending->readback.get(), WGPUMapMode_Read, 0, map_bytes, cb);
     }
 
     // One render pass. `clear` starts from the background (else loads what an earlier pass left), `resolve`
@@ -1995,10 +2533,18 @@ struct Renderer::Impl {
         WGPURenderPassEncoder pass;
         RenderStats &st;
         WGPURenderPipeline bound = nullptr;
-        void use(const RenderPipelineRef &p) {
-            if (bound != p.get()) {
-                wgpuRenderPassEncoderSetPipeline(pass, p.get());
-                bound = p.get();
+        WGPUBindGroup bound_geom = nullptr;
+        void use(MainPipe kind) {
+            WGPURenderPipeline p = r.cache->get_main(kind, r.scene_format(), r.depth_format, r.fx_variant);
+            if (bound != p) {
+                wgpuRenderPassEncoderSetPipeline(pass, p);
+                bound = p;
+            }
+        }
+        void use_geom(const Geometry &g) {
+            if (bound_geom != g.bind.get()) {
+                wgpuRenderPassEncoderSetBindGroup(pass, 1, g.bind.get(), 0, nullptr);
+                bound_geom = g.bind.get();
             }
         }
         // One triangle instance, from the GPU-culled indirect `args` or its CPU-culled clusters.
@@ -2013,36 +2559,45 @@ struct Renderer::Impl {
                     wgpuRenderPassEncoderDrawIndirect(pass, args, uint64_t(inst->gpu_index) * 16);
                 else
                     wgpuRenderPassEncoderDraw(pass, inst->vis_count * kClusterMaxTriangles * 3, 1,
-                                              inst->vis_base * kClusterMaxTriangles * 3, 0);
+                                              inst->vis_draw_base * kClusterMaxTriangles * 3, 0);
                 st.draw_calls++;
             };
-            wgpuRenderPassEncoderSetBindGroup(pass, 1, g.bind.get(), 0, nullptr);
+            use_geom(g);
             if (blend && !cull) {
                 // Double-sided and see-through: its back faces first, then (below) its front faces over them,
                 // as three.js draws a transparent DoubleSide material. Neither writes depth, so in one pass a
                 // near face drawn before a far one would end up under it.
-                use((flags & kOnTop) ? r.top_blend_inner
-                    : front          ? r.tri_blend_inner_front
-                    : back           ? r.tri_blend_inner_back
-                                     : r.tri_blend_inner);
+                use((flags & kOnTop) ? MainPipe::TopBlendInner
+                    : front          ? MainPipe::TriBlendInnerFront
+                    : back           ? MainPipe::TriBlendInnerBack
+                                     : MainPipe::TriBlendInner);
                 draw();
             }
             if (flags & kOnTop)
-                use(blend ? r.top_blend_cull : (flags & kDoubleSided) ? r.top_double : r.top_single);
+                use(blend                    ? MainPipe::TopBlendCull
+                    : (flags & kDoubleSided) ? MainPipe::TopDouble
+                                             : MainPipe::TopSingle);
             else if (blend)
-                use(front ? r.tri_blend_cull_front : back ? r.tri_blend_cull_back : r.tri_blend_cull);
-            else if (flags & kDoubleSided)
-                use(front ? r.tri_double_front : back ? r.tri_double_back : r.tri_double);
+                use(front ? MainPipe::TriBlendCullFront : back ? MainPipe::TriBlendCullBack : MainPipe::TriBlendCull);
             else
-                use(front ? r.tri_single_front : back ? r.tri_single_back : r.tri_single);
+                use(opaque_tri_pipe(flags));
             draw();
         }
         void tris(bool transparent, WGPUBuffer args, const std::vector<char> *in_view) {
-            for (Instance *inst : r.order) {
+            if (!transparent) {
+                for (Instance *inst : r.opaque_tri_order) {
+                    if (args ? !(*in_view)[inst->gpu_index] : inst->vis_count == 0)
+                        continue;
+                    tri(inst, r.geometry(inst->geometry), args);
+                }
+                return;
+            }
+            for (uint32_t i = 0; i < r.tri_inst_count; ++i) {
+                Instance *inst = r.order[i];
                 const Geometry &g = r.geometry(inst->geometry);
-                if (g.topology != Topology::Triangles || (inst->desc.flags & (kHidden | kOnTop)) || g.clusters.empty())
+                if ((inst->desc.flags & (kHidden | kOnTop)) || g.clusters.empty())
                     continue;
-                if (bool(inst->desc.flags & kTransparent) != transparent)
+                if (!(inst->desc.flags & kTransparent))
                     continue;
                 if (args ? !(*in_view)[inst->gpu_index] : inst->vis_count == 0)
                     continue;
@@ -2053,36 +2608,42 @@ struct Renderer::Impl {
         void list(Instance *inst, const Geometry &g) {
             const bool transparent = inst->desc.flags & kTransparent;
             const bool top = inst->desc.flags & kOnTop;
-            wgpuRenderPassEncoderSetBindGroup(pass, 1, g.bind.get(), 0, nullptr);
+            use_geom(g);
             if (inst->desc.line_width > 1.0f) {
                 if (top)
-                    use(transparent ? r.top_wide_blend : r.top_wide);
+                    use(transparent ? MainPipe::TopWideBlend : MainPipe::TopWide);
                 else
-                    use(transparent ? r.wide_blend : r.wide);
+                    use(transparent ? MainPipe::WideBlend : MainPipe::Wide);
                 const uint32_t items = g.topology == Topology::Points ? g.list_count : g.list_count / 2;
                 wgpuRenderPassEncoderDraw(pass, items * 6, 1, 0, inst->gpu_index);
             } else {
                 if (g.topology == Topology::Points)
-                    use(top ? r.top_points : r.points);
+                    use(top ? MainPipe::TopPoints : MainPipe::Points);
                 else if (top)
-                    use(transparent ? r.top_lines_blend : r.top_lines);
+                    use(transparent ? MainPipe::TopLinesBlend : MainPipe::TopLines);
                 else
-                    use(transparent ? r.lines_blend : r.lines);
+                    use(transparent ? MainPipe::LinesBlend : MainPipe::Lines);
                 wgpuRenderPassEncoderDraw(pass, g.list_count, 1, 0, inst->gpu_index);
             }
             st.draw_calls++;
         }
         // `underlay`: only the kUnderlay lines, opaque or not (drawn before the faces); otherwise every other
         // line of the given transparency (drawn after them, so edges on a face win).
-        void lists(bool pass_transparent, bool underlay = false) {
-            for (Instance *inst : r.order) {
+        void lists(bool pass_transparent, bool underlay = false, const std::vector<char> *in_view = nullptr) {
+            for (size_t i = r.tri_inst_count; i < r.order.size(); ++i) {
+                Instance *inst = r.order[i];
                 const Geometry &g = r.geometry(inst->geometry);
-                if (g.topology == Topology::Triangles || (inst->desc.flags & (kHidden | kOnTop)))
+                if (inst->desc.flags & (kHidden | kOnTop))
                     continue;
                 if (bool(inst->desc.flags & kUnderlay) != underlay)
                     continue;
                 if (!underlay && bool(inst->desc.flags & kTransparent) != pass_transparent)
                     continue;
+                if (in_view && !(*in_view)[inst->gpu_index]) {
+                    // Preserve single-point wide squares whose center may sit a few pixels outside the frustum.
+                    if (!(g.topology == Topology::Points && inst->desc.line_width > 1.0f && g.sphere[3] == 0.0f))
+                        continue;
+                }
                 list(inst, g);
             }
         }
@@ -2092,6 +2653,10 @@ struct Renderer::Impl {
             for (Instance *inst : r.blend_order) {
                 const Geometry &g = r.geometry(inst->geometry);
                 if (g.topology != Topology::Triangles) {
+                    if (in_view && !(*in_view)[inst->gpu_index]) {
+                        if (!(g.topology == Topology::Points && inst->desc.line_width > 1.0f && g.sphere[3] == 0.0f))
+                            continue;
+                    }
                     list(inst, g);
                     continue;
                 }
@@ -2119,11 +2684,14 @@ struct Renderer::Impl {
     void draw_caps(Drawer &d, const Mat4 &view_proj) {
         if (!caps_active())
             return;
+        ensure_cap_binds();
+        bool stencil_dirty = false;
         for (uint32_t k = 0; k < clip_planes.size() / 4; ++k) {
             const float *pl = &clip_planes[k * 4];
             const float len = std::sqrt(pl[0] * pl[0] + pl[1] * pl[1] + pl[2] * pl[2]);
             bool any = false;
-            for (Instance *inst : order) {
+            for (uint32_t i = 0; i < tri_inst_count; ++i) {
+                Instance *inst = order[i];
                 const Geometry &g = geometry(inst->geometry);
                 if (!cap_source(*inst, g) || inst->vis_count == 0 || len <= 0.0f)
                     continue;
@@ -2138,18 +2706,22 @@ struct Renderer::Impl {
                     wgpuRenderPassEncoderSetBindGroup(d.pass, 0, cap_binds[k].get(), 0, nullptr);
                     any = true;
                 }
-                wgpuRenderPassEncoderSetBindGroup(d.pass, 1, g.bind.get(), 0, nullptr);
-                d.use(cap_count);
+                if (stencil_dirty) {
+                    // Clear any unbalanced stencil left outside the previous instance's cap quad so open
+                    // or grazing geometry can never leak into a subsequent instance or plane.
+                    d.use(MainPipe::CapReset);
+                    wgpuRenderPassEncoderDraw(d.pass, 3, 1, 0, 0);
+                    d.st.draw_calls++;
+                    stencil_dirty = false;
+                }
+                d.use_geom(g);
+                d.use(MainPipe::CapCount);
                 wgpuRenderPassEncoderDraw(d.pass, inst->vis_count * kClusterMaxTriangles * 3, 1,
-                                          inst->vis_base * kClusterMaxTriangles * 3, 0);
-                d.use(cap_fill);
+                                          inst->vis_draw_base * kClusterMaxTriangles * 3, 0);
+                d.use(MainPipe::CapFill);
                 wgpuRenderPassEncoderDraw(d.pass, 6, 1, 0, inst->gpu_index);
                 d.st.draw_calls += 2;
-            }
-            if (any) {
-                d.use(cap_reset);
-                wgpuRenderPassEncoderDraw(d.pass, 3, 1, 0, 0);
-                d.st.draw_calls++;
+                stencil_dirty = true;
             }
         }
     }
@@ -2162,12 +2734,8 @@ struct Renderer::Impl {
     //                front, then by id
     // Opaque instances need no order: the depth test settles what is in front.
     void sort_draw_order() {
-        struct Item {
-            float order, z; // z: view-space depth, more negative is farther
-            bool blend;
-            Instance *inst;
-        };
-        std::vector<Item> blend, top;
+        sort_blend_scratch.clear();
+        sort_top_scratch.clear();
         for (Instance *inst : order) {
             const uint32_t f = inst->desc.flags;
             const bool on_top = f & kOnTop, transparent = f & kTransparent;
@@ -2176,28 +2744,37 @@ struct Renderer::Impl {
             float c[3];
             world_sphere(*inst, c);
             const float z = view[2] * c[0] + view[6] * c[1] + view[10] * c[2] + view[14];
-            (on_top ? top : blend).push_back({inst->desc.render_order, z, transparent, inst});
+            (on_top ? sort_top_scratch : sort_blend_scratch).push_back({inst->desc.render_order, z, transparent, inst});
         }
-        std::stable_sort(blend.begin(), blend.end(), [](const Item &a, const Item &b) {
-            return a.order != b.order ? a.order < b.order : a.z < b.z;
+        std::sort(sort_blend_scratch.begin(), sort_blend_scratch.end(), [](const SortItem &a, const SortItem &b) {
+            if (a.order != b.order)
+                return a.order < b.order;
+            if (a.z != b.z)
+                return a.z < b.z;
+            return a.inst->id < b.inst->id;
         });
-        std::stable_sort(top.begin(), top.end(), [](const Item &a, const Item &b) {
+        std::sort(sort_top_scratch.begin(), sort_top_scratch.end(), [](const SortItem &a, const SortItem &b) {
             if (a.order != b.order)
                 return a.order < b.order;
             if (a.blend != b.blend)
                 return b.blend;
-            return a.blend && a.z < b.z;
+            if (a.blend && a.z != b.z)
+                return a.z < b.z;
+            return a.inst->id < b.inst->id;
         });
         blend_order.clear();
         top_order.clear();
-        for (const Item &i : blend)
+        for (const SortItem &i : sort_blend_scratch)
             blend_order.push_back(i.inst);
-        for (const Item &i : top)
+        for (const SortItem &i : sort_top_scratch)
             top_order.push_back(i.inst);
     }
 
     // The camera and the section planes as the sprite and quad shaders read them.
     void write_sprite_frame() {
+        if (sprite_frame_written)
+            return;
+        ensure_sprite_frame();
         float frame[kSpriteFrameBytes / 4] = {};
         std::memcpy(frame, view.data(), 64);
         const Mat4 proj_wgpu = webgpu_proj();
@@ -2208,6 +2785,7 @@ struct Renderer::Impl {
         std::memcpy(frame + 33, &linear, 4);
         std::copy(clip_planes.begin(), clip_planes.end(), frame + 36);
         wgpuQueueWriteBuffer(queue, sprite_frame_buf.get(), 0, frame, sizeof(frame));
+        sprite_frame_written = true;
     }
 
     // This frame's quads into `quad_items` and the GPU, sorted as three.js sorts transparent objects (render
@@ -2238,55 +2816,29 @@ struct Renderer::Impl {
             return a.order != b.order ? a.order < b.order : a.depth < b.depth;
         });
 
-        if (!quad_shader) {
-            WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
-            src.code = sv(kQuadWGSL);
-            WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-            sd.nextInChain = &src.chain;
-            sd.label = sv("adacpp.quad_shader");
-            quad_shader.reset(wgpuDeviceCreateShaderModule(device, &sd));
-            // The base level's nearest texel, whatever mip chain the texture has.
-            WGPUSamplerDescriptor smp = WGPU_SAMPLER_DESCRIPTOR_INIT;
-            smp.label = sv("adacpp.nearest_sampler");
-            smp.addressModeU = WGPUAddressMode_ClampToEdge;
-            smp.addressModeV = WGPUAddressMode_ClampToEdge;
-            smp.magFilter = WGPUFilterMode_Nearest;
-            smp.minFilter = WGPUFilterMode_Nearest;
-            smp.mipmapFilter = WGPUMipmapFilterMode_Nearest;
-            smp.lodMaxClamp = 0.0f;
-            nearest_sampler.reset(wgpuDeviceCreateSampler(device, &smp));
-        }
-        if (!quad_tested) {
-            auto make = [&](const char *label, bool depth_test, int depth_bias) {
-                return make_sprite_pipeline(label, depth_test, quad_shader.get(), "vs_quad", "fs_quad", depth_bias);
-            };
-            quad_tested = make("adacpp.quad_tested", true, 0);
-            quad_front = make("adacpp.quad_front", true, -1);
-            quad_untested = make("adacpp.quad_untested", false, 0);
-        }
-
+        ensure_sprite_frame();
         constexpr size_t words = kQuadBytes / 4;
-        std::vector<uint32_t> data(quad_items.size() * words, 0);
+        quad_data_scratch.assign(quad_items.size() * words, 0);
         for (size_t i = 0; i < quad_items.size(); ++i) {
             const QuadDesc &d = *quads[quad_items[i].id];
-            std::memcpy(data.data() + i * words, d.model.data(), 64);
-            std::memcpy(data.data() + i * words + 16, d.color.data(), 16);
-            data[i * words + 20] = d.flags;
+            std::memcpy(quad_data_scratch.data() + i * words, d.model.data(), 64);
+            std::memcpy(quad_data_scratch.data() + i * words + 16, d.color.data(), 16);
+            quad_data_scratch[i * words + 20] = d.flags;
         }
-        if (data.size() * 4 > quad_cap || !quad_buf) {
-            quad_cap = std::max<size_t>(data.size() * 4 * 2, 1024);
+        if (quad_data_scratch.size() * 4 > quad_cap || !quad_buf) {
+            quad_cap = std::max<size_t>(quad_data_scratch.size() * 4 * 2, 1024);
             quad_buf = make_buffer(quad_cap, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.quads");
             WGPUBindGroupEntry smp = WGPU_BIND_GROUP_ENTRY_INIT;
-            smp.sampler = sprite_sampler.get();
+            smp.sampler = cache->sprite_sampler.get();
             quad_bind =
-                make_bind(sprite_frame_layout,
+                make_bind(cache->sprite_frame_layout,
                           {buffer_entry(sprite_frame_buf.get()), buffer_entry(quad_buf.get()), smp}, "adacpp.quads");
-            smp.sampler = nearest_sampler.get();
-            quad_bind_nearest = make_bind(sprite_frame_layout,
+            smp.sampler = cache->get_nearest_sampler();
+            quad_bind_nearest = make_bind(cache->sprite_frame_layout,
                                           {buffer_entry(sprite_frame_buf.get()), buffer_entry(quad_buf.get()), smp},
                                           "adacpp.quads_nearest");
         }
-        wgpuQueueWriteBuffer(queue, quad_buf.get(), 0, data.data(), data.size() * 4);
+        wgpuQueueWriteBuffer(queue, quad_buf.get(), 0, quad_data_scratch.data(), quad_data_scratch.size() * 4);
         write_sprite_frame();
     }
 
@@ -2298,11 +2850,13 @@ struct Renderer::Impl {
             return false;
         WGPURenderPipeline bound = nullptr;
         WGPUBindGroup bound_group = nullptr;
+        const WGPUTextureFormat cf = scene_format();
         for (size_t i = first; i < last; ++i) {
             const QuadDesc &d = *quads[quad_items[i].id];
-            WGPURenderPipeline p = on_top                     ? quad_untested.get()
-                                   : (d.flags & kDepthOffset) ? quad_front.get()
-                                                              : quad_tested.get();
+            const SpritePipe kind = on_top                     ? SpritePipe::QuadUntested
+                                    : (d.flags & kDepthOffset) ? SpritePipe::QuadFront
+                                                               : SpritePipe::QuadTested;
+            WGPURenderPipeline p = cache->get_sprite(kind, cf, depth_format);
             if (p != bound) {
                 wgpuRenderPassEncoderSetPipeline(pass, p);
                 bound = p;
@@ -2323,11 +2877,7 @@ struct Renderer::Impl {
     // The sprites, last in the frame: sorted as three.js sorts transparent objects (render order, then back
     // to front, then id), one draw each since each has its own texture.
     void draw_sprites(WGPURenderPassEncoder pass, RenderStats &st) {
-        struct Item {
-            float order, depth;
-            uint32_t id;
-        };
-        std::vector<Item> items;
+        sprite_items_scratch.clear();
         for (uint32_t id = 0; id < sprites.size(); ++id) {
             if (!sprites[id] || (sprites[id]->flags & kSpriteHidden))
                 continue;
@@ -2336,40 +2886,44 @@ struct Renderer::Impl {
                 continue;
             // View-space z of the anchor: more negative is farther away.
             const float z = view[2] * d.position[0] + view[6] * d.position[1] + view[10] * d.position[2] + view[14];
-            items.push_back({d.render_order, z, id});
+            sprite_items_scratch.push_back({d.render_order, z, id});
         }
-        if (items.empty())
+        if (sprite_items_scratch.empty())
             return;
-        std::stable_sort(items.begin(), items.end(), [](const Item &a, const Item &b) {
-            return a.order != b.order ? a.order < b.order : a.depth < b.depth;
-        });
+        std::stable_sort(sprite_items_scratch.begin(), sprite_items_scratch.end(),
+                         [](const SpriteItem &a, const SpriteItem &b) {
+                             return a.order != b.order ? a.order < b.order : a.depth < b.depth;
+                         });
 
+        ensure_sprite_frame();
         constexpr size_t words = kSpriteBytes / 4;
-        std::vector<uint32_t> data(items.size() * words, 0);
-        for (size_t i = 0; i < items.size(); ++i) {
-            const SpriteDesc &d = *sprites[items[i].id];
+        sprite_data_scratch.assign(sprite_items_scratch.size() * words, 0);
+        for (size_t i = 0; i < sprite_items_scratch.size(); ++i) {
+            const SpriteDesc &d = *sprites[sprite_items_scratch[i].id];
             const float f[12] = {d.position[0], d.position[1], d.position[2], d.rotation, d.scale[0], d.scale[1],
                                  d.center[0],   d.center[1],   d.color[0],    d.color[1], d.color[2], d.color[3]};
-            std::memcpy(data.data() + i * words, f, sizeof(f));
-            data[i * words + 12] = d.flags;
+            std::memcpy(sprite_data_scratch.data() + i * words, f, sizeof(f));
+            sprite_data_scratch[i * words + 12] = d.flags;
         }
-        if (data.size() * 4 > sprite_cap || !sprite_buf) {
-            sprite_cap = std::max<size_t>(data.size() * 4 * 2, 1024);
+        if (sprite_data_scratch.size() * 4 > sprite_cap || !sprite_buf) {
+            sprite_cap = std::max<size_t>(sprite_data_scratch.size() * 4 * 2, 1024);
             sprite_buf = make_buffer(sprite_cap, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.sprites");
             WGPUBindGroupEntry smp = WGPU_BIND_GROUP_ENTRY_INIT;
-            smp.sampler = sprite_sampler.get();
-            sprite_bind = make_bind(sprite_frame_layout,
+            smp.sampler = cache->sprite_sampler.get();
+            sprite_bind = make_bind(cache->sprite_frame_layout,
                                     {buffer_entry(sprite_frame_buf.get()), buffer_entry(sprite_buf.get()), smp},
                                     "adacpp.sprites");
         }
-        wgpuQueueWriteBuffer(queue, sprite_buf.get(), 0, data.data(), data.size() * 4);
+        wgpuQueueWriteBuffer(queue, sprite_buf.get(), 0, sprite_data_scratch.data(), sprite_data_scratch.size() * 4);
         write_sprite_frame();
 
         wgpuRenderPassEncoderSetBindGroup(pass, 0, sprite_bind.get(), 0, nullptr);
         WGPURenderPipeline bound = nullptr;
-        for (uint32_t i = 0; i < items.size(); ++i) {
-            const SpriteDesc &d = *sprites[items[i].id];
-            WGPURenderPipeline p = (d.flags & kSpriteDepthTest) ? sprite_tested.get() : sprite_untested.get();
+        const WGPUTextureFormat cf = scene_format();
+        for (uint32_t i = 0; i < sprite_items_scratch.size(); ++i) {
+            const SpriteDesc &d = *sprites[sprite_items_scratch[i].id];
+            WGPURenderPipeline p = cache->get_sprite(
+                (d.flags & kSpriteDepthTest) ? SpritePipe::SpriteTested : SpritePipe::SpriteUntested, cf, depth_format);
             if (p != bound) {
                 wgpuRenderPassEncoderSetPipeline(pass, p);
                 bound = p;
@@ -2386,18 +2940,17 @@ struct Renderer::Impl {
     // into `visible_buf`.
     void cull_direct(const Mat4 &view_proj, const float cam[3]) {
         RenderStats scratch;
-        bool any = false;
-        for (Instance *inst : order) {
+        uint32_t vis_cursor = 0;
+        for (uint32_t i = 0; i < tri_inst_count; ++i) {
+            Instance *inst = order[i];
             inst->vis_count = 0;
             const Geometry &g = geometry(inst->geometry);
-            const bool top = g.topology == Topology::Triangles && (inst->desc.flags & (kHidden | kOnTop)) == kOnTop;
-            if (top || cap_source(*inst, g)) {
-                cull(*inst, view_proj, cam, scratch);
-                any = true;
-            }
+            const bool top = (inst->desc.flags & (kHidden | kOnTop)) == kOnTop;
+            if (top || cap_source(*inst, g))
+                cull(*inst, view_proj, cam, vis_cursor, scratch);
         }
-        if (any)
-            wgpuQueueWriteBuffer(queue, visible_buf.get(), 0, visible.data(), visible.size() * 4);
+        if (vis_cursor > 0)
+            wgpuQueueWriteBuffer(queue, visible_buf.get(), 0, visible.data(), size_t(vis_cursor) * 8);
     }
 
     static void end_pass(WGPURenderPassEncoder pass) {
@@ -2421,16 +2974,15 @@ struct Renderer::Impl {
             rebuild_structure();
         if (instances_dirty)
             upload_instances();
+        if (opaque_order_dirty)
+            rebuild_opaque_order();
         if (segstate_dirty)
             upload_segstate();
         if (ramps_dirty)
             upload_ramps();
         if (env.enabled)
             environment->ensure_built();
-        if (effects_in_use() != fx_variant) {
-            fx_variant = !fx_variant;
-            create_pipelines();
-        }
+        fx_variant = effects_in_use();
         WGPUTextureView scene_target = target;
         if (hdr()) {
             if (!post_chain)
@@ -2439,18 +2991,16 @@ struct Renderer::Impl {
             scene_target = post_chain->hdr_view();
         }
 
+        sprite_frame_written = false;
         const Mat4 view_proj = webgpu_view_proj();
         float cam[3];
         write_frame(frame_buf.get(), view_proj, cam);
         prepare_particles();
 
         st = RenderStats{};
-        for (Instance *inst : order) {
-            const Geometry &g = geometry(inst->geometry);
-            st.instances++;
-            st.clusters_total += g.clusters.size();
-            st.triangles_total += g.triangles;
-        }
+        st.instances = uint32_t(order.size());
+        st.clusters_total = item_count;
+        st.triangles_total = scene_triangles;
         for (auto &g : geometries)
             st.geometries += g ? 1 : 0;
         sort_draw_order();
@@ -2471,15 +3021,15 @@ struct Renderer::Impl {
 
     void prepare_particles() {
         particles_ready = false;
-        std::vector<const EmitterDesc *> list;
+        particle_emitters_scratch.clear();
         for (const auto &e : emitters)
             if (e && detail::Particles::alive(*e, time))
-                list.push_back(e.get());
-        if (list.empty())
+                particle_emitters_scratch.push_back(e.get());
+        if (particle_emitters_scratch.empty())
             return;
         if (!particles)
             particles = std::make_unique<detail::Particles>(device, queue);
-        particles_ready = particles->prepare(list, view, webgpu_proj(), time, hdr());
+        particles_ready = particles->prepare(particle_emitters_scratch, view, webgpu_proj(), time, hdr());
     }
 
     // The particles, after the transparent instances. Leaves their own bind group 0 set; returns whether it did.
@@ -2493,28 +3043,43 @@ struct Renderer::Impl {
     void encode_cpu_culled(WGPUCommandEncoder enc, WGPUTextureView target, const Mat4 &view_proj, const float cam[3],
                            RenderStats &st) {
         auto t0 = std::chrono::steady_clock::now();
-        for (Instance *inst : order) {
-            const Geometry &g = geometry(inst->geometry);
+        uint32_t vis_cursor = 0;
+        for (uint32_t i = 0; i < tri_inst_count; ++i) {
+            Instance *inst = order[i];
             inst->vis_count = 0;
-            if (g.topology == Topology::Triangles && !(inst->desc.flags & kHidden))
-                cull(*inst, view_proj, cam, st);
+            if (!(inst->desc.flags & kHidden))
+                cull(*inst, view_proj, cam, vis_cursor, st);
         }
-        if (!visible.empty())
-            wgpuQueueWriteBuffer(queue, visible_buf.get(), 0, visible.data(), visible.size() * 4);
+        if (vis_cursor > 0)
+            wgpuQueueWriteBuffer(queue, visible_buf.get(), 0, visible.data(), size_t(vis_cursor) * 8);
+
+        // Frustum-cull non-triangle (line/point) instances when frustum culling is active.
+        const std::vector<char> *list_in_view = nullptr;
+        if (cull_frustum && tri_inst_count < order.size()) {
+            const auto world_planes = frustum_planes(view_proj);
+            in_view_scratch.assign(order.size(), 1);
+            for (size_t i = tri_inst_count; i < order.size(); ++i) {
+                Instance *inst = order[i];
+                if (!(inst->desc.flags & (kHidden | kOnTop)))
+                    in_view_scratch[inst->gpu_index] = instance_in_view(*inst, world_planes) ? 1 : 0;
+            }
+            list_in_view = &in_view_scratch;
+        }
         st.cull_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
         WGPURenderPassEncoder pass = begin_pass(enc, target, true, true, "adacpp.main");
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind.get(), 0, nullptr);
         Drawer d{*this, pass, st};
-        d.lists(false, true);
+        d.lists(false, true, list_in_view);
         d.tris(false, nullptr, nullptr);
-        d.lists(false);
+        d.lists(false, false, list_in_view);
         draw_caps(d, view_proj);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind.get(), 0, nullptr);
-        d.blended(nullptr, nullptr);
+        d.blended(nullptr, list_in_view);
         const bool drew_particles = draw_particles(pass, st);
         if (draw_quads(pass, st, false) || drew_particles) {
             d.bound = nullptr;
+            d.bound_geom = nullptr;
             wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind.get(), 0, nullptr);
         }
         d.on_top();
@@ -2529,6 +3094,8 @@ struct Renderer::Impl {
                            RenderStats &st) {
         auto t0 = std::chrono::steady_clock::now();
         st.gpu_culled = true;
+        ensure_gpu_cull_data();
+        ensure_hzb(target_w, target_h);
         if (cull_binds_dirty)
             create_cull_binds();
         const auto planes = frustum_planes(view_proj);
@@ -2549,9 +3116,9 @@ struct Renderer::Impl {
         const uint32_t zeros[kCounters] = {};
         wgpuQueueWriteBuffer(queue, counters_buf.get(), 0, zeros, sizeof(zeros));
 
-        std::vector<char> in_view(order.size(), 0);
+        in_view_scratch.assign(order.size(), 0);
         for (Instance *inst : order)
-            in_view[inst->gpu_index] = !cull_frustum || instance_in_view(*inst, planes);
+            in_view_scratch[inst->gpu_index] = !cull_frustum || instance_in_view(*inst, planes) ? 1 : 0;
         cull_direct(view_proj, cam);
         st.cull_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
@@ -2560,7 +3127,7 @@ struct Renderer::Impl {
         WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
         cd.label = sv("adacpp.cull_early");
         WGPUComputePassEncoder cp = wgpuCommandEncoderBeginComputePass(enc, &cd);
-        wgpuComputePassEncoderSetPipeline(cp, cull_early.get());
+        wgpuComputePassEncoderSetPipeline(cp, cache->cull_early.get());
         wgpuComputePassEncoderSetBindGroup(cp, 0, cull_bind_early.get(), 0, nullptr);
         wgpuComputePassEncoderDispatchWorkgroups(cp, groups_x, groups_y, 1);
         wgpuComputePassEncoderEnd(cp);
@@ -2569,22 +3136,22 @@ struct Renderer::Impl {
         WGPURenderPassEncoder pass = begin_pass(enc, target, true, false, "adacpp.early");
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_early.get(), 0, nullptr);
         Drawer early{*this, pass, st};
-        early.lists(false, true);
-        early.tris(false, args_early_buf.get(), &in_view);
+        early.lists(false, true, &in_view_scratch);
+        early.tris(false, args_early_buf.get(), &in_view_scratch);
         end_pass(pass);
 
         cd.label = sv("adacpp.hzb_cull_late");
         cp = wgpuCommandEncoderBeginComputePass(enc, &cd);
-        wgpuComputePassEncoderSetPipeline(cp, hzb_init.get());
+        wgpuComputePassEncoderSetPipeline(cp, cache->hzb_init.get());
         wgpuComputePassEncoderSetBindGroup(cp, 0, hzb_init_bind.get(), 0, nullptr);
         wgpuComputePassEncoderDispatchWorkgroups(cp, (target_w + 7) / 8, (target_h + 7) / 8, 1);
-        wgpuComputePassEncoderSetPipeline(cp, hzb_reduce.get());
+        wgpuComputePassEncoderSetPipeline(cp, cache->hzb_reduce.get());
         for (uint32_t l = 1; l < hzb_levels; ++l) {
             const uint32_t lw = std::max(1u, target_w >> l), lh = std::max(1u, target_h >> l);
             wgpuComputePassEncoderSetBindGroup(cp, 0, hzb_reduce_binds[l - 1].get(), 0, nullptr);
             wgpuComputePassEncoderDispatchWorkgroups(cp, (lw + 7) / 8, (lh + 7) / 8, 1);
         }
-        wgpuComputePassEncoderSetPipeline(cp, cull_late.get());
+        wgpuComputePassEncoderSetPipeline(cp, cache->cull_late.get());
         wgpuComputePassEncoderSetBindGroup(cp, 0, cull_bind_late.get(), 0, nullptr);
         wgpuComputePassEncoderDispatchWorkgroups(cp, groups_x, groups_y, 1);
         wgpuComputePassEncoderEnd(cp);
@@ -2593,15 +3160,19 @@ struct Renderer::Impl {
         pass = begin_pass(enc, target, false, true, "adacpp.late");
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_late.get(), 0, nullptr);
         Drawer late{*this, pass, st};
-        late.tris(false, args_late_buf.get(), &in_view);
-        late.lists(false);
+        late.tris(false, args_late_buf.get(), &in_view_scratch);
+        late.lists(false, false, &in_view_scratch);
         draw_caps(late, view_proj);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_late.get(), 0, nullptr);
-        late.blended(args_late_buf.get(), &in_view);
-        if (draw_particles(pass, st))
+        late.blended(args_late_buf.get(), &in_view_scratch);
+        if (draw_particles(pass, st)) {
             late.bound = nullptr;
-        if (draw_quads(pass, st, false))
+            late.bound_geom = nullptr;
+        }
+        if (draw_quads(pass, st, false)) {
             late.bound = nullptr;
+            late.bound_geom = nullptr;
+        }
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind.get(), 0, nullptr);
         late.on_top();
         draw_quads(pass, st, true);
@@ -2610,21 +3181,30 @@ struct Renderer::Impl {
     }
 
     struct PendingStats {
+        Impl *impl = nullptr;
+        std::shared_ptr<bool> alive;
         BufferRef readback;
         RenderStats stats;
         std::function<void(const RenderStats &)> done;
     };
 
     void read_cull_stats(const RenderStats &last, std::function<void(const RenderStats &)> done) {
-        if (!last.gpu_culled) {
+        if (!last.gpu_culled || !counters_buf) {
             done(last);
             return;
         }
         auto *pending = new PendingStats();
+        pending->impl = this;
+        pending->alive = alive;
         pending->stats = last;
         pending->done = std::move(done);
-        pending->readback =
-            make_buffer(kCounters * 4, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead, "adacpp.cull_readback");
+        if (!stats_readback_pool.empty()) {
+            pending->readback = std::move(stats_readback_pool.back());
+            stats_readback_pool.pop_back();
+        } else {
+            pending->readback =
+                make_buffer(kCounters * 4, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead, "adacpp.cull_readback");
+        }
         WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
         WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, &ed);
         wgpuCommandEncoderCopyBufferToBuffer(enc, counters_buf.get(), 0, pending->readback.get(), 0, kCounters * 4);
@@ -2644,6 +3224,8 @@ struct Renderer::Impl {
                 p->stats.clusters_drawn = uint64_t(c[0]) + c[2];
                 p->stats.triangles_drawn = uint64_t(c[1]) + c[3];
                 p->stats.clusters_occluded = c[4];
+                if (*p->alive && p->impl->stats_readback_pool.size() < 4)
+                    p->impl->stats_readback_pool.push_back(std::move(p->readback));
             }
             p->done(p->stats);
         };
@@ -2669,6 +3251,7 @@ void Renderer::update_colors(uint32_t geometry, const uint32_t *colors, size_t c
         g.has_colors = true;
         impl_->bind_geometry(g);
         impl_->instances_dirty = true; // the vertex-colour flag is masked by has_colors
+        impl_->instances_all_dirty = true;
     } else {
         wgpuQueueWriteBuffer(impl_->queue, g.colors.get(), 0, colors, size_t(g.vertex_count) * 4);
     }
@@ -2697,15 +3280,21 @@ void Renderer::update_morph(uint32_t geometry, const float *morph, size_t vertex
         wgpuQueueWriteBuffer(impl_->queue, g.morph.get(), 0, morph, size_t(g.vertex_count) * 12);
     }
     impl_->instances_dirty = true;
+    impl_->instances_all_dirty = true;
+    if (g.topology == Topology::Triangles)
+        impl_->gpu_cull_dirty = true;
 }
 
 void Renderer::remove_geometry(uint32_t geometry) {
-    impl_->geometry(geometry);
+    const bool is_tri = impl_->geometry(geometry).topology == Topology::Triangles;
     for (auto &inst : impl_->instances)
         if (inst && inst->geometry == geometry)
             inst.reset();
     impl_->geometries[geometry].reset();
     impl_->structure_dirty = true;
+    if (is_tri)
+        impl_->tri_structure_dirty = true;
+    impl_->bounds_dirty = true;
 }
 
 uint32_t Renderer::segment_count(uint32_t geometry) const {
@@ -2718,6 +3307,9 @@ uint32_t Renderer::add_instance(uint32_t geometry) {
     inst->geometry = geometry;
     inst->segstate.assign(g.segments.size() * 2, 0);
     impl_->structure_dirty = true;
+    if (g.topology == Topology::Triangles)
+        impl_->tri_structure_dirty = true;
+    impl_->bounds_dirty = true;
     auto &list = impl_->instances;
     for (uint32_t id = 0; id < list.size(); ++id) {
         if (!list[id]) {
@@ -2733,13 +3325,21 @@ uint32_t Renderer::add_instance(uint32_t geometry) {
 }
 
 void Renderer::set_instance(uint32_t instance, const InstanceDesc &desc) {
-    impl_->instance(instance).desc = desc;
+    auto &inst = impl_->instance(instance);
+    if (inst.desc.flags != desc.flags)
+        impl_->opaque_order_dirty = true;
+    inst.desc = desc;
+    inst.inst_dirty = true;
     impl_->instances_dirty = true;
+    impl_->bounds_dirty = true;
 }
 
 void Renderer::set_instance_model(uint32_t instance, const float model[16]) {
-    std::copy(model, model + 16, impl_->instance(instance).desc.model.begin());
+    auto &inst = impl_->instance(instance);
+    std::copy(model, model + 16, inst.desc.model.begin());
+    inst.inst_dirty = true;
     impl_->instances_dirty = true;
+    impl_->bounds_dirty = true;
 }
 
 const InstanceDesc &Renderer::instance_desc(uint32_t instance) const {
@@ -2750,13 +3350,35 @@ void Renderer::set_segment_states(uint32_t instance, const uint32_t *packed, siz
     auto &inst = impl_->instance(instance);
     const size_t n = std::min(segment_count * 2, inst.segstate.size());
     std::copy(packed, packed + n, inst.segstate.begin());
+    bool any_h = false;
+    for (size_t s = 0; 2 * s + 1 < inst.segstate.size(); ++s) {
+        if (inst.segstate[2 * s + 1] & kSegmentHidden) {
+            any_h = true;
+            break;
+        }
+    }
+    if (any_h != inst.any_seg_hidden) {
+        inst.any_seg_hidden = any_h;
+        inst.inst_dirty = true;
+        impl_->instances_dirty = true;
+    }
+    if (any_h) {
+        inst.cluster_hidden_dirty = true;
+    } else {
+        inst.cluster_hidden.clear();
+        inst.cluster_hidden_dirty = false;
+    }
+    inst.seg_dirty = true;
     impl_->segstate_dirty = true;
 }
 
 void Renderer::remove_instance(uint32_t instance) {
-    impl_->instance(instance);
+    const bool is_tri = impl_->geometry(impl_->instance(instance).geometry).topology == Topology::Triangles;
     impl_->instances[instance].reset();
     impl_->structure_dirty = true;
+    if (is_tri)
+        impl_->tri_structure_dirty = true;
+    impl_->bounds_dirty = true;
 }
 
 uint32_t Renderer::add_texture(const uint8_t *rgba, uint32_t width, uint32_t height, bool mipmaps) {
@@ -2811,6 +3433,7 @@ void Renderer::remove_sprite(uint32_t sprite) {
 }
 
 uint32_t Renderer::add_quad() {
+    impl_->bounds_dirty = true;
     auto &list = impl_->quads;
     for (uint32_t id = 0; id < list.size(); ++id)
         if (!list[id]) {
@@ -2825,12 +3448,14 @@ void Renderer::set_quad(uint32_t quad, const QuadDesc &desc) {
     if (quad >= impl_->quads.size() || !impl_->quads[quad])
         throw std::out_of_range("adacpp.render: unknown quad " + std::to_string(quad));
     *impl_->quads[quad] = desc;
+    impl_->bounds_dirty = true;
 }
 
 void Renderer::remove_quad(uint32_t quad) {
     if (quad >= impl_->quads.size() || !impl_->quads[quad])
         throw std::out_of_range("adacpp.render: unknown quad " + std::to_string(quad));
     impl_->quads[quad].reset();
+    impl_->bounds_dirty = true;
 }
 
 void Renderer::clear() {
@@ -2844,6 +3469,8 @@ void Renderer::clear() {
     impl_->emitters.clear();
     impl_->ramps_dirty = true;
     impl_->structure_dirty = true;
+    impl_->tri_structure_dirty = true;
+    impl_->bounds_dirty = true;
 }
 
 namespace {
@@ -2869,11 +3496,8 @@ template <typename T> T &slot(std::vector<std::unique_ptr<T>> &list, uint32_t id
 void Renderer::set_post(const PostSettings &post) {
     const bool was = impl_->post.hdr;
     impl_->post = post;
-    if (was != post.hdr) {
-        // Every pipeline that draws the scene is made for the format it draws into.
-        impl_->create_pipelines();
-        impl_->msaa_tex.reset();
-    }
+    if (was != post.hdr)
+        impl_->msaa_tex.reset(); // pipelines are looked up lazily per scene_format()
 }
 
 const PostSettings &Renderer::post() const {
@@ -2931,7 +3555,9 @@ uint32_t Renderer::add_emissive_ramp() {
     const uint32_t id = add_slot(impl_->ramps, kMaxEmissiveRamps, "emissive ramps");
     impl_->ramps_dirty = true;
     impl_->instances_dirty = true; // instances naming it by id now find it
+    impl_->instances_all_dirty = true;
     impl_->segstate_dirty = true;
+    impl_->segstate_all_dirty = true;
     return id;
 }
 
@@ -2955,7 +3581,9 @@ void Renderer::remove_emissive_ramp(uint32_t ramp) {
     }
     impl_->ramps_dirty = true;
     impl_->instances_dirty = true;
+    impl_->instances_all_dirty = true;
     impl_->segstate_dirty = true;
+    impl_->segstate_all_dirty = true;
 }
 
 void Renderer::set_segment_emissive(uint32_t instance, const uint32_t *segments, size_t count, uint32_t ramp) {
@@ -2967,6 +3595,7 @@ void Renderer::set_segment_emissive(uint32_t instance, const uint32_t *segments,
     for (size_t i = 0; i < count; ++i)
         if (segments[i] < n)
             inst.seg_ramp[segments[i]] = s;
+    inst.seg_dirty = true;
     impl_->segstate_dirty = true;
 }
 
@@ -3048,13 +3677,15 @@ void Renderer::render(WGPUTextureView target, uint32_t width, uint32_t height) {
 }
 
 void Renderer::pick(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-                    std::function<void(const PickResult &)> done) {
+                    std::function<void(const PickResult &)> done, bool snap) {
     if (camera_controlled_)
         apply_controlled_camera(width, height);
-    impl_->pick(x, y, width, height, std::move(done));
+    impl_->pick(x, y, width, height, std::move(done), snap);
 }
 
 std::array<float, 6> Renderer::bounds() const {
+    if (!impl_->bounds_dirty)
+        return impl_->cached_bounds;
     std::array<float, 6> b{INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY};
     bool any = false;
     for (auto &inst : impl_->instances) {
@@ -3088,6 +3719,8 @@ std::array<float, 6> Renderer::bounds() const {
     }
     if (!any)
         b.fill(0.0f);
+    impl_->cached_bounds = b;
+    impl_->bounds_dirty = false;
     return b;
 }
 

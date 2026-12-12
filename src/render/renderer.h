@@ -352,7 +352,8 @@ public:
     // browser's event loop on the web; natively once the device is polled. Points are found as squares of their drawn
     // size, at least kPickPointPixels across, unless a triangle is in front; lines are not pickable.
     static constexpr uint32_t kPickPointPixels = 6;
-    void pick(uint32_t x, uint32_t y, uint32_t width, uint32_t height, std::function<void(const PickResult &)> done);
+    void pick(uint32_t x, uint32_t y, uint32_t width, uint32_t height, std::function<void(const PickResult &)> done,
+              bool snap = true);
     const RenderStats &stats() const {
         return stats_;
     }
