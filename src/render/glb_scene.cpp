@@ -126,12 +126,10 @@ GlbLoadResult load_glb(Renderer &renderer, const std::string &path, const GlbOpt
     return load_glb_bytes(renderer, std::move(bytes), options, path);
 }
 
-GlbLoadResult load_glb_bytes(Renderer &renderer, std::vector<unsigned char> bytes, const GlbOptions &options,
-                             const std::string &name) {
-    GlbLoadResult res;
-    read_passthrough(bytes, res);
-    const tinygltf::Model model = parse_glb(std::move(bytes), name);
+namespace {
 
+GlbLoadResult load_glb_model(Renderer &renderer, const tinygltf::Model &model, GlbLoadResult res,
+                             const GlbOptions &options) {
     const Mat4 root = root_matrix(options.y_up_to_z_up, options.offset);
     const int scene = model.defaultScene >= 0 ? model.defaultScene : 0;
     const tinygltf::Value no_extras;
@@ -162,13 +160,35 @@ GlbLoadResult load_glb_bytes(Renderer &renderer, std::vector<unsigned char> byte
     return res;
 }
 
-std::array<double, 6> glb_bounds_bytes(const std::vector<unsigned char> &bytes, bool y_up_to_z_up) {
-    const tinygltf::Model model = parse_glb(bytes, "GLB");
+} // namespace
+
+GlbLoadResult load_glb_bytes(Renderer &renderer, std::vector<unsigned char> bytes, const GlbOptions &options,
+                             const std::string &name) {
+    GlbLoadResult res;
+    read_passthrough(bytes, res);
+    const tinygltf::Model model = parse_glb(std::move(bytes), name);
+    return load_glb_model(renderer, model, std::move(res), options);
+}
+
+GlbLoadResult load_glb_span(Renderer &renderer, const unsigned char *bytes, size_t size, const GlbOptions &options,
+                            const std::string &name) {
+    GlbLoadResult res;
+    read_passthrough(bytes, size, res);
+    const tinygltf::Model model = parse_glb_span(bytes, size, name);
+    return load_glb_model(renderer, model, std::move(res), options);
+}
+
+std::array<double, 6> glb_bounds_span(const unsigned char *bytes, size_t size, bool y_up_to_z_up) {
+    const tinygltf::Model model = parse_glb_span(bytes, size, "GLB");
     std::array<double, 6> out{3.4e38, 3.4e38, 3.4e38, -3.4e38, -3.4e38, -3.4e38};
     const Mat4 root = root_matrix(y_up_to_z_up, {0, 0, 0});
     for (int n : scene_roots(model))
         grow_node_bounds(model, n, root, out.data());
     return out;
+}
+
+std::array<double, 6> glb_bounds_bytes(const std::vector<unsigned char> &bytes, bool y_up_to_z_up) {
+    return glb_bounds_span(bytes.data(), bytes.size(), y_up_to_z_up);
 }
 
 Camera look_at(const float eye[3], const float target[3], std::array<float, 3> up, float fov_y_deg, float aspect,

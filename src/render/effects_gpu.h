@@ -17,7 +17,7 @@ namespace adacpp::render::detail {
 // 1 x 1 black stand-ins, so the layout is always satisfied and a scene without IBL allocates nothing else.
 class Environment {
 public:
-    Environment(WGPUDevice device, WGPUQueue queue);
+    Environment(WGPUDevice device, WGPUQueue queue, WGPUBindGroupLayout shared_layout = nullptr);
     ~Environment();
     WGPUBindGroupLayout layout() const;
     WGPUBindGroup bind() const;

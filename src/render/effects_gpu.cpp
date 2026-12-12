@@ -135,24 +135,29 @@ struct Environment::Impl {
     TextureRef spec, irr, lut;
     TextureViewRef spec_view, irr_view, lut_view;
 
-    Impl(WGPUDevice d, WGPUQueue q) : device(d), queue(q) {
-        WGPUBindGroupLayoutEntry e[4] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
-                                         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
-        for (uint32_t i = 0; i < 4; ++i) {
-            e[i].binding = i;
-            e[i].visibility = WGPUShaderStage_Fragment;
-            if (i == 0) {
-                e[i].sampler.type = WGPUSamplerBindingType_Filtering;
-            } else {
-                e[i].texture.sampleType = WGPUTextureSampleType_Float;
-                e[i].texture.viewDimension = WGPUTextureViewDimension_2D;
+    Impl(WGPUDevice d, WGPUQueue q, WGPUBindGroupLayout shared_layout) : device(d), queue(q) {
+        if (shared_layout) {
+            wgpuBindGroupLayoutAddRef(shared_layout);
+            layout.reset(shared_layout);
+        } else {
+            WGPUBindGroupLayoutEntry e[4] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+                                             WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+            for (uint32_t i = 0; i < 4; ++i) {
+                e[i].binding = i;
+                e[i].visibility = WGPUShaderStage_Fragment;
+                if (i == 0) {
+                    e[i].sampler.type = WGPUSamplerBindingType_Filtering;
+                } else {
+                    e[i].texture.sampleType = WGPUTextureSampleType_Float;
+                    e[i].texture.viewDimension = WGPUTextureViewDimension_2D;
+                }
             }
+            WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+            ld.label = sv("adacpp.env_layout");
+            ld.entryCount = 4;
+            ld.entries = e;
+            layout.reset(wgpuDeviceCreateBindGroupLayout(device, &ld));
         }
-        WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-        ld.label = sv("adacpp.env_layout");
-        ld.entryCount = 4;
-        ld.entries = e;
-        layout.reset(wgpuDeviceCreateBindGroupLayout(device, &ld));
 
         WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
         sd.label = sv("adacpp.env_sampler");
@@ -264,7 +269,8 @@ struct Environment::Impl {
     }
 };
 
-Environment::Environment(WGPUDevice device, WGPUQueue queue) : impl_(std::make_unique<Impl>(device, queue)) {}
+Environment::Environment(WGPUDevice device, WGPUQueue queue, WGPUBindGroupLayout shared_layout)
+    : impl_(std::make_unique<Impl>(device, queue, shared_layout)) {}
 Environment::~Environment() = default;
 WGPUBindGroupLayout Environment::layout() const {
     return impl_->layout.get();

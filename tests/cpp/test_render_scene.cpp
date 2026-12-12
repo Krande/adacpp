@@ -1815,6 +1815,108 @@ void test_particles(NativeDevice &dev) {
     CHECK(lit_pixels() == 0);
 }
 
+// Shared device pipeline cache, lazy pipelines, fast pick (snap=false), cached bounds invalidation,
+// dirty sub-range instance/segment uploads, and zero-copy GLB span loading.
+void test_shared_device_and_opt(NativeDevice &dev) {
+    // Two Renderers sharing one WGPUDevice: the second reuses DeviceCache shaders/pipelines, and destroying
+    // the first leaves the second intact.
+    {
+        auto a = std::make_unique<Stage>(dev, -2, 2, -2, 2);
+        Stage b(dev, -2, 2, -2, 2);
+        add_rect(a->r, -1, -1, 1, 1, 0, {1, 0, 0, 1}, kUnlit | kDoubleSided);
+        const uint32_t rect_b = add_rect(b.r, -1, -1, 1, 1, 0, {0, 1, 0, 1}, kUnlit | kDoubleSided);
+        a->draw();
+        b.draw();
+        CHECK(a->shows(0, 0, 255, 0, 0));
+        CHECK(b.shows(0, 0, 0, 255, 0));
+        a.reset(); // destroy first renderer; shared cache must stay valid for `b`
+        b.draw();
+        CHECK(b.shows(0, 0, 0, 255, 0));
+
+        // Cached bounds invalidation: move instance, hide it, show it.
+        const auto b0 = b.r.bounds();
+        CHECK(close(b0[0], -1) && close(b0[3], 1));
+        CHECK(b.r.bounds() == b0); // cached hit
+        const Mat4 shift{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.5f, 0, 0, 1};
+        b.r.set_instance_model(rect_b, shift.data());
+        const auto b1 = b.r.bounds();
+        CHECK(close(b1[0], -0.5f) && close(b1[3], 1.5f));
+        b.draw();
+        CHECK(b.shows(1.25f, 0, 0, 255, 0) && b.background(-0.8f, 0));
+
+        // Fast pick (snap = false) skips the 2nd pass and returns world/instance/segment/triangle; repeated
+        // picks exercise the readback buffer pool.
+        for (int iter = 0; iter < 3; ++iter) {
+            const auto p = b.pixel_of(0.5f, 0);
+            PickResult hit;
+            bool done = false;
+            b.r.pick(
+                p[0], p[1], Stage::kSize, Stage::kSize,
+                [&](const PickResult &res) {
+                    hit = res;
+                    done = true;
+                },
+                false);
+            while (!done)
+                dev.process_events();
+            CHECK(hit.hit && hit.instance == rect_b);
+            CHECK(close(hit.world[0], 0.5f, 0.05f) && close(hit.world[1], 0.0f, 0.05f));
+            CHECK(close(hit.vertex[0], hit.world[0]) && close(hit.edge[0], hit.world[0]));
+        }
+    }
+
+    // Sub-range segment state updates & any_seg_hidden toggling on a multi-segment instance alongside another.
+    {
+        Stage s(dev, -3, 3, -2, 2);
+        const float pts[] = {-2, -1, 0, -1, -1, 0, -1, 1, 0, -2, 1, 0, 1, -1, 0, 2, -1, 0, 2, 1, 0, 1, 1, 0};
+        const uint32_t idx[] = {0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7};
+        const uint32_t segs[] = {0, 6, 6, 6};
+        GeometryDesc gd;
+        gd.positions = pts;
+        gd.vertex_count = 8;
+        gd.indices = idx;
+        gd.index_count = 12;
+        gd.segments = segs;
+        gd.segment_count = 2;
+        const uint32_t geom = s.r.add_geometry(gd);
+        const uint32_t inst = s.r.add_instance(geom);
+        InstanceDesc id;
+        id.color = {0, 0, 1, 1};
+        id.flags = kUnlit | kDoubleSided;
+        s.r.set_instance(inst, id);
+        const uint32_t other = add_rect(s.r, -0.4f, -0.4f, 0.4f, 0.4f, 0, {1, 1, 0, 1}, kUnlit | kDoubleSided);
+        (void) other;
+        s.draw();
+        CHECK(s.shows(-1.5f, 0, 0, 0, 255) && s.shows(1.5f, 0, 0, 0, 255) && s.shows(0, 0, 255, 255, 0));
+
+        // Hide segment 0 only (any_seg_hidden flips false -> true).
+        const uint32_t hide0[4] = {0, kSegmentHidden, 0, 0};
+        s.r.set_segment_states(inst, hide0, 2);
+        s.draw();
+        CHECK(s.background(-1.5f, 0) && s.shows(1.5f, 0, 0, 0, 255) && s.shows(0, 0, 255, 255, 0));
+
+        // Unhide all segments (any_seg_hidden flips true -> false).
+        const uint32_t show_all[4] = {0, 0, 0, 0};
+        s.r.set_segment_states(inst, show_all, 2);
+        s.draw();
+        CHECK(s.shows(-1.5f, 0, 0, 0, 255) && s.shows(1.5f, 0, 0, 0, 255));
+    }
+
+    // Zero-copy span GLB loading & bounds match vector-based entry points.
+    {
+        const Bytes glb = animated_glb();
+        const auto b_vec = glb_bounds_bytes(glb, false);
+        const auto b_span = glb_bounds_span(glb.data(), glb.size(), false);
+        for (int k = 0; k < 6; ++k)
+            CHECK(close(float(b_vec[k]), float(b_span[k]), 1e-6f));
+        Stage s(dev, -1, 7, -2, 6);
+        const GlbLoadResult res = load_glb_span(s.r, glb.data(), glb.size());
+        CHECK(res.triangles == 6 && res.instances == 1);
+        s.draw();
+        CHECK(s.shows(0, 0, 255, 0, 0) && s.shows(2, 0, 255, 0, 0));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1851,6 +1953,7 @@ int main() {
     test_bloom(*dev);
     test_particles(*dev);
     test_glb_effects(*dev);
+    test_shared_device_and_opt(*dev);
     {
         // A device without depth32float-stencil8 (a browser's, unless asked for): caps on 24-bit depth + stencil.
         NativeDevice plain("auto", false);
