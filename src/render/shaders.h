@@ -163,10 +163,16 @@ struct VOut {
     @location(2) color: vec4<f32>,
     @location(3) @interpolate(flat) flags: u32,
     @location(4) @interpolate(flat) material: vec4<f32>,
-    @location(5) @interpolate(flat) pick: vec4<u32>, // instance + 1, primitive, segment, topology (0 or 2)
-    @location(6) dist: f32, // lines: distance along the line
-    @location(7) @interpolate(flat) tint: vec4<f32>, // FLAG_COLORS_SRGB: the instance's colour
-    @location(8) @interpolate(flat) emissive: vec3<f32>, // linear light added after the lighting
+    @location(5) dist: f32, // lines: distance along the line
+    @location(6) @interpolate(flat) tint: vec4<f32>, // FLAG_COLORS_SRGB: the instance's colour
+    @location(7) @interpolate(flat) emissive: vec3<f32>, // linear light added after the lighting
+};
+
+struct PickVOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) @interpolate(flat) flags: u32,
+    @location(2) @interpolate(flat) pick: vec4<u32>, // instance + 1, primitive, segment, topology (0 or 2)
 };
 
 // An emissive ramp's colour x intensity now (fx::ramp_value in effects.cpp).
@@ -196,9 +202,8 @@ fn vertex_world(inst: Instance, vi: u32) -> vec4<f32> {
     return inst.model * vec4<f32>(p, 1.0);
 }
 
-fn shade_vertex(inst: Instance, vi: u32, seg: i32, ii: u32, primitive: u32) -> VOut {
+fn shade_vertex_at(inst: Instance, vi: u32, seg: i32, wp: vec4<f32>, clip_pos: vec4<f32>) -> VOut {
     let n = vec3<f32>(vtx[vi * 6u + 3u], vtx[vi * 6u + 4u], vtx[vi * 6u + 5u]);
-    let wp = vertex_world(inst, vi);
     var c = inst.color;
     var flags = inst.flags;
     if ((flags & FLAG_VERTEX_COLORS) != 0u) {
@@ -238,16 +243,20 @@ fn shade_vertex(inst: Instance, vi: u32, seg: i32, ii: u32, primitive: u32) -> V
             out.emissive = ramp_at(slot);
         }
     }
-    out.pos = frame.view_proj * wp;
+    out.pos = clip_pos;
     out.world = wp.xyz;
     out.normal = (inst.model * vec4<f32>(n, 0.0)).xyz;
     out.color = c;
     out.flags = flags;
     out.tint = inst.color;
     out.material = material;
-    out.pick = vec4<u32>(ii + 1u, primitive, u32(max(seg, 0)), select(0u, 2u, (inst.flags & FLAG_POINTS) != 0u));
     out.dist = vtx[vi * 6u + 3u];
     return out;
+}
+
+fn shade_vertex(inst: Instance, vi: u32, seg: i32) -> VOut {
+    let wp = vertex_world(inst, vi);
+    return shade_vertex_at(inst, vi, seg, wp, frame.view_proj * wp);
 }
 
 // Where vertex `vid` of a vs_tri draw is: x the instance, y its triangle's record in `prim` (packed corners,
@@ -283,7 +292,24 @@ fn vs_tri(@builtin(vertex_index) vid: u32) -> VOut {
         dead.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0); // all three corners equal: zero-area, outside the clip volume
         return dead;
     }
-    return shade_vertex(instances[at.x], tri_corner(at, at.w), i32(prim[at.y + 2u]), at.x, prim[at.y + 1u]);
+    return shade_vertex(instances[at.x], tri_corner(at, at.w), i32(prim[at.y + 2u]));
+}
+
+@vertex
+fn vs_tri_pick(@builtin(vertex_index) vid: u32) -> PickVOut {
+    var out: PickVOut;
+    let at = tri_at(vid);
+    if (at.x == NONE) {
+        out.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
+    let inst = instances[at.x];
+    let wp = vertex_world(inst, tri_corner(at, at.w));
+    out.pos = frame.view_proj * wp;
+    out.world = wp.xyz;
+    out.flags = inst.flags;
+    out.pick = vec4<u32>(at.x + 1u, prim[at.y + 1u], prim[at.y + 2u], 0u);
+    return out;
 }
 
 // The pick's second pass (Renderer::pick): vs_tri's triangles, each fragment knowing its triangle's corners.
@@ -305,10 +331,10 @@ fn vs_tri_corners(@builtin(vertex_index) vid: u32) -> COut {
         return out;
     }
     let inst = instances[at.x];
-    let v = shade_vertex(inst, tri_corner(at, at.w), i32(prim[at.y + 2u]), at.x, prim[at.y + 1u]);
-    out.pos = v.pos;
-    out.world = v.world;
-    out.flags = v.flags;
+    let wp = vertex_world(inst, tri_corner(at, at.w));
+    out.pos = frame.view_proj * wp;
+    out.world = wp.xyz;
+    out.flags = inst.flags;
     out.a = vertex_world(inst, tri_corner(at, 0u)).xyz;
     out.b = vertex_world(inst, tri_corner(at, 1u)).xyz;
     out.c = vertex_world(inst, tri_corner(at, 2u)).xyz;
@@ -327,7 +353,7 @@ fn vs_list(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) ->
         dead.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0); // hidden segment: both ends collapse outside the clip volume
         return dead;
     }
-    var out = shade_vertex(inst, prim[vid], i32(seg), ii, vid);
+    var out = shade_vertex(inst, prim[vid], i32(seg));
     out.pos = underlay(inst, out.pos, out.world);
     return out;
 }
@@ -345,17 +371,32 @@ fn vs_wide(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) ->
     let side = select(-1.0, 1.0, corner == 2u || corner == 4u || corner == 5u);
     let points = (inst.flags & FLAG_POINTS) != 0u;
     let ia = select(item * 2u, item, points);
-    let ib = select(item * 2u + 1u, item, points);
     let seg = prim[bitcast<u32>(inst.material.w) + ia];
     var dead: VOut;
     dead.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     if ((segstate[(inst.seg_base + seg) * 2u + 1u] & 1u) != 0u) {
         return dead;
     }
-    let va = shade_vertex(inst, prim[ia], i32(seg), ii, ia);
-    let vb = shade_vertex(inst, prim[ib], i32(seg), ii, ia);
-    var ca = va.pos;
-    var cb = vb.pos;
+    let half_px = 0.5 * max(inst.material.x, max(1.0, f32(frame.clip_info.z)));
+    let viewport = frame.params.zw;
+    if (points) {
+        var out = shade_vertex(inst, prim[ia], i32(seg));
+        var c = out.pos;
+        if (c.w - c.z < 0.0) {
+            return dead;
+        }
+        let offset = vec2<f32>(along * 2.0 - 1.0, side) * half_px;
+        c = vec4<f32>(c.xy + offset * 2.0 / viewport * c.w, c.z, c.w);
+        out.pos = underlay(inst, c, out.world);
+        return out;
+    }
+    let ib = item * 2u + 1u;
+    let via = prim[ia];
+    let vib = prim[ib];
+    let wa = vertex_world(inst, via);
+    let wb = vertex_world(inst, vib);
+    var ca = frame.view_proj * wa;
+    var cb = frame.view_proj * wb;
     // In front of the near plane: w - z >= 0 (reversed depth, the near plane at z = w).
     let na = ca.w - ca.z;
     let nb = cb.w - cb.z;
@@ -367,34 +408,56 @@ fn vs_wide(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) ->
     } else if (nb < 0.0) {
         cb = mix(cb, ca, nb / (nb - na));
     }
-    let half_px = 0.5 * max(inst.material.x, max(1.0, f32(frame.clip_info.z)));
-    let viewport = frame.params.zw;
-    var out = va;
-    var c = ca;
-    if (along > 0.5) {
-        out = vb;
-        c = cb;
+    var dir = (cb.xy / cb.w - ca.xy / ca.w) * viewport;
+    if (dot(dir, dir) < 1e-12) {
+        dir = vec2<f32>(1.0, 0.0);
     }
-    var offset: vec2<f32>;
-    if (points) {
-        offset = vec2<f32>(along * 2.0 - 1.0, side) * half_px;
-    } else {
-        var dir = (cb.xy / cb.w - ca.xy / ca.w) * viewport;
-        if (dot(dir, dir) < 1e-12) {
-            dir = vec2<f32>(1.0, 0.0);
-        }
-        dir = normalize(dir);
-        offset = vec2<f32>(-dir.y, dir.x) * side * half_px;
-    }
+    dir = normalize(dir);
+    let offset = vec2<f32>(-dir.y, dir.x) * side * half_px;
+    let use_b = along > 0.5;
+    var c = select(ca, cb, use_b);
+    let wp = select(wa, wb, use_b);
+    let vi = select(via, vib, use_b);
     // Pixels -> clip space at this vertex's depth.
     c = vec4<f32>(c.xy + offset * 2.0 / viewport * c.w, c.z, c.w);
-    if (points && frame.clip_info.z > 0u) {
+    var out = shade_vertex_at(inst, vi, i32(seg), wp, c);
+    out.pos = underlay(inst, c, out.world);
+    return out;
+}
+
+@vertex
+fn vs_wide_pick(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) -> PickVOut {
+    let inst = instances[ii];
+    let item = vid / 6u;
+    let corner = vid % 6u;
+    let along = select(0.0, 1.0, corner == 1u || corner == 2u || corner == 4u);
+    let side = select(-1.0, 1.0, corner == 2u || corner == 4u || corner == 5u);
+    let seg = prim[bitcast<u32>(inst.material.w) + item];
+    var dead: PickVOut;
+    dead.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    if ((segstate[(inst.seg_base + seg) * 2u + 1u] & 1u) != 0u) {
+        return dead;
+    }
+    let wp = vertex_world(inst, prim[item]);
+    var c = frame.view_proj * wp;
+    if (c.w - c.z < 0.0) {
+        return dead;
+    }
+    let half_px = 0.5 * max(inst.material.x, max(1.0, f32(frame.clip_info.z)));
+    let viewport = frame.params.zw;
+    let offset = vec2<f32>(along * 2.0 - 1.0, side) * half_px;
+    c = vec4<f32>(c.xy + offset * 2.0 / viewport * c.w, c.z, c.w);
+    if (frame.clip_info.z > 0u) {
         // Picking: the square is flat at the point's depth, so a point lying on a face would lose half of
         // itself to that face. Nearer by 0.2% of its distance (perspective: the reversed depth goes as
         // near / distance, so 0.2% more of it) or 0.02% of the depth range (orthographic, w = 1).
         c.z = c.z + select(2e-4, 2e-3 * c.z, frame.cam_pos.w > 0.5);
     }
-    out.pos = underlay(inst, c, out.world);
+    var out: PickVOut;
+    out.pos = underlay(inst, c, wp.xyz);
+    out.world = wp.xyz;
+    out.flags = inst.flags;
+    out.pick = vec4<u32>(ii + 1u, item, seg, 2u);
     return out;
 }
 
@@ -414,7 +477,7 @@ fn vs_cap(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) -> 
     let n = pl.xyz / len;
     let dist = (dot(pl.xyz, inst.bounds.xyz) + pl.w) / len;
     // The plane cuts the bounding sphere in a disc of this radius around the centre's projection.
-    let half = sqrt(max(inst.bounds.w * inst.bounds.w - dist * dist, 0.0));
+    let half = sqrt(max(inst.bounds.w * inst.bounds.w - dist * dist, 0.0)) * 1.01;
     let centre = inst.bounds.xyz - dist * n;
     let u = normalize(cross(n, select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.7)));
     let v = cross(n, u);
@@ -422,11 +485,21 @@ fn vs_cap(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) -> 
     let x = select(-1.0, 1.0, corner == 1u || corner == 2u || corner == 4u);
     let y = select(-1.0, 1.0, corner == 2u || corner == 4u || corner == 5u);
     let wp = centre + (x * u + y * v) * half;
+    var cap_rgb = inst.color.rgb;
+    if (frame.cap_color.a > 0.0) {
+        cap_rgb = frame.cap_color.rgb;
+    } else if (dot(cap_rgb, cap_rgb) < 1e-8) {
+        // Uncoloured black material overridden per segment: fall back to its non-selection override colour.
+        let ov = unpack4x8unorm(segstate[inst.seg_base * 2u]);
+        if (ov.a > 0.0 && (segstate[inst.seg_base * 2u + 1u] & SEGMENT_MATTE) == 0u) {
+            cap_rgb = ov.rgb;
+        }
+    }
     var out: VOut;
     out.pos = frame.view_proj * vec4<f32>(wp, 1.0);
     out.world = wp;
     out.normal = n;
-    out.color = vec4<f32>(select(inst.color.rgb, frame.cap_color.rgb, frame.cap_color.a > 0.0), 1.0);
+    out.color = vec4<f32>(cap_rgb, 1.0);
     out.flags = FLAG_CLIPPED | FLAG_CAP;
     out.material = vec4<f32>(0.1, 0.75, 1.0, 0.0);
     return out;
@@ -489,8 +562,8 @@ fn clipped(in: VOut) -> bool {
 }
 
 @fragment
-fn fs_pick(in: VOut) -> PickOut {
-    if (clipped(in)) {
+fn fs_pick(in: PickVOut) -> PickOut {
+    if (cut(in.flags, in.world)) {
         discard;
     }
     var o: PickOut;
@@ -884,6 +957,7 @@ struct Item {
 const FLAG_TRANSPARENT: u32 = 8u;
 const FLAG_HIDDEN: u32 = 16u;
 const FLAG_HAS_MORPH: u32 = 64u;
+const FLAG_ANY_SEG_HIDDEN: u32 = 128u; // set by the renderer only when >= 1 segment of the instance is hidden
 const FLAG_CONE_OK: u32 = 512u; // set by the renderer: single-sided, opaque, unmorphed, similarity transform
 const CLUSTER_VERTS: u32 = {{CLUSTER_VERTS}}u;
 
@@ -913,15 +987,17 @@ fn passes(it: Item, inst: Instance, s: vec4<f32>) -> bool {
     if ((inst.flags & FLAG_HIDDEN) != 0u) {
         return false;
     }
-    var any_visible = false;
-    for (var sg = it.seg_first; sg <= it.seg_last; sg = sg + 1u) {
-        if ((segstate[(inst.seg_base + sg) * 2u + 1u] & 1u) == 0u) {
-            any_visible = true;
-            break;
+    if ((inst.flags & FLAG_ANY_SEG_HIDDEN) != 0u) {
+        var any_visible = false;
+        for (var sg = it.seg_first; sg <= it.seg_last; sg = sg + 1u) {
+            if ((segstate[(inst.seg_base + sg) * 2u + 1u] & 1u) == 0u) {
+                any_visible = true;
+                break;
+            }
         }
-    }
-    if (!any_visible) {
-        return false;
+        if (!any_visible) {
+            return false;
+        }
     }
     if ((cf.params.y & 1u) != 0u) {
         for (var p = 0u; p < 6u; p = p + 1u) {
@@ -979,13 +1055,15 @@ fn occluded(s: vec4<f32>) -> bool {
     return hi.z < far;
 }
 
-fn emit(it: Item, inst: Instance, counter: u32) {
+var<workgroup> wg_clusters: atomic<u32>;
+var<workgroup> wg_tris: atomic<u32>;
+var<workgroup> wg_occluded: atomic<u32>;
+
+fn emit_slot(it: Item, inst: Instance) {
     let n = atomicAdd(&args[it.instance * 4u], CLUSTER_VERTS) / CLUSTER_VERTS;
     let o = (inst.vis_base + n) * 2u;
     visible[o] = it.instance;
     visible[o + 1u] = it.cluster;
-    atomicAdd(&counters[counter], 1u);
-    atomicAdd(&counters[counter + 1u], it.triangles);
 }
 
 // Items beyond 65535 workgroups spill into the dispatch's second dimension.
@@ -994,44 +1072,75 @@ fn item_index(gid: vec3<u32>, groups: vec3<u32>) -> u32 {
 }
 
 @compute @workgroup_size(64)
-fn cs_early(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
+fn cs_early(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+            @builtin(num_workgroups) groups: vec3<u32>) {
+    if (lid.x == 0u) {
+        atomicStore(&wg_clusters, 0u);
+        atomicStore(&wg_tris, 0u);
+    }
+    workgroupBarrier();
     let i = item_index(gid, groups);
-    if (i >= cf.params.z || history[i] == 0u) {
-        return;
+    if (i < cf.params.z && history[i] != 0u) {
+        let it = items[i];
+        let inst = instances[it.instance];
+        if ((inst.flags & FLAG_TRANSPARENT) == 0u && passes(it, inst, world_sphere(it, inst))) {
+            emit_slot(it, inst);
+            atomicAdd(&wg_clusters, 1u);
+            atomicAdd(&wg_tris, it.triangles);
+        }
     }
-    let it = items[i];
-    let inst = instances[it.instance];
-    if ((inst.flags & FLAG_TRANSPARENT) != 0u || !passes(it, inst, world_sphere(it, inst))) {
-        return;
+    workgroupBarrier();
+    if (lid.x == 0u) {
+        let c = atomicLoad(&wg_clusters);
+        if (c != 0u) {
+            atomicAdd(&counters[0], c);
+            atomicAdd(&counters[1], atomicLoad(&wg_tris));
+        }
     }
-    emit(it, inst, 0u);
 }
 
 @compute @workgroup_size(64)
-fn cs_late(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
+fn cs_late(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+           @builtin(num_workgroups) groups: vec3<u32>) {
+    if (lid.x == 0u) {
+        atomicStore(&wg_clusters, 0u);
+        atomicStore(&wg_tris, 0u);
+        atomicStore(&wg_occluded, 0u);
+    }
+    workgroupBarrier();
     let i = item_index(gid, groups);
-    if (i >= cf.params.z) {
-        return;
+    if (i < cf.params.z) {
+        let it = items[i];
+        let inst = instances[it.instance];
+        let s = world_sphere(it, inst);
+        let drawn_last = history[i] != 0u;
+        if (!passes(it, inst, s)) {
+            history[i] = 0u;
+        } else if ((cf.params.y & 4u) != 0u && occluded(s)) {
+            history[i] = 0u;
+            atomicAdd(&wg_occluded, 1u);
+        } else {
+            let transparent = (inst.flags & FLAG_TRANSPARENT) != 0u;
+            history[i] = select(1u, 0u, transparent); // transparent clusters never occlude, so never draw early
+            if (!drawn_last || transparent) {
+                emit_slot(it, inst);
+                atomicAdd(&wg_clusters, 1u);
+                atomicAdd(&wg_tris, it.triangles);
+            }
+        }
     }
-    let it = items[i];
-    let inst = instances[it.instance];
-    let s = world_sphere(it, inst);
-    let drawn_last = history[i] != 0u;
-    if (!passes(it, inst, s)) {
-        history[i] = 0u;
-        return;
+    workgroupBarrier();
+    if (lid.x == 0u) {
+        let c = atomicLoad(&wg_clusters);
+        if (c != 0u) {
+            atomicAdd(&counters[2], c);
+            atomicAdd(&counters[3], atomicLoad(&wg_tris));
+        }
+        let occ = atomicLoad(&wg_occluded);
+        if (occ != 0u) {
+            atomicAdd(&counters[4], occ);
+        }
     }
-    if ((cf.params.y & 4u) != 0u && occluded(s)) {
-        history[i] = 0u;
-        atomicAdd(&counters[4], 1u);
-        return;
-    }
-    let transparent = (inst.flags & FLAG_TRANSPARENT) != 0u;
-    history[i] = select(1u, 0u, transparent); // transparent clusters never occlude, so never draw early
-    if (drawn_last && !transparent) {
-        return; // the early pass drew it
-    }
-    emit(it, inst, 2u);
 }
 
 // Depth pyramid. Level 0: the farthest sample of each pixel of the multisampled depth buffer.
