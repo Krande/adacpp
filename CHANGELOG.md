@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.58.1 (2026-12-13)
+
+### Bug Fixes
+
+- **perf,render**: Tier 3 WebGPU renderer, WGSL shader, GLB, and WASM optimizations
+  ([#107](https://github.com/Krande/adacpp/pull/107),
+  [`eb3ab8a`](https://github.com/Krande/adacpp/commit/eb3ab8aeb68bb2eb4eaebda851dc86f2c303da3d))
+
+
 ## v0.58.0 (2026-12-11)
 
 ### Features
