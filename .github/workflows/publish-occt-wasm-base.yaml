@@ -9,10 +9,15 @@ name: Publish OCCT-wasm base image
 # ci-wasm-tests and the wheel publish consume via WASM_OCCT_PREBUILT_DIR to skip
 # the ~30-min OCCT compile.
 #
-# Rebuilt only when its inputs change — the OCCT pin / toolkit list
-# (cmake/wasm_occt.cmake), the emscripten/pyodide env (pixi.toml), the wasm
-# preset, or this workflow — plus on demand via workflow_dispatch. NOT on every
-# push, so day-to-day adacpp changes never pay for it.
+# Rebuilt only when its inputs change: the OCCT pin / toolkit list
+# (cmake/wasm_occt.cmake), the emscripten/pyodide versions, the wasm preset or
+# the Dockerfile. tools/wasm_base_key.py hashes them and the image is tagged
+# inputs-<key>; when that tag exists already, the run only points :latest at it.
+# The paths below are wider than the inputs (pixi.toml holds every environment),
+# so most runs end there. To build regardless: run it by hand with `force`.
+#
+# Not on version tags: the wheel publish starts on the same tag and uses
+# :latest, so it would link the OCCT of the release before.
 
 on:
   push:
@@ -22,19 +27,70 @@ on:
       - 'CMakePresets.json'
       - 'pixi.toml'
       - 'deploy/Dockerfile.occt-wasm-base'
+      - 'tools/wasm_base_key.py'
       - '.github/workflows/publish-occt-wasm-base.yaml'
   workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if an image with these inputs is published
+        type: boolean
+        default: false
 
 concurrency:
   group: publish-occt-wasm-base-${{ github.ref }}
-  cancel-in-progress: true
+  # A later merge waits instead of cancelling: the build it would cancel is the one it needs.
+  cancel-in-progress: false
 
 permissions:
   contents: read
   packages: write
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      published: ${{ steps.published.outputs.published }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Key of the build inputs
+        id: key
+        run: |
+          python3 tools/wasm_base_key.py occt --show
+          key=$(python3 tools/wasm_base_key.py occt)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Look for an image with this key
+        # :latest is what the consumers pull, and after a revert it is the image of the reverted
+        # inputs: point it at this one.
+        id: published
+        env:
+          KEY: ${{ steps.key.outputs.key }}
+        run: |
+          repo=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          base="ghcr.io/${repo}-occt-wasm-base"
+          if docker buildx imagetools inspect "$base:inputs-$KEY" >/dev/null 2>&1; then
+            docker buildx imagetools create --tag "$base:latest" "$base:inputs-$KEY"
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "$base:inputs-$KEY is published: nothing to build." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "No $base:inputs-$KEY yet: building." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
   build-and-push:
+    needs: check
+    if: needs.check.outputs.published != 'true' || inputs.force
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -91,6 +147,7 @@ jobs:
           # latest + sha are convenience aliases.
           tags: |
             type=raw,value=${{ steps.abi.outputs.tag }}
+            type=raw,value=inputs-${{ needs.check.outputs.key }}
             type=raw,value=latest
             type=sha,prefix=sha-
 
