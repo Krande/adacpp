@@ -11,7 +11,9 @@ name: Publish gmsh-wasm base image
 #
 # Rebuilt only when its inputs change -- the gmsh pin, patches and options (cmake/wasm_gmsh.cmake,
 # cmake/patches/gmsh/), the OCCT pin it compiles against (cmake/wasm_occt.cmake), the
-# emscripten/pyodide env (pixi.toml), the wasm preset, or this workflow -- plus on demand.
+# emscripten/pyodide versions, the wasm preset or the Dockerfile. As for OCCT, the image is tagged
+# inputs-<key> (tools/wasm_base_key.py) and the run ends early when that tag exists already. To
+# build regardless: run it by hand with `force`.
 
 on:
   push:
@@ -23,19 +25,72 @@ on:
       - 'CMakePresets.json'
       - 'pixi.toml'
       - 'deploy/Dockerfile.gmsh-wasm-base'
+      - 'tools/wasm_base_key.py'
       - '.github/workflows/publish-gmsh-wasm-base.yaml'
   workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if an image with these inputs is published
+        type: boolean
+        default: false
 
 concurrency:
   group: publish-gmsh-wasm-base-${{ github.ref }}
-  cancel-in-progress: true
+  # A later merge waits instead of cancelling: the build it would cancel is the one it needs.
+  cancel-in-progress: false
 
 permissions:
   contents: read
   packages: write
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      occt_key: ${{ steps.key.outputs.occt_key }}
+      published: ${{ steps.published.outputs.published }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Key of the build inputs
+        id: key
+        run: |
+          python3 tools/wasm_base_key.py gmsh --show
+          key=$(python3 tools/wasm_base_key.py gmsh)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "occt_key=$(python3 tools/wasm_base_key.py occt)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Look for an image with this key
+        # :latest is what the consumers pull, and after a revert it is the image of the reverted
+        # inputs: point it at this one.
+        id: published
+        env:
+          KEY: ${{ steps.key.outputs.key }}
+        run: |
+          repo=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          base="ghcr.io/${repo}-gmsh-wasm-base"
+          if docker buildx imagetools inspect "$base:inputs-$KEY" >/dev/null 2>&1; then
+            docker buildx imagetools create --tag "$base:latest" "$base:inputs-$KEY"
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "$base:inputs-$KEY is published: nothing to build." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "No $base:inputs-$KEY yet: building." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
   build-and-push:
+    needs: check
+    if: needs.check.outputs.published != 'true' || inputs.force
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -54,10 +109,12 @@ jobs:
 
       - name: Use prebuilt OCCT-wasm base (if available)
         # gmsh compiles against OCCT's headers; with the base image the OCCT compile is skipped.
+        # By key, not :latest: when OCCT's inputs change, its image is built at the same time as
+        # this one, and :latest is still the old OCCT.
         run: |
           echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
           repo=$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-          base="ghcr.io/${repo}-occt-wasm-base:latest"
+          base="ghcr.io/${repo}-occt-wasm-base:inputs-${{ needs.check.outputs.occt_key }}"
           if docker pull "$base" >/dev/null 2>&1; then
             dir="$RUNNER_TEMP/occt-wasm"
             mkdir -p "$dir"
@@ -109,6 +166,7 @@ jobs:
           images: ghcr.io/${{ github.repository }}-gmsh-wasm-base
           tags: |
             type=raw,value=${{ steps.abi.outputs.tag }}
+            type=raw,value=inputs-${{ needs.check.outputs.key }}
             type=raw,value=latest
             type=sha,prefix=sha-
 
