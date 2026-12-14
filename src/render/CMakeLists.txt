@@ -45,10 +45,15 @@ option(
 )
 
 if(EMSCRIPTEN)
-    target_compile_options(adacpp_render_core PUBLIC --use-port=emdawnwebgpu)
+    set(ADACPP_RENDER_WASM_FLAGS -fwasm-exceptions -msimd128 -flto)
+    target_compile_options(
+        adacpp_render_core
+        PUBLIC --use-port=emdawnwebgpu ${ADACPP_RENDER_WASM_FLAGS}
+    )
     # The GLB reader the Python offscreen renderer uses, so the browser reads models the same way.
     # tinygltf (+ json.hpp) is vendored for this build; the native one takes conda's.
     add_executable(adacpp_render wasm_bindings.cpp ${ADACPP_RENDER_GLB_SOURCES})
+    target_compile_options(adacpp_render PRIVATE ${ADACPP_RENDER_WASM_FLAGS})
     target_include_directories(
         adacpp_render
         PRIVATE ${ADACPP_ROOT}/third_party/tinygltf
@@ -115,7 +120,10 @@ if(EMSCRIPTEN)
             adacpp_draco
             PUBLIC ${draco_SOURCE_DIR}/src ${_draco_gen}
         )
-        target_compile_options(adacpp_draco PRIVATE -w)
+        target_compile_options(
+            adacpp_draco
+            PRIVATE -w ${ADACPP_RENDER_WASM_FLAGS}
+        )
         target_link_libraries(adacpp_render PRIVATE adacpp_draco)
         target_compile_definitions(adacpp_render PRIVATE ADACPP_RENDER_DRACO)
     endif()
@@ -132,7 +140,7 @@ if(EMSCRIPTEN)
             -sMAXIMUM_MEMORY=4GB
             -sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAPU32,HEAPF32
             -sEXPORTED_FUNCTIONS=_malloc,_free
-            -sDISABLE_EXCEPTION_CATCHING=0
+            ${ADACPP_RENDER_WASM_FLAGS}
     )
     set_target_properties(adacpp_render PROPERTIES SUFFIX ".js")
 else()

@@ -264,15 +264,15 @@ bool read_draco(const tinygltf::Model &model, const tinygltf::Primitive &prim, s
 #endif
 }
 
-void read_passthrough(const std::vector<unsigned char> &glb, GlbLoadResult &res) {
+void read_passthrough(const unsigned char *glb, size_t size, GlbLoadResult &res) {
     auto u32 = [&](size_t at) {
         uint32_t v;
-        std::memcpy(&v, glb.data() + at, 4);
+        std::memcpy(&v, glb + at, 4);
         return v;
     };
-    if (glb.size() < 20 || u32(0) != 0x46546C67u || u32(16) != 0x4E4F534Au || 20 + size_t(u32(12)) > glb.size())
+    if (!glb || size < 20 || u32(0) != 0x46546C67u || u32(16) != 0x4E4F534Au || 20 + size_t(u32(12)) > size)
         return;
-    const char *begin = reinterpret_cast<const char *>(glb.data()) + 20;
+    const char *begin = reinterpret_cast<const char *>(glb) + 20;
     JsonSpan root{json_skip_space(begin, begin + u32(12)), begin + u32(12)};
     size_t scene = 0;
     if (const JsonSpan s = json_member(root, "scene"))
@@ -283,22 +283,47 @@ void read_passthrough(const std::vector<unsigned char> &glb, GlbLoadResult &res)
         res.ada_ext_data.assign(e.begin, e.end);
 }
 
+void read_passthrough(const std::vector<unsigned char> &glb, GlbLoadResult &res) {
+    read_passthrough(glb.data(), glb.size(), res);
+}
+
+namespace {
+
+// Quick check whether the GLB's JSON chunk mentions EXT_/KHR_meshopt_compression, avoiding a full
+// nlohmann::json DOM parse on uncompressed GLBs (which tinygltf parses immediately after anyway).
+bool has_meshopt_marker(const unsigned char *data, size_t size) {
+    if (!data || size < 20)
+        return false;
+    auto u32 = [&](size_t at) {
+        uint32_t v;
+        std::memcpy(&v, data + at, 4);
+        return v;
+    };
+    if (u32(0) != 0x46546C67u || u32(16) != 0x4E4F534Au)
+        return false;
+    const uint32_t json_len = u32(12);
+    if (20 + size_t(json_len) > size)
+        return false;
+    const std::string_view json_sv(reinterpret_cast<const char *>(data) + 20, json_len);
+    return json_sv.find("meshopt_compression") != std::string_view::npos;
+}
+
+} // namespace
+
 // EXT_meshopt_compression / KHR_meshopt_compression (what adapy's GLB writer emits with compression on):
 // the compressed bytes sit in the BIN chunk, each compressed bufferView names a "fallback" buffer with no
 // data that it decodes into. tinygltf knows neither, so the GLB is rewritten before parsing: every view is
 // decoded into a region appended to BIN, pointed at it, and the fallback buffers dropped. A GLB without
 // the extension comes back unchanged.
 std::vector<unsigned char> decode_meshopt_glb(std::vector<unsigned char> glb) {
+    if (!has_meshopt_marker(glb.data(), glb.size()))
+        return glb;
     auto u32 = [&](size_t at) {
         uint32_t v;
         std::memcpy(&v, glb.data() + at, 4);
         return v;
     };
-    if (glb.size() < 20 || u32(0) != 0x46546C67u) // "glTF"
-        return glb;
     const uint32_t json_len = u32(12);
-    if (u32(16) != 0x4E4F534Au || 20 + size_t(json_len) > glb.size()) // "JSON"
-        return glb;
     // Parse as chars: an unsigned-char range needs std::char_traits<unsigned char>, which libc++ 19 dropped.
     const char *json_begin = reinterpret_cast<const char *>(glb.data()) + 20;
     nlohmann::json doc = nlohmann::json::parse(json_begin, json_begin + json_len);
@@ -416,6 +441,27 @@ std::vector<unsigned char> decode_meshopt_glb(std::vector<unsigned char> glb) {
     put(0x004E4942u);
     out.insert(out.end(), bin.begin(), bin.end());
     return out;
+}
+
+tinygltf::Model parse_glb_span(const unsigned char *bytes, size_t size, const std::string &name) {
+    if (has_meshopt_marker(bytes, size))
+        return parse_glb(std::vector<unsigned char>(bytes, bytes + size), name);
+    tinygltf::TinyGLTF loader;
+    tinygltf::Model model;
+    std::string err, warn;
+    // Images are never needed: the renderer does not texture.
+    loader.SetImageLoader([](tinygltf::Image *, const int, std::string *, std::string *, int, int,
+                             const unsigned char *, int, void *) { return true; },
+                          nullptr);
+    const bool ok = loader.LoadBinaryFromMemory(&model, &err, &warn, bytes, unsigned(size));
+    if (!ok)
+        throw std::runtime_error("adacpp.render: failed to read " + name + ": " + err);
+#ifndef ADACPP_RENDER_DRACO
+    for (const auto &ext : model.extensionsRequired)
+        if (ext == "KHR_draco_mesh_compression")
+            throw std::runtime_error("adacpp.render: " + name + " requires " + ext + ", not supported by this build");
+#endif
+    return model;
 }
 
 tinygltf::Model parse_glb(std::vector<unsigned char> bytes, const std::string &name) {

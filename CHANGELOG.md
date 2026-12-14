@@ -1,6 +1,42 @@
 # CHANGELOG
 
 
+## v0.58.1 (2026-12-13)
+
+### Bug Fixes
+
+- **perf,render**: Tier 3 WebGPU renderer, WGSL shader, GLB, and WASM optimizations
+  ([#107](https://github.com/Krande/adacpp/pull/107),
+  [`eb3ab8a`](https://github.com/Krande/adacpp/commit/eb3ab8aeb68bb2eb4eaebda851dc86f2c303da3d))
+
+
+## v0.58.0 (2026-12-11)
+
+### Features
+
+- Replace_face_plane (move planar faces onto an exact plane)
+  ([#106](https://github.com/Krande/adacpp/pull/106),
+  [`f663ded`](https://github.com/Krande/adacpp/commit/f663ded13643825a9991d1e127dd5576b465ac2d))
+
+
+## v0.57.0 (2026-12-09)
+
+### Features
+
+- Exact curve evaluation on edges (edge_samples, edge_values, edge_parameter_range)
+  ([#105](https://github.com/Krande/adacpp/pull/105),
+  [`8819e43`](https://github.com/Krande/adacpp/commit/8819e43a84c8558f07ad2abdedd539ef26d49d69))
+
+
+## v0.56.0 (2026-12-08)
+
+### Features
+
+- Named-solid STEP writer and per-edge validity analysis
+  ([#104](https://github.com/Krande/adacpp/pull/104),
+  [`e9123c3`](https://github.com/Krande/adacpp/commit/e9123c3f5f14be8c6c248a38b4202c3f94fd144d))
+
+
 ## v0.55.0 (2026-12-08)
 
 ### Features

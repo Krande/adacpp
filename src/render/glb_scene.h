@@ -163,10 +163,14 @@ GlbLoadResult load_glb(Renderer &renderer, const std::string &path, const GlbOpt
 // The same from the GLB's bytes (the browser has no file to name). `name` labels errors.
 GlbLoadResult load_glb_bytes(Renderer &renderer, std::vector<unsigned char> bytes, const GlbOptions &options = {},
                              const std::string &name = "GLB");
+// Zero-copy span entry points (avoid copying large GLB buffers from the caller / WASM heap).
+GlbLoadResult load_glb_span(Renderer &renderer, const unsigned char *bytes, size_t size, const GlbOptions &options = {},
+                            const std::string &name = "GLB");
 // The world box (min xyz, max xyz) of what load_glb_bytes would draw with GlbOptions::offset 0, in double and
 // without loading anything: each primitive's POSITION min / max (or its data where they are absent) through
 // its node's world matrix, in the rest pose. Inverted (min > max) when nothing is drawable.
 std::array<double, 6> glb_bounds_bytes(const std::vector<unsigned char> &bytes, bool y_up_to_z_up = false);
+std::array<double, 6> glb_bounds_span(const unsigned char *bytes, size_t size, bool y_up_to_z_up = false);
 
 // Feature edges of a triangle mesh (positions: 3 per vertex; indices: 3 per triangle), as segment endpoint
 // positions (6 floats per edge): see GlbOptions::feature_edge_angle_deg.

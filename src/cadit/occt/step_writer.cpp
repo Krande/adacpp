@@ -7,7 +7,17 @@
 #include "static_param_guard.h"
 #include "../../occt_compat.h"
 
+#include <stdexcept>
+
+#include <APIHeaderSection_MakeHeader.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
 #include <BRep_Builder.hxx>
+#include <DESTEP_Parameters.hxx>
+#include <StepData_StepModel.hxx>
+#include <TCollection_HAsciiString.hxx>
+#include <TopLoc_Location.hxx>
+#include <UnitsMethods_LengthUnit.hxx>
+#include <gp_Trsf.hxx>
 #include <BinXCAFDrivers.hxx>
 #include <Standard_Failure.hxx>
 #include <Interface_Static.hxx>
@@ -157,6 +167,110 @@ void write_shapes_to_step(const std::string &filename, const std::vector<TopoDS_
             writer.add_shape_handle(shapes[i], name, color);
         }
         writer.export_step(filename, unit, schema);
+    } catch (const Standard_Failure &e) {
+        throw std::runtime_error(std::string("OCCT STEP write failed: ") + occt_failure_type(e) + ": " +
+                                 occt_failure_message(e));
+    }
+}
+
+void write_named_solids_to_step(const std::string &filename, const std::vector<TopoDS_Shape> &shapes,
+                                const std::vector<std::string> &names, const std::vector<Color> &colors,
+                                const std::string &unit, const std::string &file_name,
+                                const std::string &file_description, const std::string &author,
+                                const std::string &organization, const std::string &assembly_name,
+                                const std::string &schema) {
+    if (names.size() != shapes.size())
+        throw std::invalid_argument("write_step_solids: names must have one entry per shape");
+    if (!colors.empty() && colors.size() != shapes.size())
+        throw std::invalid_argument("write_step_solids: colors must be empty or have one entry per shape");
+    auto upper = [](std::string s) {
+        for (char &c : s)
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return s;
+    };
+    // The in-memory model is in metres. The file declares `unit`; for MM the geometry itself is
+    // scaled so that the numbers written match the declared unit, with the OCCT cascade unit,
+    // the document unit and the file unit all equal (no conversion left to OCCT's statics).
+    const std::string u = upper(unit);
+    double scale = 1.0;
+    UnitsMethods_LengthUnit doc_unit = UnitsMethods_LengthUnit_Meter;
+    if (u == "MM" || u == "MILLIMETRE" || u == "MILLIMETER") {
+        scale = 1000.0;
+        doc_unit = UnitsMethods_LengthUnit_Millimeter;
+    } else if (!(u == "M" || u == "METRE" || u == "METER")) {
+        throw std::invalid_argument("write_step_solids: unit must be 'm' or 'mm', got '" + unit + "'");
+    }
+    const std::string s = upper(schema);
+    DESTEP_Parameters::WriteMode_StepSchema schema_enum;
+    if (s == "AP214" || s == "AP214IS")
+        schema_enum = DESTEP_Parameters::WriteMode_StepSchema_AP214IS;
+    else if (s == "AP203")
+        schema_enum = DESTEP_Parameters::WriteMode_StepSchema_AP203;
+    else if (s == "AP242" || s == "AP242DIS")
+        schema_enum = DESTEP_Parameters::WriteMode_StepSchema_AP242DIS;
+    else
+        throw std::invalid_argument("write_step_solids: schema must be AP214, AP203 or AP242, got '" + schema + "'");
+
+    try {
+        Handle(TDocStd_Application) app = new TDocStd_Application();
+        BinXCAFDrivers::DefineFormat(app); // see AdaCPPStepWriter: the only linked storage driver
+        Handle(TDocStd_Document) doc = new TDocStd_Document(TCollection_ExtendedString("BinXCAF"));
+        app->InitDocument(doc);
+        XCAFDoc_DocumentTool::SetLengthUnit(doc, 1.0, doc_unit);
+        Handle(XCAFDoc_ShapeTool) st = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+        Handle(XCAFDoc_ColorTool) ct = XCAFDoc_DocumentTool::ColorTool(doc->Main());
+        st->SetAutoNaming(false);
+
+        gp_Trsf trsf;
+        if (scale != 1.0)
+            trsf.SetScale(gp_Pnt(0.0, 0.0, 0.0), scale);
+        TDF_Label root;
+        if (!assembly_name.empty()) {
+            root = st->NewShape();
+            set_name(root, assembly_name);
+        }
+        for (std::size_t i = 0; i < shapes.size(); ++i) {
+            if (shapes[i].IsNull())
+                throw std::invalid_argument("write_step_solids: shape " + std::to_string(i) + " is null");
+            const TopoDS_Shape sh =
+                scale == 1.0 ? shapes[i] : BRepBuilderAPI_Transform(shapes[i], trsf, Standard_True).Shape();
+            const TDF_Label lab = st->AddShape(sh, Standard_False, Standard_False);
+            set_name(lab, names[i]);
+            if (!colors.empty())
+                set_color(lab, colors[i], ct);
+            if (!root.IsNull())
+                st->AddComponent(root, lab, TopLoc_Location());
+        }
+        if (!root.IsNull())
+            st->UpdateAssemblies();
+
+        // Explicit parameters rather than the process-global Interface_Static values: the file
+        // unit equals the document unit, so OCCT writes the numbers as they are.
+        DESTEP_Parameters params;
+        params.InitFromStatic();
+        params.WriteUnit = doc_unit;
+        params.WriteSchema = schema_enum;
+
+        Handle(XSControl_WorkSession) session = new XSControl_WorkSession();
+        STEPCAFControl_Writer writer(session, Standard_False);
+        writer.SetColorMode(colors.empty() ? Standard_False : Standard_True);
+        writer.SetNameMode(Standard_True);
+        if (!writer.Transfer(doc, params, STEPControl_AsIs))
+            throw std::runtime_error("write_step_solids: transfer to the STEP model failed");
+
+        const std::filesystem::path out(filename);
+        if (!out.parent_path().empty())
+            std::filesystem::create_directories(out.parent_path());
+        APIHeaderSection_MakeHeader header(writer.ChangeWriter().Model());
+        const std::string fname = file_name.empty() ? out.filename().string() : file_name;
+        header.SetName(new TCollection_HAsciiString(fname.c_str()));
+        header.SetDescriptionValue(1, new TCollection_HAsciiString(file_description.c_str()));
+        header.SetAuthorValue(1, new TCollection_HAsciiString(author.c_str()));
+        header.SetOrganizationValue(1, new TCollection_HAsciiString(organization.c_str()));
+        header.SetOriginatingSystem(new TCollection_HAsciiString("adacpp"));
+
+        if (writer.Write(filename.c_str()) != IFSelect_RetDone)
+            throw std::runtime_error("write_step_solids: writing '" + filename + "' failed");
     } catch (const Standard_Failure &e) {
         throw std::runtime_error(std::string("OCCT STEP write failed: ") + occt_failure_type(e) + ": " +
                                  occt_failure_message(e));

@@ -68,7 +68,9 @@ StepShapeData = _cad.StepShapeData
 SweepCutResult = _cad.SweepCutResult
 ToleranceSnapshot = _cad.ToleranceSnapshot
 TopoIndex = _cad.TopoIndex
+analyze_edge_validity = _cad.analyze_edge_validity
 area = _cad.area
+balance_sweep_seeds = _cad.balance_sweep_seeds
 bbox = _cad.bbox
 blobs_to_ifc = _cad.blobs_to_ifc
 boolean = _cad.boolean
@@ -95,14 +97,21 @@ build_sphere = _cad.build_sphere
 build_swept_disk_solid = _cad.build_swept_disk_solid
 build_torus = _cad.build_torus
 build_wire = _cad.build_wire
+cap_repair = _cad.cap_repair
 center_of_mass = _cad.center_of_mass
+classify_points_batch = _cad.classify_points_batch
 clip_face = _cad.clip_face
 copy_shapes = _cad.copy_shapes
 cut_cell_by_edge_extrusion = _cad.cut_cell_by_edge_extrusion
 cut_surfaces = _cad.cut_surfaces
 distance = _cad.distance
+edge_parameter_range = _cad.edge_parameter_range
+edge_samples = _cad.edge_samples
+edge_values = _cad.edge_values
 edges = _cad.edges
 expand_beam_solids = _cad.expand_beam_solids
+extract_cell_topology = _cad.extract_cell_topology
+extract_mesh_skin = _cad.extract_mesh_skin
 extrude_face_along_normal = _cad.extrude_face_along_normal
 face_id = _cad.face_id
 face_plane = _cad.face_plane
@@ -155,11 +164,14 @@ point_in_solid = _cad.point_in_solid
 polygon_face = _cad.polygon_face
 read_step_bytes = _cad.read_step_bytes
 read_step_shapes = _cad.read_step_shapes
+replace_face_plane = _cad.replace_face_plane
+replace_face_planes = _cad.replace_face_planes
 scan_ifc_members_to_jsonl = _cad.scan_ifc_members_to_jsonl
 section_with_plane = _cad.section_with_plane
 serialize = _cad.serialize
 serialize_brep = _cad.serialize_brep
 sew_faces = _cad.sew_faces
+sew_solid = _cad.sew_solid
 shape_bbox = _cad.shape_bbox
 shape_centroid = _cad.shape_centroid
 shape_from_brep = _cad.shape_from_brep
@@ -174,6 +186,7 @@ solid_from_polygons_route = _cad.solid_from_polygons_route
 solids = _cad.solids
 solids_from_meshes_batch = _cad.solids_from_meshes_batch
 solids_from_polygons_batch = _cad.solids_from_polygons_batch
+solve_laplace = _cad.solve_laplace
 split_plates = _cad.split_plates
 step_bytes_to_glb_bytes = _cad.step_bytes_to_glb_bytes
 step_emit_ifc_brep = _cad.step_emit_ifc_brep
@@ -204,10 +217,12 @@ triangulate_polygon = _cad.triangulate_polygon
 unify_coplanar_faces = _cad.unify_coplanar_faces
 vertex_points = _cad.vertex_points
 volume = _cad.volume
+vt_on_segment_batch = _cad.vt_on_segment_batch
 wire_points = _cad.wire_points
 wires = _cad.wires
 write_glb_bytes = _cad.write_glb_bytes
 write_step = _cad.write_step
+write_step_solids = _cad.write_step_solids
 write_topo_glb = _cad.write_topo_glb
 
 # Compiled only in the native build (the #ifndef __EMSCRIPTEN__ guards in
@@ -244,7 +259,9 @@ __all__ = [
     "SweepCutResult",
     "ToleranceSnapshot",
     "TopoIndex",
+    "analyze_edge_validity",
     "area",
+    "balance_sweep_seeds",
     "bbox",
     "blobs_to_ifc",
     "boolean",
@@ -271,14 +288,21 @@ __all__ = [
     "build_swept_disk_solid",
     "build_torus",
     "build_wire",
+    "cap_repair",
     "center_of_mass",
+    "classify_points_batch",
     "clip_face",
     "copy_shapes",
     "cut_cell_by_edge_extrusion",
     "cut_surfaces",
     "distance",
+    "edge_parameter_range",
+    "edge_samples",
+    "edge_values",
     "edges",
     "expand_beam_solids",
+    "extract_cell_topology",
+    "extract_mesh_skin",
     "extrude_face_along_normal",
     "face_id",
     "face_plane",
@@ -332,11 +356,14 @@ __all__ = [
     "polygon_face",
     "read_step_bytes",
     "read_step_shapes",
+    "replace_face_plane",
+    "replace_face_planes",
     "scan_ifc_members_to_jsonl",
     "section_with_plane",
     "serialize",
     "serialize_brep",
     "sew_faces",
+    "sew_solid",
     "shape_bbox",
     "shape_centroid",
     "shape_from_brep",
@@ -351,6 +378,7 @@ __all__ = [
     "solids",
     "solids_from_meshes_batch",
     "solids_from_polygons_batch",
+    "solve_laplace",
     "split_plates",
     "step_bytes_to_glb_bytes",
     "step_emit_ifc_brep",
@@ -381,9 +409,11 @@ __all__ = [
     "unify_coplanar_faces",
     "vertex_points",
     "volume",
+    "vt_on_segment_batch",
     "wire_points",
     "wires",
     "write_glb_bytes",
     "write_step",
+    "write_step_solids",
     "write_topo_glb",
 ]

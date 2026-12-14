@@ -32,9 +32,13 @@
 #include "../geom/neutral/ngeom_tessellate.h"
 #include "../geom/neutral/ngeom_meshopt.h"
 #include "../cadit/step/step_reader.h"
-#include "sweep_cut.h"    // conformal general fuse of bodies + cut tools, for hex-sweep partitioning
-#include "split_plates.h" // batch per-plate split (threaded natively)
-#include "plate_core.h"   // per-plate partition state: cells, face adjacency, checked splits
+#include "sweep_cut.h"          // conformal general fuse of bodies + cut tools, for hex-sweep partitioning
+#include "split_plates.h"       // batch per-plate split (threaded natively)
+#include "plate_core.h"         // per-plate partition state: cells, face adjacency, checked splits
+#include "replace_face_plane.h" // move planar faces onto exact planes, re-intersecting the neighbours
+#include "cell_topology.h"      // batched shared-topology extraction and point-in-solid classification
+#include "seed_balance.h"       // OCC-free sweep seed balancing and batched segment-vertex incidence
+#include "mesh_kernels.h"       // OCC-free mesh skin extraction, Laplace solver, and 2D cap repair
 
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/array.h>
@@ -74,6 +78,7 @@
 #include "mem_tune.h"
 #include "effective_concurrency.h"
 #include "faceted_solid.h"
+#include "edge_analysis.h" // per-edge geometric validity (gaps, duplicates, back-tracks, open shells)
 
 #include <Bnd_Box.hxx>
 #include <Bnd_OBB.hxx>
@@ -1770,6 +1775,87 @@ std::vector<std::array<double, 3>> vertex_points_impl(const ShapeHandle &sh) {
 }
 
 // ----------------------------------------------------------------------------
+// Curve evaluation: exact points on an edge's 3D curve (BRepAdaptor_Curve, so
+// lines, circles, ellipses, B-splines, offset curves alike), in the edge's own
+// parameter space and with its Location applied. A degenerated edge (no 3D
+// curve, e.g. a cone apex) evaluates to its vertex.
+// ----------------------------------------------------------------------------
+
+// The single edge `sh` is or holds; raises if it holds none or several.
+static TopoDS_Edge single_edge(const ShapeHandle &sh, const char *what) {
+    if (sh.topods().ShapeType() == TopAbs_EDGE)
+        return TopoDS::Edge(sh.topods());
+    TopTools_IndexedMapOfShape emap;
+    TopExp::MapShapes(sh.topods(), TopAbs_EDGE, emap);
+    if (emap.Extent() != 1)
+        throw std::invalid_argument(std::string(what) + ": expected one edge, the shape holds " +
+                                    std::to_string(emap.Extent()));
+    return TopoDS::Edge(emap(1));
+}
+
+static std::array<double, 3> edge_vertex_point(const TopoDS_Edge &e) {
+    TopoDS_Vertex v0, v1;
+    TopExp::Vertices(e, v0, v1);
+    const gp_Pnt p = v0.IsNull() ? gp_Pnt() : BRep_Tool::Pnt(v0);
+    return {p.X(), p.Y(), p.Z()};
+}
+
+static std::vector<std::array<double, 3>> edge_eval(const TopoDS_Edge &e, const std::vector<double> &params) {
+    std::vector<std::array<double, 3>> out;
+    out.reserve(params.size());
+    if (BRep_Tool::Degenerated(e)) {
+        out.assign(params.size(), edge_vertex_point(e));
+        return out;
+    }
+    BRepAdaptor_Curve c(e);
+    for (double u : params) {
+        const gp_Pnt p = c.Value(u);
+        out.push_back({p.X(), p.Y(), p.Z()});
+    }
+    return out;
+}
+
+static std::vector<double> edge_steps(const TopoDS_Edge &e, int n) {
+    double u0 = 0.0, u1 = 0.0;
+    if (!BRep_Tool::Degenerated(e)) {
+        BRepAdaptor_Curve c(e);
+        u0 = c.FirstParameter();
+        u1 = c.LastParameter();
+    }
+    std::vector<double> us(static_cast<size_t>(n));
+    const int div = std::max(n - 1, 1);
+    for (int k = 0; k < n; ++k)
+        us[static_cast<size_t>(k)] = (k == n - 1 && n > 1) ? u1 : u0 + (u1 - u0) * k / div;
+    return us;
+}
+
+std::pair<double, double> edge_parameter_range_impl(const ShapeHandle &sh) {
+    const TopoDS_Edge e = single_edge(sh, "edge_parameter_range");
+    if (BRep_Tool::Degenerated(e))
+        return {0.0, 0.0};
+    BRepAdaptor_Curve c(e);
+    return {c.FirstParameter(), c.LastParameter()};
+}
+
+std::vector<std::array<double, 3>> edge_values_impl(const ShapeHandle &sh, const std::vector<double> &params) {
+    return edge_eval(single_edge(sh, "edge_values"), params);
+}
+
+std::vector<std::vector<std::array<double, 3>>> edge_samples_impl(const ShapeHandle &sh, int n) {
+    if (n < 1)
+        throw std::invalid_argument("edge_samples: n must be >= 1");
+    std::vector<std::vector<std::array<double, 3>>> out;
+    TopTools_IndexedMapOfShape emap;
+    TopExp::MapShapes(sh.topods(), TopAbs_EDGE, emap);
+    out.reserve(static_cast<size_t>(emap.Extent()));
+    for (Standard_Integer i = 1; i <= emap.Extent(); ++i) {
+        const TopoDS_Edge e = TopoDS::Edge(emap(i));
+        out.push_back(edge_eval(e, edge_steps(e, n)));
+    }
+    return out;
+}
+
+// ----------------------------------------------------------------------------
 // Topology-kernel ops — the non-manifold core: build solids from a face soup,
 // non-manifold merge keeping shared internal faces, free-face (envelope)
 // extraction, point-in-solid classification, centre of mass. Native OCCT
@@ -1820,6 +1906,53 @@ ShapeHandle sew_faces_impl(const std::vector<ShapeHandle> &faces, double toleran
     if (sewn.IsNull())
         throw std::runtime_error("sew_faces: sewing produced a null shape");
     return ShapeHandle(sewn);
+}
+
+// replace_face_plane(s): (new solid, report dict). See replace_face_plane.h.
+std::pair<ShapeHandle, nb::dict> replace_face_planes_impl(const ShapeHandle &sh,
+                                                          const std::vector<adacpp::rfp::FaceMove> &moves, double tol,
+                                                          double max_tol) {
+    const adacpp::rfp::Result r = adacpp::rfp::replace_face_planes(sh.topods(), moves, tol, max_tol);
+    nb::dict d;
+    d["volume_before"] = r.volume_before;
+    d["volume_after"] = r.volume_after;
+    d["volume_change"] = r.volume_after - r.volume_before;
+    d["max_vertex_shift"] = r.max_vertex_shift;
+    d["max_plane_deviation"] = r.max_plane_deviation;
+    d["max_tolerance"] = r.max_tolerance;
+    d["n_faces"] = r.n_faces;
+    d["n_moved_faces"] = r.n_moved_faces;
+    d["n_changed_edges"] = r.n_changed_edges;
+    d["n_moved_vertices"] = r.n_moved_vertices;
+    d["valid"] = true;
+    return {ShapeHandle(r.shape), d};
+}
+
+std::pair<ShapeHandle, nb::dict> replace_face_plane_impl(const ShapeHandle &sh, const std::vector<int> &faces,
+                                                         const std::array<double, 3> &origin,
+                                                         const std::array<double, 3> &normal, double tol,
+                                                         double max_tol) {
+    std::vector<adacpp::rfp::FaceMove> moves;
+    for (int f : faces)
+        moves.push_back({f, origin, normal});
+    return replace_face_planes_impl(sh, moves, tol, max_tol);
+}
+
+std::pair<ShapeHandle, nb::dict>
+replace_face_planes_py(const ShapeHandle &sh,
+                       const std::vector<std::tuple<int, std::array<double, 3>, std::array<double, 3>>> &moves,
+                       double tol, double max_tol) {
+    std::vector<adacpp::rfp::FaceMove> mv;
+    for (const auto &[f, o, n] : moves)
+        mv.push_back({f, o, n});
+    return replace_face_planes_impl(sh, mv, tol, max_tol);
+}
+
+ShapeHandle sew_solid_impl(const std::vector<ShapeHandle> &faces, double tol) {
+    std::vector<TopoDS_Shape> fs;
+    for (const auto &f : faces)
+        fs.push_back(f.topods());
+    return ShapeHandle(adacpp::rfp::sew_solid(fs, tol));
 }
 
 std::vector<ShapeHandle> make_volumes_from_faces_impl(const std::vector<ShapeHandle> &faces, double tolerance) {
@@ -3508,6 +3641,115 @@ void write_step_impl(const std::vector<ShapeHandle> &shapes, const std::vector<s
         cs.emplace_back(static_cast<float>(c[0]), static_cast<float>(c[1]), static_cast<float>(c[2]), 1.0f);
     }
     write_shapes_to_step(filename, tshapes, names, cs, unit, schema, "Assembly");
+}
+
+void write_step_solids_impl(const std::vector<ShapeHandle> &shapes, const std::vector<std::string> &names,
+                            const std::string &filename, const std::string &unit,
+                            const std::optional<std::vector<std::array<double, 3>>> &colors,
+                            const std::string &file_name, const std::string &description, const std::string &author,
+                            const std::string &organization, const std::optional<std::string> &assembly_name,
+                            const std::string &schema) {
+    std::vector<TopoDS_Shape> tshapes;
+    tshapes.reserve(shapes.size());
+    for (const auto &s : shapes)
+        tshapes.push_back(s.topods());
+    std::vector<Color> cs;
+    if (colors) {
+        for (const auto &c : *colors)
+            cs.emplace_back(static_cast<float>(c[0]), static_cast<float>(c[1]), static_cast<float>(c[2]), 1.0f);
+    }
+    nb::gil_scoped_release release;
+    write_named_solids_to_step(filename, tshapes, names, cs, unit, file_name, description, author, organization,
+                               assembly_name.value_or(std::string()), schema);
+}
+
+nb::list analyze_edge_validity_impl(const ShapeHandle &sh, int n_shortest, double short_factor, double width_factor,
+                                    int samples) {
+    namespace ea = adacpp::edge_analysis;
+    ea::Options opt;
+    opt.n_shortest = n_shortest;
+    opt.short_factor = short_factor;
+    opt.width_factor = width_factor;
+    opt.samples = std::max(samples, 2);
+    std::vector<ea::BodyReport> reports;
+    {
+        nb::gil_scoped_release release;
+        reports = ea::analyze(sh.topods(), opt);
+    }
+    auto ints = [](const std::vector<int> &v) {
+        nb::list l;
+        for (const int i : v)
+            l.append(i);
+        return l;
+    };
+    nb::list out;
+    for (const ea::BodyReport &r : reports) {
+        nb::dict d;
+        d["index"] = r.index;
+        d["kind"] = r.kind;
+        d["n_faces"] = r.n_faces;
+        d["n_edges"] = r.n_edges;
+        d["n_vertices"] = r.n_vertices;
+        d["valid"] = r.valid;
+        nb::dict status;
+        for (const auto &[name, count] : r.check_status)
+            status[name.c_str()] = count;
+        d["check_status"] = status;
+        nb::list edges;
+        for (const ea::EdgeInfo &e : r.edges) {
+            nb::dict ed;
+            ed["index"] = e.index;
+            ed["length"] = e.length;
+            ed["tolerance"] = e.tolerance;
+            ed["max_deviation"] = e.max_deviation;
+            ed["n_faces"] = e.n_faces;
+            ed["n_uses"] = e.n_uses;
+            ed["degenerated"] = e.degenerated;
+            ed["midpoint"] = nb::make_tuple(e.midpoint[0], e.midpoint[1], e.midpoint[2]);
+            edges.append(ed);
+        }
+        d["edges"] = edges;
+        d["max_deviation"] = r.max_deviation;
+        d["deviation_over_tolerance"] = ints(r.deviation_over_tolerance);
+        d["shortest_edges"] = ints(r.shortest_edges);
+        d["short_edges"] = ints(r.short_edges);
+        nb::list dups;
+        for (const ea::DuplicateEdge &x : r.duplicate_edges) {
+            nb::dict dd;
+            dd["edges"] = nb::make_tuple(x.a, x.b);
+            dd["shared_vertices"] = x.shared_vertices;
+            dd["max_distance"] = x.max_distance;
+            dups.append(dd);
+        }
+        d["duplicate_edges"] = dups;
+        nb::list backs;
+        for (const ea::Backtrack &x : r.backtracking_loops) {
+            nb::dict bd;
+            bd["face"] = x.face;
+            bd["wire"] = x.wire;
+            bd["edges"] = nb::make_tuple(x.edge_a, x.edge_b);
+            bd["same_edge"] = x.same_edge;
+            backs.append(bd);
+        }
+        d["backtracking_loops"] = backs;
+        nb::list widths;
+        for (const ea::FaceWidth &x : r.zero_width_faces) {
+            nb::dict wd;
+            wd["face"] = x.face;
+            wd["area"] = x.area;
+            wd["perimeter"] = x.perimeter;
+            wd["width"] = x.width;
+            wd["tolerance"] = x.tolerance;
+            widths.append(wd);
+        }
+        d["zero_width_faces"] = widths;
+        d["min_face_width"] = r.min_face_width;
+        d["min_width_face"] = r.min_width_face;
+        d["odd_edges"] = ints(r.odd_edges);
+        d["closed"] = r.closed;
+        out.append(d);
+    }
+    return out;
 }
 
 // Native RevolvedAreaSolid (pipe-shell elbows): port of adapy's
@@ -6206,6 +6448,460 @@ static nb::tuple triangulate_polygon_impl(nb::handle loops_obj) {
     return nb::make_tuple(va, ta);
 }
 
+// ----------------------------------------------------------------------------
+// Shared cell-topology extraction, batched point classification, sweep seed
+// balancing, and batched segment-vertex incidence (cell_topology.h / seed_balance.h)
+// ----------------------------------------------------------------------------
+
+static nb::list py_list_f64(const double *p, size_t n) {
+    nb::list out;
+    for (size_t i = 0; i < n; ++i)
+        out.append(p[i]);
+    return out;
+}
+
+static nb::list py_list_i(const std::vector<int> &v) {
+    nb::list out;
+    for (int x : v)
+        out.append(x);
+    return out;
+}
+
+static nb::tuple extract_cell_topology_impl(const std::vector<ShapeHandle> &shapes, std::optional<std::vector<int>> ids,
+                                            double probe_rel, int normal_samples, int threads) {
+    const size_t n = shapes.size();
+    std::vector<int> cell_ids;
+    if (ids.has_value()) {
+        if (ids->size() != n)
+            throw std::invalid_argument("extract_cell_topology: ids length must match shapes length");
+        cell_ids = std::move(*ids);
+    } else {
+        cell_ids.resize(n);
+        for (size_t i = 0; i < n; ++i)
+            cell_ids[i] = static_cast<int>(i);
+    }
+    std::vector<TopoDS_Shape> raw_shapes;
+    raw_shapes.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (shapes[i].topods().IsNull())
+            throw std::invalid_argument("extract_cell_topology: null shape at index " + std::to_string(i));
+        raw_shapes.push_back(shapes[i].topods());
+    }
+
+    adacpp::cell_topo::TopologyResult res;
+    {
+        nb::gil_scoped_release release;
+        res = adacpp::cell_topo::extract_cell_topology(raw_shapes, cell_ids, probe_rel, normal_samples, threads);
+    }
+
+    nb::list py_verts;
+    for (const auto &v : res.vertices) {
+        nb::dict d;
+        d["id"] = v.id;
+        d["p"] = py_list_f64(v.p.data(), 3);
+        py_verts.append(std::move(d));
+    }
+
+    nb::list py_edges;
+    for (const auto &e : res.edges) {
+        nb::dict d;
+        d["id"] = e.id;
+        d["verts"] = py_list_i(e.verts);
+        d["mid"] = py_list_f64(e.mid.data(), 3);
+        d["start"] = py_list_f64(e.start.data(), 3);
+        d["end"] = py_list_f64(e.end.data(), 3);
+        d["kind"] = e.kind;
+        d["length"] = e.length;
+        py_edges.append(std::move(d));
+    }
+
+    nb::list py_faces;
+    for (const auto &f : res.faces) {
+        nb::dict d;
+        d["id"] = f.id;
+        d["edges"] = py_list_i(f.edges);
+        d["surface"] = f.surface;
+        d["centroid"] = py_list_f64(f.centroid.data(), 3);
+        d["point"] = py_list_f64(f.centroid.data(), 3);
+        d["area"] = f.area;
+        if (f.has_normals) {
+            nb::list nlist;
+            for (const auto &nv : f.normals)
+                nlist.append(py_list_f64(nv.data(), 3));
+            d["normals"] = std::move(nlist);
+            d["normal"] = py_list_f64(f.normal.data(), 3);
+        } else if (f.has_normal) {
+            d["normal"] = py_list_f64(f.normal.data(), 3);
+        }
+        py_faces.append(std::move(d));
+    }
+
+    nb::list py_cells;
+    for (const auto &c : res.cells) {
+        nb::dict d;
+        d["id"] = c.id;
+        d["faces"] = py_list_i(c.faces);
+        d["centroid"] = py_list_f64(c.centroid.data(), 3);
+        d["bbox"] = py_list_f64(c.bbox.data(), 6);
+        d["volume"] = c.volume;
+        nb::dict probes;
+        for (size_t j = 0; j < c.faces.size(); ++j) {
+            nb::list pair;
+            pair.append(c.probes[j][0]);
+            pair.append(c.probes[j][1]);
+            probes[nb::str(std::to_string(c.faces[j]).c_str())] = std::move(pair);
+        }
+        d["probes"] = std::move(probes);
+        py_cells.append(std::move(d));
+    }
+
+    nb::dict topo;
+    topo["schema"] = "ada.hexpipe/cell-topology@1";
+    topo["vertices"] = std::move(py_verts);
+    topo["edges"] = std::move(py_edges);
+    topo["faces"] = std::move(py_faces);
+    topo["cells"] = std::move(py_cells);
+
+    nb::dict edge_handles;
+    for (size_t eid = 0; eid < res.edge_shapes.size(); ++eid) {
+        edge_handles[nb::int_(eid)] = ShapeHandle(res.edge_shapes[eid]);
+    }
+
+    return nb::make_tuple(std::move(topo), std::move(edge_handles));
+}
+
+static nb::list classify_points_batch_impl(const std::vector<ShapeHandle> &solids, nb::sequence point_lists, double tol,
+                                           int threads) {
+    const size_t n = solids.size();
+    if (nb::len(point_lists) != n)
+        throw std::invalid_argument("classify_points_batch: solids and point_lists lengths must match");
+
+    std::vector<TopoDS_Shape> raw_solids;
+    raw_solids.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (solids[i].topods().IsNull())
+            throw std::invalid_argument("classify_points_batch: null solid at index " + std::to_string(i));
+        raw_solids.push_back(solids[i].topods());
+    }
+
+    nb::object asarray_fn;
+    nb::object f64_dtype;
+    auto ensure_numpy = [&]() {
+        if (!asarray_fn.is_valid()) {
+            nb::module_ np = nb::module_::import_("numpy");
+            asarray_fn = np.attr("asarray");
+            f64_dtype = np.attr("float64");
+        }
+    };
+
+    std::vector<std::vector<std::array<double, 3>>> pts_vec(n);
+    for (size_t i = 0; i < n; ++i) {
+        nb::object item = point_lists[i];
+        nb::ndarray<const double, nb::ndim<2>, nb::device::cpu> arr;
+        if (!nb::try_cast(item, arr)) {
+            ensure_numpy();
+            nb::object conv = asarray_fn(item, "dtype"_a = f64_dtype);
+            if (!nb::try_cast(conv, arr)) {
+                // Allow empty 1D sequence (e.g. []) as (0, 3).
+                nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> arr1;
+                if (nb::try_cast(conv, arr1) && arr1.shape(0) == 0)
+                    continue;
+                throw std::invalid_argument("classify_points_batch: point_lists[" + std::to_string(i) +
+                                            "] must have shape (m, 3)");
+            }
+        }
+        if (arr.shape(1) != 3) {
+            throw std::invalid_argument("classify_points_batch: point_lists[" + std::to_string(i) +
+                                        "] must have shape (m, 3)");
+        }
+        const size_t m = arr.shape(0);
+        pts_vec[i].resize(m);
+        for (size_t j = 0; j < m; ++j)
+            pts_vec[i][j] = {arr(j, 0), arr(j, 1), arr(j, 2)};
+    }
+
+    std::vector<std::vector<int8_t>> raw_out;
+    {
+        nb::gil_scoped_release release;
+        raw_out = adacpp::cell_topo::classify_points_batch(raw_solids, pts_vec, tol, threads);
+    }
+
+    nb::list out;
+    for (size_t i = 0; i < n; ++i) {
+        auto *heap = new std::vector<int8_t>(std::move(raw_out[i]));
+        nb::capsule owner(heap, [](void *p) noexcept { delete static_cast<std::vector<int8_t> *>(p); });
+        size_t shape[1] = {heap->size()};
+        out.append(nb::ndarray<nb::numpy, int8_t, nb::ndim<1>>(heap->data(), 1, shape, owner));
+    }
+    return out;
+}
+
+static nb::dict balance_sweep_seeds_impl(
+    int n_edges, const std::vector<int> &base_ndiv, const std::vector<double> &edge_len,
+    const std::vector<int> &cell_ids, const std::vector<double> &cell_vols,
+    const std::vector<std::vector<std::vector<int>>> &cell_rails,
+    const std::vector<std::vector<std::pair<std::vector<int>, std::vector<int>>>> &cell_rail_pairs,
+    const std::vector<std::vector<std::tuple<int, std::vector<int>, std::vector<int>>>> &cell_sides,
+    const std::vector<int> &cell_nlmin, int max_rounds, int max_cap, int step) {
+    adacpp::seed_balance::BalanceResult r;
+    {
+        nb::gil_scoped_release release;
+        r = adacpp::seed_balance::balance_sweep_seeds(n_edges, base_ndiv, edge_len, cell_ids, cell_vols, cell_rails,
+                                                      cell_rail_pairs, cell_sides, cell_nlmin, max_rounds, max_cap,
+                                                      step);
+    }
+    nb::dict out;
+    out["ndiv"] = std::move(r.ndiv);
+    out["dropped_cells"] = std::move(r.dropped_cells);
+    out["dropped_sides"] = std::move(r.dropped_sides);
+    out["dropped_rails"] = std::move(r.dropped_rails);
+    out["iterations"] = r.iterations;
+    return out;
+}
+
+static std::vector<std::vector<int>> vt_on_segment_batch_impl(nb::object rep_obj, nb::object segs_obj, double tol) {
+    using RepArr = nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+    using SegArr = nb::ndarray<const int32_t, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+
+    nb::object rep_keep = rep_obj;
+    nb::object segs_keep = segs_obj;
+    RepArr rep_arr;
+    SegArr segs_arr;
+
+    nb::object ascontig;
+    nb::object f64_dtype;
+    nb::object i32_dtype;
+    auto ensure_np = [&]() {
+        if (!ascontig.is_valid()) {
+            nb::module_ np = nb::module_::import_("numpy");
+            ascontig = np.attr("ascontiguousarray");
+            f64_dtype = np.attr("float64");
+            i32_dtype = np.attr("int32");
+        }
+    };
+
+    size_t n_verts = 0;
+    const double *rep_ptr = nullptr;
+    if (!nb::try_cast(rep_keep, rep_arr)) {
+        ensure_np();
+        rep_keep = ascontig(rep_obj, "dtype"_a = f64_dtype);
+        if (!nb::try_cast(rep_keep, rep_arr)) {
+            nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> r1;
+            if (nb::try_cast(rep_keep, r1) && r1.shape(0) == 0) {
+                n_verts = 0;
+                rep_ptr = nullptr;
+            } else {
+                throw std::invalid_argument("vt_on_segment_batch: rep must have shape (V, 3)");
+            }
+        }
+    }
+    if (rep_arr.is_valid()) {
+        if (rep_arr.shape(1) != 3)
+            throw std::invalid_argument("vt_on_segment_batch: rep must have shape (V, 3)");
+        n_verts = rep_arr.shape(0);
+        rep_ptr = rep_arr.data();
+    }
+
+    size_t n_segs = 0;
+    const int32_t *segs_ptr = nullptr;
+    if (!nb::try_cast(segs_keep, segs_arr)) {
+        ensure_np();
+        segs_keep = ascontig(segs_obj, "dtype"_a = i32_dtype);
+        if (!nb::try_cast(segs_keep, segs_arr)) {
+            nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> s1;
+            if (nb::try_cast(segs_keep, s1) && s1.shape(0) == 0) {
+                n_segs = 0;
+                segs_ptr = nullptr;
+            } else {
+                throw std::invalid_argument("vt_on_segment_batch: segs must have shape (E, 2)");
+            }
+        }
+    }
+    if (segs_arr.is_valid()) {
+        if (segs_arr.shape(1) != 2)
+            throw std::invalid_argument("vt_on_segment_batch: segs must have shape (E, 2)");
+        n_segs = segs_arr.shape(0);
+        segs_ptr = segs_arr.data();
+    }
+
+    std::vector<std::vector<int>> out;
+    {
+        nb::gil_scoped_release release;
+        out = adacpp::seed_balance::vt_on_segment_batch(rep_ptr, n_verts, segs_ptr, n_segs, tol);
+    }
+    return out;
+}
+
+// ----------------------------------------------------------------------------
+// OCC-free mesh acceleration kernels (mesh_kernels.h)
+// ----------------------------------------------------------------------------
+
+template <typename T> static nb::ndarray<nb::numpy, T, nb::ndim<1>> vec_to_np1d(std::vector<T> &&v) {
+    auto *heap = new std::vector<T>(std::move(v));
+    nb::capsule owner(heap, [](void *p) noexcept { delete static_cast<std::vector<T> *>(p); });
+    size_t shape[1] = {heap->size()};
+    return nb::ndarray<nb::numpy, T, nb::ndim<1>>(heap->data(), 1, shape, owner);
+}
+
+template <typename T>
+static nb::ndarray<nb::numpy, T, nb::ndim<2>> vec_to_np2d(std::vector<T> &&v, size_t rows, size_t cols) {
+    auto *heap = new std::vector<T>(std::move(v));
+    nb::capsule owner(heap, [](void *p) noexcept { delete static_cast<std::vector<T> *>(p); });
+    size_t shape[2] = {rows, cols};
+    return nb::ndarray<nb::numpy, T, nb::ndim<2>>(heap->data(), 2, shape, owner);
+}
+
+template <typename T> struct Contig2D {
+    nb::object keep;
+    const T *ptr = nullptr;
+    size_t rows = 0;
+    size_t cols = 0;
+};
+
+template <typename T> struct Contig1D {
+    nb::object keep;
+    const T *ptr = nullptr;
+    size_t len = 0;
+};
+
+template <typename T>
+static Contig2D<T> coerce_contig_2d(nb::object obj, size_t expected_cols, const char *dtype_name,
+                                    const std::string &err_msg) {
+    using Arr2 = nb::ndarray<const T, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+    Contig2D<T> out;
+    out.keep = std::move(obj);
+    Arr2 arr;
+    if (!nb::try_cast(out.keep, arr)) {
+        nb::module_ np = nb::module_::import_("numpy");
+        out.keep = np.attr("ascontiguousarray")(out.keep, "dtype"_a = np.attr(dtype_name));
+        if (!nb::try_cast(out.keep, arr)) {
+            nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cpu> arr1;
+            if (expected_cols > 0 && nb::try_cast(out.keep, arr1) && arr1.shape(0) == 0) {
+                out.rows = 0;
+                out.cols = expected_cols;
+                out.ptr = nullptr;
+                return out;
+            }
+            throw std::invalid_argument(err_msg);
+        }
+    }
+    if (expected_cols > 0 && arr.shape(1) != expected_cols)
+        throw std::invalid_argument(err_msg);
+    out.rows = arr.shape(0);
+    out.cols = arr.shape(1);
+    out.ptr = arr.data();
+    return out;
+}
+
+template <typename T>
+static Contig1D<T> coerce_contig_1d(nb::object obj, const char *dtype_name, const std::string &err_msg) {
+    using Arr1 = nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+    Contig1D<T> out;
+    out.keep = std::move(obj);
+    Arr1 arr;
+    if (!nb::try_cast(out.keep, arr)) {
+        nb::module_ np = nb::module_::import_("numpy");
+        out.keep = np.attr("ascontiguousarray")(out.keep, "dtype"_a = np.attr(dtype_name));
+        if (!nb::try_cast(out.keep, arr))
+            throw std::invalid_argument(err_msg);
+    }
+    out.len = arr.shape(0);
+    out.ptr = arr.data();
+    return out;
+}
+
+static nb::dict extract_mesh_skin_impl(nb::object nodes_obj, nb::object hex_conn_obj, nb::object hex_cids_obj,
+                                       nb::object wedge_conn_obj, nb::object wedge_cids_obj) {
+    auto nodes =
+        coerce_contig_2d<double>(std::move(nodes_obj), 3, "float64", "extract_mesh_skin: nodes must have shape (N, 3)");
+    auto hex_conn = coerce_contig_2d<int64_t>(std::move(hex_conn_obj), 8, "int64",
+                                              "extract_mesh_skin: hex_conn must have shape (Nh, 8)");
+    auto hex_cids =
+        coerce_contig_1d<int64_t>(std::move(hex_cids_obj), "int64", "extract_mesh_skin: hex_cids must be 1D int64");
+    auto wedge_conn = coerce_contig_2d<int64_t>(std::move(wedge_conn_obj), 6, "int64",
+                                                "extract_mesh_skin: wedge_conn must have shape (Nw, 6)");
+    auto wedge_cids =
+        coerce_contig_1d<int64_t>(std::move(wedge_cids_obj), "int64", "extract_mesh_skin: wedge_cids must be 1D int64");
+
+    if (hex_cids.len != hex_conn.rows)
+        throw std::invalid_argument("extract_mesh_skin: hex_cids length must match hex_conn rows");
+    if (wedge_cids.len != wedge_conn.rows)
+        throw std::invalid_argument("extract_mesh_skin: wedge_cids length must match wedge_conn rows");
+
+    adacpp::mesh_kernels::MeshSkinResult res;
+    {
+        nb::gil_scoped_release release;
+        res = adacpp::mesh_kernels::extract_mesh_skin(nodes.ptr, nodes.rows, hex_conn.ptr, hex_cids.ptr, hex_conn.rows,
+                                                      wedge_conn.ptr, wedge_cids.ptr, wedge_conn.rows);
+    }
+
+    const size_t n_skin = res.owners.size();
+    nb::dict out;
+    out["centres"] = vec_to_np2d<double>(std::move(res.centres), n_skin, 3);
+    out["normals"] = vec_to_np2d<double>(std::move(res.normals), n_skin, 3);
+    out["owners"] = vec_to_np1d<int64_t>(std::move(res.owners));
+    out["skin_area"] = res.skin_area;
+    return out;
+}
+
+static nb::ndarray<nb::numpy, double, nb::ndim<2>> solve_laplace_impl(int n_int, nb::object edges_ii_obj,
+                                                                      nb::object edges_ib_obj, nb::object deg_obj,
+                                                                      nb::object rhs_b_obj, double tol, int max_iter) {
+    if (n_int < 0)
+        throw std::invalid_argument("solve_laplace: n_int must be >= 0");
+
+    auto edges_ii = coerce_contig_2d<int64_t>(std::move(edges_ii_obj), 2, "int64",
+                                              "solve_laplace: edges_ii must have shape (M, 2)");
+    auto edges_ib = coerce_contig_2d<int64_t>(std::move(edges_ib_obj), 2, "int64",
+                                              "solve_laplace: edges_ib must have shape (K, 2)");
+    auto deg = coerce_contig_1d<double>(std::move(deg_obj), "float64", "solve_laplace: deg must be 1D float64");
+    auto rhs_b =
+        coerce_contig_2d<double>(std::move(rhs_b_obj), 0, "float64", "solve_laplace: rhs_b must have shape (Nb, C)");
+
+    const size_t n = static_cast<size_t>(n_int);
+    if (deg.len != n)
+        throw std::invalid_argument("solve_laplace: deg length must match n_int");
+
+    std::vector<double> sol;
+    {
+        nb::gil_scoped_release release;
+        sol = adacpp::mesh_kernels::solve_laplace(n, edges_ii.ptr, edges_ii.rows, edges_ib.ptr, edges_ib.rows, deg.ptr,
+                                                  rhs_b.ptr, rhs_b.rows, rhs_b.cols, tol, max_iter);
+    }
+
+    return vec_to_np2d<double>(std::move(sol), n, rhs_b.cols);
+}
+
+static nb::dict cap_repair_impl(nb::object quads_obj, nb::object tris_obj, nb::object xy_obj, nb::object fixed_mask_obj,
+                                double qmin) {
+    auto quads =
+        coerce_contig_2d<int32_t>(std::move(quads_obj), 4, "int32", "cap_repair: quads must have shape (Nq, 4)");
+    auto tris = coerce_contig_2d<int32_t>(std::move(tris_obj), 3, "int32", "cap_repair: tris must have shape (Nt, 3)");
+    auto xy = coerce_contig_2d<double>(std::move(xy_obj), 2, "float64", "cap_repair: xy must have shape (Nn, 2)");
+    auto fixed_mask =
+        coerce_contig_1d<uint8_t>(std::move(fixed_mask_obj), "uint8", "cap_repair: fixed_mask must be 1D uint8");
+
+    if (fixed_mask.len != xy.rows)
+        throw std::invalid_argument("cap_repair: fixed_mask length must match xy rows");
+
+    adacpp::mesh_kernels::CapRepairResult res;
+    {
+        nb::gil_scoped_release release;
+        res = adacpp::mesh_kernels::cap_repair(quads.ptr, quads.rows, tris.ptr, tris.rows, xy.ptr, xy.rows,
+                                               fixed_mask.ptr, qmin);
+    }
+
+    const size_t nq_out = res.quads.size() / 4;
+    const size_t nt_out = res.tris.size() / 3;
+    nb::dict out;
+    out["quads"] = vec_to_np2d<int32_t>(std::move(res.quads), nq_out, 4);
+    out["tris"] = vec_to_np2d<int32_t>(std::move(res.tris), nt_out, 3);
+    out["xy"] = vec_to_np2d<double>(std::move(res.xy), xy.rows, 2);
+    out["moved"] = vec_to_np1d<int32_t>(std::move(res.moved));
+    out["nsplit"] = res.nsplit;
+    return out;
+}
+
 void cad_module(nb::module_ &m) {
     // Kernel-agnostic mesh / color / group types live in cad — they're the
     // surface every backend (native OCCT, wasm OCCT, future CGAL) speaks.
@@ -7412,6 +8108,20 @@ void cad_module(nb::module_ &m) {
 
     m.def("vertex_points", &vertex_points_impl, "shape"_a, "List of unique vertex coordinates as (x, y, z) tuples.");
 
+    m.def("edge_parameter_range", &edge_parameter_range_impl, "edge"_a,
+          "(first, last) parameter of the edge's 3D curve (BRepAdaptor_Curve). `edge` is an edge or a "
+          "shape holding exactly one. A degenerated edge gives (0, 0).");
+
+    m.def("edge_values", &edge_values_impl, "edge"_a, "params"_a,
+          "Exact points (x, y, z) on the edge's 3D curve at the given curve parameters "
+          "(BRepAdaptor_Curve::Value, Location applied; any curve type). `edge` is an edge or a shape "
+          "holding exactly one. A degenerated edge evaluates to its vertex.");
+
+    m.def("edge_samples", &edge_samples_impl, "shape"_a, "n"_a = 5,
+          "Per edge of `shape` (the `edges` order), n exact points at equal parameter steps from the "
+          "first to the last curve parameter (both included; n == 1 gives the first). Works for every "
+          "curve type (line, circle, ellipse, B-spline, ...).");
+
     m.def("face_plane", &face_plane_impl, "face"_a,
           "Planar face's (origin, normal) as ((x,y,z),(x,y,z)), or None if "
           "the face is not planar.");
@@ -7465,6 +8175,29 @@ void cad_module(nb::module_ &m) {
           "schema"_a = "AP214",
           "Write shapes (with per-shape name + RGB color) to a STEP file with "
           "OCAF names/colors via adacpp's bundled OCCT (no pythonocc needed).");
+
+    m.def("write_step_solids", &write_step_solids_impl, "shapes"_a, "names"_a, "filename"_a, "unit"_a = "m",
+          "colors"_a = nb::none(), "file_name"_a = "", "description"_a = "", "author"_a = "", "organization"_a = "",
+          "assembly_name"_a = nb::none(), "schema"_a = "AP214",
+          "Write each shape (in metres) as its own named STEP product, with no assembly root unless "
+          "`assembly_name` is given. `unit` ('m' or 'mm') is the length unit the file declares; 'mm' "
+          "scales the geometry by 1000 so the numbers match it. `colors` is None or one RGB (0..1) per "
+          "shape. `file_name` (default: the file's name) and `description` fill FILE_NAME and "
+          "FILE_DESCRIPTION; `author` and `organization` go into FILE_NAME too. `schema` is AP214, "
+          "AP203 or AP242. Read back with read_step_shapes (shape + product name).");
+
+    m.def("analyze_edge_validity", &analyze_edge_validity_impl, "shape"_a, "n_shortest"_a = 5, "short_factor"_a = 10.0,
+          "width_factor"_a = 10.0, "samples"_a = 23,
+          "Per-edge geometric validity of each solid of `shape` (each shell when it has no solids, else "
+          "the whole shape), as a list of plain dicts. Per body: `edges` (per edge: length, tolerance, "
+          "max_deviation = max 3D-curve-to-pcurve distance over its faces, as ShapeAnalysis_Edge measures "
+          "it, n_faces, n_uses, midpoint), `deviation_over_tolerance`, `shortest_edges` (the n_shortest "
+          "shortest), `short_edges` (length < short_factor * tolerance), `duplicate_edges` (two "
+          "single-use edges along the same curve between the same points), `backtracking_loops` "
+          "(consecutive wire edges that run back along each other), `zero_width_faces` (2*area/perimeter "
+          "<= width_factor * face tolerance) and `min_face_width`, `odd_edges` / `closed` (an edge used "
+          "an odd number of times leaves the shell open), and `valid` + `check_status` (BRepCheck status "
+          "name -> count). Edge and face indices are 0-based in TopExp::MapShapes order of the body.");
 
     m.def("serialize_brep", &serialize_brep_impl, "shape"_a,
           "Serialize a shape to OCCT BRepTools_ShapeSet text (FormatNb 2) — the "
@@ -7683,6 +8416,30 @@ void cad_module(nb::module_ &m) {
           "surface models (IfcShellBasedSurfaceModel / open shell) that don't "
           "bound a volume, where make_volumes_from_faces would yield nothing.");
 
+    m.def("replace_face_plane", &replace_face_plane_impl, "shape"_a, "faces"_a, "plane_origin"_a, "plane_normal"_a,
+          "tol"_a = 1e-6, "max_tol"_a = 0.0,
+          "Move the planar faces `faces` (indices in the `faces(shape)` order) of the one solid in `shape` onto "
+          "the plane (plane_origin, plane_normal; either normal sense) and re-intersect their neighbours: "
+          "the other faces keep their surfaces (planar or curved), the edges and vertices of the moved faces "
+          "are recomputed as surface/surface and curve/surface intersections (a circle on a tilted face "
+          "becomes an ellipse). The face count and order are kept. The result is checked (BRepCheck valid, one "
+          "solid with one closed shell, same face count, positive volume, moved vertices on the plane, "
+          "tolerances <= max_tol, default 1000*tol). Returns (solid, report) with report keys volume_before, "
+          "volume_after, volume_change, max_vertex_shift, max_plane_deviation, max_tolerance, n_faces, "
+          "n_moved_faces, n_changed_edges, n_moved_vertices, valid. Raises IndexError for a bad face index, "
+          "ValueError for a non-planar face or a bad plane, RuntimeError when the rebuild fails or its checks "
+          "do (e.g. a face tangent to a moved face, such as a fillet).");
+
+    m.def("replace_face_planes", &replace_face_planes_py, "shape"_a, "moves"_a, "tol"_a = 1e-6, "max_tol"_a = 0.0,
+          "replace_face_plane with a plane per face: `moves` is a list of (face_index, plane_origin, "
+          "plane_normal). All the faces move in one rebuild, so neighbouring moved faces are intersected with "
+          "each other's new planes. Returns (solid, report) like replace_face_plane.");
+
+    m.def("sew_solid", &sew_solid_impl, "faces"_a, "tol"_a = 1e-6,
+          "Sew faces (BRepBuilderAPI_Sewing) into exactly one closed solid holding all of them, oriented "
+          "outward and BRepCheck valid; raises RuntimeError otherwise (free or multiple edges, several "
+          "shells, dropped faces).");
+
     m.def("polygon_face", &polygon_face_impl, "points"_a,
           "Planar face from a closed polygon of >=3 points (auto-closed). Divider "
           "faces for make_volumes_from_faces; ports adapy OccBackend.polygon_face.");
@@ -7776,4 +8533,38 @@ void cad_module(nb::module_ &m) {
     m.def("unify_coplanar_faces", &unify_coplanar_faces_impl, "shape"_a,
           "Merge adjacent same-surface (coplanar) faces into single faces "
           "(ShapeUpgrade_UnifySameDomain).");
+
+    m.def("extract_cell_topology", &extract_cell_topology_impl, "shapes"_a, "ids"_a = nb::none(), "probe_rel"_a = 1e-4,
+          "normal_samples"_a = 16, "threads"_a = 0,
+          "Extract the shared topology of solid cells in parallel as (topo_dict, edge_handles), "
+          "matching the ada.hexpipe/cell-topology@1 schema.");
+
+    m.def("classify_points_batch", &classify_points_batch_impl, "solids"_a, "point_lists"_a, "tol"_a = 1e-7,
+          "threads"_a = 0,
+          "Parallel batched point-in-solid classification (BRepClass3d_SolidClassifier). "
+          "Returns one int8 ndarray per solid with TopAbs_State values (IN=0, OUT=1, ON=2, UNKNOWN=3).");
+
+    m.def("balance_sweep_seeds", &balance_sweep_seeds_impl, "n_edges"_a, "base_ndiv"_a, "edge_len"_a, "cell_ids"_a,
+          "cell_vols"_a, "cell_rails"_a, "cell_rail_pairs"_a, "cell_sides"_a, "cell_nlmin"_a, "max_rounds"_a = 80,
+          "max_cap"_a = 600, "step"_a = 2,
+          "Balance hex-sweep edge seed counts across cells, dropping impossible side-face cells and "
+          "breaking amplifying feedback cycles via Kosaraju SCC.");
+
+    m.def("vt_on_segment_batch", &vt_on_segment_batch_impl, "rep"_a, "segs"_a, "tol"_a,
+          "Batched segment-vertex incidence query: for each segment (s, e), return cluster indices k "
+          "(k != s, e) with 0 < t < L and perpendicular distance < tol, sorted by (t, k).");
+
+    m.def("extract_mesh_skin", &extract_mesh_skin_impl, "nodes"_a, "hex_conn"_a, "hex_cids"_a, "wedge_conn"_a,
+          "wedge_cids"_a,
+          "Extract boundary (skin) faces of a hex8/wedge6 volume mesh, returning centres, outward unit normals, "
+          "owner cell ids, and total triangle-fan skin area.");
+
+    m.def("solve_laplace", &solve_laplace_impl, "n_int"_a, "edges_ii"_a, "edges_ib"_a, "deg"_a, "rhs_b"_a,
+          "tol"_a = 1e-10, "max_iter"_a = 0,
+          "Solve the discrete graph Laplace system deg_i x_i - sum_j x_j = sum_b rhs_b for interior unknowns "
+          "(in-place Cholesky for n_int <= 64, CSR Jacobi-PCG for larger systems).");
+
+    m.def("cap_repair", &cap_repair_impl, "quads"_a, "tris"_a, "xy"_a, "fixed_mask"_a, "qmin"_a,
+          "Repair low-quality 2D cap mesh elements (worst corner sine < qmin) via pattern-search interior node "
+          "smoothing followed by best-diagonal quad-to-triangle splitting.");
 }
