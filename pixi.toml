@@ -5,6 +5,8 @@ platforms = ["win-64", "linux-64", "osx-arm64"]
 
 [environments]
 lint = { features = ["lint"], no-default-feature = true }
+# clang-tidy, apart from lint so that a formatting run does not install it.
+tidy = { features = ["tidy"], no-default-feature = true }
 common = { features = ["common"], no-default-feature = true }
 wasm = { features = ["wasm", "common"], no-default-feature = true }
 conda = { features = ["conda"], no-default-feature = true }
@@ -45,6 +47,7 @@ build-render = { cmd = "cmake -S src/render -B build-render -G Ninja -DCMAKE_BUI
 render-glb = { cmd = "build-render/adacpp_render", depends-on = ["build-render"], description = "Headless render: adacpp_render <in.glb> <out.png> [--size WxH] [--view iso|front|top|...]" }
 build-render-py = { cmd = "cmake -S src/render -B build-render-py -G Ninja -DCMAKE_BUILD_TYPE=Release -DADACPP_RENDER_PYTHON=ON && cmake --build build-render-py", description = "Build the adacpp._render Python module (headless WebGPU renderer for Python)" }
 test-render = { cmd = "ctest --test-dir build-render --output-on-failure", depends-on = ["build-render"], description = "Run the renderer's tests: the camera controller (no GPU) and, where there is an adapter, GLB animations, Draco and textured quads drawn offscreen" }
+tidy-configure-render = { cmd = "cmake -S src/render -B build-tidy-render -G Ninja -DCMAKE_BUILD_TYPE=Release -DADACPP_RENDER_PYTHON=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON", description = "Write the native renderer's compile commands for clang-tidy, without building" }
 build-render-wasm = { cmd = "bash tools/build_render_wasm.sh", description = "Build adacpp_render.js/.wasm for the browser in the emscripten/emsdk docker image (emdawnwebgpu)" }
 
 [feature.conda.dependencies]
@@ -151,6 +154,19 @@ clang-format = "==23.1.0"
 # versions, and `lint-cmake-check` is part of the CI gate, so a floating pin means an unrelated
 # `pixi update` can turn the gate red with no build-system change at all.
 gersemi = "==0.24.0"
+
+# clang-tidy on the lines a branch changes (tools/tidy_diff.py), with the rules in .clang-tidy. Linux only: it reads the
+# compile commands of the linux builds in the `test` and `render` envs. Pinned like the formatters above: a new release brings new checks.
+[feature.tidy.target.linux-64.dependencies]
+clang-tools = "==23.1.0"
+clang-23 = "==23.1.0"  # for clang's own stddef.h and friends, without which it can't read any file
+python = "3.13.*"
+
+[feature.tidy.target.linux-64.tasks]
+tidy-diff = { cmd = "python tools/tidy_diff.py -p build-tidy -p build-tidy-render", depends-on = [
+    { task = "tidy-configure", environment = "test" },
+    { task = "tidy-configure-render", environment = "render" },
+], description = "clang-tidy on the C++ lines changed since origin/main (or --base <ref>)" }
 
 [feature.wasm.dependencies]
 nodejs = "*"
@@ -331,6 +347,7 @@ build-dist = { cmd = "cmake --preset pixi-test-linux && cmake --build build && r
     "build/dist/adacpp/_ada_cpp_ext_impl.abi3.so",
 ] }
 stp2glb = { cmd = "adacpp", description = "Run the standalone adacpp CLI" }
+tidy-configure = { cmd = "cmake --preset pixi-test-linux -B build-tidy -DCMAKE_EXPORT_COMPILE_COMMANDS=ON", description = "Write the linux build's compile commands for clang-tidy, without building" }
 
 [feature.test.target.win-64.activation.env]
 STP2GLB_EXE_DIR = "%CONDA_PREFIX%/Library/bin"
