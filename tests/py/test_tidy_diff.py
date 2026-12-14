@@ -3,7 +3,15 @@
 import importlib.util
 import pathlib
 
-PATH = pathlib.Path(__file__).resolve().parents[2] / "tools" / "tidy_diff.py"
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+PATH = ROOT / "tools" / "tidy_diff.py"
+# The conda package's test run ships tests/ without tools/. Keyed on pyproject.toml, so that a checkout without the script
+# still fails.
+if not (ROOT / "pyproject.toml").is_file():
+    pytest.skip("checks a script of the repository; a packaged test run has no checkout", allow_module_level=True)
+
 spec = importlib.util.spec_from_file_location("tidy_diff", PATH)
 tidy_diff = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tidy_diff)
