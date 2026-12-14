@@ -1,6 +1,29 @@
 # CHANGELOG
 
 
+## v0.58.2 (2026-12-14)
+
+### Bug Fixes
+
+- Every corner of a B-rep is its own vertex in the native IFC and STEP writers
+  ([#110](https://github.com/Krande/adacpp/pull/110),
+  [`7802e2a`](https://github.com/Krande/adacpp/commit/7802e2abda612b399d9336dd73c18e3381359d47))
+
+### Chores
+
+- Build the OCCT and gmsh wasm base images only when their inputs change
+  ([#109](https://github.com/Krande/adacpp/pull/109),
+  [`ec97416`](https://github.com/Krande/adacpp/commit/ec97416007833193b1505410ddcabfde68aa17df))
+
+- Clang-tidy ground rules, checked on the C++ lines a pull request changes
+  ([#108](https://github.com/Krande/adacpp/pull/108),
+  [`d4b449e`](https://github.com/Krande/adacpp/commit/d4b449eff715b9d447b03d1241b0d564dea8cb17))
+
+- **deps**: Bump prefix-dev/setup-pixi from 0.11.2 to 0.11.3 in the dependencies group across 1
+  directory ([#95](https://github.com/Krande/adacpp/pull/95),
+  [`0d4de9b`](https://github.com/Krande/adacpp/commit/0d4de9b2239bdc6a4039bb69ced3d9429e7dc9c0))
+
+
 ## v0.58.1 (2026-12-13)
 
 ### Bug Fixes
