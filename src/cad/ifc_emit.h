@@ -23,6 +23,7 @@
 #include "../geom/neutral/ngeom_curves.h"
 #include "../geom/neutral/ngeom_surfaces.h"
 #include "../geom/neutral/ngeom_topology.h"
+#include "vertex_key.h"
 
 namespace adacpp::ifc_emit {
 
@@ -174,7 +175,7 @@ private:
     const double *tf_;
     double deflection_, angular_;
     EmitStats stats_;
-    std::unordered_map<long long, long> vcache_; // rounded-point key -> IfcVertexPoint id
+    brep_emit::VertexIds vcache_;
 
     // faces -> IfcClosedShell -> IfcAdvancedBrep (shared by root faces + boolean shell operands).
     long emit_faces_brep(std::string &out, const std::vector<std::shared_ptr<FaceSurfaceN>> &faces) {
@@ -528,7 +529,7 @@ private:
     }
     long vertex(std::string &out, const Vec3 &p) {
         Vec3 w = tp(p);
-        long long key = pkey(w);
+        const brep_emit::VertexKey key(w);
         auto it = vcache_.find(key);
         if (it != vcache_.end())
             return it->second;
@@ -539,7 +540,7 @@ private:
         // outer = argument list, inner (from p3) = the coordinates. (already-world: no re-bake)
         out += "#" + std::to_string(pid) + "=IfcCartesianPoint(" + p3(w) + ");\n";
         long vid = emit(out, "IfcVertexPoint(#" + std::to_string(pid) + ")");
-        vcache_[key] = vid;
+        vcache_.emplace(key, vid);
         return vid;
     }
     long axis2(std::string &out, const Frame &f) {
@@ -560,10 +561,6 @@ private:
             s += "#" + std::to_string(ids[i]);
         }
         return s + ")";
-    }
-    static long long pkey(const Vec3 &p) {
-        auto q = [](double v) { return (long long) std::llround(v * 1e6); };
-        return (q(p.x) * 73856093LL) ^ (q(p.y) * 19349663LL) ^ (q(p.z) * 83492791LL);
     }
 
     // -- curves --------------------------------------------------------------

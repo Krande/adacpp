@@ -9,7 +9,6 @@
 
 #include <cmath>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "../geom/neutral/ngeom_bspline.h"
@@ -17,6 +16,7 @@
 #include "../geom/neutral/ngeom_surfaces.h"
 #include "../geom/neutral/ngeom_topology.h"
 #include "ifc_emit.h" // ifc_real, ifc_bool, compact_knots, EmitStats
+#include "vertex_key.h"
 
 namespace adacpp::step_emit {
 
@@ -273,7 +273,7 @@ private:
     const double *tf_;
     double deflection_, angular_;
     EmitStats stats_;
-    std::unordered_map<long long, long> vcache_;
+    brep_emit::VertexIds vcache_;
 
     long emit(std::string &out, const std::string &body) {
         ++nid_;
@@ -390,12 +390,12 @@ private:
         return emit(out, "ADVANCED_FACE(''," + refs(bounds) + ",#" + std::to_string(plane) + ",.T.)");
     }
     long vertex(std::string &out, const Vec3 &p) {
-        long long key = pkey(tp(p));
+        const brep_emit::VertexKey key(tp(p));
         auto it = vcache_.find(key);
         if (it != vcache_.end())
             return it->second;
         long vid = emit(out, "VERTEX_POINT('',#" + std::to_string(pt(out, p)) + ")");
-        vcache_[key] = vid;
+        vcache_.emplace(key, vid);
         return vid;
     }
     long axis2(std::string &out, const Frame &f) {
@@ -415,10 +415,6 @@ private:
             s += "#" + std::to_string(ids[i]);
         }
         return s + ")";
-    }
-    static long long pkey(const Vec3 &p) {
-        auto q = [](double v) { return (long long) std::llround(v * 1e6); };
-        return (q(p.x) * 73856093LL) ^ (q(p.y) * 19349663LL) ^ (q(p.z) * 83492791LL);
     }
     static std::string ilist(const std::vector<int> &v) {
         std::string s = "(";
