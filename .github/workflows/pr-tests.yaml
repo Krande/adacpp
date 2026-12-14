@@ -30,6 +30,49 @@ jobs:
       # unconditionally. lint-check reports instead of rewriting.
       - run: pixi run lint-check
 
+  # clang-tidy with the rules in .clang-tidy, on the C++ lines the pull request changes only: what was there before does
+  # not fail it. Reads the compile commands of the linux builds; nothing is compiled.
+  tidy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0  # the merge base, for the changed lines
+          filter: blob:none
+
+      - name: Any C++ changed, or this check itself?
+        id: cpp
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          n=$(python3 tools/tidy_diff.py --base "$BASE" --count)
+          echo "changed C++ files: $n"
+          run=$([ "$n" != 0 ] && echo true || echo false)
+          git diff --quiet "$BASE...HEAD" -- .clang-tidy tools/tidy_diff.py .github/workflows/pr-tests.yaml || run=true
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - name: Install OpenGL dependencies
+        if: steps.cpp.outputs.run == 'true'
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        if: steps.cpp.outputs.run == 'true'
+        with:
+          pixi-version: latest
+          environments: tidy test render
+          cache: true
+
+      - name: clang-tidy on the changed lines
+        if: steps.cpp.outputs.run == 'true'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          pixi run -e tidy clang-tidy --verify-config
+          pixi run -e tidy tidy-diff --base "$BASE"
+
   build_test:
     name: ada-cpp-${{ matrix.platform.name }}-test
     runs-on: ${{ matrix.platform.distver }}

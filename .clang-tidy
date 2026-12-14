@@ -1,0 +1,62 @@
+# C++ ground rules for first-party code (src/, tests/). CI checks the lines a pull request changes (the `tidy` job in
+# pr-tests.yaml); the same locally: `pixi run -e tidy tidy-diff`. Silence a finding that is wrong, or right but wanted,
+# with `// NOLINTNEXTLINE(check-name): why`.
+# The bar for a check: its findings are mostly things a reviewer would want fixed. Naming, length and layout rules are
+# out on purpose; clang-format owns formatting.
+Checks:
+  - '-*'
+
+  # The Clang Static Analyzer: follows paths through a function to leaks, null pointers, uninitialised values.
+  - 'clang-analyzer-*'
+  # Code that compiles but rarely means what it says: use after move, swapped arguments, integer division in floats.
+  - 'bugprone-*'
+  # Functions that aren't safe to call from several threads, and unsafe thread cancellation.
+  - 'concurrency-*'
+  # Needless copies and moves that don't move: cheap to fix, and in inner loops they cost.
+  - 'performance-*'
+  # Leftovers (parameters, aliases, using-declarations), and exceptions or operator new/delete used wrongly.
+  - 'misc-unused-*'
+  - 'misc-throw-by-value-catch-by-reference'
+  - 'misc-new-delete-overloads'
+  # Type safety: fields no constructor sets, slicing, deleting through a base without a virtual destructor, and a class
+  # that cleans up in its destructor but can still be copied (a double delete).
+  - 'cppcoreguidelines-pro-type-member-init'
+  - 'cppcoreguidelines-slicing'
+  - 'cppcoreguidelines-virtual-class-destructor'
+  - 'cppcoreguidelines-special-member-functions'
+  # One-argument constructors that convert silently.
+  - 'google-explicit-constructor'
+  # Modern C++ where the old form hides mistakes: override, nullptr, make_unique and make_shared instead of a raw new.
+  - 'modernize-use-override'
+  - 'modernize-use-nullptr'
+  - 'modernize-make-unique'
+  - 'modernize-make-shared'
+  # Says the same with less: empty() instead of size() > 0, no null check before delete.
+  - 'readability-container-size-empty'
+  - 'readability-delete-null-pointer'
+
+  # Left out of the groups above, and why.
+  # Pure style or far too many to act on:
+  - '-bugprone-easily-swappable-parameters'  # any two neighbouring parameters of one type: (double u, double v)
+  - '-bugprone-narrowing-conversions'  # every size_t to int and double to float; -Wconversion is the tool for that
+  - '-bugprone-implicit-widening-of-multiplication-result'  # int * int used as an index, which is nearly always fine
+  - '-bugprone-signed-bitwise'  # 1 << n and flags & 4 on plain ints
+  - '-performance-enum-size'  # an enum's underlying type; saves bytes, not time
+  - '-performance-avoid-endl'  # std::endl in command-line output is harmless
+  # Mostly wrong where it fires:
+  - '-bugprone-unused-raii'  # OpenCASCADE's BRepMesh_IncrementalMesh(shape, ...); works in its constructor (no option to exempt it)
+  # The same finding under a second name:
+  - '-performance-faster-string-find'  # performance-prefer-single-char-overloads
+  - '-clang-analyzer-security.FloatLoopCounter'  # bugprone-float-loop-counter
+  # Not in an enabled group, considered and left out:
+  #   cppcoreguidelines-init-variables  wants `int n;` initialised even where the next line fills it; the analyzer
+  #                                     reports the reads that really are uninitialised
+  #   cppcoreguidelines-owning-memory   wants gsl::owner<> on every owning raw pointer, and also flags `new` handed to an
+  #                                     OpenCASCADE handle or a nanobind capsule; the analyzer finds the actual leaks
+  #   misc-redundant-expression         flags `x != x`, the usual NaN test
+
+CheckOptions:
+  # Only classes with a destructor that does something and copying left on: not `virtual ~Base() = default`, and not a
+  # class that merely doesn't spell out its moves.
+  cppcoreguidelines-special-member-functions.AllowSoleDefaultDtor: true
+  cppcoreguidelines-special-member-functions.AllowMissingMoveFunctions: true
