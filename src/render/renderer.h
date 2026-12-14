@@ -58,10 +58,12 @@ enum InstanceFlags : uint32_t {
     kMorphRelative = 1u << 5, // morph target holds displacements (else absolute target positions)
     kNoPick = 1u << 8,        // drawn, but never returned by pick() (helpers, overlays, edges)
     kClipped = 1u << 11,      // cut by the section planes (set_clip_planes), as three.js' clippingPlanes
-    kDepthOffset = 1u << 12,  // triangles pulled in front of coplanar faces and lines (negative polygonOffset)
-    kDepthBack = 1u << 14,    // triangles pushed behind coplanar lines, so edges on them win (positive polygonOffset)
-    kUnderlay = 1u << 15,     // lines / points drawn before the faces (a ground grid): a coplanar face hides them
-    kCapped = 1u << 16,       // a closed solid whose cut by the section planes is filled (set_section_caps)
+    // Triangles pulled in front of coplanar faces and lines (negative polygonOffset); lines and points pulled
+    // two pixels' worth of the world towards the camera, in front of the face they lie on.
+    kDepthOffset = 1u << 12,
+    kDepthBack = 1u << 14, // triangles pushed behind coplanar lines, so edges on them win (positive polygonOffset)
+    kUnderlay = 1u << 15,  // lines / points drawn before the faces (a ground grid): a coplanar face hides them
+    kCapped = 1u << 16,    // a closed solid whose cut by the section planes is filled (set_section_caps)
     // Drawn over the model: after the opaque and transparent passes and the section caps, before the sprites,
     // in instance-id order, with no depth test or write (a transform gizmo: three.js' depthTest false).
     kOnTop = 1u << 17,
@@ -147,6 +149,14 @@ struct GeometryDesc {
     const uint32_t *segments = nullptr; // optional [start, count] pairs in index units; default one segment
     size_t segment_count = 0;
     const float *distances = nullptr; // optional, lines: distance along the line at each vertex (for dashes)
+    // Optional, lines that are the edges of a surface: 3 per vertex, and no vertex shared between lines. For
+    // each of the (one or two) faces meeting at the line, the vector in the face from the line square into it,
+    // as long as the face goes: one at the line's first vertex, the other at its second (zero: no face). Such
+    // an edge is drawn at the depth of its own faces, which then need no kDepthBack for it to win over them.
+    const float *edge_faces = nullptr;
+    // Optional, triangles: per segment, non-zero where it is not a closed surface. A section cap (kCapped)
+    // leaves those out: with no inside, they would only upset the count for the closed ones.
+    const uint8_t *open_segments = nullptr;
 };
 
 struct InstanceDesc {
@@ -277,9 +287,10 @@ public:
     // point p of a kClipped instance is cut away where dot(n, p) + constant < 0 for any plane.
     static constexpr size_t kMaxClipPlanes = 6;
     void set_clip_planes(const float *planes, size_t count);
-    // Section caps (default off): the cut through every kCapped | kClipped, single-sided instance is filled
-    // with a lit face on each section plane, as three.js' stencil capping does. The instance must be a closed
-    // solid: back faces minus front faces on the kept side of a plane count the solid's interior there.
+    // Section caps (default off): the cut through every opaque kCapped | kClipped instance is filled with a
+    // lit face on each section plane, as three.js' stencil capping does. The instance must be closed solids
+    // (but for its GeometryDesc::open_segments): back faces minus front faces on the kept side of a plane
+    // count the solid's interior there.
     void set_section_caps(bool enabled);
     // One colour for every cap (linear RGB); alpha 0 (the default) gives each cap its instance's base colour.
     void set_section_cap_color(float r, float g, float b, float a = 1.0f);

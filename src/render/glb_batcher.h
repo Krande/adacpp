@@ -23,7 +23,11 @@ class Batcher {
 public:
     Batcher(Renderer &r, const tinygltf::Model &model, GlbLoadResult &res, const GlbOptions &options,
             ObjectTable &objects, AnimationBuilder *animation)
-        : r_(r), model_(model), res_(res), options_(options), objects_(objects), animation_(animation) {}
+        : r_(r), model_(model), res_(res), options_(options), objects_(objects), animation_(animation) {
+        for (const auto &mesh : model.meshes)
+            for (const auto &prim : mesh.primitives)
+                own_lines_ |= prim.mode >= TINYGLTF_MODE_LINE && prim.mode <= TINYGLTF_MODE_LINE_STRIP;
+    }
 
     // `object`: what the primitive is when no draw ranges split it (-1 = nothing). `animated`: the node kept
     // apart (AnimationBuilder) whose instance the primitive joins, -1 to merge it at `world`.
@@ -53,10 +57,17 @@ private:
     };
 
     void flush(Batch &b);
-    // The batch's feature edges as a line overlay (GlbOptions::feature_edge_angle_deg), drawn like the
-    // GLB's own uncoloured lines; the faces already sit behind coplanar lines (kDepthBack). One overlay
-    // segment per batch segment that has edges, naming the same object.
-    void add_feature_edges(const Batch &b);
+    // A batch's feature edges (GlbOptions::feature_edge_angle_deg): one segment per batch segment that has any,
+    // naming the same object.
+    struct Edges {
+        std::vector<float> lines, faces; // GeometryDesc::positions and edge_faces
+        std::vector<uint32_t> segments;
+        std::vector<int32_t> segment_objects;
+    };
+    // Them, and which of the batch's segments are not closed surfaces (GeometryDesc::open_segments).
+    Edges find_edges(const Batch &b, std::vector<uint8_t> &open) const;
+    // Them as a line overlay, drawn like the GLB's own uncoloured lines but at the depth of their faces.
+    void add_feature_edges(const Batch &b, Edges &&edges);
 
     Renderer &r_;
     const tinygltf::Model &model_;
@@ -64,12 +75,15 @@ private:
     GlbOptions options_;
     ObjectTable &objects_;
     AnimationBuilder *animation_; // null unless GlbOptions::animations found something to animate
+    bool own_lines_ = false;      // the GLB has line primitives, which may lie on its faces
     // By (animated node or -1, topology, material, coloured lines): the merged batches first.
     std::map<std::tuple<int, int, int, bool>, Batch> batches_;
 };
 
-// feature_edges of the triangles indices[0, index_count) over `positions`, appended to `out`.
-void append_feature_edges(const std::vector<float> &positions, const uint32_t *indices, size_t index_count,
-                          float angle_deg, std::vector<float> &out);
+// feature_edges of the triangles indices[0, index_count) over `positions`, appended to `out` (none for an angle
+// of 0), and to `faces`, when given, their GeometryDesc::edge_faces. Returns whether the triangles are a closed
+// surface: along every edge as many faces run one way as the other, so they bound a volume.
+bool append_feature_edges(const std::vector<float> &positions, const uint32_t *indices, size_t index_count,
+                          float angle_deg, std::vector<float> &out, std::vector<float> *faces = nullptr);
 
 } // namespace adacpp::render::detail

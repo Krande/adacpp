@@ -22,6 +22,7 @@ namespace {
 constexpr uint32_t kHasMorph = 1u << 6;         // internal: set when the instance's geometry carries a morph target
 constexpr uint32_t kAnySegHidden = 1u << 7;     // internal: >= 1 segment of the instance is hidden
 constexpr uint32_t kConeOk = 1u << 9;           // internal: cone culling is exact for this instance (GPU culling)
+constexpr uint32_t kSegmentOpen = 1u << 2;      // internal: a segment state flag, SEGMENT_OPEN in the shader
 constexpr uint32_t kPoints = 1u << 10;          // internal: a points instance, for vs_wide
 constexpr uint32_t kDashed = 1u << 13;          // internal: a dashed lines instance (material.y dash, .z gap)
 constexpr size_t kInstanceBytes = 144;          // WGSL `Instance`
@@ -352,6 +353,7 @@ enum class MainPipe : uint8_t {
     Points,
     Wide,
     WideBlend,
+    Edge,
     TopDouble,
     TopSingle,
     TopBlendCull,
@@ -652,6 +654,10 @@ struct DeviceCache {
             label = "adacpp.wide_blend";
             vs = "vs_wide";
             blend = true;
+            break;
+        case MainPipe::Edge:
+            label = "adacpp.edge";
+            vs = "vs_edge";
             break;
         case MainPipe::TopDouble:
             label = "adacpp.top_double";
@@ -1034,8 +1040,10 @@ struct Renderer::Impl {
         uint32_t list_count = 0; // lines/points: index count
         bool has_colors = false;
         bool has_morph = false;
+        bool edge_faces = false; // lines: GeometryDesc::edge_faces were given
         std::vector<ClusterCull> clusters;
         std::vector<Range> segments;
+        std::vector<uint8_t> open_segments; // GeometryDesc::open_segments, empty when none is open
         uint64_t triangles = 0;
         float aabb[6] = {0, 0, 0, 0, 0, 0};
         float sphere[4] = {0, 0, 0, 0};
@@ -1359,11 +1367,12 @@ struct Renderer::Impl {
         return caps_enabled && !clip_planes.empty();
     }
 
-    // The instance's cut is capped: an opaque, single-sided solid the section planes cut.
+    // The instance's cut is capped: opaque solids the section planes cut. Single- or double-sided: that is how
+    // they are drawn, and most writers mark everything double-sided.
     bool cap_source(const Instance &inst, const Geometry &g) const {
         const uint32_t f = inst.desc.flags;
         return caps_active() && g.topology == Topology::Triangles && (f & kCapped) && (f & kClipped) &&
-               !(f & (kDoubleSided | kHidden | kOnTop | kTransparent));
+               !(f & (kHidden | kOnTop | kTransparent));
     }
 
     BindGroupRef make_frame_bind(WGPUBuffer frame, WGPUBuffer vis, const char *label) {
@@ -1628,7 +1637,14 @@ struct Renderer::Impl {
             // Lines have no normals: the distance along the line goes in that slot instead.
             if (desc.distances && desc.topology == Topology::Lines)
                 vtx[v * 6 + 3] = desc.distances[v];
+            // Or, for a surface's edges, the direction into one of their faces (see vs_edge).
+            if (desc.edge_faces && desc.topology == Topology::Lines)
+                std::copy(desc.edge_faces + v * 3, desc.edge_faces + v * 3 + 3, &vtx[v * 6 + 3]);
         }
+        g->edge_faces = desc.edge_faces && desc.topology == Topology::Lines;
+        if (desc.open_segments && desc.segment_count &&
+            std::any_of(desc.open_segments, desc.open_segments + desc.segment_count, [](uint8_t o) { return o != 0; }))
+            g->open_segments.assign(desc.open_segments, desc.open_segments + desc.segment_count);
         for (int k = 0; k < 3; ++k) {
             g->aabb[k] = lo[k];
             g->aabb[3 + k] = hi[k];
@@ -2033,10 +2049,14 @@ struct Renderer::Impl {
     void append_segstate(Instance *inst, std::vector<uint32_t> &out) {
         const size_t at = out.size();
         out.insert(out.end(), inst->segstate.begin(), inst->segstate.end());
-        // A segment's own emissive ramp in bits 8..15 of its flags (the shader's segstate contract).
+        const auto &open = geometry(inst->geometry).open_segments;
+        // A segment's own emissive ramp in bits 8..15 of its flags (the shader's segstate contract), and whether
+        // it is an open surface (SEGMENT_OPEN).
         for (size_t s = 0; 2 * s + 1 < inst->segstate.size(); ++s) {
             uint32_t &flags = out[at + 2 * s + 1];
-            flags &= ~0xff00u;
+            flags &= ~(0xff00u | kSegmentOpen);
+            if (s < open.size() && open[s])
+                flags |= kSegmentOpen;
             if (s < inst->seg_ramp.size() && inst->seg_ramp[s] && ramp_slot(inst->seg_ramp[s] - 1u))
                 flags |= uint32_t(inst->seg_ramp[s]) << 8;
         }
@@ -2609,7 +2629,10 @@ struct Renderer::Impl {
             const bool transparent = inst->desc.flags & kTransparent;
             const bool top = inst->desc.flags & kOnTop;
             use_geom(g);
-            if (inst->desc.line_width > 1.0f) {
+            if (g.edge_faces && !top && !transparent && !(inst->desc.flags & kUnderlay)) {
+                use(MainPipe::Edge);
+                wgpuRenderPassEncoderDraw(pass, g.list_count / 2 * 12, 1, 0, inst->gpu_index);
+            } else if (inst->desc.line_width > 1.0f) {
                 if (top)
                     use(transparent ? MainPipe::TopWideBlend : MainPipe::TopWide);
                 else
