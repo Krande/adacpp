@@ -301,8 +301,12 @@ fn vs_tri(@builtin(vertex_index) vid: u32) -> VOut {
     // An overlay's faces come towards the camera as its lines do: the same few pixels' worth of the world at
     // each corner, where the pipeline's depth bias alone is a share of each triangle's own depth and slope and
     // so differs from one triangle to the next. An overlay box on a plate a little thicker than the bias then
-    // lost to it triangle by triangle, cut into wedges that moved with the camera.
-    out.pos = in_front(inst, out.pos);
+    // lost to it triangle by triangle, cut into wedges that moved with the camera. A modelled gap wider than the
+    // pixels (a plate a few centimetres outside the box, seen close up) is the instance's depth_reach.
+    if ((inst.flags & FLAG_DEPTH_OFFSET) != 0u && out.pos.w > 0.0) {
+        let reach = max(inst.material.w, 0.0); // triangles: InstanceDesc::depth_reach
+        out.pos = vec4<f32>(out.pos.xy, min(depth_towards_by(out.pos, 2.0, reach), 1.0) * out.pos.w, out.pos.w);
+    }
     return out;
 }
 
@@ -440,13 +444,18 @@ fn vs_wide(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) ->
 // The depth (ndc) of clip-space point `c` moved `px` pixels' worth of world towards the camera: a pixel covers
 // 2 w / (P11 * height) of the world there, P11 being the length of the view-projection's y row.
 fn depth_towards(c: vec4<f32>, px: f32) -> f32 {
+    return depth_towards_by(c, px, 0.0);
+}
+
+// As depth_towards, by at least `reach` of the world (InstanceDesc::depth_reach) where that is more than `px` pixels.
+fn depth_towards_by(c: vec4<f32>, px: f32, reach: f32) -> f32 {
     let vp = frame.view_proj;
     var f = vec3<f32>(vp[0].w, vp[1].w, vp[2].w); // the view direction, a unit vector; 0 when orthographic
     if (dot(f, f) < 1e-12) {
         f = normalize(frame.light_dir.xyz);
     }
     let p11 = max(length(vec3<f32>(vp[0].y, vp[1].y, vp[2].y)), 1e-20);
-    let q = c - vp * vec4<f32>(f * (px * 2.0 * c.w / (p11 * frame.params.w)), 0.0);
+    let q = c - vp * vec4<f32>(f * max(px * 2.0 * c.w / (p11 * frame.params.w), reach), 0.0);
     return q.z / q.w;
 }
 

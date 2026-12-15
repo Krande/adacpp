@@ -1120,19 +1120,31 @@ void test_overlay_under_plate(NativeDevice &dev) {
     const float eye = 30, h = 2.5f;
     const float pixel = 2 * eye * std::tan(15 * 3.14159265f / 180) / Stage::kSize;
     const uint32_t overlay = kUnlit | kNoPick | kDepthOffset | kTransparent | kDoubleSided;
+    // (how far behind, its depth_reach, whether it shows): a modelled gap wider than the pixels shows only with a
+    // reach across it along the line of sight (3 / cos 72 degrees, under 10, on the steepest ray), and then
+    // everywhere; without one the face in front hides all of it, never a wedge.
+    const std::array<std::array<float, 3>, 4> cases = {
+        {{0.25f * pixel, 0, 1}, {0.5f * pixel, 0, 1}, {3 * pixel, 10 * pixel, 1}, {3 * pixel, 0, 0}}};
     for (const float degrees : {0.0f, 45.0f, 70.0f})
-        for (const float behind : {0.25f * pixel, 0.5f * pixel}) {
+        for (const auto &[behind, reach, shows] : cases) {
             const float turn = -degrees * 3.14159265f / 180, cs = std::cos(turn), sn = std::sin(turn);
             // The plane z = -behind turned as boxes_glb turns its boxes: (y, z) -> (y cos - z sin, y sin + z cos).
             std::vector<float> rect;
-            for (const auto &[x, y] : {std::array<float, 2>{-h, -h}, {h, -h}, {h, h}, {-h, h}})
+            // A little larger than the plate: seen at an angle, a rect behind the face is offset on screen from it.
+            const float r = 1.1f * h;
+            for (const auto &[x, y] : {std::array<float, 2>{-r, -r}, {r, -r}, {r, r}, {-r, r}})
                 rect.insert(rect.end(), {x, y * cs + behind * sn, y * sn - behind * cs});
             Stage alone(dev, -1, 1, -1, 1), s(dev, -1, 1, -1, 1);
             for (Stage *st : {&alone, &s}) {
                 st->perspective(eye, 30, kViewNear, kViewFar);
                 load_glb_bytes(st->r, boxes_glb({{-h, -h, -0.5f, h, h, 0}}, turn), GlbOptions{});
-                if (st == &s)
-                    add_shape(st->r, Topology::Triangles, rect, {0, 1, 2, 0, 2, 3}, {0, 0, 1, 0.5f}, overlay);
+                if (st == &s) {
+                    const uint32_t id =
+                        add_shape(st->r, Topology::Triangles, rect, {0, 1, 2, 0, 2, 3}, {0, 0, 1, 0.5f}, overlay);
+                    InstanceDesc d = st->r.instance_desc(id);
+                    d.depth_reach = reach;
+                    st->r.set_instance(id, d);
+                }
                 st->draw();
             }
             int hidden = 0, samples = 0;
@@ -1147,10 +1159,11 @@ void test_overlay_under_plate(NativeDevice &dev) {
                     // Half blue over the plate: its blue up, or its red down, by a good part of the way.
                     hidden += int(c[2]) - int(a[2]) < 20 && int(a[0]) - int(c[0]) < 20;
                 }
-            if (hidden)
-                std::fprintf(stderr, "  overlay under plate (%g deg, %g behind): hidden at %d of %d samples\n", degrees,
-                             behind, hidden, samples);
-            CHECK(hidden == 0);
+            const int wrong = shows > 0 ? hidden : samples - hidden;
+            if (wrong)
+                std::fprintf(stderr, "  overlay under plate (%g deg, %g behind, reach %g): %d of %d samples %s\n",
+                             degrees, behind, reach, wrong, samples, shows > 0 ? "hidden" : "shown");
+            CHECK(wrong == 0);
         }
 }
 

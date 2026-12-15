@@ -1916,7 +1916,9 @@ struct Renderer::Impl {
             }
         }
         std::memcpy(rec + 24, material, 12);
-        rec[27] = g.list_count; // lines/points: where the per-index segment ids start in `prim`
+        rec[27] = g.list_count;                // lines/points: where the per-index segment ids start in `prim`
+        if (g.topology == Topology::Triangles) // triangles have no list: InstanceDesc::depth_reach instead
+            std::memcpy(rec + 27, &inst->desc.depth_reach, 4);
         float sphere[4];
         sphere[3] = world_sphere(*inst, sphere);
         std::memcpy(rec + 28, sphere, 16);

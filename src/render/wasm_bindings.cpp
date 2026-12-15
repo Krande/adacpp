@@ -453,7 +453,18 @@ public:
         d.line_width = line_width;
         d.dash = dash;
         d.gap = gap;
-        d.render_order = renderer_->instance_desc(instance).render_order; // setInstanceRenderOrder's, kept
+        const InstanceDesc &was = renderer_->instance_desc(instance);
+        d.render_order = was.render_order; // setInstanceRenderOrder's, kept
+        d.depth_reach = was.depth_reach;   // setInstanceDepthReach's, kept
+        renderer_->set_instance(instance, d);
+    }
+    // How far an overlay's faces come towards the camera at least, in world units (InstanceDesc::depth_reach).
+    // Kept by setInstance; 0 until set.
+    void set_instance_depth_reach(uint32_t instance, float reach) {
+        InstanceDesc d = renderer_->instance_desc(instance);
+        if (d.depth_reach == reach)
+            return;
+        d.depth_reach = reach;
         renderer_->set_instance(instance, d);
     }
     // three.js' renderOrder (InstanceDesc::render_order): where a transparent or kOnTop instance comes among
@@ -820,6 +831,7 @@ EMSCRIPTEN_BINDINGS(adacpp_render) {
         .function("setInstance", &WebRenderer::set_instance)
         .function("setInstanceMatrix", &WebRenderer::set_instance_matrix)
         .function("setInstanceRenderOrder", &WebRenderer::set_instance_render_order)
+        .function("setInstanceDepthReach", &WebRenderer::set_instance_depth_reach)
         .function("instanceMatrix", &WebRenderer::instance_matrix)
         .function("animationCount", &WebRenderer::animation_count)
         .function("animationName", &WebRenderer::animation_name)

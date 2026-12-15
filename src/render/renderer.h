@@ -180,6 +180,12 @@ struct InstanceDesc {
     // ones (ascending render_order, the opaque before the transparent, then by id). Opaque instances are
     // depth-tested and drawn in id order whatever it is.
     float render_order = 0.0f;
+    // kDepthOffset triangles: how far, in world units, the overlay comes towards the camera at least. It always
+    // comes two pixels' worth (enough for a face it lies on); this is for a modelled gap it should win across at
+    // any zoom, such as a box drawn over a model whose plates lie a few centimetres outside it. It is measured along
+    // the line of sight: a gap d square to the face, seen at an angle a from square on, takes d / cos(a). 0 = pixels
+    // only.
+    float depth_reach = 0.0f;
     // Light the surface gives off, added after the lighting: linear RGB times strength, above 1 for a glow
     // (kept by PostSettings::hdr, and bloomed). `emissive_ramp` (add_emissive_ramp; kNoRamp = none) makes it
     // change over time instead, and replaces `emissive`.
