@@ -84,7 +84,7 @@ const FLAG_MORPH_RELATIVE: u32 = 32u;
 const FLAG_HAS_MORPH: u32 = 64u;
 const FLAG_POINTS: u32 = 1024u; // internal: a points instance (vs_wide draws squares, not segments)
 const FLAG_CLIPPED: u32 = 2048u;
-const FLAG_DEPTH_OFFSET: u32 = 4096u; // lines and points: see in_front()
+const FLAG_DEPTH_OFFSET: u32 = 4096u; // overlays (faces, lines, points): see in_front()
 const FLAG_DASHED: u32 = 8192u; // internal: dashed lines
 const SEGMENT_MATTE: u32 = 2u; // segment state flag: the colour override is a matte surface
 const SEGMENT_OPEN: u32 = 4u;  // segment state flag, set by the renderer: not a closed surface, so never capped
@@ -296,7 +296,14 @@ fn vs_tri(@builtin(vertex_index) vid: u32) -> VOut {
         dead.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0); // all three corners equal: zero-area, outside the clip volume
         return dead;
     }
-    return shade_vertex(instances[at.x], tri_corner(at, at.w), i32(prim[at.y + 2u]));
+    let inst = instances[at.x];
+    var out = shade_vertex(inst, tri_corner(at, at.w), i32(prim[at.y + 2u]));
+    // An overlay's faces come towards the camera as its lines do: the same few pixels' worth of the world at
+    // each corner, where the pipeline's depth bias alone is a share of each triangle's own depth and slope and
+    // so differs from one triangle to the next. An overlay box on a plate a little thicker than the bias then
+    // lost to it triangle by triangle, cut into wedges that moved with the camera.
+    out.pos = in_front(inst, out.pos);
+    return out;
 }
 
 @vertex
