@@ -1113,6 +1113,60 @@ void test_edges_under_plate(NativeDevice &dev) {
             }
 }
 
+// A see-through overlay face (kDepthOffset) a little behind a model face, as a cell box lies just inside the plate
+// modelled over it: the overlay shows over the whole face, at any angle. A depth bias worked out triangle by
+// triangle let the plate win on some of the overlay's triangles, which cut it into wedges.
+void test_overlay_under_plate(NativeDevice &dev) {
+    const float eye = 30, h = 2.5f;
+    const float pixel = 2 * eye * std::tan(15 * 3.14159265f / 180) / Stage::kSize;
+    const uint32_t overlay = kUnlit | kNoPick | kDepthOffset | kTransparent | kDoubleSided;
+    // (how far behind, its depth_reach, whether it shows): a modelled gap wider than the pixels shows only with a
+    // reach across it along the line of sight (3 / cos 72 degrees, under 10, on the steepest ray), and then
+    // everywhere; without one the face in front hides all of it, never a wedge.
+    const std::array<std::array<float, 3>, 4> cases = {
+        {{0.25f * pixel, 0, 1}, {0.5f * pixel, 0, 1}, {3 * pixel, 10 * pixel, 1}, {3 * pixel, 0, 0}}};
+    for (const float degrees : {0.0f, 45.0f, 70.0f})
+        for (const auto &[behind, reach, shows] : cases) {
+            const float turn = -degrees * 3.14159265f / 180, cs = std::cos(turn), sn = std::sin(turn);
+            // The plane z = -behind turned as boxes_glb turns its boxes: (y, z) -> (y cos - z sin, y sin + z cos).
+            std::vector<float> rect;
+            // A little larger than the plate: seen at an angle, a rect behind the face is offset on screen from it.
+            const float r = 1.1f * h;
+            for (const auto &[x, y] : {std::array<float, 2>{-r, -r}, {r, -r}, {r, r}, {-r, r}})
+                rect.insert(rect.end(), {x, y * cs + behind * sn, y * sn - behind * cs});
+            Stage alone(dev, -1, 1, -1, 1), s(dev, -1, 1, -1, 1);
+            for (Stage *st : {&alone, &s}) {
+                st->perspective(eye, 30, kViewNear, kViewFar);
+                load_glb_bytes(st->r, boxes_glb({{-h, -h, -0.5f, h, h, 0}}, turn), GlbOptions{});
+                if (st == &s) {
+                    const uint32_t id =
+                        add_shape(st->r, Topology::Triangles, rect, {0, 1, 2, 0, 2, 3}, {0, 0, 1, 0.5f}, overlay);
+                    InstanceDesc d = st->r.instance_desc(id);
+                    d.depth_reach = reach;
+                    st->r.set_instance(id, d);
+                }
+                st->draw();
+            }
+            int hidden = 0, samples = 0;
+            for (int i = 0; i <= 170; ++i)
+                for (int k = 0; k <= 170; ++k) {
+                    const float u = -0.85f + 0.01f * float(i), v = -0.85f + 0.01f * float(k);
+                    s.plane_z = v * h * sn;
+                    const auto px = s.pixel_of(u * h, v * h * cs);
+                    const uint8_t *a = &alone.image[(size_t(px[1]) * Stage::kSize + px[0]) * 4];
+                    const uint8_t *c = &s.image[(size_t(px[1]) * Stage::kSize + px[0]) * 4];
+                    ++samples;
+                    // Half blue over the plate: its blue up, or its red down, by a good part of the way.
+                    hidden += int(c[2]) - int(a[2]) < 20 && int(a[0]) - int(c[0]) < 20;
+                }
+            const int wrong = shows > 0 ? hidden : samples - hidden;
+            if (wrong)
+                std::fprintf(stderr, "  overlay under plate (%g deg, %g behind, reach %g): %d of %d samples %s\n",
+                             degrees, behind, reach, wrong, samples, shows > 0 ? "hidden" : "shown");
+            CHECK(wrong == 0);
+        }
+}
+
 // Feature edges seen from where their faces are all but edge-on, or running past the camera: a line stays where its
 // edge is. Every line is drawn along one of a box's own edges, so nothing shows away from the boxes.
 void test_edges_stay_put(NativeDevice &dev) {
@@ -2170,6 +2224,7 @@ int main() {
     test_edges_on_faces(*dev);
     test_edges_under_plate(*dev);
     test_edges_stay_put(*dev);
+    test_overlay_under_plate(*dev);
     test_occlusion(*dev);
     test_section_caps(*dev);
     test_glb_caps(*dev);
