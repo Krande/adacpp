@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.58.3 (2026-12-15)
+
+### Bug Fixes
+
+- Feature edges stay behind thin plates, and double-sided solids get section caps
+  ([#111](https://github.com/Krande/adacpp/pull/111),
+  [`2ac3daa`](https://github.com/Krande/adacpp/commit/2ac3daa8fb7be17658255ed88481c7eca48645fc))
+
+
 ## v0.58.2 (2026-12-14)
 
 ### Bug Fixes
