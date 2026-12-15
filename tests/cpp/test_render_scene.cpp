@@ -1123,7 +1123,8 @@ void test_edges_stay_put(NativeDevice &dev) {
     int stray = 0;
     for (int k = 0; k < 400; ++k) {
         // The camera at (0, 0, 10) looks along the planes x = e and y = e: the boxes' sides there are edge-on.
-        const float e = (k % 20 - 10) * 1e-4f, turn = float(k / 20 - 10) * 2e-4f;
+        const int row = k / 20; // 20 offsets per turn
+        const float e = float(k % 20 - 10) * 1e-4f, turn = float(row - 10) * 2e-4f;
         Stage s(dev, -1, 1, -1, 1);
         s.perspective(10, 60, kViewNear, kViewFar);
         load_glb_bytes(s.r,
