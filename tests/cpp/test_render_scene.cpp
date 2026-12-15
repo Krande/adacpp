@@ -1041,8 +1041,9 @@ Bytes boxes_glb(const std::vector<std::array<float, 6>> &boxes, float turn = 0.0
         for (int i = 0; i < count; ++i)
             idx.push_back(base + faces[i]);
         const std::string n(1, char('a' + b)), sep = b ? "," : "";
-        names += sep + "\"" + n + "\":[\"" + n + "\",\"*\"]";
-        ranges += sep + "\"" + n + "\":[" + std::to_string(first) + "," + std::to_string(count) + "]";
+        names.append(sep).append("\"").append(n).append("\":[\"").append(n).append("\",\"*\"]");
+        ranges.append(sep).append("\"").append(n).append("\":[").append(std::to_string(first)).append(",");
+        ranges.append(std::to_string(count)).append("]");
     }
     GlbBuilder g;
     const int p = g.floats(pos, "VEC3", 3), i = g.indices(idx);
@@ -1078,8 +1079,9 @@ void test_edges_under_plate(NativeDevice &dev) {
                     st->draw();
                 }
                 int shown = 0, samples = 0, missing = 0;
-                for (float u = -0.85f; u <= 0.85f; u += 0.01f)
-                    for (float v = -0.85f; v <= 0.85f; v += 0.01f) {
+                for (int i = 0; i <= 170; ++i)
+                    for (int k = 0; k <= 170; ++k) {
+                        const float u = -0.85f + 0.01f * float(i), v = -0.85f + 0.01f * float(k);
                         const float y = v * h * std::cos(turn), z = v * h * std::sin(turn);
                         s.plane_z = z;
                         const auto px = s.pixel_of(u * h, y);
@@ -1088,8 +1090,9 @@ void test_edges_under_plate(NativeDevice &dev) {
                         shown += !pixel_is(s, px, c[0], c[1], c[2], 4);
                     }
                 // The outline: red in some pixel next to where each side runs.
-                for (float t = -0.9f; t <= 0.9f; t += 0.05f)
-                    for (const auto &q : {std::array<float, 2>{t, -1}, {t, 1}, {-1, t}, {1, t}}) {
+                for (int i = 0; i <= 36; ++i)
+                    for (const float t = -0.9f + 0.05f * float(i);
+                         const auto &q : {std::array<float, 2>{t, -1}, {t, 1}, {-1, t}, {1, t}}) {
                         s.plane_z = q[1] * h * std::sin(turn);
                         const auto px = s.pixel_of(q[0] * h, q[1] * h * std::cos(turn));
                         bool red = false;
@@ -1120,7 +1123,7 @@ void test_edges_stay_put(NativeDevice &dev) {
     int stray = 0;
     for (int k = 0; k < 400; ++k) {
         // The camera at (0, 0, 10) looks along the planes x = e and y = e: the boxes' sides there are edge-on.
-        const float e = (k % 20 - 10) * 1e-4f, turn = (k / 20 - 10) * 2e-4f;
+        const float e = (k % 20 - 10) * 1e-4f, turn = float(k / 20 - 10) * 2e-4f;
         Stage s(dev, -1, 1, -1, 1);
         s.perspective(10, 60, kViewNear, kViewFar);
         load_glb_bytes(s.r,
@@ -1132,8 +1135,9 @@ void test_edges_stay_put(NativeDevice &dev) {
                        options);
         s.draw();
         // Between the boxes: x from 1 to 4 and -4 to -1 at depth 10, the upper left and lower right clear of them.
-        for (float x = 1.0f; x <= 1.9f; x += 0.1f)
-            for (float y = 1.0f; y <= 5.0f; y += 0.05f) {
+        for (int i = 0; i <= 9; ++i)
+            for (int j = 0; j <= 80; ++j) {
+                const float x = 1.0f + 0.1f * float(i), y = 1.0f + 0.05f * float(j);
                 stray += !pixel_is(s, s.pixel_of(x, y), 10, 20, 30, 1);
                 stray += !pixel_is(s, s.pixel_of(-x, -y), 10, 20, 30, 1);
             }
