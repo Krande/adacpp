@@ -84,8 +84,10 @@ const FLAG_MORPH_RELATIVE: u32 = 32u;
 const FLAG_HAS_MORPH: u32 = 64u;
 const FLAG_POINTS: u32 = 1024u; // internal: a points instance (vs_wide draws squares, not segments)
 const FLAG_CLIPPED: u32 = 2048u;
+const FLAG_DEPTH_OFFSET: u32 = 4096u; // lines and points: see in_front()
 const FLAG_DASHED: u32 = 8192u; // internal: dashed lines
 const SEGMENT_MATTE: u32 = 2u; // segment state flag: the colour override is a matte surface
+const SEGMENT_OPEN: u32 = 4u;  // segment state flag, set by the renderer: not a closed surface, so never capped
 const FLAG_UNDERLAY: u32 = 32768u; // lines under the model (a ground grid): drawn first and pushed back
 const FLAG_CAPPED: u32 = 65536u; // its cut is capped; the renderer picks the instances, the shaders do not read it
 const FLAG_ON_TOP: u32 = 131072u; // drawn last with no depth test; the renderer picks the pipeline, as above
@@ -273,7 +275,9 @@ fn tri_at(vid: u32) -> vec4<u32> {
         return vec4<u32>(NONE);
     }
     let t = prim[cl + 1u] + tri * 3u;
-    if ((segstate[(instances[ii].seg_base + prim[t + 2u]) * 2u + 1u] & 1u) != 0u) {
+    // Hidden; or, in a cap pass, an open surface: it has no inside to count.
+    let skip = select(1u, 1u | SEGMENT_OPEN, frame.clip_info.y != 0u);
+    if ((segstate[(instances[ii].seg_base + prim[t + 2u]) * 2u + 1u] & skip) != 0u) {
         return vec4<u32>(NONE);
     }
     return vec4<u32>(ii, t, prim[cl], local % 3u);
@@ -354,7 +358,7 @@ fn vs_list(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) ->
         return dead;
     }
     var out = shade_vertex(inst, prim[vid], i32(seg));
-    out.pos = underlay(inst, out.pos, out.world);
+    out.pos = in_front(inst, underlay(inst, out.pos, out.world));
     return out;
 }
 
@@ -387,7 +391,7 @@ fn vs_wide(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) ->
         }
         let offset = vec2<f32>(along * 2.0 - 1.0, side) * half_px;
         c = vec4<f32>(c.xy + offset * 2.0 / viewport * c.w, c.z, c.w);
-        out.pos = underlay(inst, c, out.world);
+        out.pos = in_front(inst, underlay(inst, c, out.world));
         return out;
     }
     let ib = item * 2u + 1u;
@@ -421,8 +425,179 @@ fn vs_wide(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) ->
     // Pixels -> clip space at this vertex's depth.
     c = vec4<f32>(c.xy + offset * 2.0 / viewport * c.w, c.z, c.w);
     var out = shade_vertex_at(inst, vi, i32(seg), wp, c);
-    out.pos = underlay(inst, c, out.world);
+    out.pos = in_front(inst, underlay(inst, c, out.world));
     return out;
+}
+)WGSL"
+    R"WGSL(
+// The depth (ndc) of clip-space point `c` moved `px` pixels' worth of world towards the camera: a pixel covers
+// 2 w / (P11 * height) of the world there, P11 being the length of the view-projection's y row.
+fn depth_towards(c: vec4<f32>, px: f32) -> f32 {
+    let vp = frame.view_proj;
+    var f = vec3<f32>(vp[0].w, vp[1].w, vp[2].w); // the view direction, a unit vector; 0 when orthographic
+    if (dot(f, f) < 1e-12) {
+        f = normalize(frame.light_dir.xyz);
+    }
+    let p11 = max(length(vec3<f32>(vp[0].y, vp[1].y, vp[2].y)), 1e-20);
+    let q = c - vp * vec4<f32>(f * (px * 2.0 * c.w / (p11 * frame.params.w)), 0.0);
+    return q.z / q.w;
+}
+
+// A FLAG_DEPTH_OFFSET line or point lies on a face it should win over (an overlay), but knows nothing of it: it
+// comes a little towards the camera. Enough for a face up to about 75 degrees from square on; unlike a share of
+// the face's slope it stays a few pixels' worth of the world, so it does not come through what is well in front.
+fn in_front(inst: Instance, c: vec4<f32>) -> vec4<f32> {
+    if ((inst.flags & FLAG_DEPTH_OFFSET) == 0u || c.w <= 0.0) {
+        return c;
+    }
+    return vec4<f32>(c.xy, min(depth_towards(c, 2.0), 1.0) * c.w, c.w);
+}
+
+// A feature edge (GeometryDesc::edge_faces) at the depth of the faces it belongs to, so it draws cleanly on them
+// with the faces left where they are. Pushing the faces back instead has to be by their depth slope over a pixel,
+// and seen at a low angle that is more than a plate is thick: what lies right under the plate came through it.
+//
+// The line is two strips, one to each side of the edge on screen. Across a strip the depth follows the edge's own
+// face on that side, the nearer if both are there, as far as that face goes. Those are points of the model's own
+// surface, so whatever hides the surface hides the edge. Where no face is on one side (a silhouette) there is no
+// telling what the line would lie on there (the plate a web stands on, or the one on top of it), so that strip is
+// left out and the other is drawn twice as wide instead.
+//
+// EDGE_SLOPE: a share of a pixel's depth slope, for the rasteriser snapping corners to 1/256 pixel, up to
+// EDGE_SLOPE_MAX pixels' worth of the world (a face seen almost edge-on has no end of slope);
+// EDGE_PULL: a few float roundings of the depth.
+const EDGE_SLOPE: f32 = 0.012;
+const EDGE_SLOPE_MAX: f32 = 0.08;
+const EDGE_PULL: f32 = 2e-6;
+// How far a strip's outer corners may lean along the edge, in strip widths: faces skewed on screen up to 76 degrees.
+const EDGE_LEAN: f32 = 4.0;
+
+// d(ndc) along world direction `d` at clip-space point `c`.
+fn ndc_along(d: vec3<f32>, c: vec4<f32>) -> vec3<f32> {
+    let q = frame.view_proj * vec4<f32>(d, 0.0);
+    return (q.xyz - c.xyz / c.w * q.w) / c.w;
+}
+
+struct EdgeFace {
+    ok: bool,       // the face is there and not seen edge-on
+    st: vec2<f32>,  // the strip's outer side, in the face's plane: along the edge, and into the face (world lengths)
+    a: vec3<f32>,   // ndc_along the edge
+    bz: f32,        // d(depth) into the face
+    extent: f32,    // how far the face goes
+    slope: f32,     // its depth slope over a pixel
+};
+
+// `a`: ndc_along the edge. `offset`: from the edge to the strip's outer side, in ndc.
+fn edge_face(d: vec3<f32>, a: vec3<f32>, offset: vec2<f32>, c: vec4<f32>) -> EdgeFace {
+    var f: EdgeFace;
+    f.extent = length(d);
+    if (f.extent < 1e-12) {
+        return f;
+    }
+    let b = ndc_along(d / f.extent, c);
+    let det = a.x * b.y - b.x * a.y;
+    if (abs(det) <= 1e-3 * length(a.xy) * length(b.xy)) {
+        return f;
+    }
+    f.ok = true;
+    f.st = vec2<f32>(offset.x * b.y - b.x * offset.y, a.x * offset.y - offset.x * a.y) / det;
+    f.a = a;
+    f.bz = b.z;
+    let grad = vec2<f32>(a.z * b.y - b.z * a.y, a.x * b.z - b.x * a.z) / det;
+    f.slope = abs(grad.x) * 2.0 / frame.params.z + abs(grad.y) * 2.0 / frame.params.w;
+    return f;
+}
+
+// Where the strip's outer corner goes, `k` strips' width out: how far along the edge on screen (ndc xy), and the
+// depth there from the edge's (z). Straight out from the edge's end is past the end of the face if the face leans
+// the other way on screen, and that may be through the plate on top of it: so the corner leans with the face, by
+// up to `lean` pixels, and takes the depth of the point of the face that is as far in as that; or, where the
+// face's plane goes on away from the camera past the end of the face, the plane's, which is the farther.
+fn edge_corner(f: EdgeFace, k: f32, lean: f32) -> vec3<f32> {
+    let st = f.st * k;
+    let leans = abs(st.x) * length(f.a.xy * 0.5 * frame.params.zw);
+    let share = 1.0 / max(1.0, max(abs(st.y) / max(f.extent, 1e-20), leans / lean));
+    let plane = st.x * (1.0 - share) * f.a.z + st.y * f.bz;
+    return vec3<f32>(-st.x * share * f.a.xy, min(st.y * share * f.bz, plane));
+}
+
+@vertex
+fn vs_edge(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) -> VOut {
+    let inst = instances[ii];
+    let item = vid / 12u;
+    let side = select(-1.0, 1.0, vid % 12u >= 6u);
+    let corner = vid % 6u;
+    let use_b = corner == 1u || corner == 2u || corner == 4u; // which end
+    let outer = corner == 2u || corner == 4u || corner == 5u;
+    var dead: VOut;
+    dead.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    let seg = prim[bitcast<u32>(inst.material.w) + item * 2u];
+    if ((segstate[(inst.seg_base + seg) * 2u + 1u] & 1u) != 0u) {
+        return dead;
+    }
+    let via = prim[item * 2u];
+    let vib = prim[item * 2u + 1u];
+    let wa = vertex_world(inst, via);
+    let wb = vertex_world(inst, vib);
+    var ca = frame.view_proj * wa;
+    var cb = frame.view_proj * wb;
+    let na = ca.w - ca.z; // in front of the near plane: see vs_wide
+    let nb = cb.w - cb.z;
+    if (na < 0.0 && nb < 0.0) {
+        return dead;
+    }
+    if (na < 0.0) {
+        ca = mix(ca, cb, na / (na - nb));
+    } else if (nb < 0.0) {
+        cb = mix(cb, ca, nb / (nb - na));
+    }
+    let viewport = frame.params.zw;
+    var dir = (cb.xy / cb.w - ca.xy / ca.w) * viewport;
+    if (dot(dir, dir) < 1e-12) {
+        dir = vec2<f32>(1.0, 0.0);
+    }
+    dir = normalize(dir);
+    let half_px = 0.5 * max(inst.material.x, 1.0);
+    let offset = vec2<f32>(-dir.y, dir.x) * side * half_px * 2.0 / viewport;
+    let c = select(ca, cb, use_b);
+
+    let along = wb.xyz - wa.xyz;
+    let unit = along / max(length(along), 1e-20);
+    // The faces' inward directions are in the normal slots of the edge's two ends.
+    let d0 = (inst.model * vec4<f32>(vtx[via * 6u + 3u], vtx[via * 6u + 4u], vtx[via * 6u + 5u], 0.0)).xyz;
+    let d1 = (inst.model * vec4<f32>(vtx[vib * 6u + 3u], vtx[vib * 6u + 4u], vtx[vib * 6u + 5u], 0.0)).xyz;
+    // Which face the strip follows, worked out at one place, the farther end, for all its corners: decided at each,
+    // rounding can tell a face seen nearly edge-on differently at the two ends, and tears the strip apart.
+    let far = select(ca, cb, cb.w > ca.w);
+    let a_far = ndc_along(unit, far);
+    let f0 = edge_face(d0, a_far, offset, far);
+    let f1 = edge_face(d1, a_far, offset, far);
+    let here0 = f0.ok && f0.st.y > 0.0;
+    let here1 = f1.ok && f1.st.y > 0.0;
+    let there = (f0.ok && f0.st.y <= 0.0) || (f1.ok && f1.st.y <= 0.0);
+    if (!here0 && !here1 && there) {
+        return dead;
+    }
+    var wide = 1.0;
+    var at = vec3<f32>(0.0);
+    var slope = 0.0;
+    if (here0 || here1) {
+        wide = select(2.0, 1.0, there);
+        let lean = EDGE_LEAN * wide * half_px;
+        let first = here0 && (!here1 || edge_corner(f0, wide, lean).z >= edge_corner(f1, wide, lean).z);
+        let f = edge_face(select(d1, d0, first), ndc_along(unit, c), offset, c);
+        if (f.ok && f.st.y > 0.0) {
+            at = edge_corner(f, wide, lean);
+            slope = f.slope;
+        }
+    }
+    let z = c.z / c.w;
+    let pull = min(EDGE_SLOPE * slope, depth_towards(c, EDGE_SLOPE_MAX) - z) +
+               max(EDGE_PULL * z, select(0.0, 2.4e-7, frame.clip_info.w != 0u));
+    let depth = clamp(z + pull + select(0.0, at.z, outer), 0.0, 1.0);
+    let xy = c.xy + select(vec2<f32>(0.0), offset * wide + at.xy, outer) * c.w;
+    return shade_vertex_at(inst, select(via, vib, use_b), i32(seg), select(wa, wb, use_b),
+                           vec4<f32>(xy, depth * c.w, c.w));
 }
 
 @vertex

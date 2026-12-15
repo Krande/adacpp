@@ -426,12 +426,13 @@ void test_feature_edge_objects(NativeDevice &dev) {
     hidden.flags |= kHidden;
     s.r.set_instance(faces->instance, hidden);
     s.draw();
-    CHECK(s.shows(-1, -0.5f, 0, 0, 0) && s.shows(1, -0.5f, 0, 0, 0));
+    // An outline is drawn on its object's side of the edge, none of it outside.
+    CHECK(s.shows(-0.96f, -0.5f, 0, 0, 0) && s.shows(0.96f, -0.5f, 0, 0, 0) && s.background(1.04f, -0.5f));
     // Hiding "a" hides its outline; b's stays.
     const uint32_t states[4] = {0, kSegmentHidden, 0, 0};
     s.r.set_segment_states(edges->instance, states, 2);
     s.draw();
-    CHECK(s.background(-1, -0.5f) && s.shows(1, -0.5f, 0, 0, 0) && s.shows(0, -0.5f, 0, 0, 0));
+    CHECK(s.background(-0.96f, -0.5f) && s.shows(0.96f, -0.5f, 0, 0, 0) && s.shows(0.04f, -0.5f, 0, 0, 0));
 }
 
 // A translation far from the origin, as text for a GLB and as the double it parses to.
@@ -1017,6 +1018,153 @@ void test_edges_on_faces(NativeDevice &dev) {
             CHECK(edge_missing == 0);
             CHECK(hidden_shown == 0);
         }
+}
+
+// A mesh of boxes ([x0, y0, z0, x1, y1, z1] each, a draw range per box named "a", "b", ...) as a GLB with one
+// double-sided material, each corner turned by `turn` radians about x. `open`: the box left without its top.
+Bytes boxes_glb(const std::vector<std::array<float, 6>> &boxes, float turn = 0.0f, int open = -1) {
+    const uint32_t faces[36] = {0, 2, 1, 0, 3, 2, 0, 1, 5, 0, 5, 4, 3, 7, 6, 3, 6, 2,
+                                0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5, 4, 5, 6, 4, 6, 7};
+    std::vector<float> pos;
+    std::vector<uint32_t> idx;
+    std::string names, ranges;
+    for (size_t b = 0; b < boxes.size(); ++b) {
+        const auto &x = boxes[b];
+        const uint32_t base = uint32_t(pos.size() / 3), first = uint32_t(idx.size());
+        for (int c = 0; c < 8; ++c) {
+            const float y = x[(c & 2) ? 4 : 1], z = x[(c & 4) ? 5 : 2];
+            pos.push_back(x[((c + 1) & 2) ? 3 : 0]);
+            pos.push_back(y * std::cos(turn) - z * std::sin(turn));
+            pos.push_back(y * std::sin(turn) + z * std::cos(turn));
+        }
+        const int count = int(b) == open ? 30 : 36;
+        for (int i = 0; i < count; ++i)
+            idx.push_back(base + faces[i]);
+        const std::string n(1, char('a' + b)), sep = b ? "," : "";
+        names.append(sep).append("\"").append(n).append("\":[\"").append(n).append("\",\"*\"]");
+        ranges.append(sep).append("\"").append(n).append("\":[").append(std::to_string(first)).append(",");
+        ranges.append(std::to_string(count)).append("]");
+    }
+    GlbBuilder g;
+    const int p = g.floats(pos, "VEC3", 3), i = g.indices(idx);
+    return g.finish(R"("scene":0,"scenes":[{"nodes":[0],"extras":{"id_hierarchy":{)" + names +
+                    R"(},"draw_ranges_n":{)" + ranges +
+                    R"(}}}],"nodes":[{"name":"n","mesh":0}],"materials":[{"doubleSided":true,
+        "pbrMetallicRoughness":{"baseColorFactor":[0.5,0.5,0.5,1],"metallicFactor":0}}],
+        "meshes":[{"primitives":[{"material":0,"attributes":{"POSITION":)" +
+                    std::to_string(p) + R"(},"indices":)" + std::to_string(i) + "}]}]");
+}
+
+// A plate thinner than a pixel on two beams, seen from above at ever lower angles: none of the beams' edges,
+// which run along the plate's underside, comes through it, and the plate's own outline is whole.
+void test_edges_under_plate(NativeDevice &dev) {
+    const float eye = 30, h = 2.5f;
+    const float pixel = 2 * eye * std::tan(15 * 3.14159265f / 180) / Stage::kSize;
+    for (const float width : {1.0f, 2.0f})
+        for (const float degrees : {0.0f, 45.0f, 70.0f, 80.0f})
+            for (const float thick : {0.1f * pixel, 0.5f * pixel}) {
+                const std::vector<std::array<float, 6>> plate = {{-h, -h, -thick, h, h, 0}};
+                auto all = plate;
+                all.push_back({-0.05f, -0.9f * h, -0.5f, 0.05f, 0.9f * h, -thick});
+                all.push_back({-0.9f * h, -0.05f, -0.5f, 0.9f * h, 0.05f, -thick});
+                const float turn = -degrees * 3.14159265f / 180;
+                GlbOptions options;
+                options.feature_edge_angle_deg = 30.0f;
+                options.line_color = {1, 0, 0, 1};
+                options.line_width = width;
+                Stage alone(dev, -1, 1, -1, 1), s(dev, -1, 1, -1, 1);
+                for (Stage *st : {&alone, &s}) {
+                    st->perspective(eye, 30, kViewNear, kViewFar);
+                    load_glb_bytes(st->r, boxes_glb(st == &s ? all : plate, turn), options);
+                    st->draw();
+                }
+                int shown = 0, samples = 0, missing = 0;
+                for (int i = 0; i <= 170; ++i)
+                    for (int k = 0; k <= 170; ++k) {
+                        const float u = -0.85f + 0.01f * float(i), v = -0.85f + 0.01f * float(k);
+                        const float y = v * h * std::cos(turn), z = v * h * std::sin(turn);
+                        s.plane_z = z;
+                        const auto px = s.pixel_of(u * h, y);
+                        const uint8_t *c = &alone.image[(size_t(px[1]) * Stage::kSize + px[0]) * 4];
+                        ++samples;
+                        shown += !pixel_is(s, px, c[0], c[1], c[2], 4);
+                    }
+                // The outline: red in some pixel next to where each side runs.
+                for (int i = 0; i <= 36; ++i)
+                    for (const float t = -0.9f + 0.05f * float(i);
+                         const auto &q : {std::array<float, 2>{t, -1}, {t, 1}, {-1, t}, {1, t}}) {
+                        s.plane_z = q[1] * h * std::sin(turn);
+                        const auto px = s.pixel_of(q[0] * h, q[1] * h * std::cos(turn));
+                        bool red = false;
+                        for (int dx = -1; dx <= 1; ++dx)
+                            for (int dy = -1; dy <= 1; ++dy) {
+                                const uint8_t *c = &s.image[(size_t(px[1] + dy) * Stage::kSize + px[0] + dx) * 4];
+                                red |= c[0] > c[1] + 60;
+                            }
+                        missing += !red;
+                    }
+                if (shown || missing)
+                    std::fprintf(stderr,
+                                 "  under plate (%g px wide, %g deg, %g thick): %d of %d samples show what is below, "
+                                 "%d of the outline missing\n",
+                                 width, degrees, thick, shown, samples, missing);
+                CHECK(shown == 0);
+                CHECK(missing == 0);
+            }
+}
+
+// Feature edges seen from where their faces are all but edge-on, or running past the camera: a line stays where its
+// edge is. Every line is drawn along one of a box's own edges, so nothing shows away from the boxes.
+void test_edges_stay_put(NativeDevice &dev) {
+    GlbOptions options;
+    options.feature_edge_angle_deg = 30.0f;
+    options.line_color = {1, 0, 0, 1};
+    options.line_width = 1.5f;
+    int stray = 0;
+    for (int k = 0; k < 400; ++k) {
+        // The camera at (0, 0, 10) looks along the planes x = e and y = e: the boxes' sides there are edge-on.
+        const int row = k / 20; // 20 offsets per turn
+        const float e = float(k % 20 - 10) * 1e-4f, turn = float(row - 10) * 2e-4f;
+        Stage s(dev, -1, 1, -1, 1);
+        s.perspective(10, 60, kViewNear, kViewFar);
+        load_glb_bytes(s.r,
+                       boxes_glb({{e, -2, -3, e + 0.5f, e, 2},
+                                  {e - 0.5f, e, -3, e, 2, 2},
+                                  {8, e, -40, 8.5f, e + 1, 30}, // past the camera, to its right
+                                  {-9, -30, -8, -8.5f, e, 30}}, // and to its left
+                                 turn),
+                       options);
+        s.draw();
+        // Between the boxes: x from 1 to 4 and -4 to -1 at depth 10, the upper left and lower right clear of them.
+        for (int i = 0; i <= 9; ++i)
+            for (int j = 0; j <= 80; ++j) {
+                const float x = 1.0f + 0.1f * float(i), y = 1.0f + 0.05f * float(j);
+                stray += !pixel_is(s, s.pixel_of(x, y), 10, 20, 30, 1);
+                stray += !pixel_is(s, s.pixel_of(-x, -y), 10, 20, 30, 1);
+            }
+    }
+    if (stray)
+        std::fprintf(stderr, "  edges that stray: %d samples\n", stray);
+    CHECK(stray == 0);
+}
+
+// GlbOptions::section_caps on a double-sided material: the closed object's cut is filled, the open one's is not,
+// and neither upsets the other.
+void test_glb_caps(NativeDevice &dev) {
+    Stage s(dev, -3, 3, -3, 3);
+    GlbOptions options;
+    options.section_caps = true;
+    options.feature_edge_angle_deg = 30.0f;
+    load_glb_bytes(s.r, boxes_glb({{-2, -1, -1, -0.5f, 1, 1}, {0.5f, -1, -1, 2, 1, 1}}, 0.0f, 1), options);
+    const float plane[4] = {0, 0, -1, 0}; // keeps z < 0
+    s.r.set_clip_planes(plane, 1);
+    s.r.set_section_cap_color(1, 0, 0);
+    s.r.set_section_caps(true);
+    s.draw();
+    const auto solid = s.at(-1.25f, 0), shell = s.at(1.25f, 0);
+    CHECK(solid[0] > 100 && solid[1] < 40 && solid[2] < 40);
+    CHECK(shell[0] == shell[1] && shell[0] > 30); // its inside
+    CHECK(s.background(0, 0));
 }
 
 // Two-pass occlusion culling (2M+ triangles): the depth pyramid holds the farthest depth of each block, so a
@@ -2020,8 +2168,11 @@ int main() {
     test_quads(*dev);
     test_depth_far(*dev);
     test_edges_on_faces(*dev);
+    test_edges_under_plate(*dev);
+    test_edges_stay_put(*dev);
     test_occlusion(*dev);
     test_section_caps(*dev);
+    test_glb_caps(*dev);
     test_underlay(*dev, false);
     test_transparency(*dev);
     test_lit_overlay(*dev);
@@ -2042,6 +2193,8 @@ int main() {
                     wgpuDeviceHasFeature(dev->device(), WGPUFeatureName_Depth32FloatStencil8) ? "yes" : "no",
                     wgpuDeviceHasFeature(plain.device(), WGPUFeatureName_Depth32FloatStencil8) ? "yes" : "no");
         test_section_caps(plain);
+        test_glb_caps(plain);
+        test_edges_under_plate(plain);
         test_underlay(plain, true);
     }
     std::printf("%d checks, %d failed\n", checks, failures);

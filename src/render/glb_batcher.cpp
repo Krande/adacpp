@@ -158,6 +158,17 @@ void Batcher::flush(Batch &b) {
     gd.index_count = b.indices.size();
     gd.segments = b.segments.data();
     gd.segment_count = b.segments.size() / 2;
+    std::vector<uint8_t> open;
+    Edges edges;
+    if (b.topology == Topology::Triangles)
+        edges = find_edges(b, open);
+    // A single-sided material says the surface has an inside; a double-sided one says nothing (most writers mark
+    // everything so): there the mesh has to be closed.
+    const bool says_solid = b.material >= 0 && !model_.materials.at(b.material).doubleSided;
+    const bool solid = b.topology == Topology::Triangles && options_.section_caps && !options_.double_sided &&
+                       (says_solid || b.material < 0 || std::count(open.begin(), open.end(), uint8_t(0)) > 0);
+    if (solid && !says_solid && b.material >= 0)
+        gd.open_segments = open.data();
     const uint32_t geom = r_.add_geometry(gd);
     const uint32_t inst = r_.add_instance(geom);
     InstanceDesc desc = material_desc(model_, b.material, b.any_colors);
@@ -169,9 +180,12 @@ void Batcher::flush(Batch &b) {
         desc.line_width = options_.point_size;
     } else if (options_.double_sided) {
         desc.flags |= kDoubleSided;
-    } else if (options_.section_caps && !(desc.flags & kDoubleSided)) {
+    } else if (solid) {
         desc.flags |= kCapped;
     }
+    // The feature edges lie at their faces' own depth: only lines of the GLB's own need the faces pushed back.
+    if (!edges.lines.empty() && !own_lines_)
+        desc.flags &= ~uint32_t(kDepthBack);
     if (b.animated >= 0) {
         desc.model = to_float(animation_->rest_world(b.animated));
         animation_->add_instance(b.animated, inst);
@@ -221,8 +235,8 @@ void Batcher::flush(Batch &b) {
     }
     rec.segment_objects = b.segment_objects;
     res_.loaded.push_back(std::move(rec));
-    if (b.topology == Topology::Triangles && options_.feature_edge_angle_deg > 0.0f)
-        add_feature_edges(b);
+    if (!edges.lines.empty())
+        add_feature_edges(b, std::move(edges));
     const Topology topo = b.topology;
     const int material = b.material;
     const int32_t animated = b.animated;
@@ -232,27 +246,34 @@ void Batcher::flush(Batch &b) {
     b.animated = animated;
 }
 
-void Batcher::add_feature_edges(const Batch &b) {
+Batcher::Edges Batcher::find_edges(const Batch &b, std::vector<uint8_t> &open) const {
+    Edges e;
+    open.assign(b.segment_objects.size(), 1);
+    if (options_.feature_edge_angle_deg <= 0.0f && !options_.section_caps)
+        return e;
     // Per segment, as the viewer outlines each draw range: an object's edges are a segment of the overlay
     // that names it, so hiding the object hides them too.
-    std::vector<float> lines;
-    std::vector<uint32_t> segments;
-    std::vector<int32_t> segment_objects;
     for (size_t k = 0; k < b.segment_objects.size(); ++k) {
-        const uint32_t first = uint32_t(lines.size() / 3);
-        append_feature_edges(b.positions, &b.indices[b.segments[k * 2]], b.segments[k * 2 + 1],
-                             options_.feature_edge_angle_deg, lines);
-        const uint32_t count = uint32_t(lines.size() / 3) - first;
+        const uint32_t first = uint32_t(e.lines.size() / 3), indices = b.segments[k * 2 + 1];
+        if (!indices)
+            continue;
+        open[k] = !append_feature_edges(b.positions, &b.indices[b.segments[k * 2]], indices,
+                                        options_.feature_edge_angle_deg, e.lines, &e.faces);
+        const uint32_t count = uint32_t(e.lines.size() / 3) - first;
         if (!count)
             continue;
-        segments.insert(segments.end(), {first, count});
-        segment_objects.push_back(b.segment_objects[k]);
+        e.segments.insert(e.segments.end(), {first, count});
+        e.segment_objects.push_back(b.segment_objects[k]);
     }
-    if (lines.empty())
-        return;
+    return e;
+}
+
+void Batcher::add_feature_edges(const Batch &b, Edges &&edges) {
+    auto &[lines, faces, segments, segment_objects] = edges;
     GeometryDesc gd;
     gd.topology = Topology::Lines;
     gd.positions = lines.data();
+    gd.edge_faces = faces.data();
     gd.vertex_count = lines.size() / 3;
     gd.segments = segments.data();
     gd.segment_count = segment_objects.size();
@@ -282,8 +303,8 @@ void Batcher::add_feature_edges(const Batch &b) {
     res_.loaded.push_back(std::move(rec));
 }
 
-void append_feature_edges(const std::vector<float> &positions, const uint32_t *indices, size_t index_count,
-                          float angle_deg, std::vector<float> &out) {
+bool append_feature_edges(const std::vector<float> &positions, const uint32_t *indices, size_t index_count,
+                          float angle_deg, std::vector<float> &out, std::vector<float> *faces) {
     // Weld by position (a tessellated GLB is a triangle soup), quantised to 1e-4 model units as the viewer
     // does (frontend utils/mesh_select/edgeCore.ts). Only the vertices the triangles use take part.
     struct Key {
@@ -319,10 +340,11 @@ void append_feature_edges(const std::vector<float> &positions, const uint32_t *i
         std::copy(n, n + 3, &normal[t * 3]);
     }
 
-    // Edge (lo << 32 | hi) -> the first face on it, how many faces share it, and (once a second face
-    // arrives) whether the two meet at more than the angle.
+    // Edge (lo << 32 | hi) -> the first two faces on it, how many faces share it, how many more of them run from
+    // lo to hi than back, and (once a second face arrives) whether the two meet at more than the angle.
     struct Use {
-        uint32_t first, count;
+        uint32_t first, second, count;
+        int32_t net;
         bool sharp;
     };
     std::unordered_map<uint64_t, Use> edges;
@@ -336,25 +358,57 @@ void append_feature_edges(const std::vector<float> &positions, const uint32_t *i
         for (int e = 0; e < 3; ++e) {
             const uint32_t lo = std::min(v[e], v[(e + 1) % 3]), hi = std::max(v[e], v[(e + 1) % 3]);
             const uint64_t key = (uint64_t(lo) << 32) | hi;
-            auto [it, fresh] = edges.try_emplace(key, Use{uint32_t(t), 0, false});
+            auto [it, fresh] = edges.try_emplace(key, Use{uint32_t(t), 0, 0, 0, false});
             if (fresh)
                 order.push_back(key);
             it->second.count++;
+            it->second.net += v[e] == lo ? 1 : -1;
             if (it->second.count == 2) {
+                it->second.second = uint32_t(t);
                 const float *n1 = &normal[it->second.first * 3], *n2 = &normal[t * 3];
                 it->second.sharp = n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2] <= cos_angle;
             }
         }
     }
+    // From edge p-q square into triangle t, as far as its third corner.
+    auto into_face = [&](uint32_t t, uint32_t p, uint32_t q) {
+        uint32_t r = id[t * 3];
+        for (int k = 0; k < 3; ++k)
+            if (id[t * 3 + k] != p && id[t * 3 + k] != q)
+                r = id[t * 3 + k];
+        double e[3], d[3], ee = 0, ed = 0;
+        for (int k = 0; k < 3; ++k) {
+            e[k] = double(positions[q * 3 + k]) - positions[p * 3 + k];
+            d[k] = double(positions[r * 3 + k]) - positions[p * 3 + k];
+            ee += e[k] * e[k];
+            ed += e[k] * d[k];
+        }
+        std::array<float, 3> in{};
+        for (int k = 0; k < 3 && ee > 0; ++k)
+            in[k] = float(d[k] - e[k] * ed / ee);
+        return in;
+    };
+    bool closed = !order.empty();
     for (const uint64_t key : order) {
         const Use &u = edges[key];
+        closed &= u.net == 0;
+        if (angle_deg <= 0.0f)
+            continue;
         // boundary (1) and non-manifold (>2) edges always; shared ones when the faces meet at the angle
         const bool show = u.count != 2 || u.sharp;
         if (!show)
             continue;
         for (const uint32_t v : {uint32_t(key >> 32), uint32_t(key & 0xFFFFFFFFu)})
             out.insert(out.end(), &positions[v * 3], &positions[v * 3] + 3);
+        if (!faces)
+            continue;
+        const uint32_t p = uint32_t(key >> 32), q = uint32_t(key & 0xFFFFFFFFu);
+        const auto f0 = into_face(u.first, p, q);
+        const auto f1 = u.count > 1 ? into_face(u.second, p, q) : std::array<float, 3>{};
+        faces->insert(faces->end(), f0.begin(), f0.end());
+        faces->insert(faces->end(), f1.begin(), f1.end());
     }
+    return closed;
 }
 
 } // namespace detail
