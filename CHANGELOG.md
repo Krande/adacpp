@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.58.4 (2026-12-15)
+
+### Bug Fixes
+
+- **render**: Overlay faces win over the faces they lie on, with an optional world-space reach
+  ([#112](https://github.com/Krande/adacpp/pull/112),
+  [`e74ee2b`](https://github.com/Krande/adacpp/commit/e74ee2bfe3a9b7e9a0986ad857d4be6a6e3713bd))
+
+
 ## v0.58.3 (2026-12-15)
 
 ### Bug Fixes
