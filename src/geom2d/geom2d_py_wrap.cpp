@@ -49,11 +49,18 @@ g2::Polygons to_polygons(const PyPolygons &ps) {
 }
 
 nb::ndarray<nb::numpy, double, nb::ndim<2>> from_ring(const g2::Ring &r) {
-    auto *buf = new double[std::max<size_t>(2 * r.size(), 1)];
-    for (size_t i = 0; i < r.size(); ++i)
-        buf[2 * i] = r[i][0], buf[2 * i + 1] = r[i][1];
-    nb::capsule owner(buf, [](void *p) noexcept { delete[] static_cast<double *>(p); });
-    return nb::ndarray<nb::numpy, double, nb::ndim<2>>(buf, {r.size(), 2}, owner);
+    // The (n, 2) array owns a vector the capsule frees. Filled by push_back, so the element count and
+    // the shape both come from the ring itself, with no index arithmetic to get wrong.
+    const size_t n = r.size();
+    auto *xy = new std::vector<double>();
+    // An empty ring still gets a non-null data pointer: a (0, 2) array over reserved storage.
+    xy->reserve(n == 0 ? 2 : 2 * n);
+    for (const g2::Point &p : r) {
+        xy->push_back(p[0]);
+        xy->push_back(p[1]);
+    }
+    nb::capsule owner(xy, [](void *p) noexcept { delete static_cast<std::vector<double> *>(p); });
+    return nb::ndarray<nb::numpy, double, nb::ndim<2>>(xy->data(), {n, 2}, owner);
 }
 
 nb::list from_polygon(const g2::Polygon &p) {

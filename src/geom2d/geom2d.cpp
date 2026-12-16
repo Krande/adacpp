@@ -462,10 +462,14 @@ Pole pole_of_inaccessibility(const Polygon &poly, double tolerance, size_t max_c
     auto cmp = [](const Cell &a, const Cell &b) { return a.max < b.max; };
     std::priority_queue<Cell, std::vector<Cell>, decltype(cmp)> queue(cmp);
 
+    // Cover the bbox with whole cells, counted rather than stepped, so no rounding accumulates.
     const double h0 = cell_size / 2;
-    for (double x = minx; x < maxx; x += cell_size)
-        for (double y = miny; y < maxy; y += cell_size)
-            queue.push(make(x + h0, y + h0, h0));
+    const auto nx = std::max<size_t>(1, static_cast<size_t>(std::ceil((maxx - minx) / cell_size)));
+    const auto ny = std::max<size_t>(1, static_cast<size_t>(std::ceil((maxy - miny) / cell_size)));
+    for (size_t i = 0; i < nx; ++i)
+        for (size_t j = 0; j < ny; ++j)
+            queue.push(make(minx + (static_cast<double>(i) * cell_size) + h0,
+                            miny + (static_cast<double>(j) * cell_size) + h0, h0));
 
     // Seed with the area centroid (the usual answer for convex shapes), then the bbox centre.
     double cx = 0, cy = 0, a6 = 0;
