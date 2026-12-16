@@ -563,6 +563,102 @@ static void test_streaming_parity() {
     }
 }
 
+// Length-unit resolution: every place the reader needs a length scale goes through
+// Resolver::length_unit_scale, so each variant here must give the same metres-per-unit through
+// both the full-parse (read_step_brep) and the streaming (stream_step) path. The triangle solid
+// sits in an ADVANCED_BREP_SHAPE_REPRESENTATION whose context (#509) carries `units` (#505 = the
+// length unit the context assigns); `extra` adds unit/measure records around it.
+static std::string unit_fixture(const std::string &units) {
+    std::string s(kTriSolid);
+    const std::string tail = "ENDSEC;\nEND-ISO-10303-21;\n";
+    s.erase(s.rfind(tail));
+    s += units;
+    s += "#506=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n"
+         "#509=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#505,#506))"
+         "REPRESENTATION_CONTEXT('Context','3D'));\n"
+         "#300=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#100),#509);\n";
+    s += tail;
+    return s;
+}
+
+static void check_unit(const std::string &step, double want, const char *what) {
+    std::vector<Instance> store;
+    ng::NgeomDoc doc = read_step_brep(step, store);
+    double streamed = -1.0;
+    stream_step(step, [&](const ng::NgeomRoot &, double usc) { streamed = usc; });
+    bool ok_full = std::abs(doc.unit_scale - want) <= 1e-12 * std::max(1.0, want);
+    bool ok_stream = std::abs(streamed - want) <= 1e-12 * std::max(1.0, want);
+    if (!ok_full || !ok_stream)
+        std::printf("  %s: full=%.12g stream=%.12g want=%.12g\n", what, doc.unit_scale, streamed, want);
+    CHECK(ok_full, what);
+    CHECK(ok_stream, what);
+}
+
+static void test_length_units() {
+    // SI forms: canonical order, NAMED_UNIT-first order with pretty-printed spacing, `$` prefix,
+    // plain (simple-entity) SI_UNIT.
+    check_unit(unit_fixture("#505=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"), 1e-3, "SI mm");
+    check_unit(unit_fixture("#505= ( NAMED_UNIT(*) LENGTH_UNIT() SI_UNIT ( .MILLI. , .METRE. ) );\n"), 1e-3,
+               "SI mm, NAMED_UNIT first + spaces");
+    check_unit(unit_fixture("#505=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));\n"), 1.0, "SI $ metre");
+    check_unit(unit_fixture("#505=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.CENTI.,.METRE.));\n"), 1e-2, "SI cm");
+    check_unit(unit_fixture("#505=SI_UNIT(*,.MILLI.,.METRE.);\n"), 1e-3, "simple SI_UNIT mm");
+    // Conversion-based millimetre whose base SI unit lists NAMED_UNIT first (the case the
+    // first-sub-record classifier used to miss entirely -> unscaled).
+    check_unit(unit_fixture("#505= (CONVERSION_BASED_UNIT('MILLIMETRE',#528)LENGTH_UNIT()NAMED_UNIT(#531));\n"
+                            "#528=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0),#545);\n"
+                            "#531=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n"
+                            "#545= (NAMED_UNIT(#531)LENGTH_UNIT()SI_UNIT(.MILLI.,.METRE.));\n"),
+               1e-3, "conversion-based mm");
+    // Inch = 25.4 x SI mm. The base mm record has the LOWER id here, so a "lowest-id length unit"
+    // pick would wrongly return 0.001.
+    check_unit(unit_fixture("#504=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
+                            "#503=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#504);\n"
+                            "#505=(CONVERSION_BASED_UNIT('INCH',#503)LENGTH_UNIT()NAMED_UNIT(#531));\n"
+                            "#531=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n"),
+               0.0254, "inch (base mm has lower id)");
+    // Different sub-record order, base in metres with a `$` prefix.
+    check_unit(unit_fixture("#505=(LENGTH_UNIT()NAMED_UNIT(*)CONVERSION_BASED_UNIT('INCH',#900));\n"
+                            "#900=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.0254),#901);\n"
+                            "#901=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));\n"),
+               0.0254, "inch, LENGTH_UNIT first, metre base");
+    // Recursive: foot = 12 x (inch = 25.4 x mm).
+    check_unit(unit_fixture("#505=(CONVERSION_BASED_UNIT('FOOT',#900)LENGTH_UNIT()NAMED_UNIT(*));\n"
+                            "#900=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(12.),#901);\n"
+                            "#901=(CONVERSION_BASED_UNIT('INCH',#902)LENGTH_UNIT()NAMED_UNIT(*));\n"
+                            "#902=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#903);\n"
+                            "#903=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"),
+               0.3048, "foot -> inch -> mm (recursive)");
+    // A user-named unit is resolved from its measure, not its name.
+    check_unit(unit_fixture("#505=(CONVERSION_BASED_UNIT('decimetre-ish',#900)LENGTH_UNIT()NAMED_UNIT(*));\n"
+                            "#900=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(100.),#901);\n"
+                            "#901=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"),
+               0.1, "custom-named unit from its measure");
+    // Unresolvable measure -> fall back to the unit's name.
+    check_unit(unit_fixture("#505=(CONVERSION_BASED_UNIT('INCH',#900)LENGTH_UNIT()NAMED_UNIT(*));\n"), 0.0254,
+               "inch, dangling measure -> name fallback");
+    // Two contexts: an unused metre context with a LOWER id than the one the geometry uses.
+    check_unit(unit_fixture("#502=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));\n"
+                            "#507=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#502,#506))"
+                            "REPRESENTATION_CONTEXT('Other','3D'));\n"
+                            "#505=(CONVERSION_BASED_UNIT('INCH',#900)LENGTH_UNIT()NAMED_UNIT(*));\n"
+                            "#900=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#901);\n"
+                            "#901=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"),
+               0.0254, "two contexts: the geometry rep's context wins");
+    // No representation context at all: the bare unit records decide, and the SI base of a
+    // conversion-based unit is not mistaken for the model unit.
+    {
+        std::string s(kTriSolid);
+        const std::string tail = "ENDSEC;\nEND-ISO-10303-21;\n";
+        s.erase(s.rfind(tail));
+        s += "#504=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
+             "#503=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#504);\n"
+             "#505=(CONVERSION_BASED_UNIT('INCH',#503)LENGTH_UNIT()NAMED_UNIT(*));\n";
+        s += tail;
+        check_unit(s, 0.0254, "no context: inch, base excluded");
+    }
+}
+
 int main() {
     test_streaming_parity();
     test_resolve_structure();
@@ -574,6 +670,7 @@ int main() {
     test_bspline_surfaces();
     test_bspline_edge_curve();
     test_colour_and_units();
+    test_length_units();
     test_assembly_transform();
     test_ngeom_roundtrip();
     if (g_fail == 0)

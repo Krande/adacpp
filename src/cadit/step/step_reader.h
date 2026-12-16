@@ -118,8 +118,15 @@ struct TypeLists {
     std::vector<long> cdsr;   // CONTEXT_DEPENDENT_SHAPE_REPRESENTATION
     std::vector<long> sdr;    // SHAPE_DEFINITION_REPRESENTATION
     std::vector<long> nauo;   // NEXT_ASSEMBLY_USAGE_OCCURRENCE (product-tree assembly)
-    std::vector<long> units;  // LENGTH_UNIT complex / SI_UNIT
+    std::vector<long> units;  // unit complex records / SI_UNIT / CONVERSION_BASED_UNIT
 };
+
+// True for a sub-record name of a unit complex entity: every sub of one is a *_UNIT type
+// (NAMED_UNIT, SI_UNIT, LENGTH_UNIT, CONVERSION_BASED_UNIT, PLANE_ANGLE_UNIT...) and their order is
+// free, so the first sub-record's name is enough to classify the whole record as a unit.
+inline bool is_unit_subtype_name(std::string_view n) {
+    return n.size() > 5 && n.substr(n.size() - 5) == "_UNIT";
+}
 
 // Position of the terminating unquoted ';' within `s` (string/comment aware), or s.size() if none
 // is contained yet (set `found` accordingly — the file path grows the read and retries).
@@ -706,7 +713,9 @@ private:
             // LENGTH_UNIT complex records feed detect_unit_scale; CONVERSION_BASED_UNIT records (e.g. a
             // 'DEGREE' plane-angle unit) feed detect_angle_scale so a degree-declared cone semi-angle is
             // converted to radians instead of read as radians (which drops the face).
-            if (sub0 == "LENGTH_UNIT" || sub0 == "CONVERSION_BASED_UNIT")
+            // Sub-record order is free (`( NAMED_UNIT(#d) LENGTH_UNIT() SI_UNIT(...) )` is common), so
+            // collect every unit complex: all of its sub-records are *_UNIT types.
+            if (is_unit_subtype_name(sub0))
                 lists.units.push_back(id);
             return;
         }
@@ -740,7 +749,7 @@ private:
             lists.sdr.push_back(id);
         else if (t == "NEXT_ASSEMBLY_USAGE_OCCURRENCE")
             lists.nauo.push_back(id);
-        else if (t == "SI_UNIT")
+        else if (t == "SI_UNIT" || t == "CONVERSION_BASED_UNIT")
             lists.units.push_back(id);
     }
 
@@ -820,8 +829,8 @@ public:
     void build_metadata(const TypeLists &tl) {
         build_colour_map(tl.styled);
         build_product_name_map(tl.sdr);
-        unit_scale_ = detect_unit_scale(tl.units);   // BEFORE build_transform_map — its rep_factor needs it
-        angle_scale_ = detect_angle_scale(tl.units); // radians per file plane-angle unit (DEGREE etc.)
+        unit_scale_ = detect_unit_scale(tl.units, tl.absr); // BEFORE build_transform_map — its rep_factor needs it
+        angle_scale_ = detect_angle_scale(tl.units);        // radians per file plane-angle unit (DEGREE etc.)
         build_transform_map(tl.roots, tl.absr, tl.srr, tl.cdsr, tl.nauo, tl.sdr);
         clear_geom_cache();
     }
@@ -1102,7 +1111,7 @@ private:
         TypeLists tl;
         for (const auto &[id, in] : *m_) {
             if (in->complex) {
-                if (sub(in, "LENGTH_UNIT") || sub(in, "CONVERSION_BASED_UNIT"))
+                if (!in->subs.empty() && is_unit_subtype_name(in->subs.front().first))
                     tl.units.push_back(id);
                 continue;
             }
@@ -1125,7 +1134,7 @@ private:
                 tl.sdr.push_back(id);
             else if (t == "NEXT_ASSEMBLY_USAGE_OCCURRENCE")
                 tl.nauo.push_back(id);
-            else if (t == "SI_UNIT")
+            else if (t == "SI_UNIT" || t == "CONVERSION_BASED_UNIT")
                 tl.units.push_back(id);
         }
         std::sort(tl.roots.begin(), tl.roots.end());
@@ -1932,6 +1941,7 @@ private:
         return 1.0; // unprefixed / uncommon-or-bogus prefix -> metres (matches the Python reader)
     }
     // SI_UNIT args: (prefix?, .METRE.). Returns the scale to metres, or <0 if not a length unit.
+    // A `$` prefix (Kind::Null) is the unprefixed metre.
     static double si_length_scale(const std::vector<Value> &a) {
         std::string_view prefix, unit;
         if (a.size() >= 2 && a[1].kind == Kind::Enum) {
@@ -1944,34 +1954,172 @@ private:
             return -1.0;
         return si_prefix_factor(prefix);
     }
-    // The lowest-id LENGTH_UNIT in the model -> its SI scale to metres (default 1.0). The
-    // ubiquitous form is a complex record ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
-    // a plain top-level SI_UNIT('',prefix,.METRE.) is also handled. Lowest-id for determinism
-    // without materializing/sorting all ids.
-    double detect_unit_scale(const std::vector<long> &units) {
-        long best_id = 0;
-        double best = 1.0;
-        bool found = false;
-        for (long id : units) {
-            const Instance *in = inst(id);
-            if (!in)
-                continue;
-            double s = -1.0;
-            if (in->complex) {
-                if (sub(in, "LENGTH_UNIT"))
-                    if (const auto *si = sub(in, "SI_UNIT"))
-                        s = si_length_scale(*si);
-            } else if (in->type == "SI_UNIT" && !in->args.empty()) {
-                std::vector<Value> a(in->args.begin() + 1, in->args.end()); // drop the name
-                s = si_length_scale(a);
-            }
-            if (s > 0 && (!found || id < best_id)) {
-                best_id = id;
-                best = s;
-                found = true;
+
+    // (value, unit ref) of a [LENGTH_|PLANE_ANGLE_]MEASURE_WITH_UNIT. The typed value
+    // LENGTH_MEASURE(v) parses as a Keyword arg + a List[v] arg (or a bare number), so take the
+    // first numeric (or single-element numeric list) arg as the value and the last ref as the unit.
+    static bool measure_with_unit(const Instance *mwu, double &value, long &unit_id) {
+        if (!mwu)
+            return false;
+        const std::vector<Value> *args = &mwu->args;
+        if (mwu->complex) { // ( LENGTH_MEASURE_WITH_UNIT() MEASURE_WITH_UNIT(v, unit) ) form
+            args = sub(mwu, "MEASURE_WITH_UNIT");
+            if (!args)
+                return false;
+        }
+        bool have_v = false;
+        unit_id = -1;
+        for (const Value &x : *args) {
+            if (!have_v && (x.kind == Kind::Real || x.kind == Kind::Int)) {
+                value = x.as_double();
+                have_v = true;
+            } else if (!have_v && x.kind == Kind::List && !x.items.empty() &&
+                       (x.items[0].kind == Kind::Real || x.items[0].kind == Kind::Int)) {
+                value = x.items[0].as_double();
+                have_v = true;
+            } else if (x.is_ref()) {
+                unit_id = x.i;
             }
         }
-        return best;
+        return have_v;
+    }
+    static bool is_length_measure(const Instance *mwu) {
+        if (!mwu)
+            return false;
+        if (mwu->complex)
+            return sub(mwu, "LENGTH_MEASURE_WITH_UNIT") != nullptr;
+        return mwu->type == "LENGTH_MEASURE_WITH_UNIT" || mwu->type == "MEASURE_WITH_UNIT";
+    }
+
+    // Metres per one of the named conversion-based length units — only a fallback for when the
+    // unit's LENGTH_MEASURE_WITH_UNIT can't be resolved (the measure is authoritative).
+    static double named_length_unit_scale(std::string_view name) {
+        std::string n;
+        for (char c : name)
+            n.push_back((char) std::toupper((unsigned char) c));
+        if (n == "MILLIMETRE" || n == "MILLIMETER" || n == "MM")
+            return 1e-3;
+        if (n == "CENTIMETRE" || n == "CENTIMETER" || n == "CM")
+            return 1e-2;
+        if (n == "METRE" || n == "METER" || n == "M")
+            return 1.0;
+        if (n == "INCH" || n == "INCHES" || n == "IN")
+            return 0.0254;
+        if (n == "FOOT" || n == "FEET" || n == "FT")
+            return 0.3048;
+        if (n == "YARD")
+            return 0.9144;
+        if (n == "MILE")
+            return 1609.344;
+        return -1.0;
+    }
+
+    // THE single length-unit resolver: metres per one unit of entity `unit_id`, or <0 if it is not
+    // a length unit. Handles
+    //   - SI_UNIT(prefix|$, .METRE.)                     (simple, name arg dropped)
+    //   - ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(...) )   (complex, any sub-record order)
+    //   - ( CONVERSION_BASED_UNIT('INCH', #m) LENGTH_UNIT() NAMED_UNIT(#d) ) (any order):
+    //     #m = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(v), #base) -> v * scale(#base), recursively
+    //     (the base may itself be SI or conversion-based). Falls back to the unit's name when the
+    //     measure can't be resolved.
+    // Every place that needs a file/representation length scale routes through here.
+    double length_unit_scale(long unit_id, int depth = 0) {
+        if (depth > 8) // guard against a malformed self-referencing unit chain
+            return -1.0;
+        const Instance *in = inst(unit_id);
+        if (!in)
+            return -1.0;
+        if (!in->complex) {
+            if (in->type == "SI_UNIT" && !in->args.empty()) {
+                std::vector<Value> a(in->args.begin() + 1, in->args.end()); // drop the name
+                return si_length_scale(a);
+            }
+            if (in->type == "CONVERSION_BASED_UNIT")
+                return conversion_based_length_scale(in->args, depth);
+            return -1.0;
+        }
+        if (const auto *si = sub(in, "SI_UNIT")) {
+            double s = si_length_scale(*si);
+            if (s > 0)
+                return s;
+        }
+        if (const auto *cbu = sub(in, "CONVERSION_BASED_UNIT"))
+            if (sub(in, "LENGTH_UNIT"))
+                return conversion_based_length_scale(*cbu, depth);
+        return -1.0;
+    }
+    // CONVERSION_BASED_UNIT(name, conversion_factor) args -> metres per unit, or <0.
+    double conversion_based_length_scale(const std::vector<Value> &cbu, int depth) {
+        std::string_view name;
+        for (const Value &a : cbu) {
+            if (a.kind == Kind::Str && name.empty())
+                name = a.s;
+            if (!a.is_ref())
+                continue;
+            const Instance *mwu = inst(a.i);
+            double v = 0.0;
+            long base = -1;
+            if (!is_length_measure(mwu) || !measure_with_unit(mwu, v, base) || !(v > 0))
+                continue;
+            double bs = base >= 0 ? length_unit_scale(base, depth + 1) : -1.0;
+            if (bs > 0)
+                return v * bs;
+        }
+        return named_length_unit_scale(name);
+    }
+
+    // The file's global length unit -> metres (default 1.0). Preferred source: the
+    // GLOBAL_UNIT_ASSIGNED_CONTEXT of the shape representations (lowest rep id that declares a
+    // length unit) — i.e. the unit the geometry is actually expressed in, not merely some unit
+    // record (an inch file also carries the SI millimetre its conversion factor is based on, and
+    // files may carry several contexts). Mixed-unit files are then corrected per representation by
+    // rep_factor. Falls back to the lowest-id length unit that is not just the base of a
+    // conversion-based unit, then to any length unit.
+    double detect_unit_scale(const std::vector<long> &units, const std::vector<long> &reps) {
+        std::vector<long> sorted_reps(reps);
+        std::sort(sorted_reps.begin(), sorted_reps.end());
+        for (long rid : sorted_reps) {
+            double s = representation_length_scale(rid);
+            if (s > 0)
+                return s;
+        }
+        // No representation context resolved: pick among the unit records. Exclude units that are
+        // only the base of a conversion-based unit's measure (the inch file's SI millimetre).
+        std::unordered_set<long> bases;
+        for (long id : units) {
+            const Instance *in = inst(id);
+            const std::vector<Value> *cbu =
+                !in ? nullptr
+                    : (in->complex ? sub(in, "CONVERSION_BASED_UNIT")
+                                   : (in->type == "CONVERSION_BASED_UNIT" ? &in->args : nullptr));
+            if (!cbu)
+                continue;
+            for (const Value &a : *cbu) {
+                double v = 0.0;
+                long base = -1;
+                if (a.is_ref() && measure_with_unit(inst(a.i), v, base) && base >= 0)
+                    bases.insert(base);
+            }
+        }
+        long best_id = 0, base_best_id = 0;
+        double best = -1.0, base_best = -1.0;
+        for (long id : units) {
+            double s = length_unit_scale(id);
+            if (s <= 0)
+                continue;
+            if (bases.count(id)) {
+                if (base_best < 0 || id < base_best_id) {
+                    base_best_id = id;
+                    base_best = s;
+                }
+            } else if (best < 0 || id < best_id) {
+                best_id = id;
+                best = s;
+            }
+        }
+        if (best > 0)
+            return best;
+        return base_best > 0 ? base_best : 1.0;
     }
 
     // Radians per the model's plane-angle unit. Default 1.0 (SI RADIAN — the common case). A
@@ -1989,24 +2137,16 @@ private:
                 continue;
             // CONVERSION_BASED_UNIT(name, factor_ref); factor_ref ->
             // PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(v), base) — v is radians per this unit.
-            // The typed value PLANE_ANGLE_MEASURE(v) parses as a Keyword arg + a List[v] arg, so scan
-            // for the first numeric (or single-element numeric list) among the measure's args.
             for (const Value &a : *cbu) {
                 if (!a.is_ref())
                     continue;
                 const Instance *mwu = inst(a.i);
-                if (!mwu || mwu->type != "PLANE_ANGLE_MEASURE_WITH_UNIT")
+                if (!mwu || mwu->complex || mwu->type != "PLANE_ANGLE_MEASURE_WITH_UNIT")
                     continue;
-                for (const Value &x : mwu->args) {
-                    double v = 0.0;
-                    if (x.kind == Kind::Real || x.kind == Kind::Int)
-                        v = x.as_double();
-                    else if (x.kind == Kind::List && !x.items.empty() &&
-                             (x.items[0].kind == Kind::Real || x.items[0].kind == Kind::Int))
-                        v = x.items[0].as_double();
-                    if (v > 1e-12)
-                        return v;
-                }
+                double v = 0.0;
+                long base = -1;
+                if (measure_with_unit(mwu, v, base) && v > 1e-12)
+                    return v;
             }
         }
         return 1.0;
@@ -2039,18 +2179,7 @@ private:
         for (const Value &u : (*gua)[0].items) {
             if (!u.is_ref())
                 continue;
-            const Instance *uin = inst(u.i);
-            if (!uin)
-                continue;
-            double s = -1.0;
-            if (uin->complex) {
-                if (sub(uin, "LENGTH_UNIT"))
-                    if (const auto *si = sub(uin, "SI_UNIT"))
-                        s = si_length_scale(*si);
-            } else if (uin->type == "SI_UNIT" && !uin->args.empty()) {
-                std::vector<Value> a(uin->args.begin() + 1, uin->args.end()); // drop the name
-                s = si_length_scale(a);
-            }
+            double s = length_unit_scale(u.i);
             if (s > 0)
                 return s;
         }
