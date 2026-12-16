@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.59.0 (2026-12-16)
+
+### Features
+
+- **geom2d**: 2D polygon module on Clipper2 for Python and wasm
+  ([#114](https://github.com/Krande/adacpp/pull/114),
+  [`45fe7f4`](https://github.com/Krande/adacpp/commit/45fe7f42105466ed4f1741e6dcd00d35c38f5cc2))
+
+
 ## v0.58.5 (2026-12-16)
 
 ### Bug Fixes
