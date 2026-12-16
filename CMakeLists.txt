@@ -51,6 +51,11 @@ option(
     OFF
 )
 option(
+    BUILD_GEOM2D_WASM
+    "Build ONLY the 2D polygon wasm module adacpp_geom2d (Clipper2; embind, no OCCT/pyodide/Python)"
+    OFF
+)
+option(
     BUILD_SIN_WASM
     "Build ONLY the SIN record index wasm module (embind, zlib; no OCCT/pyodide/Python)"
     OFF
@@ -237,6 +242,7 @@ if(BUILD_WASM)
         src/geom/neutral/extrude_py_wrap.cpp
         src/geom/neutral/topo_py_wrap.cpp
         src/geom/neutral/meshq_py_wrap.cpp
+        src/geom2d/geom2d_py_wrap.cpp
         src/fea/fea_py_wrap.cpp
         src/fea/sin_py_wrap.cpp
         src/clash/clash_py_wrap.cpp
@@ -248,6 +254,7 @@ else()
         src/geom/neutral/extrude_py_wrap.cpp
         src/geom/neutral/topo_py_wrap.cpp
         src/geom/neutral/meshq_py_wrap.cpp
+        src/geom2d/geom2d_py_wrap.cpp
         src/fea/fea_py_wrap.cpp
         src/fea/sin_py_wrap.cpp
         src/clash/clash_py_wrap.cpp
@@ -295,6 +302,7 @@ if(BUILD_WASM)
         AND NOT BUILD_FEA_WASM
         AND NOT BUILD_CLASH_WASM
         AND NOT BUILD_SIN_WASM
+        AND NOT BUILD_GEOM2D_WASM
     )
         include(cmake/wasm_occt.cmake)
         # gmsh linked into the pyodide extension against the OCCT above. Off unless asked for: the
@@ -360,6 +368,15 @@ endif()
 include(cmake/deps_manifold.cmake)
 list(APPEND ADA_CPP_LINK_LIBS manifold)
 add_compile_definitions(ADACPP_HAVE_MANIFOLD)
+
+# The 2D polygon library (src/geom2d) on the Clipper2 manifold just brought in: the Python module (every
+# target) and the adacpp_geom2d embind module link it.
+if(BUILD_PYTHON OR BUILD_GEOM2D_WASM)
+    include(cmake/geom2d.cmake)
+endif()
+if(BUILD_PYTHON)
+    list(APPEND ADA_CPP_LINK_LIBS adacpp_geom2d)
+endif()
 
 # coal, compiled from source into the convex-contact clash library (src/clash) -- native AND wasm.
 # Only where something links it: the Python module (every target) and the adacpp_clash embind module.

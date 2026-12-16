@@ -127,6 +127,11 @@ jobs:
       - name: build + test the mesh quality embind module
         run: pixi run -e wasm test-meshq-wasm
 
+      # The 2D polygon module (adacpp_geom2d, Clipper2): the embind surface against hand-worked answers,
+      # then the full known-answer suite compiled to wasm and run under node.
+      - name: build + test the 2D polygon embind module
+        run: pixi run -e wasm test-geom2d-wasm
+
       - name: upload the adacpp_meshq module (for the viewer's mesh inspector)
         uses: actions/upload-artifact@v7
         with:

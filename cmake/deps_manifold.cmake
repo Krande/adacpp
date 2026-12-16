@@ -2,9 +2,10 @@
 # the OCC-free CSG engine adopted by OpenSCAD + Blender. Used by the libtess2 path to boolean
 # tessellated solid operands (ngeom_boolean.cpp). FetchContent like the wasm OCCT toolkits.
 #
-# Serial build (MANIFOLD_PAR off -> no TBB) for a dependency-light, wasm-safe library; tests /
-# bindings / cross-section (Clipper2) all off — we only need the 3D Boolean on MeshGL. v3 has no
-# Clipper2 and bundles linalg, so with these options there are NO external deps.
+# Serial build (MANIFOLD_PAR off -> no TBB) for a dependency-light, wasm-safe library; tests and
+# bindings off. The cross-section stays on (manifold's default): it fetches Clipper2 at a pinned
+# commit and builds it as the static `Clipper2` target, which the 2D polygon library uses
+# (cmake/geom2d.cmake). With these options manifold needs nothing outside FetchContent.
 include(FetchContent)
 set(MANIFOLD_PAR OFF CACHE BOOL "" FORCE)
 set(MANIFOLD_TEST OFF CACHE BOOL "" FORCE)
@@ -32,6 +33,12 @@ if(EMSCRIPTEN AND TARGET manifold)
     # Manifold's own translation units need the same flags as the adacpp module.
     target_compile_options(
         manifold
+        PRIVATE -fwasm-exceptions -sSUPPORT_LONGJMP=wasm
+    )
+endif()
+if(EMSCRIPTEN AND TARGET Clipper2)
+    target_compile_options(
+        Clipper2
         PRIVATE -fwasm-exceptions -sSUPPORT_LONGJMP=wasm
     )
 endif()

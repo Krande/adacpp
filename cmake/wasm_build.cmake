@@ -135,6 +135,39 @@ if(BUILD_CLASH_WASM)
     return() # standalone target
 endif()
 
+# 2D polygons with holes (booleans, offsetting, queries) as a STANDALONE embind wasm module: the
+# adacpp_geom2d library on Clipper2 and nothing else -- the same C++ as adacpp.geom2d in Python.
+# JS contract: the header of src/geom2d/geom2d_wasm.cpp and wasm-types/README.md.
+if(BUILD_GEOM2D_WASM)
+    add_executable(
+        adacpp_geom2d_wasm
+        ${CMAKE_SOURCE_DIR}/src/geom2d/geom2d_wasm.cpp
+    )
+    set_target_properties(
+        adacpp_geom2d_wasm
+        PROPERTIES OUTPUT_NAME "adacpp_geom2d" SUFFIX ".js"
+    )
+    target_link_libraries(adacpp_geom2d_wasm PRIVATE adacpp_geom2d)
+    # bad input -> a JS Error with the message (real EH, as adacpp_meshq)
+    target_compile_options(adacpp_geom2d_wasm PRIVATE -fwasm-exceptions)
+    target_link_options(
+        adacpp_geom2d_wasm
+        PRIVATE
+            "-lembind"
+            "-fwasm-exceptions"
+            "-sALLOW_MEMORY_GROWTH=1"
+            "-sMAXIMUM_MEMORY=4294967296"
+            "-sMODULARIZE=1"
+            "-sEXPORT_ES6=1"
+            "-sEXPORT_NAME=createAdacppGeom2d"
+            "-sENVIRONMENT=web,worker,node"
+            "--emit-tsd"
+            "adacpp_geom2d.d.ts"
+            "-sSTACK_SIZE=1048576"
+    )
+    return() # standalone target
+endif()
+
 # Per-element mesh quality (scaled Jacobian, aspect ratio, inverted) as a STANDALONE embind wasm
 # module, independent of Pyodide: mesh_quality.h is header-only arithmetic, so nothing else links.
 # The browser's mesh inspector loads it next to the viewer; the worker runs the same code through

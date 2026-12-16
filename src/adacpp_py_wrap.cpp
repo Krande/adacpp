@@ -6,6 +6,7 @@
 #include "geom/neutral/extrude_py_wrap.h"
 #include "geom/neutral/meshq_py_wrap.h"
 #include "geom/neutral/topo_py_wrap.h"
+#include "geom2d/geom2d_py_wrap.h"
 #include "occt_compat.h"
 
 #include <exception>
@@ -58,6 +59,9 @@ NB_MODULE(_ada_cpp_ext_impl, m) {
     fea_module(fea_sub_module);
     auto sin_sub_module = fea_sub_module.def_submodule("sin", "Sesam SIN result reader loops");
     sin_module(sin_sub_module);
+    // 2D polygons with holes on Clipper2: OCC-free, in every build, and the same C++ as adacpp_geom2d.
+    auto geom2d_sub_module = m.def_submodule("geom2d", "2D polygon booleans, offsetting and queries (Clipper2)");
+    geom2d_module(geom2d_sub_module);
     // Convex-contact clash detection on coal: OCC-free, and the same C++ as the adacpp_clash wasm module.
     auto clash_sub_module = m.def_submodule("clash", "Convex-contact clash detection (coal)");
     clash_module(clash_sub_module);
