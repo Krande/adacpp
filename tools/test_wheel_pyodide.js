@@ -324,6 +324,29 @@ def combine():
         }
     }
 
+    // ---- group 6b: 2D polygons (Clipper2) are OCC-free, so the wheel carries them too ----
+    console.log("\n[geom2d] adacpp.geom2d gives the native canonical answers");
+    {
+        const py = await fresh(wheel);
+        py.runPython(`
+import adacpp.geom2d as g2
+
+def polys():
+    a = [[(0, 0), (2, 0), (2, 2), (0, 2)]]
+    b = [[(1, 1), (3, 1), (3, 3), (1, 3)]]
+    u = g2.union(a, b)
+    return {"union": [[r.tolist() for r in p] for p in u], "area": g2.area(u),
+            "offset": g2.area(g2.offset(a, 0.5, join="miter"))}
+`);
+        const r = pyjson(py, "geom2d", "polys()");
+        if (r) {
+            const want = [ [ [ [ 0, 0 ], [ 2, 0 ], [ 2, 1 ], [ 3, 1 ], [ 3, 3 ], [ 1, 3 ], [ 1, 2 ], [ 0, 2 ] ] ] ];
+            check("geom2d.union of two squares: the canonical 8-vertex outline",
+                  JSON.stringify(r.union) === JSON.stringify(want), JSON.stringify(r.union));
+            check("geom2d.area / offset", r.area === 7 && r.offset === 9, JSON.stringify(r));
+        }
+    }
+
     // ---- group 7: planar CDT (detria) — what param_models uses instead of `triangle` in the browser ----
     console.log("\n[cdt] cad.triangulate_polygon matches the native contract");
     {

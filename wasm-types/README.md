@@ -25,12 +25,13 @@ reference for what each argument means.
 | `adacpp_meshq` | **Mesh quality** per element (scaled Jacobian, aspect ratio, inverted) for hex8/hex20/wedge6/wedge15/tet4/tet10 | `meshQuality`, `elementTypes` |
 | `adacpp_fea` | **FEA results**: load combinations, derived components and envelopes over baked AFBL/AFEL strides | `combineField`, `envelopeField`, `readBlobHeader`, `version` + [OPFS](#opfs) |
 | `adacpp_clash` | **Convex-contact clash detection** (coal: which members touch or overlap, with contact points, normal, depth, patch area and patch polygon) | `findGlbContacts`, `glbMembers`, `findConvexContacts` |
+| `adacpp_geom2d` | **2D polygons with holes** (Clipper2: union / difference / intersection / xor, offset, simplify; area, orient, convex hull, point location, pole of inaccessibility), the same C++ as `adacpp.geom2d` | `union`, `unionAll`, `difference`, `intersection`, `xor`, `offset`, `simplify`, `area`, `orient`, `convexHull`, `locatePoints`, `poleOfInaccessibility`, `defaultPrecision` |
 | `adacpp_sin` | **Sesam SIN record index** (the `fea.sin_index.bin` adapy opens a SIN from, byte for byte what its `build_index` writes) | `buildSinIndex`, `version` |
 
 The `*_glb`, `brep_writer` and `fea` modules do their file I/O through emscripten's WASMFS (`mod.FS`):
 in-heap by default, and on an OPFS mount in a **dedicated Web Worker**, so multi-GB inputs stream
 through `pread` (bounded RSS) instead of the wasm heap. `adacpp_glb_diff`, `adacpp_extrude`,
-`adacpp_meshq` and `adacpp_clash` are in-heap only. `adacpp_sin` reads through a callback the host passes (see below).
+`adacpp_meshq`, `adacpp_clash` and `adacpp_geom2d` are in-heap only. `adacpp_sin` reads through a callback the host passes (see below).
 
 ## OPFS
 
