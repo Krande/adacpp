@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.58.5 (2026-12-16)
+
+### Bug Fixes
+
+- **step**: Resolve CONVERSION_BASED_UNIT length units in the native STEP reader
+  ([#113](https://github.com/Krande/adacpp/pull/113),
+  [`6aedac2`](https://github.com/Krande/adacpp/commit/6aedac263814f044e4342f69785acbd157029385))
+
+
 ## v0.58.4 (2026-12-15)
 
 ### Bug Fixes
