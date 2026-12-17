@@ -4,6 +4,7 @@
 //                 [--backend auto|vulkan|gl] [--y-up] [--no-cull] [--cpu-cull] [--stats]
 //                 [--pick X,Y] [--bench N] [--camera ex,ey,ez,tx,ty,tz] [--line-width PX] [--point-size PX]
 //                 [--edges DEG]   (feature edges: boundaries and folds over DEG degrees, as the viewer draws)
+//                 [--edge-lod PX]   (Renderer::set_edge_lod; 0: no plain lines far away)
 //                 [--also more.glb]...   (further models loaded into the same scene)
 //                 [--gizmo] [--overlay spec.json]   (orientation gizmo / colour legend, see overlay_json.h)
 //                 [--effects spec.json] [--time T] [--hdr] [--tonemap none|neutral|aces] [--exposure E]
@@ -45,7 +46,7 @@ int main(int argc, char **argv) {
     uint32_t w = 1280, h = 960;
     bool cull = true, gpu_cull = true, print_stats = false, y_up = false;
     int pick_x = -1, pick_y = -1, bench = 0;
-    float cam_eye[3], cam_target[3], line_width = 1.0f, point_size = 1.0f, edges_deg = 0.0f;
+    float cam_eye[3], cam_target[3], line_width = 1.0f, point_size = 1.0f, edges_deg = 0.0f, edge_lod = -1.0f;
     bool cam_set = false, gizmo = false;
     std::string overlay_path, effects_path, tonemap, env_name;
     std::vector<std::string> also;
@@ -72,6 +73,8 @@ int main(int argc, char **argv) {
             line_width = std::strtof(argv[++i], nullptr);
         else if (a == "--also" && i + 1 < argc)
             also.push_back(argv[++i]);
+        else if (a == "--edge-lod" && i + 1 < argc)
+            edge_lod = std::strtof(argv[++i], nullptr);
         else if (a == "--edges" && i + 1 < argc)
             edges_deg = std::strtof(argv[++i], nullptr);
         else if (a == "--point-size" && i + 1 < argc)
@@ -121,6 +124,8 @@ int main(int argc, char **argv) {
                      info.description.c_str());
         Renderer renderer(dev.device(), OffscreenTarget::kFormat);
         renderer.set_culling(cull, cull, cull && gpu_cull);
+        if (edge_lod >= 0.0f)
+            renderer.set_edge_lod(edge_lod);
         const auto load_t0 = std::chrono::steady_clock::now();
         GlbOptions opts;
         opts.y_up_to_z_up = y_up;
@@ -233,7 +238,8 @@ int main(int argc, char **argv) {
                 dev.process_events();
             std::printf("{\"geometries\":%u,\"instances\":%u,\"vertices\":%llu,\"triangles\":%llu,"
                         "\"clusters_total\":%llu,\"clusters_drawn\":%llu,\"triangles_drawn\":%llu,"
-                        "\"clusters_occluded\":%llu,\"line_chunks_total\":%llu,\"line_chunks_drawn\":%llu,\"feature_"
+                        "\"clusters_occluded\":%llu,\"line_chunks_total\":%llu,\"line_chunks_drawn\":%llu,\"line_"
+                        "chunks_far\":%llu,\"feature_"
                         "edges\":%llu,\"gpu_cull\":%s,\"draw_calls\":%u,\"cull_ms\":%.3f,\"segments\":%"
                         "llu,\"frame_ms\":%.3f,\"load_ms\":%.0f,"
                         "\"backend\":\"%s\"}\n",
@@ -241,9 +247,9 @@ int main(int argc, char **argv) {
                         (unsigned long long) res.triangles, (unsigned long long) st.clusters_total,
                         (unsigned long long) st.clusters_drawn, (unsigned long long) st.triangles_drawn,
                         (unsigned long long) st.clusters_occluded, (unsigned long long) st.line_chunks_total,
-                        (unsigned long long) st.line_chunks_drawn, (unsigned long long) res.feature_edges,
-                        st.gpu_culled ? "true" : "false", st.draw_calls, st.cull_ms, (unsigned long long) res.segments,
-                        bench_ms, load_ms, info.backend.c_str());
+                        (unsigned long long) st.line_chunks_drawn, (unsigned long long) st.line_chunks_far,
+                        (unsigned long long) res.feature_edges, st.gpu_culled ? "true" : "false", st.draw_calls,
+                        st.cull_ms, (unsigned long long) res.segments, bench_ms, load_ms, info.backend.c_str());
         }
     } catch (const std::exception &e) {
         std::fprintf(stderr, "adacpp_render: %s\n", e.what());

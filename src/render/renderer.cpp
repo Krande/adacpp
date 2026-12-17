@@ -365,6 +365,7 @@ enum class MainPipe : uint8_t {
     LinesCulled, // Lines, Wide and Edge through the visible list: the GPU culling's chunks (see kLineChunk)
     WideCulled,
     EdgeCulled,
+    EdgeFarCulled, // an edge instance's chunks that are small on screen: plain lines (vs_edge_far_culled)
     TopDouble,
     TopSingle,
     TopBlendCull,
@@ -682,6 +683,11 @@ struct DeviceCache {
         case MainPipe::EdgeCulled:
             label = "adacpp.edge_culled";
             vs = "vs_edge_culled";
+            break;
+        case MainPipe::EdgeFarCulled:
+            label = "adacpp.edge_far_culled";
+            vs = "vs_edge_far_culled";
+            topo = WGPUPrimitiveTopology_LineList;
             break;
         case MainPipe::TopDouble:
             label = "adacpp.top_double";
@@ -1140,6 +1146,7 @@ struct Renderer::Impl {
     uint32_t item_count = 0;     // every cull item: the triangle clusters, then the line chunks
     uint32_t tri_item_count = 0; // the triangle clusters
     bool line_items_dirty = true;
+    float edge_far_px = 48.0f; // see Renderer::set_edge_lod
     uint32_t tri_inst_count = 0;
     uint64_t scene_triangles = 0;
     BindGroupRef frame_bind_early, frame_bind_late, cull_bind_early, cull_bind_late, hzb_init_bind;
@@ -1551,6 +1558,12 @@ struct Renderer::Impl {
     // Whether the GPU culling draws this line instance, chunk by chunk through the visible list: the opaque
     // lines of the main pass. The others are few and short (overlays, a ground grid) and are drawn whole.
     // Neither are lines so many that a chunk's first vertex would not fit the draw's 32 bits.
+    // Whether the chunks of a culled edge instance that are small on screen are drawn as plain lines: the
+    // strips of vs_edge are a pixel wide, as a line is.
+    static bool edge_far(const Instance &inst, const Geometry &g) {
+        return g.edge_faces && !(inst.desc.line_width > 1.0f); // as the cull shader's edge_far: NaN is not wide
+    }
+
     bool line_culled(const Instance &inst, const Geometry &g) const {
         if (g.line_chunks.empty() || (inst.desc.flags & (kTransparent | kOnTop | kUnderlay | kDepthOffset)))
             return false;
@@ -1925,7 +1938,8 @@ struct Renderer::Impl {
             vis_early_buf = make_buffer(vis_gpu_cap, st, "adacpp.visible_early");
             rebind = true;
         }
-        if (grow_buffer(args_late_buf, args_cap, order.size() * 16, args_usage, "adacpp.args_late")) {
+        // Two sets of arguments an instance: its draw, and an edge instance's far chunks (edge_far).
+        if (grow_buffer(args_late_buf, args_cap, order.size() * 32, args_usage, "adacpp.args_late")) {
             args_early_buf = make_buffer(args_cap, args_usage, "adacpp.args_early");
             rebind = true;
         }
@@ -1992,7 +2006,8 @@ struct Renderer::Impl {
     // This frame's indirect draw arguments before the culling counts into them: the triangle instances' (set
     // with their items) and the culled line instances', whose first vertex follows how they are drawn now.
     void write_args_template() {
-        args_template.resize(order.size() * 4);
+        args_template.resize(order.size() * 8);
+        std::fill(args_template.begin() + order.size() * 4, args_template.end(), 0u);
         for (size_t i = tri_inst_count; i < order.size(); ++i) {
             const Instance *inst = order[i];
             const Geometry &g = geometry(inst->geometry);
@@ -2002,6 +2017,13 @@ struct Renderer::Impl {
             a[1] = culled ? 1 : 0;
             a[2] = culled ? inst->vis_base * kLineChunk * line_verts(*inst, g) : 0;
             a[3] = 0;
+            if (culled && edge_far(*inst, g)) {
+                // The far chunks fill the instance's slots from the last one down: the culling takes its
+                // slots off this first vertex.
+                uint32_t *f = args_template.data() + (order.size() + inst->gpu_index) * 4;
+                f[1] = 1;
+                f[2] = uint32_t((inst->vis_base + g.line_chunks.size()) * kLineChunk * 2);
+            }
         }
         if (args_template.empty())
             return;
@@ -2769,6 +2791,11 @@ struct Renderer::Impl {
                     : inst->desc.line_width > 1.0f ? MainPipe::WideCulled
                                                    : MainPipe::LinesCulled);
                 wgpuRenderPassEncoderDrawIndirect(pass, line_args, uint64_t(inst->gpu_index) * 16);
+                if (edge_far(*inst, g)) {
+                    use(MainPipe::EdgeFarCulled);
+                    wgpuRenderPassEncoderDrawIndirect(pass, line_args, (r.order.size() + inst->gpu_index) * 16);
+                    st.draw_calls++;
+                }
             } else if (g.edge_faces && !top && !transparent && !(inst->desc.flags & kUnderlay)) {
                 use(MainPipe::Edge);
                 wgpuRenderPassEncoderDraw(pass, g.list_count / 2 * 12, 1, 0, inst->gpu_index);
@@ -3274,6 +3301,8 @@ struct Renderer::Impl {
         frame[48] = hzb_levels;
         frame[49] = (cull_frustum ? 1u : 0u) | (cull_cone ? 2u : 0u) | 4u;
         frame[50] = item_count;
+        frame[51] = uint32_t(order.size()); // where the far edge chunks' arguments start
+        std::memcpy(frame + 46, &edge_far_px, 4);
         wgpuQueueWriteBuffer(queue, cull_frame_buf.get(), 0, frame, sizeof(frame));
         write_args_template();
         const uint32_t zeros[kCounters] = {};
@@ -3390,6 +3419,7 @@ struct Renderer::Impl {
                 p->stats.triangles_drawn = uint64_t(c[1]) + c[3];
                 p->stats.clusters_occluded = c[4];
                 p->stats.line_chunks_drawn = c[5];
+                p->stats.line_chunks_far = c[6];
                 if (*p->alive && p->impl->stats_readback_pool.size() < 4)
                     p->impl->stats_readback_pool.push_back(std::move(p->readback));
             }
@@ -3438,6 +3468,15 @@ void Renderer::update_morph(uint32_t geometry, const float *morph, size_t vertex
     g.morph_extent = std::sqrt(ext);
     for (auto &c : g.clusters)
         c.morph_extent = g.morph_extent;
+    if (!g.line_chunks.empty()) {
+        // The chunks' items are only written again for an instance whose place changed: say so.
+        for (auto &c : g.line_chunks)
+            c.morph_extent = g.morph_extent;
+        for (auto *inst : impl_->order)
+            if (inst->geometry == geometry)
+                inst->items_base = kNoItems;
+        impl_->line_items_dirty = true;
+    }
     if (!g.has_morph) {
         g.morph = impl_->upload(morph, size_t(g.vertex_count) * 12, "adacpp.morph");
         g.has_morph = true;
@@ -3820,6 +3859,10 @@ void Renderer::set_culling(bool frustum, bool cone, bool occlusion) {
     impl_->cull_frustum = frustum;
     impl_->cull_cone = cone;
     impl_->cull_occlusion = occlusion;
+}
+
+void Renderer::set_edge_lod(float far_radius_px) {
+    impl_->edge_far_px = std::max(far_radius_px, 0.0f);
 }
 
 void Renderer::read_cull_stats(std::function<void(const RenderStats &)> done) {

@@ -222,6 +222,8 @@ struct RenderStats {
     // many chunks there are, and how many were in view and not hidden behind the faces.
     uint64_t line_chunks_total = 0;
     uint64_t line_chunks_drawn = 0;
+    // Of those drawn, the chunks of feature edges small enough on screen to be drawn as plain lines.
+    uint64_t line_chunks_far = 0;
     uint32_t draw_calls = 0;
     double cull_ms = 0.0;
     // GPU culling: the drawn / occluded counts live on the GPU and are only filled in by read_cull_stats().
@@ -293,6 +295,10 @@ public:
     // `occlusion` allows GPU culling with two-pass occlusion culling (used from 2M triangles); off, the CPU
     // culls (frustum, cone).
     void set_culling(bool frustum, bool cone, bool occlusion = true);
+    // Feature edges (GeometryDesc::edge_faces) a pixel wide, where the GPU culls: a chunk of 64 of them whose
+    // bounding sphere is under `far_radius_px` pixels on screen is drawn as plain lines, 2 vertices an edge
+    // for the strips' 12. 0: strips everywhere. Default 48.
+    void set_edge_lod(float far_radius_px);
     // Section planes: `count` (at most kMaxClipPlanes) planes as (nx, ny, nz, constant), three.js' Plane. A
     // point p of a kClipped instance is cut away where dot(n, p) + constant < 0 for any plane.
     static constexpr size_t kMaxClipPlanes = 6;

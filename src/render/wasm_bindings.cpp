@@ -626,6 +626,9 @@ public:
     void set_culling(bool frustum, bool cone, bool occlusion) {
         renderer_->set_culling(frustum, cone, occlusion);
     }
+    void set_edge_lod(float far_radius_px) {
+        renderer_->set_edge_lod(far_radius_px);
+    }
     // `planes`: `count` x (nx, ny, nz, constant) floats in the wasm heap.
     void set_clip_planes(uintptr_t planes, uint32_t count) {
         renderer_->set_clip_planes(ptr<float>(planes), count);
@@ -761,6 +764,7 @@ private:
         o.set("clustersOccluded", double(s.clusters_occluded));
         o.set("lineChunksTotal", double(s.line_chunks_total));
         o.set("lineChunksDrawn", double(s.line_chunks_drawn));
+        o.set("lineChunksFar", double(s.line_chunks_far));
         o.set("gpuCulled", s.gpu_culled);
         o.set("drawCalls", s.draw_calls);
         o.set("cullMs", s.cull_ms);
@@ -869,6 +873,7 @@ EMSCRIPTEN_BINDINGS(adacpp_render) {
         .function("setBackground", &WebRenderer::set_background)
         .function("setLighting", &WebRenderer::set_lighting)
         .function("setCulling", &WebRenderer::set_culling)
+        .function("setEdgeLod", &WebRenderer::set_edge_lod)
         .function("setClipPlanes", &WebRenderer::set_clip_planes)
         .function("setSectionCaps", &WebRenderer::set_section_caps)
         .function("setSectionCapColor", &WebRenderer::set_section_cap_color)

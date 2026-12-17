@@ -1282,7 +1282,7 @@ void test_occlusion(NativeDevice &dev) {
 // A model's lines (its feature edges) are culled with its faces where the GPU culls: in chunks of consecutive
 // segments, the ones behind a face not drawn, the others drawn as before. Thin lines, wide ones and vs_edge's.
 void test_line_culling(NativeDevice &dev) {
-    for (const int kind : {0, 1, 2}) {
+    for (const int kind : {0, 1, 2, 3}) { // lines, wide lines, feature edges, wide feature edges
         Stage s(dev, -1, 1, -1, 1);
         s.perspective(2000, 30, kViewNear, kViewFar);
         const int nx = 1001, ny = 1000; // over the GPU culling threshold, as in test_occlusion
@@ -1317,13 +1317,13 @@ void test_line_culling(NativeDevice &dev) {
         gd.vertex_count = lp.size() / 3;
         gd.indices = li.data();
         gd.index_count = li.size();
-        if (kind == 2)
+        if (kind >= 2)
             gd.edge_faces = faces.data();
         const uint32_t lines = s.r.add_instance(s.r.add_geometry(gd));
         InstanceDesc id;
         id.color = {0, 1, 0, 1};
         id.flags = kUnlit | kNoPick;
-        id.line_width = kind == 0 ? 1.0f : 3.0f;
+        id.line_width = kind % 2 == 0 ? 1.0f : 3.0f;
         s.r.set_instance(lines, id);
 
         // Along the rows: green over the grid at x > 0, the plate alone at x < 0.
@@ -1340,7 +1340,7 @@ void test_line_culling(NativeDevice &dev) {
                     const uint8_t *c = &s.image[(size_t(p[1]) * Stage::kSize + p[0]) * 4];
                     // vs_edge's strip lies to one side of its edge: the row of pixels above counts too.
                     const uint8_t *up = p[1] > 0 ? c - size_t(Stage::kSize) * 4 : c;
-                    const bool green = (c[1] > 40 && c[0] < 40) || (kind == 2 && up[1] > 40 && up[0] < 40);
+                    const bool green = (c[1] > 40 && c[0] < 40) || (kind >= 2 && up[1] > 40 && up[0] < 40);
                     if (x < 0)
                         wrong += !pixel_is(s, p, 255, 0, 0);
                     else
@@ -1381,6 +1381,17 @@ void test_line_culling(NativeDevice &dev) {
         // Three of a row's five chunks are over the grid or cross the plate's edge.
         CHECK(stats.line_chunks_drawn >= uint64_t(rows) * 3);
         CHECK(stats.line_chunks_drawn <= uint64_t(rows) * 3 + rows / 2);
+        // Edges this small on screen are plain lines; other lines never are.
+        CHECK(stats.line_chunks_far == (kind == 2 ? stats.line_chunks_drawn : 0));
+        if (kind == 2) { // and with no such thing, strips again: the same picture
+            s.r.set_edge_lod(0);
+            s.draw();
+            CHECK(check_image("strips", true));
+            CHECK(read_stats().line_chunks_far == 0);
+            s.r.set_edge_lod(48);
+            s.draw();
+            CHECK(check_image("plain lines again", true));
+        }
 
         // Zoomed in on the middle: the chunks out of view are not drawn either.
         s.perspective(2000, 6, kViewNear, kViewFar);
@@ -1388,6 +1399,7 @@ void test_line_culling(NativeDevice &dev) {
         s.draw();
         const RenderStats zoomed = read_stats();
         CHECK(zoomed.line_chunks_drawn > 0 && zoomed.line_chunks_drawn < stats.line_chunks_drawn * 2 / 3);
+        CHECK(zoomed.line_chunks_far == 0); // five times the size on screen: strips
         s.perspective(2000, 30, kViewNear, kViewFar);
 
         // An overlay added and removed moves no line's chunks: the lines are still drawn.

@@ -667,6 +667,54 @@ fn vs_edge(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) ->
     return edge_vertex(ii, vid / 12u, vid % 12u);
 }
 
+// A feature edge far away, where its strips are too small to tell from a line: end `end` (0, 1) of edge `item`
+// of instance `ii` as a plain line. It comes towards the camera by EDGE_FAR_SLOPE of its faces' depth slope over a pixel (the line's
+// pixels are that far onto the faces), by no more than EDGE_FAR_MAX pixels' worth of the world: what a face seen
+// almost edge-on would take is more than that, and such a line may lose some pixels to the face.
+const EDGE_FAR_MAX: f32 = 0.75;
+const EDGE_FAR_SLOPE: f32 = 0.5;
+fn edge_far_vertex(ii: u32, item: u32, end: u32) -> VOut {
+    let inst = instances[ii];
+    var dead: VOut;
+    dead.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    let seg = prim[bitcast<u32>(inst.material.w) + item * 2u];
+    if ((segstate[(inst.seg_base + seg) * 2u + 1u] & 1u) != 0u) {
+        return dead;
+    }
+    let via = prim[item * 2u];
+    let vib = prim[item * 2u + 1u];
+    let wa = vertex_world(inst, via);
+    let wb = vertex_world(inst, vib);
+    let vi = select(via, vib, end == 1u);
+    let wp = select(wa, wb, end == 1u);
+    let c = frame.view_proj * wp;
+    if (c.w <= 1e-6 || c.z > c.w) {
+        return shade_vertex_at(inst, vi, i32(seg), wp, c); // in front of the near plane: the rasteriser clips the line
+    }
+    let along = wb.xyz - wa.xyz;
+    let a = ndc_along(along / max(length(along), 1e-20), c);
+    let d0 = (inst.model * vec4<f32>(vtx[via * 6u + 3u], vtx[via * 6u + 4u], vtx[via * 6u + 5u], 0.0)).xyz;
+    let d1 = (inst.model * vec4<f32>(vtx[vib * 6u + 3u], vtx[vib * 6u + 4u], vtx[vib * 6u + 5u], 0.0)).xyz;
+    let f0 = edge_face(d0, a, vec2<f32>(0.0), c);
+    let f1 = edge_face(d1, a, vec2<f32>(0.0), c);
+    let slope = max(select(0.0, f0.slope, f0.ok), select(0.0, f1.slope, f1.ok));
+    let z = c.z / c.w;
+    let pull = min(EDGE_FAR_SLOPE * slope, depth_towards(c, EDGE_FAR_MAX) - z) +
+               max(EDGE_PULL * z, select(0.0, 2.4e-7, frame.clip_info.w != 0u));
+    return shade_vertex_at(inst, vi, i32(seg), wp, vec4<f32>(c.xy, clamp(z + pull, 0.0, 1.0) * c.w, c.w));
+}
+
+@vertex
+fn vs_edge_far_culled(@builtin(vertex_index) vid: u32) -> VOut {
+    let at = line_at(vid, 2u);
+    if (at.x == NONE) {
+        var dead: VOut;
+        dead.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return dead;
+    }
+    return edge_far_vertex(at.x, at.y, at.z);
+}
+
 @vertex
 fn vs_edge_culled(@builtin(vertex_index) vid: u32) -> VOut {
     let at = line_at(vid, 12u);
@@ -1173,7 +1221,7 @@ fn fs_quad(in: QOut) -> @location(0) vec4<f32> {
 //   visible    (instance, cluster) pairs, see the render shader
 //   args       drawIndirect args per instance (vertex count, 1, vis_base x CLUSTER_VERTS, 0)
 //   counters   early clusters, early triangles, late clusters, late triangles, occluded clusters, line
-//              chunks drawn
+//              chunks drawn, of them far edge chunks (plain lines)
 inline constexpr const char *kCullWGSL = R"WGSL(
 struct Instance {
     model: mat4x4<f32>,
@@ -1191,8 +1239,9 @@ struct CullFrame {
     view_proj: mat4x4<f32>,
     planes: array<vec4<f32>, 6>, // world space, normalised
     cam_pos: vec4<f32>,          // w: 1 = perspective
-    size: vec4<f32>,             // target width, height in pixels
-    params: vec4<u32>,           // pyramid levels, options (1 frustum, 2 cone, 4 occlusion), item count
+    size: vec4<f32>,             // target width, height in pixels; z: edge chunks under this radius in pixels are far
+    params: vec4<u32>,           // pyramid levels, options (1 frustum, 2 cone, 4 occlusion), item count, where the
+                                 // far edge chunks' draw arguments start (in draws)
 };
 
 struct Item {
@@ -1332,6 +1381,31 @@ fn emit_slot(it: Item, inst: Instance, verts: u32) {
     visible[o + 1u] = it.cluster;
 }
 
+// Whether a chunk of feature edges is small enough on screen for plain lines (vs_edge_far_culled): its sphere's
+// radius in pixels is under cf.size.z. A line a pixel wide: wider edges keep their strips.
+fn edge_far(inst: Instance, s: vec4<f32>) -> bool {
+    if ((inst.flags & FLAG_LINE_EDGE) == 0u || inst.material.x > 1.0) {
+        return false;
+    }
+    let vp = cf.view_proj;
+    let w = (vp * vec4<f32>(s.xyz, 1.0)).w - s.w * length(vec3<f32>(vp[0].w, vp[1].w, vp[2].w));
+    if (w <= 1e-6) {
+        return false;
+    }
+    let px = s.w * length(vec3<f32>(vp[0].x, vp[1].x, vp[2].x)) / w * cf.size.x * 0.5;
+    return px < cf.size.z;
+}
+
+// One more far chunk of an edge instance: LINE_CHUNK plain lines, in the instance's slots from the last one down.
+fn emit_far(it: Item, inst: Instance) {
+    let a = (cf.params.w + it.instance) * 4u;
+    let verts = LINE_CHUNK * 2u;
+    atomicAdd(&args[a], verts);
+    let slot = (atomicSub(&args[a + 2u], verts) / verts - 1u) * 2u;
+    visible[slot] = it.instance;
+    visible[slot + 1u] = it.cluster;
+}
+
 // Items beyond 65535 workgroups spill into the dispatch's second dimension.
 fn item_index(gid: vec3<u32>, groups: vec3<u32>) -> u32 {
     return gid.x + gid.y * groups.x * 64u;
@@ -1385,7 +1459,12 @@ fn cs_late(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocat
             // the early pass's depth is drawn now.
             if ((inst.flags & FLAG_LINE_CULLED) != 0u && passes(it, inst, s) &&
                 !((cf.params.y & 4u) != 0u && occluded(s))) {
-                emit_slot(it, inst, line_chunk_verts(inst));
+                if (edge_far(inst, s)) {
+                    emit_far(it, inst);
+                    atomicAdd(&counters[6], 1u);
+                } else {
+                    emit_slot(it, inst, line_chunk_verts(inst));
+                }
                 atomicAdd(&counters[5], 1u);
             }
         } else if (!passes(it, inst, s)) {
