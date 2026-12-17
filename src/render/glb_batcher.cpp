@@ -315,7 +315,7 @@ bool append_feature_edges(const std::vector<float> &positions, const uint32_t *i
         int bits = 4;
         while ((size_t(1) << bits) < n * 2)
             ++bits;
-        slots.assign(size_t(1) << bits, kEmpty);
+        slots.assign(size_t(1) << bits, UINT32_MAX); // kEmpty
         return 64 - bits;
     };
     // Weld by position (a tessellated GLB is a triangle soup), quantised to 1e-4 model units as the viewer
