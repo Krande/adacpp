@@ -202,7 +202,7 @@ struct Reader {
     }
     template <typename T> T pod() {
         need(sizeof(T));
-        T v;
+        T v{};
         std::memcpy(&v, p, sizeof(T));
         p += sizeof(T);
         return v;

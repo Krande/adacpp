@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
         else if (a == "--line-width" && i + 1 < argc)
             line_width = std::strtof(argv[++i], nullptr);
         else if (a == "--prepare" && i + 1 < argc)
-            prepare = std::atoi(argv[++i]);
+            prepare = int(std::strtol(argv[++i], nullptr, 10));
         else if (a == "--also" && i + 1 < argc)
             also.push_back(argv[++i]);
         else if (a == "--edge-lod" && i + 1 < argc)
@@ -146,6 +146,7 @@ int main(int argc, char **argv) {
             std::mutex failed_lock;
             std::exception_ptr failed;
             std::vector<std::thread> pool;
+            pool.reserve(size_t(prepare));
             for (int t = 0; t < prepare; ++t)
                 pool.emplace_back([&] {
                     for (size_t i = next++; i < prepared.size(); i = next++) {

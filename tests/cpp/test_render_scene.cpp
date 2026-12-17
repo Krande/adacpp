@@ -1334,7 +1334,8 @@ void test_line_culling(NativeDevice &dev) {
         auto check_image = [&](const char *when, bool shown) {
             int wrong = 0, samples = 0;
             for (int r = 1; r < rows; r += 3)
-                for (float x = -260; x <= 260; x += 20) {
+                for (int xi = -260; xi <= 260; xi += 20) {
+                    const float x = float(xi);
                     if (std::fabs(x) < 30)
                         continue;
                     ++samples;
