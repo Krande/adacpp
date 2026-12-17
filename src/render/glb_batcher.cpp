@@ -258,7 +258,7 @@ Batcher::Edges Batcher::find_edges(const Batch &b, std::vector<uint8_t> &open) c
         if (!indices)
             continue;
         open[k] = !append_feature_edges(b.positions, &b.indices[b.segments[k * 2]], indices,
-                                        options_.feature_edge_angle_deg, e.lines, &e.faces);
+                                        options_.feature_edge_angle_deg, e.lines, &e.faces, &edge_scratch_);
         const uint32_t count = uint32_t(e.lines.size() / 3) - first;
         if (!count)
             continue;
@@ -304,33 +304,70 @@ void Batcher::add_feature_edges(const Batch &b, Edges &&edges) {
 }
 
 bool append_feature_edges(const std::vector<float> &positions, const uint32_t *indices, size_t index_count,
-                          float angle_deg, std::vector<float> &out, std::vector<float> *faces) {
+                          float angle_deg, std::vector<float> &out, std::vector<float> *faces, EdgeScratch *scratch) {
+    using Key = EdgeScratch::Key;
+    using Use = EdgeScratch::Use;
+    constexpr uint32_t kEmpty = UINT32_MAX;
+    EdgeScratch local;
+    EdgeScratch &s = scratch ? *scratch : local;
+    // A table of at least twice `n` slots, a power of two, all empty; the shift that takes a 64 bit hash to a slot.
+    auto reset = [](std::vector<uint32_t> &slots, size_t n) {
+        int bits = 4;
+        while ((size_t(1) << bits) < n * 2)
+            ++bits;
+        slots.assign(size_t(1) << bits, kEmpty);
+        return 64 - bits;
+    };
     // Weld by position (a tessellated GLB is a triangle soup), quantised to 1e-4 model units as the viewer
     // does (frontend utils/mesh_select/edgeCore.ts). Only the vertices the triangles use take part.
-    struct Key {
-        int64_t x, y, z;
-        bool operator==(const Key &o) const {
-            return x == o.x && y == o.y && z == o.z;
-        }
-    };
-    struct KeyHash {
-        size_t operator()(const Key &k) const {
-            return size_t(k.x * 73856093) ^ size_t(k.y * 19349663) ^ size_t(k.z * 83492791);
-        }
-    };
-    // Per index entry, the vertex it is welded to.
-    std::unordered_map<Key, uint32_t, KeyHash> weld;
-    weld.reserve(index_count);
-    std::vector<uint32_t> id(index_count);
+    // Per index entry, the vertex it is welded to: the first one seen at its position.
+    const size_t nv = positions.size() / 3;
+    if (s.stamp.size() < nv || s.tick == UINT32_MAX) {
+        s.stamp.assign(nv, 0);
+        s.welded.resize(nv);
+        s.tick = 0;
+    }
+    const uint32_t tick = ++s.tick;
+    s.keys.clear();
+    s.first.clear();
+    const int weld_shift = reset(s.slots, index_count);
+    const size_t weld_mask = s.slots.size() - 1;
+    std::vector<uint32_t> &id = s.id;
+    id.resize(index_count);
     for (size_t i = 0; i < index_count; ++i) {
         const uint32_t v = indices[i];
+        if (s.stamp[v] == tick) { // a vertex the triangles share: welded already
+            id[i] = s.welded[v];
+            continue;
+        }
         const Key k{std::llround(positions[v * 3] * 1e4), std::llround(positions[v * 3 + 1] * 1e4),
                     std::llround(positions[v * 3 + 2] * 1e4)};
-        id[i] = weld.emplace(k, v).first->second;
+        const uint64_t h = (uint64_t(k.x) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(k.y) * 0xC2B2AE3D27D4EB4Full) ^
+                           (uint64_t(k.z) * 0x165667B19E3779F9ull);
+        size_t at = size_t((h * 0x9E3779B97F4A7C15ull) >> weld_shift);
+        uint32_t to = v;
+        while (true) {
+            const uint32_t slot = s.slots[at];
+            if (slot == kEmpty) {
+                s.slots[at] = uint32_t(s.keys.size());
+                s.keys.push_back(k);
+                s.first.push_back(v);
+                break;
+            }
+            if (s.keys[slot] == k) {
+                to = s.first[slot];
+                break;
+            }
+            at = (at + 1) & weld_mask;
+        }
+        s.stamp[v] = tick;
+        s.welded[v] = to;
+        id[i] = to;
     }
 
     const size_t nt = index_count / 3;
-    std::vector<float> normal(nt * 3, 0.0f);
+    std::vector<float> &normal = s.normal;
+    normal.assign(nt * 3, 0.0f);
     for (size_t t = 0; t < nt; ++t) {
         const float *a = &positions[id[t * 3] * 3], *b = &positions[id[t * 3 + 1] * 3],
                     *c = &positions[id[t * 3 + 2] * 3];
@@ -342,14 +379,11 @@ bool append_feature_edges(const std::vector<float> &positions, const uint32_t *i
 
     // Edge (lo << 32 | hi) -> the first two faces on it, how many faces share it, how many more of them run from
     // lo to hi than back, and (once a second face arrives) whether the two meet at more than the angle.
-    struct Use {
-        uint32_t first, second, count;
-        int32_t net;
-        bool sharp;
-    };
-    std::unordered_map<uint64_t, Use> edges;
-    edges.reserve(nt * 2);
-    std::vector<uint64_t> order; // first-seen order, so the output is deterministic
+    // Kept in first-seen order, so the output is deterministic.
+    std::vector<Use> &uses = s.uses;
+    uses.clear();
+    const int edge_shift = reset(s.eslots, nt * 3);
+    const size_t edge_mask = s.eslots.size() - 1;
     const float cos_angle = std::cos(angle_deg * 3.14159265358979f / 180.0f);
     for (size_t t = 0; t < nt; ++t) {
         const uint32_t v[3] = {id[t * 3], id[t * 3 + 1], id[t * 3 + 2]};
@@ -358,15 +392,20 @@ bool append_feature_edges(const std::vector<float> &positions, const uint32_t *i
         for (int e = 0; e < 3; ++e) {
             const uint32_t lo = std::min(v[e], v[(e + 1) % 3]), hi = std::max(v[e], v[(e + 1) % 3]);
             const uint64_t key = (uint64_t(lo) << 32) | hi;
-            auto [it, fresh] = edges.try_emplace(key, Use{uint32_t(t), 0, 0, 0, false});
-            if (fresh)
-                order.push_back(key);
-            it->second.count++;
-            it->second.net += v[e] == lo ? 1 : -1;
-            if (it->second.count == 2) {
-                it->second.second = uint32_t(t);
-                const float *n1 = &normal[it->second.first * 3], *n2 = &normal[t * 3];
-                it->second.sharp = n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2] <= cos_angle;
+            size_t at = size_t((key * 0x9E3779B97F4A7C15ull) >> edge_shift);
+            while (s.eslots[at] != kEmpty && uses[s.eslots[at]].key != key)
+                at = (at + 1) & edge_mask;
+            if (s.eslots[at] == kEmpty) {
+                s.eslots[at] = uint32_t(uses.size());
+                uses.push_back(Use{key, uint32_t(t), 0, 0, 0, false});
+            }
+            Use &u = uses[s.eslots[at]];
+            u.count++;
+            u.net += v[e] == lo ? 1 : -1;
+            if (u.count == 2) {
+                u.second = uint32_t(t);
+                const float *n1 = &normal[u.first * 3], *n2 = &normal[t * 3];
+                u.sharp = n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2] <= cos_angle;
             }
         }
     }
@@ -388,9 +427,9 @@ bool append_feature_edges(const std::vector<float> &positions, const uint32_t *i
             in[k] = float(d[k] - e[k] * ed / ee);
         return in;
     };
-    bool closed = !order.empty();
-    for (const uint64_t key : order) {
-        const Use &u = edges[key];
+    bool closed = !uses.empty();
+    for (const Use &u : uses) {
+        const uint64_t key = u.key;
         closed &= u.net == 0;
         if (angle_deg <= 0.0f)
             continue;

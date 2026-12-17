@@ -276,11 +276,11 @@ struct TriKey {
     }
 };
 struct TriKeyHash {
-    size_t operator()(const TriKey &k) const {
+    uint64_t operator()(const TriKey &k) const {
         uint64_t h = k.a * 0x9E3779B97F4A7C15ull;
         h ^= (uint64_t(k.b) + 0x632BE59BD9B4E019ull + (h << 6) + (h >> 2));
         h ^= (uint64_t(k.c) + 0x94D049BB133111EBull + (h << 6) + (h >> 2));
-        return size_t(h);
+        return h * 0x9E3779B97F4A7C15ull; // well mixed in its high bits, which the table takes
     }
 };
 TriKey tri_key(uint32_t a, uint32_t b, uint32_t c) {
@@ -1604,15 +1604,32 @@ struct Renderer::Impl {
         std::vector<meshopt_Meshlet> meshlets;
         std::vector<unsigned int> mv;
         std::vector<unsigned char> mt;
-        std::unordered_map<TriKey, uint32_t, TriKeyHash> tri_lookup;
+        // Open-addressed: per slot a triangle of the batch, or none.
+        std::vector<uint32_t> tri_lookup;
+        int tri_bits = 4;
         for (const Range r : batches) {
             const unsigned int *idx = indices.data() + r.start;
             const size_t count = r.count - r.count % 3;
             // Meshlet building reorders triangles; remember where each came from (picking, segment).
-            tri_lookup.clear();
-            tri_lookup.reserve(count / 3);
-            for (uint32_t t = 0; t < count / 3; ++t)
-                tri_lookup.emplace(tri_key(idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2]), r.start / 3 + t);
+            {
+                tri_bits = 4; // the table: twice the triangles, a power of two
+                while ((size_t(1) << tri_bits) < count / 3 * 2)
+                    ++tri_bits;
+                tri_lookup.assign(size_t(1) << tri_bits, UINT32_MAX);
+                for (uint32_t t = 0; t < count / 3; ++t) {
+                    const TriKey key = tri_key(idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2]);
+                    size_t at = size_t(TriKeyHash{}(key) >> (64 - tri_bits));
+                    // The first of equal triangles keeps the slot.
+                    while (tri_lookup[at] != UINT32_MAX) {
+                        const uint32_t o = tri_lookup[at];
+                        if (tri_key(idx[o * 3], idx[o * 3 + 1], idx[o * 3 + 2]) == key)
+                            break;
+                        at = (at + 1) & (tri_lookup.size() - 1);
+                    }
+                    if (tri_lookup[at] == UINT32_MAX)
+                        tri_lookup[at] = t;
+                }
+            }
             const size_t max_m = meshopt_buildMeshletsBound(count, kClusterMaxVertices, kClusterMinTriangles);
             meshlets.resize(max_m);
             mv.resize(max_m * kClusterMaxVertices);
@@ -1660,8 +1677,17 @@ struct Renderer::Impl {
                 const unsigned int *mvp = &mv[ml.vertex_offset];
                 for (uint32_t t = 0; t < ml.triangle_count; ++t) {
                     const unsigned char *tri = &mt[ml.triangle_offset + t * 3];
-                    auto it = tri_lookup.find(tri_key(mvp[tri[0]], mvp[tri[1]], mvp[tri[2]]));
-                    const uint32_t orig = it != tri_lookup.end() ? it->second : 0xFFFFFFFFu;
+                    const TriKey key = tri_key(mvp[tri[0]], mvp[tri[1]], mvp[tri[2]]);
+                    size_t at = size_t(TriKeyHash{}(key) >> (64 - tri_bits));
+                    uint32_t orig = 0xFFFFFFFFu;
+                    while (tri_lookup[at] != UINT32_MAX) {
+                        const uint32_t o = tri_lookup[at];
+                        if (tri_key(idx[o * 3], idx[o * 3 + 1], idx[o * 3 + 2]) == key) {
+                            orig = uint32_t(r.start / 3) + o;
+                            break;
+                        }
+                        at = (at + 1) & (tri_lookup.size() - 1);
+                    }
                     const uint32_t seg = orig < tri_total ? tri_segment[orig] : tri_segment[r.start / 3];
                     all_triangles.push_back(uint32_t(tri[0]) | (uint32_t(tri[1]) << 8) | (uint32_t(tri[2]) << 16));
                     all_triangles.push_back(orig);
