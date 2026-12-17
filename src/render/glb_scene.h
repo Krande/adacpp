@@ -167,6 +167,17 @@ GlbLoadResult load_glb_bytes(Renderer &renderer, std::vector<unsigned char> byte
 // Zero-copy span entry points (avoid copying large GLB buffers from the caller / WASM heap).
 GlbLoadResult load_glb_span(Renderer &renderer, const unsigned char *bytes, size_t size, const GlbOptions &options = {},
                             const std::string &name = "GLB");
+// load_glb_span in two steps, for a host that keeps a load off the thread that draws. prepare_glb_span is nearly
+// all of it (the GLB read, its batches, feature edges, clusters) and needs no renderer: it runs on any thread, or
+// in another instance of the module (a browser worker), and returns what it worked out as bytes.
+// load_prepared_glb then only uploads them: the renderer and the result are what load_glb_span gives with the same
+// options, which it writes to `*options` when given. Empty for a GLB that has to be loaded in one step: one with
+// animations when `options.animations` asks for them. `prepared` must be 8-byte aligned and of this build
+// (anything else throws).
+std::vector<unsigned char> prepare_glb_span(const unsigned char *bytes, size_t size, const GlbOptions &options = {},
+                                            const std::string &name = "GLB");
+GlbLoadResult load_prepared_glb(Renderer &renderer, const unsigned char *prepared, size_t size,
+                                GlbOptions *options = nullptr);
 // The world box (min xyz, max xyz) of what load_glb_bytes would draw with GlbOptions::offset 0, in double and
 // without loading anything: each primitive's POSITION min / max (or its data where they are absent) through
 // its node's world matrix, in the rest pose. Inverted (min > max) when nothing is drawable.

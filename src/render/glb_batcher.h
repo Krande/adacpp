@@ -39,13 +39,22 @@ struct EdgeScratch {
     std::vector<Use> uses; // per edge, in first-seen order
 };
 
+// Where a load's geometries go: into a renderer, or into the bytes of a prepared load (prepare_glb_span), where
+// the ids are the load's own until load_prepared_glb gives them the renderer's.
+struct GeometrySink {
+    virtual ~GeometrySink() = default;
+    virtual uint32_t add_geometry(const GeometryDesc &desc) = 0;
+    virtual uint32_t add_instance(uint32_t geometry) = 0;
+    virtual void set_instance(uint32_t instance, const InstanceDesc &desc) = 0;
+};
+
 // Every primitive of one material and topology, merged into one geometry in world space, as the viewer
 // batches a model (CustomBatchedMesh): a model of 15k objects is then a handful of draws instead of 15k.
 // Each primitive -- or each adapy draw range in it -- stays a segment, so picking still names the object.
 // What an animation moves (GlbOptions::animations) is batched per node instead, in the node's own space.
 class Batcher {
 public:
-    Batcher(Renderer &r, const tinygltf::Model &model, GlbLoadResult &res, const GlbOptions &options,
+    Batcher(GeometrySink &r, const tinygltf::Model &model, GlbLoadResult &res, const GlbOptions &options,
             ObjectTable &objects, AnimationBuilder *animation)
         : r_(r), model_(model), res_(res), options_(options), objects_(objects), animation_(animation) {
         for (const auto &mesh : model.meshes)
@@ -93,7 +102,7 @@ private:
     // Them as a line overlay, drawn like the GLB's own uncoloured lines but at the depth of their faces.
     void add_feature_edges(const Batch &b, Edges &&edges);
 
-    Renderer &r_;
+    GeometrySink &r_;
     const tinygltf::Model &model_;
     GlbLoadResult &res_;
     GlbOptions options_;

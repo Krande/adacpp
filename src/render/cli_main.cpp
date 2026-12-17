@@ -4,20 +4,24 @@
 //                 [--backend auto|vulkan|gl] [--y-up] [--no-cull] [--cpu-cull] [--stats]
 //                 [--pick X,Y] [--bench N] [--camera ex,ey,ez,tx,ty,tz] [--line-width PX] [--point-size PX]
 //                 [--edges DEG]   (feature edges: boundaries and folds over DEG degrees, as the viewer draws)
-//                 [--edge-lod PX]   (Renderer::set_edge_lod; 0: no plain lines far away)
+//                 [--prepare THREADS] [--edge-lod PX]   (Renderer::set_edge_lod; 0: no plain lines far away)
 //                 [--also more.glb]...   (further models loaded into the same scene)
 //                 [--gizmo] [--overlay spec.json]   (orientation gizmo / colour legend, see overlay_json.h)
 //                 [--effects spec.json] [--time T] [--hdr] [--tonemap none|neutral|aces] [--exposure E]
 //                 [--bloom] [--env studio|file.hdr] [--lighting AMBIENT,HEADLIGHT]   (realistic visuals, see
 //                 docs/render_effects.md; the GLB's own "ada_effects" scene extras are applied too)
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -45,7 +49,7 @@ int main(int argc, char **argv) {
     std::string in = argv[1], out = argv[2], view = "iso", backend = "auto";
     uint32_t w = 1280, h = 960;
     bool cull = true, gpu_cull = true, print_stats = false, y_up = false;
-    int pick_x = -1, pick_y = -1, bench = 0;
+    int pick_x = -1, pick_y = -1, bench = 0, prepare = 0;
     float cam_eye[3], cam_target[3], line_width = 1.0f, point_size = 1.0f, edges_deg = 0.0f, edge_lod = -1.0f;
     bool cam_set = false, gizmo = false;
     std::string overlay_path, effects_path, tonemap, env_name;
@@ -71,6 +75,8 @@ int main(int argc, char **argv) {
             bench = std::atoi(argv[++i]);
         else if (a == "--line-width" && i + 1 < argc)
             line_width = std::strtof(argv[++i], nullptr);
+        else if (a == "--prepare" && i + 1 < argc)
+            prepare = std::atoi(argv[++i]);
         else if (a == "--also" && i + 1 < argc)
             also.push_back(argv[++i]);
         else if (a == "--edge-lod" && i + 1 < argc)
@@ -132,15 +138,57 @@ int main(int argc, char **argv) {
         opts.line_width = opts.member_width = line_width;
         opts.point_size = point_size;
         opts.feature_edge_angle_deg = edges_deg;
-        auto res = load_glb(renderer, in, opts);
-        for (const std::string &path : also) { // more models into the same scene: their counts add up
-            const auto more = load_glb(renderer, path, opts);
+        // --prepare N: every model prepared on N threads (prepare_glb_span), then added one after the other, as a
+        // page does with workers. What the thread that draws is then busy for is the "add" time.
+        std::vector<std::vector<unsigned char>> prepared(1 + also.size());
+        if (prepare > 0) {
+            std::atomic<size_t> next{0};
+            std::mutex failed_lock;
+            std::exception_ptr failed;
+            std::vector<std::thread> pool;
+            for (int t = 0; t < prepare; ++t)
+                pool.emplace_back([&] {
+                    for (size_t i = next++; i < prepared.size(); i = next++) {
+                        try {
+                            const std::string &path = i ? also[i - 1] : in;
+                            std::ifstream f(path, std::ios::binary);
+                            if (!f)
+                                throw std::runtime_error("adacpp.render: cannot open " + path);
+                            const std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(f)),
+                                                                   std::istreambuf_iterator<char>());
+                            prepared[i] = prepare_glb_span(bytes.data(), bytes.size(), opts, path);
+                        } catch (...) {
+                            const std::lock_guard<std::mutex> hold(failed_lock);
+                            failed = std::current_exception();
+                        }
+                    }
+                });
+            for (std::thread &t : pool)
+                t.join();
+            if (failed)
+                std::rethrow_exception(failed);
+        }
+        const auto add_t0 = std::chrono::steady_clock::now();
+        const auto load = [&](size_t i) {
+            std::vector<unsigned char> blob = std::move(prepared[i]);
+            return blob.empty() ? load_glb(renderer, i ? also[i - 1] : in, opts)
+                                : load_prepared_glb(renderer, blob.data(), blob.size());
+        };
+        auto res = load(0);
+        for (size_t i = 1; i <= also.size(); ++i) { // more models into the same scene: their counts add up
+            const auto more = load(i);
             res.geometries += more.geometries;
             res.instances += more.instances;
             res.vertices += more.vertices;
             res.triangles += more.triangles;
             res.segments += more.segments;
             res.feature_edges += more.feature_edges;
+        }
+        if (prepare > 0) {
+            const auto now = std::chrono::steady_clock::now();
+            std::fprintf(stderr, "prepared on %d threads in %.0f ms, added in %.0f ms\n", prepare,
+                         std::chrono::duration<double, std::milli>(add_t0 - load_t0).count(),
+                         std::chrono::duration<double, std::milli>(now - add_t0).count());
         }
         apply_glb_effects(renderer, res, opts, true);
         if (!effects_path.empty()) {

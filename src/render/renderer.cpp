@@ -1,10 +1,11 @@
-#include "renderer.h"
+﻿#include "renderer.h"
 
 #include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -267,6 +268,50 @@ struct ClusterCull {
 struct Range {
     uint32_t start, count;
 };
+
+// A geometry as the CPU knows it: everything but its buffers. Made without a device (Renderer::prepare_geometry),
+// so on any thread, or by another instance of the module than the one that draws it.
+struct GeometryCpu {
+    Topology topology = Topology::Triangles;
+    uint32_t vertex_count = 0;
+    uint32_t list_count = 0; // lines/points: index count
+    bool has_colors = false;
+    bool has_morph = false;
+    bool edge_faces = false; // lines: GeometryDesc::edge_faces were given
+    std::vector<ClusterCull> clusters;
+    std::vector<ClusterCull> line_chunks; // lines: one per kLineChunk segments, what the GPU culling tests
+    std::vector<Range> segments;
+    std::vector<uint8_t> open_segments; // GeometryDesc::open_segments, empty when none is open
+    uint64_t triangles = 0;
+    float aabb[6] = {0, 0, 0, 0, 0, 0};
+    float sphere[4] = {0, 0, 0, 0};
+    float morph_extent = 0.0f;
+};
+
+// A prepared geometry as bytes (Renderer::prepare_geometry): this header, then the arrays it counts, each a
+// whole number of 32 bit words. Read only by the build that wrote it.
+constexpr uint32_t kPreparedMagic = 0x31504741; // "AGP1"
+struct PreparedHeader {
+    uint32_t magic = kPreparedMagic;
+    uint32_t bytes = 0; // of the whole record, this header included
+    uint32_t topology = 0, vertex_count = 0, list_count = 0;
+    uint32_t has_colors = 0, has_morph = 0, edge_faces = 0;
+    uint32_t clusters = 0, line_chunks = 0, segments = 0, open_segments = 0, prim_words = 0;
+    float aabb[6] = {0, 0, 0, 0, 0, 0};
+    float sphere[4] = {0, 0, 0, 0};
+    float morph_extent = 0.0f;
+    uint32_t reserved = 0;
+    uint64_t triangles = 0;
+};
+static_assert(sizeof(PreparedHeader) % 8 == 0 && sizeof(ClusterCull) % 4 == 0 && sizeof(Range) % 4 == 0);
+
+void put_words(std::vector<uint8_t> &out, const void *data, size_t bytes) {
+    if (!bytes)
+        return;
+    const auto *p = static_cast<const uint8_t *>(data);
+    out.insert(out.end(), p, p + bytes);
+    out.resize((out.size() + 3) & ~size_t(3), 0);
+}
 
 // A triangle by its (sorted) vertices: maps a meshlet's triangles back to their original index.
 struct TriKey {
@@ -1064,21 +1109,7 @@ struct DeviceCache {
 } // namespace
 
 struct Renderer::Impl {
-    struct Geometry {
-        Topology topology = Topology::Triangles;
-        uint32_t vertex_count = 0;
-        uint32_t list_count = 0; // lines/points: index count
-        bool has_colors = false;
-        bool has_morph = false;
-        bool edge_faces = false; // lines: GeometryDesc::edge_faces were given
-        std::vector<ClusterCull> clusters;
-        std::vector<ClusterCull> line_chunks; // lines: one per kLineChunk segments, what the GPU culling tests
-        std::vector<Range> segments;
-        std::vector<uint8_t> open_segments; // GeometryDesc::open_segments, empty when none is open
-        uint64_t triangles = 0;
-        float aabb[6] = {0, 0, 0, 0, 0, 0};
-        float sphere[4] = {0, 0, 0, 0};
-        float morph_extent = 0.0f;
+    struct Geometry : GeometryCpu {
         BufferRef vtx, colors, morph, prim;
         BindGroupRef bind;
     };
@@ -1521,7 +1552,7 @@ struct Renderer::Impl {
 
     // The cull records of a line geometry: one per kLineChunk consecutive segments of its index list `prim`
     // (the indices, then each index entry's segment id), bounding the chunk's vertices.
-    void build_line_chunks(Geometry &g, const GeometryDesc &desc, const std::vector<uint32_t> &prim) {
+    static void build_line_chunks(GeometryCpu &g, const GeometryDesc &desc, const std::vector<uint32_t> &prim) {
         const uint32_t lines = g.list_count / 2;
         g.line_chunks.reserve((lines + kLineChunk - 1) / kLineChunk);
         for (uint32_t first = 0; first < lines; first += kLineChunk) {
@@ -1571,8 +1602,8 @@ struct Renderer::Impl {
     }
 
     // Build the cluster records + vertex lists + packed triangles for one triangle geometry.
-    void build_clusters(Geometry &g, const GeometryDesc &desc, const std::vector<uint32_t> &indices,
-                        std::vector<uint32_t> &prim) {
+    static void build_clusters(GeometryCpu &g, const GeometryDesc &desc, const std::vector<uint32_t> &indices,
+                               std::vector<uint32_t> &prim) {
         const float *pos = desc.positions;
         const size_t nv = desc.vertex_count;
 
@@ -1709,12 +1740,14 @@ struct Renderer::Impl {
         prim.insert(prim.end(), all_triangles.begin(), all_triangles.end());
     }
 
-    uint32_t add_geometry(const GeometryDesc &desc) {
+    // The CPU share of add_geometry: what `g` is, and the two buffers worked out from `desc` (the vertices
+    // interleaved, the primitive data). Touches no device.
+    static void prepare(GeometryCpu &g, const GeometryDesc &desc, std::vector<float> &vtx,
+                        std::vector<uint32_t> &prim) {
         if (!desc.positions || desc.vertex_count == 0)
             throw std::invalid_argument("adacpp.render: geometry without positions");
-        auto g = std::make_unique<Geometry>();
-        g->topology = desc.topology;
-        g->vertex_count = uint32_t(desc.vertex_count);
+        g.topology = desc.topology;
+        g.vertex_count = uint32_t(desc.vertex_count);
 
         std::vector<uint32_t> indices;
         if (desc.indices) {
@@ -1729,14 +1762,14 @@ struct Renderer::Impl {
                 uint32_t start = desc.segments[s * 2], count = desc.segments[s * 2 + 1];
                 start = std::min<uint32_t>(start, uint32_t(indices.size()));
                 count = std::min<uint32_t>(count, uint32_t(indices.size()) - start);
-                g->segments.push_back({start, count});
+                g.segments.push_back({start, count});
             }
         } else {
-            g->segments.push_back({0, uint32_t(indices.size())});
+            g.segments.push_back({0, uint32_t(indices.size())});
         }
 
         // Interleaved position + normal; a zero normal tells the shader to derive a flat one.
-        std::vector<float> vtx(desc.vertex_count * 6, 0.0f);
+        vtx.assign(desc.vertex_count * 6, 0.0f);
         float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
         for (size_t v = 0; v < desc.vertex_count; ++v) {
             for (int k = 0; k < 3; ++k) {
@@ -1754,26 +1787,20 @@ struct Renderer::Impl {
             if (desc.edge_faces && desc.topology == Topology::Lines)
                 std::copy(desc.edge_faces + v * 3, desc.edge_faces + v * 3 + 3, &vtx[v * 6 + 3]);
         }
-        g->edge_faces = desc.edge_faces && desc.topology == Topology::Lines;
+        g.edge_faces = desc.edge_faces && desc.topology == Topology::Lines;
         if (desc.open_segments && desc.segment_count &&
             std::any_of(desc.open_segments, desc.open_segments + desc.segment_count, [](uint8_t o) { return o != 0; }))
-            g->open_segments.assign(desc.open_segments, desc.open_segments + desc.segment_count);
+            g.open_segments.assign(desc.open_segments, desc.open_segments + desc.segment_count);
         for (int k = 0; k < 3; ++k) {
-            g->aabb[k] = lo[k];
-            g->aabb[3 + k] = hi[k];
-            g->sphere[k] = 0.5f * (lo[k] + hi[k]);
+            g.aabb[k] = lo[k];
+            g.aabb[3 + k] = hi[k];
+            g.sphere[k] = 0.5f * (lo[k] + hi[k]);
         }
-        g->sphere[3] = 0.5f * std::sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1]) +
-                                        (hi[2] - lo[2]) * (hi[2] - lo[2]));
-        g->vtx = upload(vtx.data(), vtx.size() * sizeof(float), "adacpp.vtx");
-
-        if (desc.colors) {
-            g->colors = upload(desc.colors, desc.vertex_count * sizeof(uint32_t), "adacpp.colors");
-            g->has_colors = true;
-        }
+        g.sphere[3] = 0.5f * std::sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1]) +
+                                       (hi[2] - lo[2]) * (hi[2] - lo[2]));
+        g.has_colors = desc.colors != nullptr;
         if (desc.morph) {
-            g->morph = upload(desc.morph, desc.vertex_count * 3 * sizeof(float), "adacpp.morph");
-            g->has_morph = true;
+            g.has_morph = true;
             float ext = 0.0f;
             for (size_t v = 0; v < desc.vertex_count; ++v) {
                 float d2 = 0.0f;
@@ -1781,31 +1808,41 @@ struct Renderer::Impl {
                     d2 += desc.morph[v * 3 + k] * desc.morph[v * 3 + k];
                 ext = std::max(ext, d2);
             }
-            g->morph_extent = std::sqrt(ext);
+            g.morph_extent = std::sqrt(ext);
         }
 
-        std::vector<uint32_t> prim;
         if (desc.topology == Topology::Triangles) {
-            build_clusters(*g, desc, indices, prim);
+            build_clusters(g, desc, indices, prim);
         } else {
             // Index list, then the segment of each index entry (vs_list reads it to drop hidden segments).
-            g->list_count = uint32_t(indices.size());
+            g.list_count = uint32_t(indices.size());
             prim = std::move(indices);
-            prim.resize(size_t(g->list_count) * 2, 0);
-            for (uint32_t s = 0; s < g->segments.size(); ++s) {
-                const Range r = g->segments[s];
-                for (uint32_t i = r.start; i < r.start + r.count && i < g->list_count; ++i)
-                    prim[g->list_count + i] = s;
+            prim.resize(size_t(g.list_count) * 2, 0);
+            for (uint32_t s = 0; s < g.segments.size(); ++s) {
+                const Range r = g.segments[s];
+                for (uint32_t i = r.start; i < r.start + r.count && i < g.list_count; ++i)
+                    prim[g.list_count + i] = s;
             }
             // Then the plane the geometry lies in, if it is flat (normal xyz, 1; else all 0): what a kUnderlay
             // instance (a ground grid) is pushed back from by its depth slope, see underlay() in the shader.
-            const auto plane = flat_plane(desc.positions, desc.vertex_count, double(g->sphere[3]) * 2.0);
+            const auto plane = flat_plane(desc.positions, desc.vertex_count, double(g.sphere[3]) * 2.0);
             for (float v : plane)
                 prim.push_back(std::bit_cast<uint32_t>(v));
             if (desc.topology == Topology::Lines)
-                build_line_chunks(*g, desc, prim);
+                build_line_chunks(g, desc, prim);
         }
-        g->prim = upload(prim.data(), prim.size() * sizeof(uint32_t), "adacpp.prim");
+    }
+
+    // The GPU share: the buffers of a prepared geometry (`colors` and `morph` null unless it has them), and its
+    // place among the geometries.
+    uint32_t commit(std::unique_ptr<Geometry> g, const float *vtx, const uint32_t *colors, const float *morph,
+                    const uint32_t *prim, size_t prim_words) {
+        g->vtx = upload(vtx, size_t(g->vertex_count) * 6 * sizeof(float), "adacpp.vtx");
+        if (g->has_colors)
+            g->colors = upload(colors, size_t(g->vertex_count) * sizeof(uint32_t), "adacpp.colors");
+        if (g->has_morph)
+            g->morph = upload(morph, size_t(g->vertex_count) * 3 * sizeof(float), "adacpp.morph");
+        g->prim = upload(prim, prim_words * sizeof(uint32_t), "adacpp.prim");
         bind_geometry(*g);
 
         for (uint32_t id = 0; id < geometries.size(); ++id) {
@@ -1816,6 +1853,111 @@ struct Renderer::Impl {
         }
         geometries.push_back(std::move(g));
         return uint32_t(geometries.size() - 1);
+    }
+
+    uint32_t add_geometry(const GeometryDesc &desc) {
+        auto g = std::make_unique<Geometry>();
+        std::vector<float> vtx;
+        std::vector<uint32_t> prim;
+        prepare(*g, desc, vtx, prim);
+        return commit(std::move(g), vtx.data(), desc.colors, desc.morph, prim.data(), prim.size());
+    }
+
+    static void prepare_bytes(const GeometryDesc &desc, std::vector<uint8_t> &out) {
+        GeometryCpu g;
+        std::vector<float> vtx;
+        std::vector<uint32_t> prim;
+        prepare(g, desc, vtx, prim);
+        PreparedHeader h;
+        h.topology = uint32_t(g.topology);
+        h.vertex_count = g.vertex_count;
+        h.list_count = g.list_count;
+        h.has_colors = g.has_colors;
+        h.has_morph = g.has_morph;
+        h.edge_faces = g.edge_faces;
+        h.clusters = uint32_t(g.clusters.size());
+        h.line_chunks = uint32_t(g.line_chunks.size());
+        h.segments = uint32_t(g.segments.size());
+        h.open_segments = uint32_t(g.open_segments.size());
+        h.prim_words = uint32_t(prim.size());
+        std::copy(g.aabb, g.aabb + 6, h.aabb);
+        std::copy(g.sphere, g.sphere + 4, h.sphere);
+        h.morph_extent = g.morph_extent;
+        h.triangles = g.triangles;
+        const size_t at = out.size();
+        out.reserve(at + sizeof h + (g.clusters.size() + g.line_chunks.size()) * sizeof(ClusterCull) +
+                    g.segments.size() * sizeof(Range) + g.open_segments.size() + 16 +
+                    (vtx.size() + prim.size() + size_t(g.vertex_count) * 4) * 4);
+        put_words(out, &h, sizeof h);
+        put_words(out, g.clusters.data(), g.clusters.size() * sizeof(ClusterCull));
+        put_words(out, g.line_chunks.data(), g.line_chunks.size() * sizeof(ClusterCull));
+        put_words(out, g.segments.data(), g.segments.size() * sizeof(Range));
+        put_words(out, g.open_segments.data(), g.open_segments.size());
+        put_words(out, vtx.data(), vtx.size() * sizeof(float));
+        if (g.has_colors)
+            put_words(out, desc.colors, size_t(g.vertex_count) * sizeof(uint32_t));
+        if (g.has_morph)
+            put_words(out, desc.morph, size_t(g.vertex_count) * 3 * sizeof(float));
+        put_words(out, prim.data(), prim.size() * sizeof(uint32_t));
+        out.resize((out.size() + 7) & ~size_t(7), 0); // the next record's 64 bit fields stay aligned
+        const uint64_t bytes = out.size() - at;
+        if (bytes > UINT32_MAX)
+            throw std::length_error("adacpp.render: a prepared geometry over 4 GB");
+        const uint32_t b = uint32_t(bytes);
+        std::memcpy(out.data() + at + offsetof(PreparedHeader, bytes), &b, sizeof b);
+    }
+
+    uint32_t add_prepared(const uint8_t *bytes, size_t size, size_t *used) {
+        PreparedHeader h;
+        if (!bytes || size < sizeof h)
+            throw std::invalid_argument("adacpp.render: not a prepared geometry");
+        std::memcpy(&h, bytes, sizeof h);
+        if (h.magic != kPreparedMagic || h.bytes > size || h.vertex_count == 0)
+            throw std::invalid_argument("adacpp.render: not a prepared geometry of this build");
+        // Everything the header counts lies inside the record.
+        const auto words = [](uint64_t n) { return (n + 3) & ~uint64_t(3); };
+        const uint64_t v = h.vertex_count;
+        const uint64_t need = sizeof h + (uint64_t(h.clusters) + h.line_chunks) * sizeof(ClusterCull) +
+                              uint64_t(h.segments) * sizeof(Range) + words(h.open_segments) + v * 24 +
+                              (h.has_colors ? v * 4 : 0) + (h.has_morph ? v * 12 : 0) + uint64_t(h.prim_words) * 4;
+        if (need > h.bytes || (reinterpret_cast<uintptr_t>(bytes) & 3))
+            throw std::invalid_argument("adacpp.render: a prepared geometry cut short");
+        auto g = std::make_unique<Geometry>();
+        g->topology = Topology(h.topology);
+        g->vertex_count = h.vertex_count;
+        g->list_count = h.list_count;
+        g->has_colors = h.has_colors != 0;
+        g->has_morph = h.has_morph != 0;
+        g->edge_faces = h.edge_faces != 0;
+        std::copy(h.aabb, h.aabb + 6, g->aabb);
+        std::copy(h.sphere, h.sphere + 4, g->sphere);
+        g->morph_extent = h.morph_extent;
+        g->triangles = h.triangles;
+        const uint8_t *p = bytes + sizeof h;
+        const auto take = [&p](void *to, size_t n) {
+            if (n)
+                std::memcpy(to, p, n);
+            p += (n + 3) & ~size_t(3);
+        };
+        g->clusters.resize(h.clusters);
+        take(g->clusters.data(), h.clusters * sizeof(ClusterCull));
+        g->line_chunks.resize(h.line_chunks);
+        take(g->line_chunks.data(), h.line_chunks * sizeof(ClusterCull));
+        g->segments.resize(h.segments);
+        take(g->segments.data(), h.segments * sizeof(Range));
+        g->open_segments.resize(h.open_segments);
+        take(g->open_segments.data(), h.open_segments);
+        // The buffers go to the GPU straight from the record.
+        const auto *vtx = reinterpret_cast<const float *>(p);
+        p += size_t(v) * 24;
+        const auto *colors = reinterpret_cast<const uint32_t *>(p);
+        p += g->has_colors ? size_t(v) * 4 : 0;
+        const auto *morph = reinterpret_cast<const float *>(p);
+        p += g->has_morph ? size_t(v) * 12 : 0;
+        const auto *prim = reinterpret_cast<const uint32_t *>(p);
+        if (used)
+            *used = h.bytes;
+        return commit(std::move(g), vtx, colors, morph, prim, h.prim_words);
     }
 
     Geometry &geometry(uint32_t id) {
@@ -3463,6 +3605,14 @@ Renderer::~Renderer() = default;
 
 uint32_t Renderer::add_geometry(const GeometryDesc &desc) {
     return impl_->add_geometry(desc);
+}
+
+void Renderer::prepare_geometry(const GeometryDesc &desc, std::vector<uint8_t> &out) {
+    Impl::prepare_bytes(desc, out);
+}
+
+uint32_t Renderer::add_prepared_geometry(const uint8_t *bytes, size_t size, size_t *used) {
+    return impl_->add_prepared(bytes, size, used);
 }
 
 void Renderer::update_colors(uint32_t geometry, const uint32_t *colors, size_t count) {

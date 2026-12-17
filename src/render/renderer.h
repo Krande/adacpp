@@ -254,6 +254,13 @@ public:
     Renderer &operator=(const Renderer &) = delete;
 
     uint32_t add_geometry(const GeometryDesc &desc);
+    // add_geometry in two steps, for a host that keeps the work off the thread that draws. prepare_geometry is
+    // nearly all of it (clusters, cull records, the buffers' contents) and touches no device: it runs on any
+    // thread, or in another instance of the module (a browser worker). It appends one record to `out`, which
+    // add_prepared_geometry then only uploads: the same geometry add_geometry(desc) makes. `bytes` must be
+    // 4-byte aligned, and of this build (anything else throws); `*used` is how long the record was.
+    static void prepare_geometry(const GeometryDesc &desc, std::vector<uint8_t> &out);
+    uint32_t add_prepared_geometry(const uint8_t *bytes, size_t size, size_t *used = nullptr);
     void update_colors(uint32_t geometry, const uint32_t *colors, size_t count);
     void update_morph(uint32_t geometry, const float *morph, size_t vertex_count);
     void remove_geometry(uint32_t geometry);

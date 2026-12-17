@@ -15,6 +15,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "glb_effects.h"
@@ -1588,6 +1590,96 @@ void test_cost(NativeDevice &dev) {
     const RenderStats zoomed = read_stats();
     CHECK(zoomed.triangles_drawn > 0 && zoomed.triangles_drawn < whole.triangles_drawn / 8);
     CHECK(zoomed.line_chunks_drawn > 0 && zoomed.line_chunks_drawn < whole.line_chunks_drawn / 4);
+
+    // Loaded in two steps, the thread that draws does little: the work was done where the model was prepared.
+    Bytes prepared;
+    std::thread([&] { prepared = prepare_glb_span(glb.data(), glb.size(), options); }).join();
+    Stage two(dev, -1, 1, -1, 1);
+    const auto t1 = Clock::now();
+    const GlbLoadResult added = load_prepared_glb(two.r, prepared.data(), prepared.size());
+    dev.wait_idle();
+    const double add_ms = ms_since(t1);
+    std::printf("cost: prepared elsewhere, added in %.0f ms (a load: x%.1f)\n", add_ms, load_ms / add_ms);
+    CHECK(added.triangles == res.triangles && added.feature_edges == res.feature_edges);
+    CHECK(add_ms * 3 < load_ms); // over x10 here
+}
+
+// A GLB prepared (prepare_glb_span, on another thread, with no renderer) and then added is the GLB loaded: the
+// same result, drawn and picked the same. Bytes that are not a prepared GLB are refused.
+void test_prepared(NativeDevice &dev) {
+    GlbOptions options;
+    options.feature_edge_angle_deg = 30.0f;
+    options.section_caps = true;
+    options.keep_positions = true;
+    options.line_color = {0, 0, 0, 1};
+    options.offset = {3, -2, 0};
+    auto same = [](const GlbLoadResult &a, const GlbLoadResult &b) {
+        bool ok = a.geometries == b.geometries && a.instances == b.instances && a.vertices == b.vertices &&
+                  a.triangles == b.triangles && a.segments == b.segments && a.feature_edges == b.feature_edges &&
+                  a.bounds == b.bounds && a.node_objects == b.node_objects && a.extras == b.extras &&
+                  a.ada_ext_data == b.ada_ext_data && a.loaded.size() == b.loaded.size() &&
+                  a.objects.size() == b.objects.size();
+        for (size_t i = 0; ok && i < a.loaded.size(); ++i) {
+            const GlbGeometry &g = a.loaded[i], &h = b.loaded[i];
+            ok = g.geometry == h.geometry && g.instance == h.instance && g.topology == h.topology &&
+                 g.vertex_count == h.vertex_count && g.vertex_colors == h.vertex_colors &&
+                 g.feature_edges == h.feature_edges && g.node == h.node && g.positions == h.positions &&
+                 g.indices == h.indices && g.segment_objects == h.segment_objects;
+        }
+        for (size_t i = 0; ok && i < a.objects.size(); ++i) {
+            const GlbObject &o = a.objects[i], &p = b.objects[i];
+            ok = o.id == p.id && o.name == p.name && o.parent == p.parent && o.bounds == p.bounds &&
+                 o.triangles == p.triangles && o.segments == p.segments;
+        }
+        return ok;
+    };
+    for (const bool nodes : {false, true}) {
+        // A lattice of boxes (one batch, its feature edges), and the three named squares (objects by node).
+        const Bytes glb = nodes ? animated_glb() : lattice_glb(8, 8, 4);
+        Stage a(dev, -50, 50, -50, 50), b(dev, -50, 50, -50, 50);
+        // Something there already, so the ids the load is given are not the ones it counted itself.
+        for (Stage *st : {&a, &b})
+            add_shape(st->r, Topology::Triangles, {60, 60, 0, 61, 60, 0, 60, 61, 0}, {0, 1, 2}, {1, 0, 0, 1}, kUnlit);
+        const GlbLoadResult loaded = load_glb_bytes(a.r, glb, options);
+        Bytes prepared;
+        std::thread([&] { prepared = prepare_glb_span(glb.data(), glb.size(), options); }).join();
+        CHECK(!prepared.empty());
+        GlbOptions with;
+        const GlbLoadResult added = load_prepared_glb(b.r, prepared.data(), prepared.size(), &with);
+        CHECK(same(loaded, added));
+        CHECK(!loaded.loaded.empty() && loaded.loaded[0].instance > 0 && !loaded.loaded[0].positions.empty());
+        CHECK(with.offset == options.offset && with.feature_edge_angle_deg == 30.0f && with.section_caps);
+        CHECK(a.r.bounds() == b.r.bounds());
+        a.draw();
+        b.draw();
+        CHECK(a.image == b.image);
+        const PickResult p = a.pick(3.2f, -1.8f), q = b.pick(3.2f, -1.8f);
+        CHECK(p.hit && q.hit && p.instance == q.instance && p.segment == q.segment && p.triangle == q.triangle);
+
+        // Cut short, or not one at all: refused, and nothing is added for it.
+        Stage c(dev, -1, 1, -1, 1);
+        int refused = 0;
+        Bytes other = prepared;
+        other[0] ^= 0xFF;
+        for (const auto &[bytes, size] : {std::pair<const Bytes *, size_t>{&prepared, prepared.size() - 8},
+                                          {&prepared, size_t(16)},
+                                          {&other, other.size()},
+                                          {&glb, glb.size()}}) {
+            try {
+                load_prepared_glb(c.r, bytes->data(), size);
+            } catch (const std::invalid_argument &) {
+                ++refused;
+            }
+        }
+        CHECK(refused == 4);
+        CHECK(c.r.stats().geometries == 0 && c.r.stats().instances == 0);
+    }
+    // What plays animations is the renderer's: such a GLB is loaded in one step.
+    options.animations = true;
+    const Bytes moving = animated_glb();
+    CHECK(prepare_glb_span(moving.data(), moving.size(), options).empty());
+    options.animations = false;
+    CHECK(!prepare_glb_span(moving.data(), moving.size(), options).empty());
 }
 
 // Section caps (stencil counting) fill the cut through a closed solid, depth-tested against the rest,
@@ -2539,6 +2631,7 @@ int main() {
     test_occlusion(*dev);
     test_line_culling(*dev);
     test_cost(*dev);
+    test_prepared(*dev);
     test_section_caps(*dev);
     test_glb_caps(*dev);
     test_underlay(*dev, false);
