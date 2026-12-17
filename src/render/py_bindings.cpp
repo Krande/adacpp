@@ -548,6 +548,8 @@ public:
         d["clusters_total"] = s.clusters_total;
         d["clusters_drawn"] = s.clusters_drawn;
         d["clusters_occluded"] = s.clusters_occluded;
+        d["line_chunks_total"] = s.line_chunks_total;
+        d["line_chunks_drawn"] = s.line_chunks_drawn;
         d["triangles_total"] = s.triangles_total;
         d["triangles_drawn"] = s.triangles_drawn;
         d["draw_calls"] = s.draw_calls;

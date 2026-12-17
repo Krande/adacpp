@@ -218,6 +218,10 @@ struct RenderStats {
     uint64_t triangles_total = 0;
     uint64_t triangles_drawn = 0;
     uint64_t clusters_occluded = 0;
+    // Line instances the GPU culling draws in chunks of consecutive segments (a model's feature edges): how
+    // many chunks there are, and how many were in view and not hidden behind the faces.
+    uint64_t line_chunks_total = 0;
+    uint64_t line_chunks_drawn = 0;
     uint32_t draw_calls = 0;
     double cull_ms = 0.0;
     // GPU culling: the drawn / occluded counts live on the GPU and are only filled in by read_cull_stats().

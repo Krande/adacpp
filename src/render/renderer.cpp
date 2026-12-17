@@ -19,12 +19,20 @@ namespace adacpp::render {
 
 namespace {
 
-constexpr uint32_t kHasMorph = 1u << 6;         // internal: set when the instance's geometry carries a morph target
-constexpr uint32_t kAnySegHidden = 1u << 7;     // internal: >= 1 segment of the instance is hidden
-constexpr uint32_t kConeOk = 1u << 9;           // internal: cone culling is exact for this instance (GPU culling)
-constexpr uint32_t kSegmentOpen = 1u << 2;      // internal: a segment state flag, SEGMENT_OPEN in the shader
-constexpr uint32_t kPoints = 1u << 10;          // internal: a points instance, for vs_wide
-constexpr uint32_t kDashed = 1u << 13;          // internal: a dashed lines instance (material.y dash, .z gap)
+constexpr uint32_t kHasMorph = 1u << 6;     // internal: set when the instance's geometry carries a morph target
+constexpr uint32_t kAnySegHidden = 1u << 7; // internal: >= 1 segment of the instance is hidden
+constexpr uint32_t kConeOk = 1u << 9;       // internal: cone culling is exact for this instance (GPU culling)
+constexpr uint32_t kSegmentOpen = 1u << 2;  // internal: a segment state flag, SEGMENT_OPEN in the shader
+constexpr uint32_t kPoints = 1u << 10;      // internal: a points instance, for vs_wide
+constexpr uint32_t kDashed = 1u << 13;      // internal: a dashed lines instance (material.y dash, .z gap)
+constexpr uint32_t kLineCulled = 1u << 21;  // internal: lines the GPU culling draws chunk by chunk
+constexpr uint32_t kLineEdge = 1u << 22;    // internal: lines drawn by vs_edge (12 vertices a segment)
+// Lines are culled in chunks of this many consecutive segments (LINE_CHUNK in both shaders), each with a
+// bounding sphere: a surface's feature edges come object by object, so a run of them is one place in the model.
+// Drawn whole, the edges of a 50M-triangle model (34M segments, 12 vertices each in vs_edge) cost far more than
+// its faces, which are culled.
+constexpr uint32_t kLineChunk = 64;
+constexpr uint32_t kNoItems = 0xffffffffu;      // Instance::items_base: its cull items are written nowhere
 constexpr size_t kInstanceBytes = 144;          // WGSL `Instance`
 constexpr size_t kFrameBytes = 832;             // WGSL `Frame`
 constexpr size_t kRampBytes = 48;               // WGSL `Ramp`
@@ -354,6 +362,9 @@ enum class MainPipe : uint8_t {
     Wide,
     WideBlend,
     Edge,
+    LinesCulled, // Lines, Wide and Edge through the visible list: the GPU culling's chunks (see kLineChunk)
+    WideCulled,
+    EdgeCulled,
     TopDouble,
     TopSingle,
     TopBlendCull,
@@ -658,6 +669,19 @@ struct DeviceCache {
         case MainPipe::Edge:
             label = "adacpp.edge";
             vs = "vs_edge";
+            break;
+        case MainPipe::LinesCulled:
+            label = "adacpp.lines_culled";
+            vs = "vs_list_culled";
+            topo = WGPUPrimitiveTopology_LineList;
+            break;
+        case MainPipe::WideCulled:
+            label = "adacpp.wide_culled";
+            vs = "vs_wide_culled";
+            break;
+        case MainPipe::EdgeCulled:
+            label = "adacpp.edge_culled";
+            vs = "vs_edge_culled";
             break;
         case MainPipe::TopDouble:
             label = "adacpp.top_double";
@@ -1042,6 +1066,7 @@ struct Renderer::Impl {
         bool has_morph = false;
         bool edge_faces = false; // lines: GeometryDesc::edge_faces were given
         std::vector<ClusterCull> clusters;
+        std::vector<ClusterCull> line_chunks; // lines: one per kLineChunk segments, what the GPU culling tests
         std::vector<Range> segments;
         std::vector<uint8_t> open_segments; // GeometryDesc::open_segments, empty when none is open
         uint64_t triangles = 0;
@@ -1063,6 +1088,8 @@ struct Renderer::Impl {
         bool seg_dirty = true;
         bool has_emissive = false;
         uint32_t id = 0, gpu_index = 0, seg_base = 0, vis_base = 0, vis_draw_base = 0, vis_count = 0;
+        // Lines: where its chunks' cull items were last written (ensure_gpu_cull_data); kNoItems: nowhere.
+        uint32_t items_base = kNoItems, items_index = 0, items_geometry = 0;
     };
 
     struct Texture {
@@ -1110,7 +1137,9 @@ struct Renderer::Impl {
     BufferRef counters_buf;
     size_t items_cap = 0, history_cap = 0, vis_gpu_cap = 0, args_cap = 0;
     std::vector<uint32_t> args_template;
-    uint32_t item_count = 0;
+    uint32_t item_count = 0;     // every cull item: the triangle clusters, then the line chunks
+    uint32_t tri_item_count = 0; // the triangle clusters
+    bool line_items_dirty = true;
     uint32_t tri_inst_count = 0;
     uint64_t scene_triangles = 0;
     BindGroupRef frame_bind_early, frame_bind_late, cull_bind_early, cull_bind_late, hzb_init_bind;
@@ -1483,6 +1512,51 @@ struct Renderer::Impl {
         g.bind.reset(wgpuDeviceCreateBindGroup(device, &d));
     }
 
+    // The cull records of a line geometry: one per kLineChunk consecutive segments of its index list `prim`
+    // (the indices, then each index entry's segment id), bounding the chunk's vertices.
+    void build_line_chunks(Geometry &g, const GeometryDesc &desc, const std::vector<uint32_t> &prim) {
+        const uint32_t lines = g.list_count / 2;
+        g.line_chunks.reserve((lines + kLineChunk - 1) / kLineChunk);
+        for (uint32_t first = 0; first < lines; first += kLineChunk) {
+            const uint32_t end = std::min(lines, first + kLineChunk) * 2;
+            float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+            ClusterCull cl{};
+            cl.seg_first = UINT32_MAX;
+            for (uint32_t i = first * 2; i < end; ++i) {
+                const uint32_t v = std::min<uint32_t>(prim[i], g.vertex_count - 1);
+                for (int k = 0; k < 3; ++k) {
+                    lo[k] = std::min(lo[k], desc.positions[size_t(v) * 3 + k]);
+                    hi[k] = std::max(hi[k], desc.positions[size_t(v) * 3 + k]);
+                }
+                const uint32_t seg = prim[g.list_count + i];
+                cl.seg_first = std::min(cl.seg_first, seg);
+                cl.seg_last = std::max(cl.seg_last, seg);
+            }
+            float r2 = 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                cl.center[k] = 0.5f * (lo[k] + hi[k]);
+                r2 += 0.25f * (hi[k] - lo[k]) * (hi[k] - lo[k]);
+            }
+            cl.radius = std::sqrt(r2);
+            cl.morph_extent = g.morph_extent;
+            g.line_chunks.push_back(cl);
+        }
+    }
+
+    // Vertices a segment of this line instance is drawn with: see Drawer::list.
+    static uint32_t line_verts(const Instance &inst, const Geometry &g) {
+        return g.edge_faces ? 12u : inst.desc.line_width > 1.0f ? 6u : 2u;
+    }
+
+    // Whether the GPU culling draws this line instance, chunk by chunk through the visible list: the opaque
+    // lines of the main pass. The others are few and short (overlays, a ground grid) and are drawn whole.
+    // Neither are lines so many that a chunk's first vertex would not fit the draw's 32 bits.
+    bool line_culled(const Instance &inst, const Geometry &g) const {
+        if (g.line_chunks.empty() || (inst.desc.flags & (kTransparent | kOnTop | kUnderlay | kDepthOffset)))
+            return false;
+        return (uint64_t(inst.vis_base) + g.line_chunks.size()) * kLineChunk * line_verts(inst, g) <= UINT32_MAX;
+    }
+
     // Build the cluster records + vertex lists + packed triangles for one triangle geometry.
     void build_clusters(Geometry &g, const GeometryDesc &desc, const std::vector<uint32_t> &indices,
                         std::vector<uint32_t> &prim) {
@@ -1689,6 +1763,8 @@ struct Renderer::Impl {
             const auto plane = flat_plane(desc.positions, desc.vertex_count, double(g->sphere[3]) * 2.0);
             for (float v : plane)
                 prim.push_back(std::bit_cast<uint32_t>(v));
+            if (desc.topology == Topology::Lines)
+                build_line_chunks(*g, desc, prim);
         }
         g->prim = upload(prim.data(), prim.size() * sizeof(uint32_t), "adacpp.prim");
         bind_geometry(*g);
@@ -1774,6 +1850,7 @@ struct Renderer::Impl {
             order.push_back(inst.get());
         }
         tri_inst_count = uint32_t(order.size());
+        tri_item_count = vis_total;
         for (auto &inst : instances) {
             if (!inst)
                 continue;
@@ -1784,6 +1861,7 @@ struct Renderer::Impl {
             inst->seg_base = seg_total;
             inst->vis_base = vis_total;
             seg_total += uint32_t(g.segments.size());
+            vis_total += uint32_t(g.line_chunks.size());
             order.push_back(inst.get());
         }
         visible.resize(size_t(vis_total) * 2);
@@ -1806,6 +1884,7 @@ struct Renderer::Impl {
         }
 
         item_count = vis_total;
+        line_items_dirty = true;
         scene_triangles = tris_total;
         if (tri_structure_dirty) {
             gpu_cull_dirty = true;
@@ -1829,19 +1908,24 @@ struct Renderer::Impl {
             counters_buf =
                 make_buffer(kCounters * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc,
                             "adacpp.cull_counters");
-        if (!gpu_cull_dirty && items_buf)
+        if (!gpu_cull_dirty && !line_items_dirty && items_buf)
             return;
 
+        // A buffer that grows is a new one: what it held (the items, last frame's visibility) is gone, so
+        // everything is written again. Otherwise only what changed is: every triangle item when a triangle
+        // instance came or went, and the items of the line instances that moved (an overlay added or removed
+        // must not cost the triangles their occlusion history, nor the model's edges an upload).
         const auto st = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
         const auto args_usage = st | WGPUBufferUsage_Indirect;
         bool rebind = !frame_bind_early || !frame_bind_late;
-        rebind |= grow_buffer(items_buf, items_cap, size_t(item_count) * kItemWords * 4, st, "adacpp.cull_items");
-        rebind |= grow_buffer(history_buf, history_cap, size_t(item_count) * 4, st, "adacpp.cull_history");
+        bool lost = grow_buffer(items_buf, items_cap, size_t(item_count) * kItemWords * 4, st, "adacpp.cull_items");
+        lost |= grow_buffer(history_buf, history_cap, size_t(item_count) * 4, st, "adacpp.cull_history");
+        rebind |= lost;
         if (grow_buffer(vis_late_buf, vis_gpu_cap, size_t(item_count) * 8, st, "adacpp.visible_late")) {
             vis_early_buf = make_buffer(vis_gpu_cap, st, "adacpp.visible_early");
             rebind = true;
         }
-        if (grow_buffer(args_late_buf, args_cap, size_t(tri_inst_count) * 16, args_usage, "adacpp.args_late")) {
+        if (grow_buffer(args_late_buf, args_cap, order.size() * 16, args_usage, "adacpp.args_late")) {
             args_early_buf = make_buffer(args_cap, args_usage, "adacpp.args_early");
             rebind = true;
         }
@@ -1851,35 +1935,78 @@ struct Renderer::Impl {
             cull_binds_dirty = true;
         }
 
-        std::vector<uint32_t> items(size_t(item_count) * kItemWords, 0);
-        args_template.assign(size_t(tri_inst_count) * 4, 0);
-        for (uint32_t i = 0; i < tri_inst_count; ++i) {
-            Instance *inst = order[i];
-            const Geometry &g = geometry(inst->geometry);
-            uint32_t *a = args_template.data() + inst->gpu_index * 4;
-            a[1] = 1;
-            a[2] = inst->vis_base * kClusterMaxTriangles * 3;
-            for (uint32_t c = 0; c < g.clusters.size(); ++c) {
-                const ClusterCull &cl = g.clusters[c];
-                uint32_t *rec = items.data() + size_t(inst->vis_base + c) * kItemWords;
-                const float f[9] = {cl.center[0], cl.center[1], cl.center[2], cl.radius, cl.morph_extent,
-                                    cl.axis[0],   cl.axis[1],   cl.axis[2],   cl.cutoff};
-                std::memcpy(rec, f, 16);
-                std::memcpy(rec + 4, f + 5, 16);
-                std::memcpy(rec + 8, f + 4, 4);
-                rec[9] = inst->gpu_index;
-                rec[10] = c;
-                rec[11] = cl.triangles;
-                rec[12] = cl.seg_first;
-                rec[13] = cl.seg_last;
+        const auto pack = [](uint32_t *rec, const ClusterCull &cl, uint32_t instance, uint32_t index, uint32_t line) {
+            const float f[9] = {cl.center[0], cl.center[1], cl.center[2], cl.radius, cl.morph_extent,
+                                cl.axis[0],   cl.axis[1],   cl.axis[2],   cl.cutoff};
+            std::memcpy(rec, f, 16);
+            std::memcpy(rec + 4, f + 5, 16);
+            std::memcpy(rec + 8, f + 4, 4);
+            rec[9] = instance;
+            rec[10] = index;
+            rec[11] = cl.triangles;
+            rec[12] = cl.seg_first;
+            rec[13] = cl.seg_last;
+            rec[14] = line;
+        };
+        if (gpu_cull_dirty || lost) {
+            std::vector<uint32_t> items(size_t(tri_item_count) * kItemWords, 0);
+            args_template.assign(size_t(tri_inst_count) * 4, 0);
+            for (uint32_t i = 0; i < tri_inst_count; ++i) {
+                Instance *inst = order[i];
+                const Geometry &g = geometry(inst->geometry);
+                uint32_t *a = args_template.data() + inst->gpu_index * 4;
+                a[1] = 1;
+                a[2] = inst->vis_base * kClusterMaxTriangles * 3;
+                for (uint32_t c = 0; c < g.clusters.size(); ++c)
+                    pack(items.data() + size_t(inst->vis_base + c) * kItemWords, g.clusters[c], inst->gpu_index, c, 0);
+            }
+            if (!items.empty())
+                wgpuQueueWriteBuffer(queue, items_buf.get(), 0, items.data(), items.size() * 4);
+            if (item_count > 0) {
+                const std::vector<uint32_t> zeros(item_count, 0);
+                wgpuQueueWriteBuffer(queue, history_buf.get(), 0, zeros.data(), zeros.size() * 4);
             }
         }
-        if (!items.empty()) {
-            wgpuQueueWriteBuffer(queue, items_buf.get(), 0, items.data(), items.size() * 4);
-            const std::vector<uint32_t> zeros(item_count, 0);
-            wgpuQueueWriteBuffer(queue, history_buf.get(), 0, zeros.data(), zeros.size() * 4);
+        std::vector<uint32_t> items;
+        for (size_t i = tri_inst_count; i < order.size(); ++i) {
+            Instance *inst = order[i];
+            const Geometry &g = geometry(inst->geometry);
+            if (g.line_chunks.empty())
+                continue;
+            if (!lost && inst->items_base == inst->vis_base && inst->items_index == inst->gpu_index &&
+                inst->items_geometry == inst->geometry)
+                continue;
+            items.assign(g.line_chunks.size() * kItemWords, 0);
+            for (uint32_t c = 0; c < g.line_chunks.size(); ++c)
+                pack(items.data() + size_t(c) * kItemWords, g.line_chunks[c], inst->gpu_index, c, 1);
+            wgpuQueueWriteBuffer(queue, items_buf.get(), uint64_t(inst->vis_base) * kItemWords * 4, items.data(),
+                                 items.size() * 4);
+            inst->items_base = inst->vis_base;
+            inst->items_index = inst->gpu_index;
+            inst->items_geometry = inst->geometry;
         }
         gpu_cull_dirty = false;
+        line_items_dirty = false;
+    }
+
+    // This frame's indirect draw arguments before the culling counts into them: the triangle instances' (set
+    // with their items) and the culled line instances', whose first vertex follows how they are drawn now.
+    void write_args_template() {
+        args_template.resize(order.size() * 4);
+        for (size_t i = tri_inst_count; i < order.size(); ++i) {
+            const Instance *inst = order[i];
+            const Geometry &g = geometry(inst->geometry);
+            uint32_t *a = args_template.data() + size_t(inst->gpu_index) * 4;
+            const bool culled = line_culled(*inst, g);
+            a[0] = 0;
+            a[1] = culled ? 1 : 0;
+            a[2] = culled ? inst->vis_base * kLineChunk * line_verts(*inst, g) : 0;
+            a[3] = 0;
+        }
+        if (args_template.empty())
+            return;
+        wgpuQueueWriteBuffer(queue, args_early_buf.get(), 0, args_template.data(), args_template.size() * 4);
+        wgpuQueueWriteBuffer(queue, args_late_buf.get(), 0, args_template.data(), args_template.size() * 4);
     }
 
     void pack_instance(Instance *inst, uint32_t *rec) {
@@ -1900,6 +2027,10 @@ struct Renderer::Impl {
             flags &= ~uint32_t(kVertexColorsSrgb);
         if (cone_exact(*inst, g))
             flags |= kConeOk;
+        if (line_culled(*inst, g))
+            flags |= kLineCulled;
+        if (g.edge_faces)
+            flags |= kLineEdge;
         rec[20] = flags;
         rec[21] = inst->seg_base;
         std::memcpy(rec + 22, &inst->desc.morph_influence, 4);
@@ -2556,6 +2687,7 @@ struct Renderer::Impl {
         RenderStats &st;
         WGPURenderPipeline bound = nullptr;
         WGPUBindGroup bound_geom = nullptr;
+        WGPUBuffer line_args = nullptr; // set: the culled line instances are drawn from these indirect arguments
         void use(MainPipe kind) {
             WGPURenderPipeline p = r.cache->get_main(kind, r.scene_format(), r.depth_format, r.fx_variant);
             if (bound != p) {
@@ -2631,7 +2763,13 @@ struct Renderer::Impl {
             const bool transparent = inst->desc.flags & kTransparent;
             const bool top = inst->desc.flags & kOnTop;
             use_geom(g);
-            if (g.edge_faces && !top && !transparent && !(inst->desc.flags & kUnderlay)) {
+            if (line_args && r.line_culled(*inst, g)) {
+                // The chunks the culling found visible, counted into the instance's indirect arguments.
+                use(g.edge_faces                   ? MainPipe::EdgeCulled
+                    : inst->desc.line_width > 1.0f ? MainPipe::WideCulled
+                                                   : MainPipe::LinesCulled);
+                wgpuRenderPassEncoderDrawIndirect(pass, line_args, uint64_t(inst->gpu_index) * 16);
+            } else if (g.edge_faces && !top && !transparent && !(inst->desc.flags & kUnderlay)) {
                 use(MainPipe::Edge);
                 wgpuRenderPassEncoderDraw(pass, g.list_count / 2 * 12, 1, 0, inst->gpu_index);
             } else if (inst->desc.line_width > 1.0f) {
@@ -3024,7 +3162,8 @@ struct Renderer::Impl {
 
         st = RenderStats{};
         st.instances = uint32_t(order.size());
-        st.clusters_total = item_count;
+        st.clusters_total = tri_item_count;
+        st.line_chunks_total = item_count - tri_item_count;
         st.triangles_total = scene_triangles;
         for (auto &g : geometries)
             st.geometries += g ? 1 : 0;
@@ -3136,8 +3275,7 @@ struct Renderer::Impl {
         frame[49] = (cull_frustum ? 1u : 0u) | (cull_cone ? 2u : 0u) | 4u;
         frame[50] = item_count;
         wgpuQueueWriteBuffer(queue, cull_frame_buf.get(), 0, frame, sizeof(frame));
-        wgpuQueueWriteBuffer(queue, args_early_buf.get(), 0, args_template.data(), args_template.size() * 4);
-        wgpuQueueWriteBuffer(queue, args_late_buf.get(), 0, args_template.data(), args_template.size() * 4);
+        write_args_template();
         const uint32_t zeros[kCounters] = {};
         wgpuQueueWriteBuffer(queue, counters_buf.get(), 0, zeros, sizeof(zeros));
 
@@ -3186,7 +3324,9 @@ struct Renderer::Impl {
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_late.get(), 0, nullptr);
         Drawer late{*this, pass, st};
         late.tris(false, args_late_buf.get(), &in_view_scratch);
+        late.line_args = args_late_buf.get();
         late.lists(false, false, &in_view_scratch);
+        late.line_args = nullptr;
         draw_caps(late, view_proj);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_late.get(), 0, nullptr);
         late.blended(args_late_buf.get(), &in_view_scratch);
@@ -3249,6 +3389,7 @@ struct Renderer::Impl {
                 p->stats.clusters_drawn = uint64_t(c[0]) + c[2];
                 p->stats.triangles_drawn = uint64_t(c[1]) + c[3];
                 p->stats.clusters_occluded = c[4];
+                p->stats.line_chunks_drawn = c[5];
                 if (*p->alive && p->impl->stats_readback_pool.size() < 4)
                     p->impl->stats_readback_pool.push_back(std::move(p->readback));
             }

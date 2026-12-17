@@ -759,6 +759,8 @@ private:
         o.set("trianglesTotal", double(s.triangles_total));
         o.set("trianglesDrawn", double(s.triangles_drawn));
         o.set("clustersOccluded", double(s.clusters_occluded));
+        o.set("lineChunksTotal", double(s.line_chunks_total));
+        o.set("lineChunksDrawn", double(s.line_chunks_drawn));
         o.set("gpuCulled", s.gpu_culled);
         o.set("drawCalls", s.draw_calls);
         o.set("cullMs", s.cull_ms);

@@ -1279,6 +1279,147 @@ void test_occlusion(NativeDevice &dev) {
     CHECK(stats.clusters_drawn < stats.clusters_total * 3 / 4);
 }
 
+// A model's lines (its feature edges) are culled with its faces where the GPU culls: in chunks of consecutive
+// segments, the ones behind a face not drawn, the others drawn as before. Thin lines, wide ones and vs_edge's.
+void test_line_culling(NativeDevice &dev) {
+    for (const int kind : {0, 1, 2}) {
+        Stage s(dev, -1, 1, -1, 1);
+        s.perspective(2000, 30, kViewNear, kViewFar);
+        const int nx = 1001, ny = 1000; // over the GPU culling threshold, as in test_occlusion
+        std::vector<float> positions;
+        std::vector<uint32_t> indices;
+        for (int j = 0; j <= ny; ++j)
+            for (int i = 0; i <= nx; ++i)
+                positions.insert(positions.end(), {-300 + 600.0f * i / nx, -300 + 600.0f * j / ny, -100});
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i < nx; ++i) {
+                const uint32_t a = j * (nx + 1) + i, b = a + 1, c = a + nx + 1, d = c + 1;
+                indices.insert(indices.end(), {a, b, d, a, d, c});
+            }
+        add_shape(s.r, Topology::Triangles, positions, indices, {0, 0, 1, 1}, kUnlit);
+        add_rect(s.r, -500, -500, 0, 500, 0, {1, 0, 0, 1}, kUnlit); // hides everything at x < 0
+
+        // Rows of 320 short segments just over the grid: five chunks of 64 a row, two of them behind the plate.
+        const int rows = 21, per_row = 320;
+        std::vector<float> lp, faces;
+        std::vector<uint32_t> li;
+        for (int r = 0; r < rows; ++r)
+            for (int k = 0; k < per_row; ++k) {
+                const float y = -250.0f + 25.0f * r, x0 = -300.0f + 600.0f * k / per_row,
+                            x1 = -300.0f + 600.0f * (k + 1) / per_row;
+                li.insert(li.end(), {uint32_t(lp.size() / 3), uint32_t(lp.size() / 3 + 1)});
+                lp.insert(lp.end(), {x0, y, -99, x1, y, -99});
+                faces.insert(faces.end(), {0, 1, 0, 0, 1, 0});
+            }
+        GeometryDesc gd;
+        gd.topology = Topology::Lines;
+        gd.positions = lp.data();
+        gd.vertex_count = lp.size() / 3;
+        gd.indices = li.data();
+        gd.index_count = li.size();
+        if (kind == 2)
+            gd.edge_faces = faces.data();
+        const uint32_t lines = s.r.add_instance(s.r.add_geometry(gd));
+        InstanceDesc id;
+        id.color = {0, 1, 0, 1};
+        id.flags = kUnlit | kNoPick;
+        id.line_width = kind == 0 ? 1.0f : 3.0f;
+        s.r.set_instance(lines, id);
+
+        // Along the rows: green over the grid at x > 0, the plate alone at x < 0.
+        auto check_image = [&](const char *when, bool shown) {
+            int wrong = 0, samples = 0;
+            for (int r = 1; r < rows; r += 3)
+                for (float x = -260; x <= 260; x += 20) {
+                    if (std::fabs(x) < 30)
+                        continue;
+                    ++samples;
+                    const float y = -250.0f + 25.0f * r;
+                    s.plane_z = x < 0 ? 0 : -99;
+                    const auto p = s.pixel_of(x, y);
+                    const uint8_t *c = &s.image[(size_t(p[1]) * Stage::kSize + p[0]) * 4];
+                    // vs_edge's strip lies to one side of its edge: the row of pixels above counts too.
+                    const uint8_t *up = p[1] > 0 ? c - size_t(Stage::kSize) * 4 : c;
+                    const bool green = (c[1] > 40 && c[0] < 40) || (kind == 2 && up[1] > 40 && up[0] < 40);
+                    if (x < 0)
+                        wrong += !pixel_is(s, p, 255, 0, 0);
+                    else
+                        wrong += shown ? !green : !pixel_is(s, p, 0, 0, 255);
+                }
+            if (wrong)
+                std::fprintf(stderr, "  line culling (kind %d, %s): %d of %d samples wrong\n", kind, when, wrong,
+                             samples);
+            return wrong == 0;
+        };
+        auto read_stats = [&] {
+            RenderStats stats;
+            bool done = false;
+            s.r.read_cull_stats([&](const RenderStats &st) {
+                stats = st;
+                done = true;
+            });
+            while (!done)
+                dev.process_events();
+            return stats;
+        };
+        // Drawn whole first (no occlusion culling): what the culled frames after it must match.
+        s.r.set_culling(true, true, false);
+        s.draw();
+        CHECK(check_image("drawn whole", true));
+        s.r.set_culling(true, true, true);
+        s.draw();
+        CHECK(check_image("first frame", true));
+        s.draw();
+        CHECK(check_image("second frame", true));
+        s.draw();
+        CHECK(check_image("third frame", true));
+        RenderStats stats = read_stats();
+        std::printf("line culling (kind %d): %llu of %llu chunks drawn\n", kind,
+                    (unsigned long long) stats.line_chunks_drawn, (unsigned long long) stats.line_chunks_total);
+        CHECK(stats.gpu_culled);
+        CHECK(stats.line_chunks_total == uint64_t(rows) * per_row / 64);
+        // Three of a row's five chunks are over the grid or cross the plate's edge.
+        CHECK(stats.line_chunks_drawn >= uint64_t(rows) * 3);
+        CHECK(stats.line_chunks_drawn <= uint64_t(rows) * 3 + rows / 2);
+
+        // Zoomed in on the middle: the chunks out of view are not drawn either.
+        s.perspective(2000, 6, kViewNear, kViewFar);
+        s.draw();
+        s.draw();
+        const RenderStats zoomed = read_stats();
+        CHECK(zoomed.line_chunks_drawn > 0 && zoomed.line_chunks_drawn < stats.line_chunks_drawn * 2 / 3);
+        s.perspective(2000, 30, kViewNear, kViewFar);
+
+        // An overlay added and removed moves no line's chunks: the lines are still drawn.
+        const uint32_t overlay =
+            add_shape(s.r, Topology::Lines, {-1, 290, -99, 1, 290, -99}, {0, 1}, {1, 1, 1, 1}, kUnlit | kOnTop);
+        s.draw();
+        CHECK(check_image("with an overlay", true));
+        s.r.remove_instance(overlay);
+        s.draw();
+        CHECK(check_image("overlay removed", true));
+
+        // Transparent lines are drawn whole, as before; hidden ones not at all; opaque again, culled again.
+        id.color = {0, 1, 0, 0.99f};
+        id.flags = kUnlit | kNoPick | kTransparent;
+        s.r.set_instance(lines, id);
+        s.draw();
+        CHECK(check_image("transparent", true));
+        CHECK(read_stats().line_chunks_drawn == 0);
+        id.flags = kUnlit | kNoPick | kHidden;
+        s.r.set_instance(lines, id);
+        s.draw();
+        CHECK(check_image("hidden", false));
+        id.color = {0, 1, 0, 1};
+        id.flags = kUnlit | kNoPick;
+        s.r.set_instance(lines, id);
+        s.draw();
+        s.draw();
+        CHECK(check_image("opaque again", true));
+        CHECK(read_stats().line_chunks_drawn >= uint64_t(rows) * 3);
+    }
+}
+
 // Section caps (stencil counting) fill the cut through a closed solid, depth-tested against the rest,
 // using either a uniform override colour or each sliced solid's own colour, with per-instance stencil
 // isolation and transparent solids excluded.
@@ -2226,6 +2367,7 @@ int main() {
     test_edges_stay_put(*dev);
     test_overlay_under_plate(*dev);
     test_occlusion(*dev);
+    test_line_culling(*dev);
     test_section_caps(*dev);
     test_glb_caps(*dev);
     test_underlay(*dev, false);

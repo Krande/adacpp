@@ -3,6 +3,8 @@
 //   adacpp_render <in.glb> <out.png> [--size WxH] [--view iso|front|back|left|right|top|bottom]
 //                 [--backend auto|vulkan|gl] [--y-up] [--no-cull] [--cpu-cull] [--stats]
 //                 [--pick X,Y] [--bench N] [--camera ex,ey,ez,tx,ty,tz] [--line-width PX] [--point-size PX]
+//                 [--edges DEG]   (feature edges: boundaries and folds over DEG degrees, as the viewer draws)
+//                 [--also more.glb]...   (further models loaded into the same scene)
 //                 [--gizmo] [--overlay spec.json]   (orientation gizmo / colour legend, see overlay_json.h)
 //                 [--effects spec.json] [--time T] [--hdr] [--tonemap none|neutral|aces] [--exposure E]
 //                 [--bloom] [--env studio|file.hdr] [--lighting AMBIENT,HEADLIGHT]   (realistic visuals, see
@@ -15,6 +17,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
@@ -42,9 +45,10 @@ int main(int argc, char **argv) {
     uint32_t w = 1280, h = 960;
     bool cull = true, gpu_cull = true, print_stats = false, y_up = false;
     int pick_x = -1, pick_y = -1, bench = 0;
-    float cam_eye[3], cam_target[3], line_width = 1.0f, point_size = 1.0f;
+    float cam_eye[3], cam_target[3], line_width = 1.0f, point_size = 1.0f, edges_deg = 0.0f;
     bool cam_set = false, gizmo = false;
     std::string overlay_path, effects_path, tonemap, env_name;
+    std::vector<std::string> also;
     double time = 0.0;
     bool hdr = false, bloom = false;
     float exposure = -1.0f, lighting[2] = {0, 0};
@@ -66,6 +70,10 @@ int main(int argc, char **argv) {
             bench = std::atoi(argv[++i]);
         else if (a == "--line-width" && i + 1 < argc)
             line_width = std::strtof(argv[++i], nullptr);
+        else if (a == "--also" && i + 1 < argc)
+            also.push_back(argv[++i]);
+        else if (a == "--edges" && i + 1 < argc)
+            edges_deg = std::strtof(argv[++i], nullptr);
         else if (a == "--point-size" && i + 1 < argc)
             point_size = std::strtof(argv[++i], nullptr);
         else if (a == "--gizmo")
@@ -118,7 +126,17 @@ int main(int argc, char **argv) {
         opts.y_up_to_z_up = y_up;
         opts.line_width = opts.member_width = line_width;
         opts.point_size = point_size;
-        const auto res = load_glb(renderer, in, opts);
+        opts.feature_edge_angle_deg = edges_deg;
+        auto res = load_glb(renderer, in, opts);
+        for (const std::string &path : also) { // more models into the same scene: their counts add up
+            const auto more = load_glb(renderer, path, opts);
+            res.geometries += more.geometries;
+            res.instances += more.instances;
+            res.vertices += more.vertices;
+            res.triangles += more.triangles;
+            res.segments += more.segments;
+            res.feature_edges += more.feature_edges;
+        }
         apply_glb_effects(renderer, res, opts, true);
         if (!effects_path.empty()) {
             std::ifstream f(effects_path);
@@ -215,14 +233,17 @@ int main(int argc, char **argv) {
                 dev.process_events();
             std::printf("{\"geometries\":%u,\"instances\":%u,\"vertices\":%llu,\"triangles\":%llu,"
                         "\"clusters_total\":%llu,\"clusters_drawn\":%llu,\"triangles_drawn\":%llu,"
-                        "\"clusters_occluded\":%llu,\"gpu_cull\":%s,\"draw_calls\":%u,\"cull_ms\":%.3f,\"segments\":%"
+                        "\"clusters_occluded\":%llu,\"line_chunks_total\":%llu,\"line_chunks_drawn\":%llu,\"feature_"
+                        "edges\":%llu,\"gpu_cull\":%s,\"draw_calls\":%u,\"cull_ms\":%.3f,\"segments\":%"
                         "llu,\"frame_ms\":%.3f,\"load_ms\":%.0f,"
                         "\"backend\":\"%s\"}\n",
                         res.geometries, res.instances, (unsigned long long) res.vertices,
                         (unsigned long long) res.triangles, (unsigned long long) st.clusters_total,
                         (unsigned long long) st.clusters_drawn, (unsigned long long) st.triangles_drawn,
-                        (unsigned long long) st.clusters_occluded, st.gpu_culled ? "true" : "false", st.draw_calls,
-                        st.cull_ms, (unsigned long long) res.segments, bench_ms, load_ms, info.backend.c_str());
+                        (unsigned long long) st.clusters_occluded, (unsigned long long) st.line_chunks_total,
+                        (unsigned long long) st.line_chunks_drawn, (unsigned long long) res.feature_edges,
+                        st.gpu_culled ? "true" : "false", st.draw_calls, st.cull_ms, (unsigned long long) res.segments,
+                        bench_ms, load_ms, info.backend.c_str());
         }
     } catch (const std::exception &e) {
         std::fprintf(stderr, "adacpp_render: %s\n", e.what());
