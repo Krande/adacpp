@@ -404,20 +404,31 @@ GlbLoadResult load_prepared_glb(Renderer &renderer, const unsigned char *prepare
     std::vector<uint32_t> geometry(h.geometries), instance(h.instances);
     const unsigned char *at = prepared + sizeof h;
     size_t next = 0;
-    for (uint32_t g = 0; g < h.geometries; ++g) {
-        size_t used = 0;
-        geometry[g] = renderer.add_prepared_geometry(at, size_t(prepared + h.tail - at), &used);
-        at += used;
-        for (; next < instances.size() && instances[next].first == g; ++next) {
-            instance[next] = renderer.add_instance(geometry[g]);
-            renderer.set_instance(instance[next], instances[next].second);
+    uint32_t added = 0;
+    try {
+        for (uint32_t g = 0; g < h.geometries; ++g, ++added) {
+            size_t used = 0;
+            geometry[g] = renderer.add_prepared_geometry(at, size_t(prepared + h.tail - at), &used);
+            at += used;
+            for (; next < instances.size() && instances[next].first == g; ++next) {
+                instance[next] = renderer.add_instance(geometry[g]);
+                renderer.set_instance(instance[next], instances[next].second);
+            }
         }
+        if (next != instances.size())
+            throw std::invalid_argument("adacpp.render: a prepared GLB's instances are out of order");
+        GlbLoadResult res = read_result(rd, geometry, instance);
+        if (options)
+            *options = prepared_with;
+        return res;
+    } catch (...) {
+        // Refused part way: the renderer is left as it was, so the caller can load the GLB itself instead.
+        for (size_t i = 0; i < next; ++i)
+            renderer.remove_instance(instance[i]);
+        for (uint32_t g = 0; g < added; ++g)
+            renderer.remove_geometry(geometry[g]);
+        throw;
     }
-    if (next != instances.size())
-        throw std::invalid_argument("adacpp.render: a prepared GLB's instances are out of order");
-    if (options)
-        *options = prepared_with;
-    return read_result(rd, geometry, instance);
 }
 
 std::array<double, 6> glb_bounds_span(const unsigned char *bytes, size_t size, bool y_up_to_z_up) {

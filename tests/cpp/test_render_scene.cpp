@@ -1672,6 +1672,17 @@ void test_prepared(NativeDevice &dev) {
             }
         }
         CHECK(refused == 4);
+        // Refused only once some of it was added (its end is not what the header promised): taken out again.
+        Bytes torn = prepared;
+        std::fill(torn.end() - 64, torn.end(), static_cast<unsigned char>(0xFF));
+        bool threw = false;
+        try {
+            load_prepared_glb(c.r, torn.data(), torn.size());
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK(c.r.bounds() == Stage(dev, -1, 1, -1, 1).r.bounds());
         CHECK(c.r.stats().geometries == 0 && c.r.stats().instances == 0);
     }
     // What plays animations is the renderer's: such a GLB is loaded in one step.
