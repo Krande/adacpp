@@ -6,6 +6,8 @@
 // adapter to draw with.
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1432,6 +1434,162 @@ void test_line_culling(NativeDevice &dev) {
     }
 }
 
+// nx * ny * nz boxes on a pitch of 10 with a hair between them, centred in x and y and below z = 0: one mesh,
+// as a model of that many parts is one batch. 12 triangles and 12 feature edges a box. With nx a multiple of
+// 16 no chunk of 64 edges runs from the end of one row into the next.
+Bytes lattice_glb(int nx, int ny, int nz) {
+    std::vector<float> positions;
+    std::vector<uint32_t> indices;
+    positions.reserve(size_t(nx) * ny * nz * 24);
+    indices.reserve(size_t(nx) * ny * nz * 36);
+    const uint32_t faces[36] = {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
+                                1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7};
+    for (int k = 0; k < nz; ++k)
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i < nx; ++i) {
+                const float x = 10.0f * (i - nx * 0.5f), y = 10.0f * (j - ny * 0.5f), z = -10.0f * (k + 1);
+                const uint32_t base = uint32_t(positions.size() / 3);
+                for (int c = 0; c < 8; ++c)
+                    positions.insert(positions.end(), {x + ((c == 1 || c == 2 || c == 5 || c == 6) ? 9.99f : 0.0f),
+                                                       y + ((c == 2 || c == 3 || c == 6 || c == 7) ? 9.99f : 0.0f),
+                                                       z + (c >= 4 ? 9.99f : 0.0f)});
+                for (const uint32_t f : faces)
+                    indices.push_back(base + f);
+            }
+    GlbBuilder b;
+    const int pos = b.floats(positions, "VEC3", 3);
+    const int idx = b.indices(indices);
+    return b.finish(R"("scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"lattice","mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":)" +
+                    std::to_string(pos) + R"(},"indices":)" + std::to_string(idx) + "}]}]");
+}
+
+// What a frame and a load cost, so that neither grows unnoticed: a model of 180 224 parts with its feature edges,
+// seen whole, is drawn with the triangles and the edges in view only, the edges as plain lines; and loading four
+// times the parts takes about four times as long. Counted where it can be (RenderStats), so it holds on any
+// adapter; the times are compared with each other, never with a number of milliseconds.
+void test_cost(NativeDevice &dev) {
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    };
+    GlbOptions options;
+    options.feature_edge_angle_deg = 30.0f;
+    options.section_caps = true;
+    options.line_color = {0, 0, 0, 1};
+
+    // Loading: a quarter of the model, then all of it. The quarter twice, the faster one counting (the first
+    // load also compiles the pipelines).
+    double small_ms = 1e30;
+    {
+        const Bytes quarter = lattice_glb(32, 32, 44);
+        for (int run = 0; run < 2; ++run) {
+            Stage s(dev, -1, 1, -1, 1);
+            const auto t0 = Clock::now();
+            load_glb_bytes(s.r, quarter, options);
+            dev.wait_idle();
+            small_ms = std::min(small_ms, ms_since(t0));
+        }
+    }
+    Stage s(dev, -1, 1, -1, 1);
+    s.perspective(2000, 30, kViewNear, kViewFar);
+    const Bytes glb = lattice_glb(64, 64, 44);
+    const auto t0 = Clock::now();
+    const GlbLoadResult res = load_glb_bytes(s.r, glb, options);
+    dev.wait_idle();
+    const double load_ms = ms_since(t0);
+    std::printf("cost: loaded %llu triangles and %llu edges in %.0f ms, a quarter of them in %.0f ms (x%.1f)\n",
+                (unsigned long long) res.triangles, (unsigned long long) res.feature_edges, load_ms, small_ms,
+                load_ms / small_ms);
+    CHECK(res.triangles == 180224ull * 12 && res.feature_edges == 180224ull * 12);
+    CHECK(load_ms < small_ms * 10); // four times the work: well over twice that is not linear any more
+
+    auto read_stats = [&] {
+        RenderStats stats;
+        bool done = false;
+        s.r.read_cull_stats([&](const RenderStats &st) {
+            stats = st;
+            done = true;
+        });
+        while (!done)
+            dev.process_events();
+        return stats;
+    };
+    for (int f = 0; f < 3; ++f) // the third frame draws with what the second found hidden
+        s.draw();
+    const RenderStats whole = read_stats();
+    std::printf("cost: seen whole, %llu of %llu triangles and %llu of %llu edge chunks (%llu vertices) in %u draws\n",
+                (unsigned long long) whole.triangles_drawn, (unsigned long long) whole.triangles_total,
+                (unsigned long long) whole.line_chunks_drawn, (unsigned long long) whole.line_chunks_total,
+                (unsigned long long) whole.line_vertices_drawn, whole.draw_calls);
+    CHECK(whole.gpu_culled);
+    CHECK(whole.draw_calls <= 8); // however many parts
+    // The top layers hide most of the ones below them.
+    CHECK(whole.triangles_drawn < whole.triangles_total / 2);
+    CHECK(whole.line_chunks_drawn > 0 && whole.line_chunks_drawn < whole.line_chunks_total / 2);
+    // A part is a pixel wide here: every edge drawn is a plain line, two vertices.
+    CHECK(whole.line_vertices_drawn == whole.line_chunks_drawn * 64 * 2);
+    // (The count does tell strips from lines: twelve vertices an edge without the plain lines.)
+    s.r.set_edge_lod(0);
+    s.draw();
+    CHECK(read_stats().line_vertices_drawn == whole.line_chunks_drawn * 64 * 12);
+    s.r.set_edge_lod(48);
+
+    // What the edges add to a frame stays within a few times the faces' own time. Not held against a software
+    // adapter, whose time goes to other things.
+    const GlbGeometry *edges = nullptr;
+    for (const GlbGeometry &g : res.loaded)
+        if (g.feature_edges)
+            edges = &g;
+    CHECK(edges);
+    if (edges) {
+        auto frame_ms = [&] {
+            double best = 1e30;
+            for (int run = 0; run < 3; ++run) {
+                dev.wait_idle();
+                const auto f0 = Clock::now();
+                for (int f = 0; f < 8; ++f) {
+                    s.r.render(s.target.view(), Stage::kSize, Stage::kSize);
+                    dev.wait_idle();
+                }
+                best = std::min(best, ms_since(f0) / 8);
+            }
+            return best;
+        };
+        s.draw();
+        frame_ms(); // warm
+        const double with = frame_ms();
+        InstanceDesc hidden = s.r.instance_desc(edges->instance);
+        hidden.flags |= kHidden;
+        s.r.set_instance(edges->instance, hidden);
+        s.draw();
+        const double without = frame_ms();
+        hidden.flags &= ~uint32_t(kHidden);
+        s.r.set_instance(edges->instance, hidden);
+        std::string name = dev.info().device + " " + dev.info().description;
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        bool software = false;
+        for (const char *word : {"llvmpipe", "lavapipe", "swiftshader", "softpipe", "warp", "basic render"})
+            software |= name.find(word) != std::string::npos;
+        std::printf("cost: a frame takes %.2f ms with the edges, %.2f ms without (x%.2f)%s\n", with, without,
+                    with / without, software ? ", on a software adapter: not checked" : "");
+        if (!software)
+            CHECK(with < without * 3.5); // about 2; over 5 with every edge a strip
+        s.r.set_edge_lod(0);
+        s.draw();
+        std::printf("cost: and %.2f ms with every edge a strip\n", frame_ms());
+        s.r.set_edge_lod(48);
+    }
+
+    // Close on a corner of it: what is out of view is not drawn, edges included, though they are strips here.
+    s.perspective(2000, 3, kViewNear, kViewFar);
+    s.draw();
+    s.draw();
+    const RenderStats zoomed = read_stats();
+    CHECK(zoomed.triangles_drawn > 0 && zoomed.triangles_drawn < whole.triangles_drawn / 8);
+    CHECK(zoomed.line_chunks_drawn > 0 && zoomed.line_chunks_drawn < whole.line_chunks_drawn / 4);
+}
+
 // Section caps (stencil counting) fill the cut through a closed solid, depth-tested against the rest,
 // using either a uniform override colour or each sliced solid's own colour, with per-instance stencil
 // isolation and transparent solids excluded.
@@ -2380,6 +2538,7 @@ int main() {
     test_overlay_under_plate(*dev);
     test_occlusion(*dev);
     test_line_culling(*dev);
+    test_cost(*dev);
     test_section_caps(*dev);
     test_glb_caps(*dev);
     test_underlay(*dev, false);

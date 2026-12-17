@@ -3446,6 +3446,7 @@ struct Renderer::Impl {
                 p->stats.clusters_occluded = c[4];
                 p->stats.line_chunks_drawn = c[5];
                 p->stats.line_chunks_far = c[6];
+                p->stats.line_vertices_drawn = c[7];
                 if (*p->alive && p->impl->stats_readback_pool.size() < 4)
                     p->impl->stats_readback_pool.push_back(std::move(p->readback));
             }

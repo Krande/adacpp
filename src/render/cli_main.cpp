@@ -239,7 +239,7 @@ int main(int argc, char **argv) {
             std::printf("{\"geometries\":%u,\"instances\":%u,\"vertices\":%llu,\"triangles\":%llu,"
                         "\"clusters_total\":%llu,\"clusters_drawn\":%llu,\"triangles_drawn\":%llu,"
                         "\"clusters_occluded\":%llu,\"line_chunks_total\":%llu,\"line_chunks_drawn\":%llu,\"line_"
-                        "chunks_far\":%llu,\"feature_"
+                        "chunks_far\":%llu,\"line_vertices_drawn\":%llu,\"feature_"
                         "edges\":%llu,\"gpu_cull\":%s,\"draw_calls\":%u,\"cull_ms\":%.3f,\"segments\":%"
                         "llu,\"frame_ms\":%.3f,\"load_ms\":%.0f,"
                         "\"backend\":\"%s\"}\n",
@@ -248,8 +248,9 @@ int main(int argc, char **argv) {
                         (unsigned long long) st.clusters_drawn, (unsigned long long) st.triangles_drawn,
                         (unsigned long long) st.clusters_occluded, (unsigned long long) st.line_chunks_total,
                         (unsigned long long) st.line_chunks_drawn, (unsigned long long) st.line_chunks_far,
-                        (unsigned long long) res.feature_edges, st.gpu_culled ? "true" : "false", st.draw_calls,
-                        st.cull_ms, (unsigned long long) res.segments, bench_ms, load_ms, info.backend.c_str());
+                        (unsigned long long) st.line_vertices_drawn, (unsigned long long) res.feature_edges,
+                        st.gpu_culled ? "true" : "false", st.draw_calls, st.cull_ms, (unsigned long long) res.segments,
+                        bench_ms, load_ms, info.backend.c_str());
         }
     } catch (const std::exception &e) {
         std::fprintf(stderr, "adacpp_render: %s\n", e.what());

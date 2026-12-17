@@ -765,6 +765,7 @@ private:
         o.set("lineChunksTotal", double(s.line_chunks_total));
         o.set("lineChunksDrawn", double(s.line_chunks_drawn));
         o.set("lineChunksFar", double(s.line_chunks_far));
+        o.set("lineVerticesDrawn", double(s.line_vertices_drawn));
         o.set("gpuCulled", s.gpu_culled);
         o.set("drawCalls", s.draw_calls);
         o.set("cullMs", s.cull_ms);

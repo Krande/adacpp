@@ -1462,8 +1462,10 @@ fn cs_late(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocat
                 if (edge_far(inst, s)) {
                     emit_far(it, inst);
                     atomicAdd(&counters[6], 1u);
+                    atomicAdd(&counters[7], LINE_CHUNK * 2u);
                 } else {
                     emit_slot(it, inst, line_chunk_verts(inst));
+                    atomicAdd(&counters[7], line_chunk_verts(inst));
                 }
                 atomicAdd(&counters[5], 1u);
             }

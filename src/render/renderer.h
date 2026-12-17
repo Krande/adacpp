@@ -224,6 +224,9 @@ struct RenderStats {
     uint64_t line_chunks_drawn = 0;
     // Of those drawn, the chunks of feature edges small enough on screen to be drawn as plain lines.
     uint64_t line_chunks_far = 0;
+    // The vertices those chunks were drawn with: what the lines cost a frame, whichever way they are drawn. A
+    // feature edge is 12 as a strip and 2 as a plain line, so a model seen whole should stay near 2 an edge.
+    uint64_t line_vertices_drawn = 0;
     uint32_t draw_calls = 0;
     double cull_ms = 0.0;
     // GPU culling: the drawn / occluded counts live on the GPU and are only filled in by read_cull_stats().

@@ -554,6 +554,7 @@ public:
         d["line_chunks_total"] = s.line_chunks_total;
         d["line_chunks_drawn"] = s.line_chunks_drawn;
         d["line_chunks_far"] = s.line_chunks_far;
+        d["line_vertices_drawn"] = s.line_vertices_drawn;
         d["triangles_total"] = s.triangles_total;
         d["triangles_drawn"] = s.triangles_drawn;
         d["draw_calls"] = s.draw_calls;
