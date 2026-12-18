@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.60.1 (2026-12-18)
+
+### Bug Fixes
+
+- GLB reader bounds checks, wasm exceptions in every embind module, converters raise with a reason
+  ([#116](https://github.com/Krande/adacpp/pull/116),
+  [`c287051`](https://github.com/Krande/adacpp/commit/c28705186c9389c4fd0b8ba892da9063cde6bf39))
+
+
 ## v0.60.0 (2026-12-18)
 
 ### Features
