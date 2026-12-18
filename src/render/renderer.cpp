@@ -713,9 +713,11 @@ struct DeviceCache {
             vs = "vs_wide";
             blend = true;
             break;
+        // Feature edges blend: they fade out as their faces get small on screen (edge_fade in the shader).
         case MainPipe::Edge:
             label = "adacpp.edge";
             vs = "vs_edge";
+            blend = true;
             break;
         case MainPipe::LinesCulled:
             label = "adacpp.lines_culled";
@@ -729,11 +731,13 @@ struct DeviceCache {
         case MainPipe::EdgeCulled:
             label = "adacpp.edge_culled";
             vs = "vs_edge_culled";
+            blend = true;
             break;
         case MainPipe::EdgeFarCulled:
             label = "adacpp.edge_far_culled";
             vs = "vs_edge_far_culled";
             topo = WGPUPrimitiveTopology_LineList;
+            blend = true;
             break;
         case MainPipe::TopDouble:
             label = "adacpp.top_double";

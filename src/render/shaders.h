@@ -590,22 +590,27 @@ fn edge_corner(f: EdgeFace, k: f32, lean: f32) -> vec3<f32> {
 // they go, in world space) is frame.light_dir.w pixels wide at `c`, the nearer end of the edge. Such an edge
 // outlines nothing a pixel can hold, and many of them together (a grating, a ladder far away) paint the surface
 // over in the line colour. Up to twice that width an edge stays or goes by its own number, so edges come in a
-// few at a time as the camera closes in, the same ones every frame. The width is the face's on screen, and no
-// more than its length at that depth: what the culling's edge_small bounds for a whole chunk.
-fn edge_too_small(item: u32, d0: vec3<f32>, d1: vec3<f32>, c: vec4<f32>) -> bool {
+// few at a time as the camera closes in, the same ones every frame. The width is the face's size at that depth,
+// whichever way it is turned -- what the culling's edge_small bounds for a whole chunk. Not its width as drawn:
+// a face seen edge-on is drawn no wider than a line however large it is, and its edges -- the outline of a column
+// seen along its side -- would go, and come back, as the camera turns.
+//
+// Rather than there or not, an edge FADES: gone under that width, drawn whole from EDGE_FADE_SPAN + 1 times it, and
+// in between see-through in proportion. Zooming out, the edges of small parts thin away first and those of large
+// ones stay, with nothing popping in or out. Returns the edge's opacity, 0: not drawn.
+const EDGE_FADE_SPAN: f32 = 2.0;
+fn edge_fade(d0: vec3<f32>, d1: vec3<f32>, c: vec4<f32>) -> f32 {
     let least = frame.light_dir.w;
     let l0 = length(d0);
     let l1 = length(d1);
     if (least <= 0.0 || c.w <= 1e-6 || max(l0, l1) < 1e-12) {
-        return false;
+        return 1.0;
     }
     let vp = frame.view_proj;
     let hv = 0.5 * frame.params.zw;
     let focal = length(vec3<f32>(vp[0].x, vp[1].x, vp[2].x)) / c.w * hv.x;
-    let px = max(min(length(ndc_along(d0, c).xy * hv), l0 * focal),
-                 min(length(ndc_along(d1, c).xy * hv), l1 * focal));
-    let own_share = f32((item * 2654435761u) >> 8u) / 16777216.0;
-    return px < least * (1.0 + own_share);
+    let px = max(l0, l1) * focal;
+    return clamp((px - least) / (EDGE_FADE_SPAN * least), 0.0, 1.0);
 }
 
 // Vertex `k` (0..11: the two strips' six corners) of edge `item` of instance `ii`.
@@ -652,7 +657,8 @@ fn edge_vertex(ii: u32, item: u32, k: u32) -> VOut {
     // The faces' inward directions are in the normal slots of the edge's two ends.
     let d0 = (inst.model * vec4<f32>(vtx[via * 6u + 3u], vtx[via * 6u + 4u], vtx[via * 6u + 5u], 0.0)).xyz;
     let d1 = (inst.model * vec4<f32>(vtx[vib * 6u + 3u], vtx[vib * 6u + 4u], vtx[vib * 6u + 5u], 0.0)).xyz;
-    if (edge_too_small(item, d0, d1, select(ca, cb, cb.w < ca.w))) {
+    let fade = edge_fade(d0, d1, select(ca, cb, cb.w < ca.w));
+    if (fade <= 0.0) {
         return dead;
     }
     // Which face the strip follows, worked out at one place, the farther end, for all its corners: decided at each,
@@ -685,8 +691,10 @@ fn edge_vertex(ii: u32, item: u32, k: u32) -> VOut {
                max(EDGE_PULL * z, select(0.0, 2.4e-7, frame.clip_info.w != 0u));
     let depth = clamp(z + pull + select(0.0, at.z, outer), 0.0, 1.0);
     let xy = c.xy + select(vec2<f32>(0.0), offset * wide + at.xy, outer) * c.w;
-    return shade_vertex_at(inst, select(via, vib, use_b), i32(seg), select(wa, wb, use_b),
-                           vec4<f32>(xy, depth * c.w, c.w));
+    var shaded = shade_vertex_at(inst, select(via, vib, use_b), i32(seg), select(wa, wb, use_b),
+                              vec4<f32>(xy, depth * c.w, c.w));
+    shaded.color.a = shaded.color.a * fade;
+    return shaded;
 }
 
 @vertex
@@ -726,7 +734,8 @@ fn edge_far_vertex(ii: u32, item: u32, end: u32) -> VOut {
     let cb = frame.view_proj * wb;
     // The nearer end that is in front of the camera, the same for both ends of the line.
     let nearer = select(ca, cb, cb.w > 1e-6 && (cb.w < ca.w || ca.w <= 1e-6));
-    if (edge_too_small(item, d0, d1, nearer)) {
+    let fade = edge_fade(d0, d1, nearer);
+    if (fade <= 0.0) {
         return dead;
     }
     let f0 = edge_face(d0, a, vec2<f32>(0.0), c);
@@ -735,7 +744,9 @@ fn edge_far_vertex(ii: u32, item: u32, end: u32) -> VOut {
     let z = c.z / c.w;
     let pull = min(EDGE_FAR_SLOPE * slope, depth_towards(c, EDGE_FAR_MAX) - z) +
                max(EDGE_PULL * z, select(0.0, 2.4e-7, frame.clip_info.w != 0u));
-    return shade_vertex_at(inst, vi, i32(seg), wp, vec4<f32>(c.xy, clamp(z + pull, 0.0, 1.0) * c.w, c.w));
+    var shaded = shade_vertex_at(inst, vi, i32(seg), wp, vec4<f32>(c.xy, clamp(z + pull, 0.0, 1.0) * c.w, c.w));
+    shaded.color.a = shaded.color.a * fade;
+    return shaded;
 }
 
 @vertex
