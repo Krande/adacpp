@@ -1286,9 +1286,11 @@ void test_occlusion(NativeDevice &dev) {
 // A model's lines (its feature edges) are culled with its faces where the GPU culls: in chunks of consecutive
 // segments, the ones behind a face not drawn, the others drawn as before. Thin lines, wide ones and vs_edge's.
 void test_line_culling(NativeDevice &dev) {
-    for (const int kind : {0, 1, 2, 3}) { // lines, wide lines, feature edges, wide feature edges
+    for (const int run : {0, 1, 2, 3, 4, 5, 6, 7}) {
+        const int kind = run % 4; // lines, wide lines, feature edges, wide feature edges
         Stage s(dev, -1, 1, -1, 1);
         s.perspective(2000, 30, kViewNear, kViewFar);
+        s.r.set_sample_count(run < 4 ? Renderer::kSampleCount : 1); // multisampled, then one sample a pixel
         s.r.set_edge_min_face(0);       // the edges' faces here are a unit wide, a fraction of a pixel: see below
         const int nx = 1001, ny = 1000; // over the GPU culling threshold, as in test_occlusion
         std::vector<float> positions;
@@ -1346,7 +1348,12 @@ void test_line_culling(NativeDevice &dev) {
                     const uint8_t *c = &s.image[(size_t(p[1]) * Stage::kSize + p[0]) * 4];
                     // vs_edge's strip lies to one side of its edge: the row of pixels above counts too.
                     const uint8_t *up = p[1] > 0 ? c - size_t(Stage::kSize) * 4 : c;
-                    const bool green = (c[1] > 40 && c[0] < 40) || (kind >= 2 && up[1] > 40 && up[0] < 40);
+                    // With one sample a pixel a thin line on the border of two rows lights either of them.
+                    const bool single = run >= 4;
+                    const uint8_t *down = p[1] + 1 < Stage::kSize ? c + size_t(Stage::kSize) * 4 : c;
+                    const bool green = (c[1] > 40 && c[0] < 40) ||
+                                       ((kind >= 2 || single) && up[1] > 40 && up[0] < 40) ||
+                                       (single && down[1] > 40 && down[0] < 40);
                     if (x < 0)
                         wrong += !pixel_is(s, p, 255, 0, 0);
                     else
@@ -1556,11 +1563,31 @@ void test_cost(NativeDevice &dev) {
     CHECK(whole.line_chunks_drawn > 0 && whole.line_chunks_drawn < whole.line_chunks_total / 2);
     // A part is a pixel wide here: every edge drawn is a plain line, two vertices.
     CHECK(whole.line_vertices_drawn == whole.line_chunks_drawn * 64 * 2);
-    // (The count does tell strips from lines: twelve vertices an edge without the plain lines.)
+    // Without the far lines too: a pixel-wide edge's near chunks are lines as well, their depth worked out in
+    // the fragment shader. (Only wider edges are strips, twelve vertices an edge: test_line_culling.)
     s.r.set_edge_lod(0);
     s.draw();
-    CHECK(read_stats().line_vertices_drawn == whole.line_chunks_drawn * 64 * 12);
+    CHECK(read_stats().line_vertices_drawn == whole.line_chunks_drawn * 64 * 2);
     s.r.set_edge_lod(48);
+    // One sample a pixel draws the same model: the cull's counts stay where they were, give or take what the
+    // depth pyramid of one sample a pixel hides differently.
+    s.r.set_sample_count(1);
+    for (int f = 0; f < 3; ++f)
+        s.draw();
+    const RenderStats single = read_stats();
+    CHECK(single.gpu_culled && single.line_vertices_drawn == single.line_chunks_drawn * 64 * 2);
+    CHECK(single.triangles_drawn > whole.triangles_drawn * 9 / 10 &&
+          single.triangles_drawn < whole.triangles_drawn * 11 / 10);
+    s.r.set_sample_count(Renderer::kSampleCount);
+    // Timing the passes changes nothing drawn, whether or not the device can time them.
+    s.r.set_gpu_timing(1);
+    for (int f = 0; f < 3; ++f)
+        s.draw();
+    const RenderStats timed = read_stats();
+    CHECK(timed.triangles_drawn > whole.triangles_drawn * 9 / 10 &&
+          timed.triangles_drawn < whole.triangles_drawn * 11 / 10);
+    CHECK(timed.line_chunks_drawn > 0);
+    s.r.set_gpu_timing(0);
 
     // What the edges add to a frame stays within a few times the faces' own time. Not held against a software
     // adapter, whose time goes to other things.
@@ -1604,7 +1631,7 @@ void test_cost(NativeDevice &dev) {
             CHECK(with < without * 3.5); // about 2; over 5 with every edge a strip
         s.r.set_edge_lod(0);
         s.draw();
-        std::printf("cost: and %.2f ms with every edge a strip\n", frame_ms());
+        std::printf("cost: and %.2f ms with no far edge chunks\n", frame_ms());
         s.r.set_edge_lod(48);
     }
 

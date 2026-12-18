@@ -60,6 +60,8 @@ struct Ramp {
 // The pipelines made with FX false (Renderer::Impl::effects_in_use) leave the effects' lighting out altogether, so a
 // scene without them runs the shader it always did.
 override FX: bool = true;
+// The scene targets are multisampled (4 samples a pixel); false: one sample, at the pixel's centre.
+override MSAA: bool = true;
 
 const FX_LINEAR: u32 = 1u; // write linear light (the HDR target), else sRGB-encoded values
 const FX_IBL: u32 = 2u;    // image-based lighting from group 2
@@ -771,6 +773,123 @@ fn vs_edge_culled(@builtin(vertex_index) vid: u32) -> VOut {
     return edge_vertex(at.x, at.y, at.z);
 }
 
+)WGSL"
+    R"WGSL(
+// A feature edge as a plain line, its depth worked out sample by sample in fs_edge from the planes of its faces.
+// Two vertices an edge instead of vs_edge's twelve. e0: the line's (clipped) first end in ndc and its depth, and
+// d(depth) per unit of dot(q, dir); e1: dir (ndc, end to end), the slope pull's cap; e2: per face, d(depth) per
+// unit of cross(dir, q) and how far the face goes in those units, signed by its side (0: none / seen edge-on).
+struct EdgeVOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) @interpolate(flat) flags: u32,
+    @location(4) @interpolate(flat) material: vec4<f32>,
+    @location(5) dist: f32,
+    @location(6) @interpolate(flat) tint: vec4<f32>,
+    @location(7) @interpolate(flat) emissive: vec3<f32>,
+    @location(8) @interpolate(flat) e0: vec4<f32>,
+    @location(9) @interpolate(flat) e1: vec4<f32>,
+    @location(10) @interpolate(flat) e2: vec4<f32>,
+};
+
+fn edge_vout(e: EdgeVOut) -> VOut {
+    var v: VOut;
+    v.pos = e.pos;
+    v.world = e.world;
+    v.normal = e.normal;
+    v.color = e.color;
+    v.flags = e.flags;
+    v.material = e.material;
+    v.dist = e.dist;
+    v.tint = e.tint;
+    v.emissive = e.emissive;
+    return v;
+}
+
+fn edge_line_vertex(ii: u32, item: u32, end: u32) -> EdgeVOut {
+    var out: EdgeVOut;
+    out.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    let inst = instances[ii];
+    let seg = prim[bitcast<u32>(inst.material.w) + item * 2u];
+    if ((segstate[(inst.seg_base + seg) * 2u + 1u] & 1u) != 0u) {
+        return out;
+    }
+    let via = prim[item * 2u];
+    let vib = prim[item * 2u + 1u];
+    let wa = vertex_world(inst, via);
+    let wb = vertex_world(inst, vib);
+    var ca = frame.view_proj * wa;
+    var cb = frame.view_proj * wb;
+    let na = ca.w - ca.z;
+    let nb = cb.w - cb.z;
+    if (na < 0.0 && nb < 0.0) {
+        return out;
+    }
+    let d0 = (inst.model * vec4<f32>(vtx[via * 6u + 3u], vtx[via * 6u + 4u], vtx[via * 6u + 5u], 0.0)).xyz;
+    let d1 = (inst.model * vec4<f32>(vtx[vib * 6u + 3u], vtx[vib * 6u + 4u], vtx[vib * 6u + 5u], 0.0)).xyz;
+    let fade = edge_fade(d0, d1, select(ca, cb, cb.w < ca.w && nb >= 0.0));
+    if (fade <= 0.0) {
+        return out;
+    }
+    if (na < 0.0) {
+        ca = mix(ca, cb, na / (na - nb));
+    } else if (nb < 0.0) {
+        cb = mix(cb, ca, nb / (nb - na));
+    }
+    let a = ca.xyz / ca.w;
+    let b = cb.xyz / cb.w;
+    let dir = b.xy - a.xy;
+    let dd = max(dot(dir, dir), 1e-30);
+    let k = select(0.0, (b.z - a.z) / dd, dd > 1e-20);
+    var e2 = vec4<f32>(0.0);
+    let dlen = sqrt(dd);
+    for (var i = 0u; i < 2u; i = i + 1u) {
+        let d = select(d1, d0, i == 0u);
+        let ext = length(d);
+        if (ext < 1e-12) {
+            continue;
+        }
+        let bf = ndc_along(d / ext, ca);
+        let cr = dir.x * bf.y - dir.y * bf.x;
+        if (abs(cr) <= 1e-3 * dlen * length(bf.xy)) {
+            continue; // seen edge-on
+        }
+        e2[i] = (bf.z - k * dot(bf.xy, dir)) / cr;
+        e2[i + 2u] = cr * ext;
+    }
+    let c = select(ca, cb, end == 1u);
+    var shaded = shade_vertex_at(inst, select(via, vib, end == 1u), i32(seg), select(wa, wb, end == 1u), c);
+    shaded.color.a = shaded.color.a * fade;
+    out.pos = c;
+    out.world = shaded.world;
+    out.normal = shaded.normal;
+    out.color = shaded.color;
+    out.flags = shaded.flags;
+    out.material = shaded.material;
+    out.dist = shaded.dist;
+    out.tint = shaded.tint;
+    out.emissive = shaded.emissive;
+    out.e0 = vec4<f32>(a, k);
+    out.e1 = vec4<f32>(dir, max(depth_towards(ca, EDGE_SLOPE_MAX) - a.z, 0.0), 0.0);
+    out.e2 = e2;
+    return out;
+}
+
+@vertex
+fn vs_edge_line_culled(@builtin(vertex_index) vid: u32) -> EdgeVOut {
+    let at = line_at(vid, 2u);
+    if (at.x == NONE) {
+        var dead: EdgeVOut;
+        dead.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return dead;
+    }
+    return edge_line_vertex(at.x, at.y, at.z);
+}
+)WGSL"
+    R"WGSL(
+
 @vertex
 fn vs_wide_pick(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) -> PickVOut {
     let inst = instances[ii];
@@ -1013,6 +1132,64 @@ fn ibl(n: vec3<f32>, v: vec3<f32>, diffuse: vec3<f32>, f0: vec3<f32>, rough: f32
 
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+    return main_color(in);
+}
+
+// A feature edge drawn as a plain line (vs_edge_line_culled) at the exact depth of its faces, sample by sample:
+// each sample takes the depth of the face on its side of the edge (the nearer if both are), as far as the face
+// goes, so the line lies on the surface like the strips of vs_edge do.
+struct EdgeFrag {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
+// The standard 4x MSAA sample positions in a pixel (D3D / Vulkan / Metal).
+fn sample_offset(si: u32) -> vec2<f32> {
+    switch (si) {
+        case 0u: { return vec2<f32>(0.375, 0.125); }
+        case 1u: { return vec2<f32>(0.875, 0.375); }
+        case 2u: { return vec2<f32>(0.125, 0.625); }
+        default: { return vec2<f32>(0.625, 0.875); }
+    }
+}
+
+@fragment
+fn fs_edge(in: EdgeVOut, @builtin(sample_index) si: u32) -> EdgeFrag {
+    var o: EdgeFrag;
+    o.color = main_color(edge_vout(in));
+    let px = floor(in.pos.xy) + select(vec2<f32>(0.5), sample_offset(si), MSAA);
+    let vp = frame.params.zw;
+    let p = vec2<f32>(px.x / vp.x * 2.0 - 1.0, 1.0 - px.y / vp.y * 2.0);
+    let q = p - in.e0.xy;
+    let dir = in.e1.xy;
+    let zl = in.e0.z + in.e0.w * dot(q, dir);
+    let cr = dir.x * q.y - dir.y * q.x;
+    var z = zl;
+    var slope = 0.0;
+    var found = false;
+    for (var i = 0u; i < 2u; i = i + 1u) {
+        let h = in.e2[i];
+        let ext = in.e2[i + 2u]; // signed: the side of the edge the face is on; 0: no face
+        if (ext != 0.0 && ext * cr >= 0.0) {
+            let zi = zl + min(h * cr, h * clamp(cr, -abs(ext), abs(ext)));
+            if (!found || zi > z) {
+                z = zi;
+                slope = abs(h);
+            }
+            found = true;
+        }
+    }
+    let len = length(dir);
+    let slope_px = (slope * len + abs(in.e0.w) * len * len) * 2.0 / min(vp.x, vp.y);
+    let pull = min(EDGE_SLOPE * slope_px, in.e1.z) +
+               max(EDGE_PULL * z, select(0.0, 2.4e-7, frame.clip_info.w != 0u));
+    o.depth = clamp(z + pull, 0.0, 1.0);
+    return o;
+}
+)WGSL"
+    R"WGSL(
+
+fn main_color(in: VOut) -> vec4<f32> {
     // Derivatives first, in uniform control flow: the flat normal for geometry without normals.
     let flat_n = cross(dpdx(in.world), dpdy(in.world));
     if (clipped(in)) {
@@ -1288,6 +1465,8 @@ struct CullFrame {
                                  // w: edges whose faces are under this many pixels wide are left out (0: none)
     params: vec4<u32>,           // pyramid levels, options (1 frustum, 2 cone, 4 occlusion), item count, where the
                                  // far edge chunks' draw arguments start (in draws)
+    proj: vec4<f32>,             // perspective: the projection's x and y scales (xy) and where its centre
+                                 // lies in ndc (zw: 0 unless the frustum is off-centre), see sphere_rect
 };
 
 struct Item {
@@ -1370,13 +1549,15 @@ fn passes(it: Item, inst: Instance, s: vec4<f32>) -> bool {
 
 // Behind what the pyramid holds: the nearest depth of the sphere's box is farther than the farthest depth
 // over the screen rectangle it covers. Conservative: the box bounds the sphere, the rectangle the box.
-fn occluded(s: vec4<f32>) -> bool {
+// The NDC rectangle (lo.xy, hi.xy) and nearest depth (hi.z) of the sphere's world-axis box; false if it reaches
+// behind the camera.
+fn box_rect(s: vec4<f32>, lo: ptr<function, vec3<f32>>, hi: ptr<function, vec3<f32>>) -> bool {
     let c = cf.view_proj * vec4<f32>(s.xyz, 1.0);
     let ex = cf.view_proj[0] * s.w;
     let ey = cf.view_proj[1] * s.w;
     let ez = cf.view_proj[2] * s.w;
-    var lo = vec3<f32>(1e30);
-    var hi = vec3<f32>(-1e30);
+    var l = vec3<f32>(1e30);
+    var h = vec3<f32>(-1e30);
     for (var k = 0u; k < 8u; k = k + 1u) {
         let p = c + select(-ex, ex, (k & 1u) != 0u) + select(-ey, ey, (k & 2u) != 0u) +
                 select(-ez, ez, (k & 4u) != 0u);
@@ -1384,8 +1565,56 @@ fn occluded(s: vec4<f32>) -> bool {
             return false; // reaches behind the camera
         }
         let n = p.xyz / p.w;
-        lo = min(lo, n);
-        hi = max(hi, n);
+        l = min(l, n);
+        h = max(h, n);
+    }
+    *lo = l;
+    *hi = h;
+    return true;
+}
+
+// The same for the sphere itself (perspective only): its exact screen rectangle (2D sphere projection, as in
+// "2D Polyhedral Bounds of a Clipped, Perspective-Projected 3D Sphere") and the depth of its nearest point.
+fn sphere_rect(s: vec4<f32>, lo: ptr<function, vec3<f32>>, hi: ptr<function, vec3<f32>>) -> bool {
+    let vp = cf.view_proj;
+    let c = vp * vec4<f32>(s.xyz, 1.0);
+    let wrow = vec3<f32>(vp[0].w, vp[1].w, vp[2].w);
+    let wl = length(wrow);
+    let r = s.w;
+    let p00 = cf.proj.x;
+    let p11 = cf.proj.y;
+    // View space with +z forward, in units where w is the distance along the view direction.
+    let cz = c.w / wl;
+    if (cz - r <= 1e-4 * max(cz, 1.0)) {
+        return false;
+    }
+    let cx = (c.x / wl - cf.proj.z * cz) / p00;
+    let cy = (c.y / wl - cf.proj.w * cz) / p11;
+    let czr2 = cz * cz - r * r;
+    let vx = sqrt(cx * cx + czr2);
+    let minx = (vx * cx - r * cz) / (vx * cz + r * cx);
+    let maxx = (vx * cx + r * cz) / (vx * cz - r * cx);
+    let vy = sqrt(cy * cy + czr2);
+    let miny = (vy * cy - r * cz) / (vy * cz + r * cy);
+    let maxy = (vy * cy + r * cz) / (vy * cz - r * cy);
+    let np = vp * vec4<f32>(s.xyz - wrow / wl * r, 1.0);
+    if (np.w <= 1e-6) {
+        return false;
+    }
+    *lo = vec3<f32>(minx * p00 + cf.proj.z, miny * p11 + cf.proj.w, 0.0);
+    *hi = vec3<f32>(maxx * p00 + cf.proj.z, maxy * p11 + cf.proj.w, np.z / np.w);
+    return true;
+}
+
+fn occluded(s: vec4<f32>) -> bool {
+    var lo = vec3<f32>(0.0);
+    var hi = vec3<f32>(0.0);
+    if (cf.cam_pos.w > 0.5) {
+        if (!sphere_rect(s, &lo, &hi)) {
+            return false;
+        }
+    } else if (!box_rect(s, &lo, &hi)) {
+        return false;
     }
     // Reversed depth: hi.z is the box's nearest.
     if (hi.z >= 1.0) {
@@ -1398,7 +1627,14 @@ fn occluded(s: vec4<f32>) -> bool {
     let y1 = u32(clamp((0.5 - lo.y * 0.5) * size.y, 0.0, size.y - 1.0));
     // The level where the rectangle spans at most 2 x 2 texels.
     let extent = f32(max(x1 - x0, y1 - y0) + 1u);
-    let level = min(u32(ceil(log2(extent))), cf.params.x - 1u);
+    var level = min(u32(ceil(log2(extent))), cf.params.x - 1u);
+    // One finer where the rectangle, as it lies, still spans 2 x 2 texels there.
+    if (level > 0u) {
+        let f = level - 1u;
+        if ((x1 >> f) - (x0 >> f) < 2u && (y1 >> f) - (y0 >> f) < 2u) {
+            level = f;
+        }
+    }
     let dims = textureDimensions(hzb, level) - vec2<u32>(1u);
     let a = min(vec2<u32>(x0, y0) >> vec2<u32>(level), dims);
     let b = min(vec2<u32>(x1, y1) >> vec2<u32>(level), dims);
@@ -1414,7 +1650,7 @@ var<workgroup> wg_occluded: atomic<u32>;
 // The vertices one chunk of a culled line instance is drawn with: Impl::line_verts in renderer.cpp.
 fn line_chunk_verts(inst: Instance) -> u32 {
     if ((inst.flags & FLAG_LINE_EDGE) != 0u) {
-        return LINE_CHUNK * 12u;
+        return LINE_CHUNK * select(2u, 12u, inst.material.x > 1.0); // vs_edge_line_culled / vs_edge_culled
     }
     return LINE_CHUNK * select(2u, 6u, inst.material.x > 1.0);
 }
@@ -1486,7 +1722,8 @@ fn cs_early(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoca
     if (i < cf.params.z && history[i] != 0u) {
         let it = items[i];
         let inst = instances[it.instance];
-        if (it.kind == 0u && (inst.flags & FLAG_TRANSPARENT) == 0u && passes(it, inst, world_sphere(it, inst))) {
+        let s = world_sphere(it, inst);
+        if (it.kind == 0u && (inst.flags & FLAG_TRANSPARENT) == 0u && passes(it, inst, s)) {
             emit_slot(it, inst, CLUSTER_VERTS);
             atomicAdd(&wg_clusters, 1u);
             atomicAdd(&wg_tris, it.triangles);

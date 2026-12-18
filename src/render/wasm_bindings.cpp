@@ -670,8 +670,14 @@ public:
     void set_edge_lod(float far_radius_px) {
         renderer_->set_edge_lod(far_radius_px);
     }
+    void set_gpu_timing(int mode) {
+        renderer_->set_gpu_timing(mode);
+    }
     void set_edge_min_face(float min_face_px) {
         renderer_->set_edge_min_face(min_face_px);
+    }
+    void set_sample_count(uint32_t samples) {
+        renderer_->set_sample_count(samples);
     }
     // `planes`: `count` x (nx, ny, nz, constant) floats in the wasm heap.
     void set_clip_planes(uintptr_t planes, uint32_t count) {
@@ -813,6 +819,15 @@ private:
         o.set("gpuCulled", s.gpu_culled);
         o.set("drawCalls", s.draw_calls);
         o.set("cullMs", s.cull_ms);
+        o.set("gpuTimingFrame", double(s.gpu_timing_frame));
+        o.set("gpuCountsFrame", double(s.gpu_counts_frame));
+        if (s.gpu_timing_frame) {
+            auto passes = emscripten::val::object();
+            for (uint32_t i = 0; i < s.gpu_pass_count; ++i)
+                passes.set(s.gpu_pass_names[i] ? s.gpu_pass_names[i] : "?", s.gpu_pass_ms[i]);
+            o.set("gpuPassMs", passes);
+            o.set("gpuSpanMs", s.gpu_span_ms);
+        }
         return o;
     }
 
@@ -921,7 +936,9 @@ EMSCRIPTEN_BINDINGS(adacpp_render) {
         .function("setLighting", &WebRenderer::set_lighting)
         .function("setCulling", &WebRenderer::set_culling)
         .function("setEdgeLod", &WebRenderer::set_edge_lod)
+        .function("setSampleCount", &WebRenderer::set_sample_count)
         .function("setEdgeMinFace", &WebRenderer::set_edge_min_face)
+        .function("setGpuTiming", &WebRenderer::set_gpu_timing)
         .function("setClipPlanes", &WebRenderer::set_clip_planes)
         .function("setSectionCaps", &WebRenderer::set_section_caps)
         .function("setSectionCapColor", &WebRenderer::set_section_cap_color)
