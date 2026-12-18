@@ -5,6 +5,7 @@
 //                 [--pick X,Y] [--bench N] [--camera ex,ey,ez,tx,ty,tz] [--line-width PX] [--point-size PX]
 //                 [--edges DEG]   (feature edges: boundaries and folds over DEG degrees, as the viewer draws)
 //                 [--prepare THREADS] [--edge-lod PX]   (Renderer::set_edge_lod; 0: no plain lines far away)
+//                 [--edge-min-face PX]   (Renderer::set_edge_min_face; 0: every feature edge is drawn)
 //                 [--also more.glb]...   (further models loaded into the same scene)
 //                 [--gizmo] [--overlay spec.json]   (orientation gizmo / colour legend, see overlay_json.h)
 //                 [--effects spec.json] [--time T] [--hdr] [--tonemap none|neutral|aces] [--exposure E]
@@ -51,6 +52,7 @@ int main(int argc, char **argv) {
     bool cull = true, gpu_cull = true, print_stats = false, y_up = false;
     int pick_x = -1, pick_y = -1, bench = 0, prepare = 0;
     float cam_eye[3], cam_target[3], line_width = 1.0f, point_size = 1.0f, edges_deg = 0.0f, edge_lod = -1.0f;
+    float edge_min_face = -1.0f;
     bool cam_set = false, gizmo = false;
     std::string overlay_path, effects_path, tonemap, env_name;
     std::vector<std::string> also;
@@ -81,6 +83,8 @@ int main(int argc, char **argv) {
             also.push_back(argv[++i]);
         else if (a == "--edge-lod" && i + 1 < argc)
             edge_lod = std::strtof(argv[++i], nullptr);
+        else if (a == "--edge-min-face" && i + 1 < argc)
+            edge_min_face = std::strtof(argv[++i], nullptr);
         else if (a == "--edges" && i + 1 < argc)
             edges_deg = std::strtof(argv[++i], nullptr);
         else if (a == "--point-size" && i + 1 < argc)
@@ -132,6 +136,8 @@ int main(int argc, char **argv) {
         renderer.set_culling(cull, cull, cull && gpu_cull);
         if (edge_lod >= 0.0f)
             renderer.set_edge_lod(edge_lod);
+        if (edge_min_face >= 0.0f)
+            renderer.set_edge_min_face(edge_min_face);
         const auto load_t0 = std::chrono::steady_clock::now();
         GlbOptions opts;
         opts.y_up_to_z_up = y_up;

@@ -383,6 +383,9 @@ public:
     void set_edge_lod(float far_radius_px) {
         renderer_.set_edge_lod(far_radius_px);
     }
+    void set_edge_min_face(float min_face_px) {
+        renderer_.set_edge_min_face(min_face_px);
+    }
     // Section planes as (nx, ny, nz, constant) rows, three.js' Plane; they cut instances added with clipped=True.
     void set_clip_planes(Array<float> planes) {
         if (planes.size() % 4 != 0)
@@ -757,6 +760,8 @@ NB_MODULE(_render, m) {
         .def("set_culling", &OffscreenRenderer::set_culling, "frustum"_a = true, "cone"_a = true, "occlusion"_a = true)
         .def("set_edge_lod", &OffscreenRenderer::set_edge_lod, "far_radius_px"_a,
              "Feature edges in chunks under this radius in pixels are drawn as plain lines (0: never).")
+        .def("set_edge_min_face", &OffscreenRenderer::set_edge_min_face, "min_face_px"_a,
+             "Feature edges whose faces are under this many pixels wide are left out (0: all are drawn).")
         .def("set_clip_planes", &OffscreenRenderer::set_clip_planes, "planes"_a)
         .def("set_section_caps", &OffscreenRenderer::set_section_caps, "enabled"_a,
              "Fill the cut through meshes added with capped=True (closed solids) on every clip plane.")
