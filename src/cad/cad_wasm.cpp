@@ -21,6 +21,7 @@
 
 #include "step_glb_shard.h"
 #include "step_to_glb_st.h"
+#include "wasm_guard.h"
 
 namespace {
 
@@ -28,7 +29,9 @@ namespace {
 // chordal + angular tolerances (2.0 / 20.0 are the adapy production defaults).
 long step_to_glb(const std::string &in_path, const std::string &out_path, const std::string &spill_dir,
                  double deflection, double angular_deg, bool meshopt) {
-    return adacpp::step_to_glb_single(in_path, out_path, spill_dir, deflection, angular_deg, meshopt);
+    return adacpp::guard_failure_code("stepToGlb", -1, [&] {
+        return adacpp::step_to_glb_single(in_path, out_path, spill_dir, deflection, angular_deg, meshopt);
+    });
 }
 
 } // namespace

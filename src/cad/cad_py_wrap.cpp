@@ -1023,6 +1023,29 @@ Mesh stream_step_to_meshes_impl(const std::string &path, const std::string &pipe
     return out;
 }
 
+// The converters below report failure as a negative count; their bindings turn that into a
+// RuntimeError that says why. The C++ core only says "failed", so the cause is worked out here from the
+// arguments, most specific first.
+[[noreturn]] static void throw_convert_failure(const char *verb, const std::string &in_path,
+                                               const std::string &out_path, const std::string *pipeline = nullptr,
+                                               bool subset = false) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::string why;
+    if (std::ifstream(in_path, std::ios::binary).good() == false || fs::is_directory(in_path, ec))
+        why = "cannot read the input file '" + in_path + "'";
+    else if (pipeline && !pipeline->empty() && !adacpp::ngeom::parse_track(*pipeline))
+        why = "unknown tessellation track '" + *pipeline + "' (see tess_tracks())";
+    else if (!fs::path(out_path).parent_path().empty() && !fs::is_directory(fs::path(out_path).parent_path(), ec))
+        why = "cannot write the output '" + out_path + "': its directory does not exist";
+    else if (subset)
+        why = "no product matched include_guids, or the output '" + out_path + "' could not be written";
+    else
+        why = "the input '" + in_path + "' holds no readable model, or the output '" + out_path +
+              "' could not be written";
+    throw std::runtime_error(std::string(verb) + " failed: " + why);
+}
+
 // Native STEP -> GLB file: stream the .stp, tessellate each solid, bake its world transform(s) and
 // colour, and write a merge-by-colour GLB matching the adapy viewer's structure. The threaded core
 // now lives in step_to_glb_stream.h (adacpp::stream_step_to_glb) so the standalone OCC-free STP2GLB
@@ -1030,20 +1053,26 @@ Mesh stream_step_to_meshes_impl(const std::string &path, const std::string &pipe
 int stream_step_to_glb_impl(const std::string &in_path, const std::string &out_path, double deflection,
                             double angular_deg, int num_threads, bool meshopt, double model_scale, bool face_regions,
                             const std::string &pipeline, bool pin_boundary) {
-    return (int) adacpp::stream_step_to_glb(in_path, out_path, deflection, angular_deg, num_threads, meshopt,
-                                            /*spill_dir=*/"", model_scale, face_regions, pipeline, pin_boundary);
+    const int n = (int) adacpp::stream_step_to_glb(in_path, out_path, deflection, angular_deg, num_threads, meshopt,
+                                                   /*spill_dir=*/"", model_scale, face_regions, pipeline, pin_boundary);
+    if (n < 0)
+        throw_convert_failure("stream_step_to_glb", in_path, out_path, &pipeline);
+    return n;
 }
 
 // Native OCC-free IFC -> GLB (IfcResolver: geometry + colour + spatial tree, baked to metres).
 // Parallel: LPT-ordered products across `num_threads` workers (0 = cgroup-aware auto). Returns the
-// number of products written, or -1 on error.
+// number of products written; throws on error (the binding turns it into a RuntimeError).
 int stream_ifc_to_glb_impl(const std::string &in_path, const std::string &out_path, double deflection,
                            double angular_deg, bool meshopt, double model_scale, int num_threads,
                            const std::string &pipeline, bool face_regions, bool pin_boundary,
                            const std::vector<std::string> &include_guids) {
-    return (int) adacpp::stream_ifc_to_glb(in_path, out_path, deflection, angular_deg, meshopt,
-                                           /*spill_dir=*/"", model_scale, num_threads, pipeline, face_regions,
-                                           pin_boundary, include_guids);
+    const int n = (int) adacpp::stream_ifc_to_glb(in_path, out_path, deflection, angular_deg, meshopt,
+                                                  /*spill_dir=*/"", model_scale, num_threads, pipeline, face_regions,
+                                                  pin_boundary, include_guids);
+    if (n < 0)
+        throw_convert_failure("stream_ifc_to_glb", in_path, out_path, &pipeline, !include_guids.empty());
+    return n;
 }
 
 // Threaded OCC-free STEP -> STL / OBJ (same reader + parallel tessellation as the GLB core, but bakes
@@ -1052,8 +1081,11 @@ int stream_ifc_to_glb_impl(const std::string &in_path, const std::string &out_pa
 long stream_step_to_mesh_impl(const std::string &in_path, const std::string &out_path, const std::string &fmt,
                               double deflection, double angular_deg, int num_threads, double model_scale) {
     adacpp::MeshFormat mf = (fmt == "obj" || fmt == "OBJ") ? adacpp::MeshFormat::OBJ : adacpp::MeshFormat::STL;
-    return adacpp::stream_step_to_mesh(in_path, out_path, mf, deflection, angular_deg, num_threads,
-                                       /*spill_dir=*/"", model_scale);
+    const long n = adacpp::stream_step_to_mesh(in_path, out_path, mf, deflection, angular_deg, num_threads,
+                                               /*spill_dir=*/"", model_scale);
+    if (n < 0)
+        throw_convert_failure("stream_step_to_mesh", in_path, out_path);
+    return n;
 }
 
 // GLB model diff: parse two GLBs into per-element summaries, match them, and emit colour ops keyed by
@@ -1070,15 +1102,8 @@ long stream_step_to_mesh_impl(const std::string &in_path, const std::string &out
 nb::dict glb_diff_impl(const std::string &scene_path, const std::string &ref_path, const std::string &mode_s,
                        double tol, uint32_t overlay_rgba) {
     using namespace adacpp::gdiff;
-    Mode mode = Mode::NameThenCentroid;
-    if (mode_s == "byName")
-        mode = Mode::ByName;
-    else if (mode_s == "byGuid")
-        mode = Mode::ByGuid;
-    else if (mode_s == "byCentroid")
-        mode = Mode::ByCentroid;
-    else if (mode_s == "byProperty")
-        mode = Mode::ByProperty;
+    // Throws std::invalid_argument (a Python ValueError) for an unknown mode, before any file is read.
+    const Mode mode = parse_mode(mode_s);
 
     std::vector<ElementSummary> ss = summarize_glb_file(scene_path);
     std::vector<ElementSummary> rs = summarize_glb_file(ref_path);
@@ -1119,14 +1144,27 @@ nb::dict glb_diff_impl(const std::string &scene_path, const std::string &ref_pat
 
 // Single-threaded, mmap-free STEP -> GLB (the wasm/OPFS core, exercised natively here as a parity
 // oracle). Creates a temp spill dir, runs step_to_glb_single, returns the triangle count.
+long scan_ifc_members_to_jsonl_impl(const std::string &in_path, const std::string &out_path) {
+    // write_members_jsonl scans whatever it can open: an unreadable input would look like an empty model.
+    std::error_code ec;
+    if (!std::ifstream(in_path, std::ios::binary).good() || std::filesystem::is_directory(in_path, ec))
+        throw_convert_failure("scan_ifc_members_to_jsonl", in_path, out_path);
+    const long n = adacpp::ifc_read::write_members_jsonl(in_path, out_path);
+    if (n < 0)
+        throw_convert_failure("scan_ifc_members_to_jsonl", in_path, out_path);
+    return n;
+}
+
 long stream_step_to_glb_st_impl(const std::string &in_path, const std::string &out_path, double deflection,
                                 double angular_deg, bool meshopt) {
     std::string tmpl = adacpp::temp_template("adacpp_glbst");
     char *dir = ::mkdtemp(tmpl.data());
     if (!dir)
-        return -1;
+        throw std::runtime_error("stream_step_to_glb_st failed: cannot create a temporary spill directory");
     long n = adacpp::step_to_glb_single(in_path, out_path, dir, deflection, angular_deg, meshopt);
     ::rmdir(dir);
+    if (n < 0)
+        throw_convert_failure("stream_step_to_glb_st", in_path, out_path);
     return n;
 }
 
@@ -7492,32 +7530,34 @@ void cad_module(nb::module_ &m) {
           "end, bake world transform(s) + "
           "colour, and write a merge-by-colour GLB matching the adapy viewer's structure. meshopt=true "
           "(default) bakes EXT_meshopt_compression inline (no Python re-pack). Returns the number of "
-          "solids written (-1 on I/O error, and likewise on an unknown pipeline name). angular_deg in "
+          "solids written (raises RuntimeError, with the reason, on an unreadable input, an unwritable output or an "
+          "unknown pipeline name). angular_deg in "
           "degrees. pipeline selects the tessellation track by name (see tess_tracks(); '' / 'libtess2' "
           "= default, 'cdt' = watertight); pin_boundary is a libtess2-track option. The threaded core "
           "has taken both since the track vocabulary landed — this binding simply never forwarded them, "
           "so every native conversion silently ran libtess2 no matter what the caller selected.");
 
-    m.def("stream_ifc_to_glb", &stream_ifc_to_glb_impl, "in_path"_a, "out_path"_a, "deflection"_a = 0.0,
-          "angular_deg"_a = 20.0, "meshopt"_a = true, "model_scale"_a = 0.0, "num_threads"_a = 0,
-          "pipeline"_a = "libtess2", "face_regions"_a = false, "pin_boundary"_a = true,
-          "include_guids"_a = std::vector<std::string>{},
-          "Native IFC -> GLB file (no ifcopenshell, no OCC): IfcResolver resolves each product's "
-          "geometry + presentation colour + spatial-structure path, tessellates, baked to "
-          "metres into a merge-by-colour GLB matching the viewer. LPT-ordered across num_threads "
-          "workers (0=cgroup-aware auto); curve-only bodies (alignment axes) skipped. Returns products "
-          "written (-1 on error, and likewise on an unknown pipeline name). pipeline selects the "
-          "tessellation track by name (see tess_tracks(); '' / 'libtess2' = default, 'cdt' = "
-          "watertight); face_regions bakes per-face clickable regions into scenes[0].extras; "
-          "pin_boundary is a libtess2-track option. Same three knobs as stream_step_to_glb and the "
-          "same meanings — both feed the same neutral tessellator and the same GLB writer, so none "
-          "of them was ever STEP-specific. include_guids streams only the products whose IFC "
-          "GlobalId is in the sequence ([] = every product, so existing callers are unchanged): it "
-          "builds one branch of a spatial tree without slicing a subset file first. GlobalIds that "
-          "match no body (containers, curve-only axes, ids absent from the file) are reported on "
-          "stderr and skipped; a filter matching NOTHING returns -1 rather than writing an empty "
-          "GLB as if it had succeeded. Products whose body tessellates to nothing are named on "
-          "stderr ([IFC-DROPPED]) and in last_stream_ifc_to_glb_report().");
+    m.def(
+        "stream_ifc_to_glb", &stream_ifc_to_glb_impl, "in_path"_a, "out_path"_a, "deflection"_a = 0.0,
+        "angular_deg"_a = 20.0, "meshopt"_a = true, "model_scale"_a = 0.0, "num_threads"_a = 0,
+        "pipeline"_a = "libtess2", "face_regions"_a = false, "pin_boundary"_a = true,
+        "include_guids"_a = std::vector<std::string>{},
+        "Native IFC -> GLB file (no ifcopenshell, no OCC): IfcResolver resolves each product's "
+        "geometry + presentation colour + spatial-structure path, tessellates, baked to "
+        "metres into a merge-by-colour GLB matching the viewer. LPT-ordered across num_threads "
+        "workers (0=cgroup-aware auto); curve-only bodies (alignment axes) skipped. Returns products "
+        "written (raises RuntimeError, with the reason, on an error or an unknown pipeline name). pipeline selects the "
+        "tessellation track by name (see tess_tracks(); '' / 'libtess2' = default, 'cdt' = "
+        "watertight); face_regions bakes per-face clickable regions into scenes[0].extras; "
+        "pin_boundary is a libtess2-track option. Same three knobs as stream_step_to_glb and the "
+        "same meanings — both feed the same neutral tessellator and the same GLB writer, so none "
+        "of them was ever STEP-specific. include_guids streams only the products whose IFC "
+        "GlobalId is in the sequence ([] = every product, so existing callers are unchanged): it "
+        "builds one branch of a spatial tree without slicing a subset file first. GlobalIds that "
+        "match no body (containers, curve-only axes, ids absent from the file) are reported on "
+        "stderr and skipped; a filter matching NOTHING raises RuntimeError rather than writing an empty "
+        "GLB as if it had succeeded. Products whose body tessellates to nothing are named on "
+        "stderr ([IFC-DROPPED]) and in last_stream_ifc_to_glb_report().");
 
     m.def(
         "last_stream_ifc_to_glb_report",
@@ -7548,7 +7588,7 @@ void cad_module(nb::module_ &m) {
           "Native STEP -> STL/OBJ file: the SAME native reader + parallel tessellation as "
           "stream_step_to_glb, but bakes each instance's world placement and streams triangles straight "
           "to a binary STL (fmt='stl') or Wavefront OBJ (fmt='obj'). Bounded memory; no Python round-trip. "
-          "Returns the triangle count (-1 on I/O error). angular_deg in degrees.");
+          "Returns the triangle count (raises RuntimeError on an I/O error). angular_deg in degrees.");
 
 #ifndef __EMSCRIPTEN__
     m.def("glb_diff", &glb_diff_impl, "scene_path"_a, "ref_path"_a, "mode"_a = "nameThenCentroid", "tol"_a = 1e-3,
@@ -7565,7 +7605,7 @@ void cad_module(nb::module_ &m) {
           "angular_deg"_a = 20.0, "meshopt"_a = false,
           "Single-threaded, mmap-free STEP -> GLB (the no-pyodide wasm/OPFS core, callable natively as a "
           "parity oracle): from_file_pread scan + serial resolve/tessellate/spill + merge, NO std::thread "
-          "and NO mmap. Returns the triangle count (-1 on I/O error).");
+          "and NO mmap. Returns the triangle count (raises RuntimeError on an I/O error).");
 
     m.def("stream_step_to_ngeom", &stream_step_to_ngeom_impl, "path"_a,
           "Read a STEP file with the native C++ reader (no OCC, no Python) and return "
@@ -7620,10 +7660,11 @@ void cad_module(nb::module_ &m) {
           "compiled pass runs in the browser (embind), so a joint found in one place is the same "
           "joint -- and the same id -- in the other.");
 
-    m.def("scan_ifc_members_to_jsonl", &adacpp::ifc_read::write_members_jsonl, "ifc_path"_a, "out_path"_a,
+    m.def("scan_ifc_members_to_jsonl", &scan_ifc_members_to_jsonl_impl, "ifc_path"_a, "out_path"_a,
           "The same scan as `IfcMemberScan`, written to a file as JSONL -- one JSON object per "
           "member, after a header line naming the schema and the source's unit scale. Returns the "
-          "number of members written. This is the form the BROWSER gets (embind `scanMembers`), "
+          "number of members written (raises RuntimeError if the output cannot be opened). This is the form the "
+          "BROWSER gets (embind `scanMembers`), "
           "exposed here too so the two builds can be held to the same bytes and so a server can "
           "hand a client a scan it has already done.");
 

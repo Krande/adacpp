@@ -121,8 +121,8 @@ inline bool is_identity(const Mat4 &m) {
  *  several nodes keeps each node's vertices apart); its triangles are its draw ranges' index triples
  *  renumbered into those vertices. Throws std::invalid_argument for bytes
  *  that are not a GLB the viewer could have loaded. */
-inline std::vector<GlbMember> glb_members(const unsigned char *data, std::size_t size,
-                                          const std::string &up_axis = "z") {
+inline std::vector<GlbMember> glb_members_impl(const unsigned char *data, std::size_t size,
+                                               const std::string &up_axis) {
     using gdiff::njson;
     if (up_axis != "z" && up_axis != "y")
         throw std::invalid_argument("up_axis must be \"z\" or \"y\", got \"" + up_axis + "\"");
@@ -134,6 +134,14 @@ inline std::vector<GlbMember> glb_members(const unsigned char *data, std::size_t
         throw std::invalid_argument("truncated GLB (JSON chunk runs past the end)");
     const bool has_bin = std::size_t(20) + json_len + 8 <= size;
     const unsigned char *bin = has_bin ? data + 20 + json_len + 8 : nullptr;
+    std::size_t bin_size = 0;
+    if (has_bin) {
+        std::uint32_t bin_len;
+        std::memcpy(&bin_len, data + 20 + json_len, 4);
+        if (std::size_t(20) + json_len + 8 + bin_len > size)
+            throw std::invalid_argument("truncated GLB (BIN chunk runs past the end)");
+        bin_size = bin_len;
+    }
 
     njson j;
     try {
@@ -202,19 +210,27 @@ inline std::vector<GlbMember> glb_members(const unsigned char *data, std::size_t
         const njson &node = nodes[nit->second];
         if (!node.contains("mesh"))
             continue;
-        const njson &prim = meshes[node["mesh"].get<int>()]["primitives"][0];
+        const njson &mesh_j = gdiff::glb_at(meshes, node["mesh"].get<std::int64_t>(), "mesh");
+        if (!mesh_j.contains("primitives"))
+            continue;
+        const njson &prim = gdiff::glb_at(mesh_j["primitives"], 0, "primitive");
         if (!prim.contains("indices") || !prim["attributes"].contains("POSITION"))
             continue;
         if (!bin)
             throw std::invalid_argument("GLB has meshes but no BIN chunk");
-        const njson &pacc = accessors[prim["attributes"]["POSITION"].get<int>()];
+        const njson &pacc = gdiff::glb_at(accessors, prim["attributes"]["POSITION"].get<std::int64_t>(), "accessor");
         if (pacc.value("componentType", 5126) != 5126 || pacc.value("normalized", false))
             throw std::invalid_argument("GLB positions are not float32 (quantized meshes are not supported)");
-        const njson &iacc = accessors[prim["indices"].get<int>()];
-        const int icomp = iacc.value("componentType", 5125);
-        const std::size_t isz = icomp == 5125 ? 4 : icomp == 5123 ? 2 : 1;
-        gdiff::ByteView posv = gdiff::resolve_accessor(pacc, bufferViews, bin, 12, false);
-        gdiff::ByteView idxv = gdiff::resolve_accessor(iacc, bufferViews, bin, isz, false);
+        const njson &iacc = gdiff::glb_at(accessors, prim["indices"].get<std::int64_t>(), "accessor");
+        gdiff::ByteView posv, idxv;
+        std::size_t isz;
+        try { // accessor / bufferView problems are "not a GLB the viewer could have loaded"
+            isz = gdiff::index_size(iacc);
+            posv = gdiff::resolve_accessor(pacc, bufferViews, bin, bin_size, 12, false);
+            idxv = gdiff::resolve_accessor(iacc, bufferViews, bin, bin_size, isz, false);
+        } catch (const std::runtime_error &e) {
+            throw std::invalid_argument(e.what());
+        }
         const std::size_t idx_count = iacc.at("count").get<std::size_t>();
         const std::size_t pos_count = pacc.at("count").get<std::size_t>();
         const glb_detail::Mat4 &m = world[nit->second];
@@ -284,6 +300,17 @@ inline std::vector<GlbMember> glb_members(const unsigned char *data, std::size_t
         }
     }
     return members;
+}
+
+inline std::vector<GlbMember> glb_members(const unsigned char *data, std::size_t size,
+                                          const std::string &up_axis = "z") {
+    try {
+        return glb_members_impl(data, size, up_axis);
+    } catch (const std::runtime_error &e) { // an out-of-range index or byte range in the file
+        throw std::invalid_argument(e.what());
+    } catch (const gdiff::njson::exception &e) {
+        throw std::invalid_argument(std::string("GLB JSON does not have the expected structure: ") + e.what());
+    }
 }
 
 /** Every touching / overlapping pair of members of a viewer GLB (see glb_members). The hull of each

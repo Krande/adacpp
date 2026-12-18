@@ -13,15 +13,15 @@ Adacpp uses [pixi.sh](https://pixi.sh/latest/) to handle dependencies and buildi
 Build and test conda package
 
 ```bash
-pixi run build
+pixi run conda-build
 ```
 
 ### Local IDE development
 
-The presets in the CMakePresets.json file are set to use the pixi `build` environment. So for local development, you can use the following commands:
+The presets in the CMakePresets.json file are set to use the pixi `test` environment (the `pixi-test-linux` and `pixi-test-win` presets). So for local development, you can use the following commands:
 
 ```bash
-pixi install -e build
+pixi install -e test
 ``` 
 
 ## Performance metrics

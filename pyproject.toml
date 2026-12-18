@@ -8,7 +8,7 @@ version = "0.60.0"
 authors = [
     { name = "Kristoffer H. Andersen", email = "kristoffer_andersen@outlook.com" },
 ]
-description = "A minimal python wrapping of OCCT using nanobind"
+description = "C++ geometry and CAD engine (OCCT, IFC, STEP, GLB, FEA) with Python (nanobind) and WebAssembly bindings"
 readme = "README.md"
 # Matches conda/recipe.yaml's `license:` and the classifier below. The project had only the
 # classifier and no LICENSE file at all, which is a weak claim to a licence: the grant terms were

@@ -17,6 +17,8 @@
 
 //---------------------------------------------------------------------------
 #include "ShapeTesselator.h"
+
+#include <memory>
 #include <sstream>
 #include <algorithm>
 #include <cmath>
@@ -232,7 +234,8 @@ void ShapeTesselator::ComputeEdges() {
         // triangulate the edge
         Handle(Poly_Polygon3D) aPoly = BRep_Tool::Polygon3D(anEdge, aLoc);
 
-        aedge *theEdge = new aedge;
+        // Owned here until it is pushed on edgelist, so the skip path below cannot leak it.
+        auto theEdge = std::make_unique<aedge>(); // value-initialised: no buffer, no coords
         Standard_Integer nbNodesInFace;
 
         // edge triangulation successfull
@@ -241,7 +244,7 @@ void ShapeTesselator::ComputeEdges() {
                 myTransf = aLoc.Transformation();
             nbNodesInFace = aPoly->NbNodes();
             theEdge->number_of_coords = nbNodesInFace;
-            theEdge->vertex_coord = new Standard_Real[nbNodesInFace * 3 * sizeof(Standard_Real)];
+            theEdge->vertex_coord = new Standard_Real[nbNodesInFace * 3];
 
             const TColgp_Array1OfPnt &Nodes = aPoly->Nodes();
             for (Standard_Integer i = 0; i < nbNodesInFace; i++) {
@@ -268,7 +271,7 @@ void ShapeTesselator::ComputeEdges() {
             // getting size and create the array
             nbNodesInFace = aPoly->NbNodes();
             theEdge->number_of_coords = nbNodesInFace;
-            theEdge->vertex_coord = new Standard_Real[nbNodesInFace * 3 * sizeof(Standard_Real)];
+            theEdge->vertex_coord = new Standard_Real[nbNodesInFace * 3];
 
             const TColStd_Array1OfInteger &indices = aPoly->Nodes();
 
@@ -281,7 +284,7 @@ void ShapeTesselator::ComputeEdges() {
                 theEdge->vertex_coord[idx + 2] = V.Z();
             }
         }
-        edgelist.push_back(theEdge);
+        edgelist.push_back(theEdge.release());
     }
 }
 

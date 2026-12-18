@@ -111,4 +111,5 @@ def test_coordinates_survive_the_round_trip_at_cad_precision(scanned):
 
 
 def test_an_unwritable_destination_reports_failure_rather_than_pretending(tmp_path):
-    assert cad.scan_ifc_members_to_jsonl(IFC, str(tmp_path / "no" / "such" / "dir" / "m.jsonl")) == -1
+    with pytest.raises(RuntimeError, match="directory does not exist"):
+        cad.scan_ifc_members_to_jsonl(IFC, str(tmp_path / "no" / "such" / "dir" / "m.jsonl"))

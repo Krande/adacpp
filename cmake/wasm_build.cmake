@@ -46,6 +46,61 @@ function(adacpp_wasm_fs target)
     set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS ${_deps})
 endfunction()
 
+# One standalone embind module (adacpp_<name>.js + .wasm + .d.ts). Every module is built the same way:
+#   * -fwasm-exceptions at compile AND link time. Without it any C++ throw (std::bad_alloc included)
+#     aborts the whole wasm instance instead of reaching a try/catch; manifold (deps_manifold.cmake)
+#     is built with it too, so the modules that link manifold need it to match.
+#   * -sMAXIMUM_MEMORY=4GB with memory growth, an ES6 MODULARIZEd factory called EXPORT_NAME, the
+#     web/worker/node environments, and a .d.ts next to the .js.
+# Arguments:
+#   OUTPUT_NAME     the file stem (adacpp_fea -> adacpp_fea.js)
+#   EXPORT_NAME     the factory the JS imports (createAdacppFea)
+#   SOURCES         the module's sources
+#   COMPILE_OPTIONS extra compile flags (put before -fwasm-exceptions)
+#   LINK_OPTIONS    extra link flags (put right after -lembind)
+#   FS              also link the WASMFS + OPFS file layer (adacpp_wasm_fs)
+#   GLB_SHARDS      FS plus the sharded-conversion helper (the STEP/IFC->GLB modules)
+# Libraries, include directories and anything else stay with the caller, on the target.
+function(adacpp_embind_module target)
+    cmake_parse_arguments(
+        _m
+        "FS;GLB_SHARDS"
+        "OUTPUT_NAME;EXPORT_NAME"
+        "SOURCES;COMPILE_OPTIONS;LINK_OPTIONS"
+        ${ARGN}
+    )
+    add_executable(${target} ${_m_SOURCES})
+    set_target_properties(
+        ${target}
+        PROPERTIES OUTPUT_NAME "${_m_OUTPUT_NAME}" SUFFIX ".js"
+    )
+    target_compile_options(
+        ${target}
+        PRIVATE ${_m_COMPILE_OPTIONS} -fwasm-exceptions
+    )
+    target_link_options(
+        ${target}
+        PRIVATE
+            "-lembind"
+            ${_m_LINK_OPTIONS}
+            "-fwasm-exceptions"
+            "-sALLOW_MEMORY_GROWTH=1"
+            "-sMAXIMUM_MEMORY=4294967296"
+            "-sMODULARIZE=1"
+            "-sEXPORT_ES6=1"
+            "-sEXPORT_NAME=${_m_EXPORT_NAME}"
+            "-sENVIRONMENT=web,worker,node"
+            "--emit-tsd"
+            "${_m_OUTPUT_NAME}.d.ts"
+            "-sSTACK_SIZE=1048576"
+    )
+    if(_m_GLB_SHARDS)
+        adacpp_wasm_fs(${target} GLB_SHARDS)
+    elseif(_m_FS)
+        adacpp_wasm_fs(${target})
+    endif()
+endfunction()
+
 # The format-neutral FEA kernels (load-combination superposition, derived components, envelopes,
 # AFBL/AFEL writer) as a STANDALONE embind wasm module. No OCCT, no tessellator, no manifold -- just
 # src/fea, which the nanobind module compiles too, so browser and server write the same bytes.
@@ -56,43 +111,23 @@ endfunction()
 # safe on that score: f32x4 mul/add round exactly like their scalar forms. The optimisation level is
 # not set here: it comes from the Release flags in cmake/wasm_toolchain.cmake, like every other module.
 if(BUILD_FEA_WASM)
-    add_executable(
+    adacpp_embind_module(
         adacpp_fea
-        ${CMAKE_SOURCE_DIR}/src/fea/fea_wasm.cpp
-        ${CMAKE_SOURCE_DIR}/src/fea/fea_arrays.cpp
-        ${CMAKE_SOURCE_DIR}/src/fea/superpose.cpp
-        ${CMAKE_SOURCE_DIR}/src/fea/derive.cpp
-        ${CMAKE_SOURCE_DIR}/src/fea/artefact_io.cpp
-        ${CMAKE_SOURCE_DIR}/src/fea/envelope.cpp
-        ${CMAKE_SOURCE_DIR}/src/fea/field_ops.cpp
+        OUTPUT_NAME adacpp_fea
+        EXPORT_NAME createAdacppFea
+        FS
+        COMPILE_OPTIONS -msimd128 -ffp-contract=off
+        SOURCES
+            ${CMAKE_SOURCE_DIR}/src/fea/fea_wasm.cpp
+            ${CMAKE_SOURCE_DIR}/src/fea/fea_arrays.cpp
+            ${CMAKE_SOURCE_DIR}/src/fea/superpose.cpp
+            ${CMAKE_SOURCE_DIR}/src/fea/derive.cpp
+            ${CMAKE_SOURCE_DIR}/src/fea/artefact_io.cpp
+            ${CMAKE_SOURCE_DIR}/src/fea/envelope.cpp
+            ${CMAKE_SOURCE_DIR}/src/fea/field_ops.cpp
     )
     # nlohmann json.hpp (the JSON arguments) lives in the (wasm) conda env include.
     target_include_directories(adacpp_fea PRIVATE $ENV{CONDA_PREFIX}/include)
-    # try/catch (JSON parse + kernel errors -> {"ok":false}) needs real EH; same model as glb_diff.
-    target_compile_options(
-        adacpp_fea
-        PRIVATE -msimd128 -ffp-contract=off -fwasm-exceptions
-    )
-    set_target_properties(
-        adacpp_fea
-        PROPERTIES OUTPUT_NAME "adacpp_fea" SUFFIX ".js"
-    )
-    target_link_options(
-        adacpp_fea
-        PRIVATE
-            "-lembind"
-            "-fwasm-exceptions"
-            "-sALLOW_MEMORY_GROWTH=1"
-            "-sMAXIMUM_MEMORY=4294967296"
-            "-sMODULARIZE=1"
-            "-sEXPORT_ES6=1"
-            "-sEXPORT_NAME=createAdacppFea"
-            "-sENVIRONMENT=web,worker,node"
-            "--emit-tsd"
-            "adacpp_fea.d.ts"
-            "-sSTACK_SIZE=1048576"
-    )
-    adacpp_wasm_fs(adacpp_fea)
     return() # standalone target
 endif()
 
@@ -100,38 +135,21 @@ endif()
 # tessellator, no file system: meshes in as typed arrays, contacts out as typed arrays. coal itself is
 # the adacpp_clash static library from deps_coal.cmake, the one the nanobind module links.
 if(BUILD_CLASH_WASM)
-    add_executable(
+    adacpp_embind_module(
         adacpp_clash_wasm
-        ${CMAKE_SOURCE_DIR}/src/clash/clash_wasm.cpp
-        # findGlbContacts reads the viewer GLB: EXT_meshopt_compression decode + nlohmann json.
-        ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_meshopt.cpp
-        ${MESHOPT_SOURCES}
+        OUTPUT_NAME adacpp_clash
+        EXPORT_NAME createAdacppClash
+        SOURCES
+            ${CMAKE_SOURCE_DIR}/src/clash/clash_wasm.cpp
+            # findGlbContacts reads the viewer GLB: EXT_meshopt_compression decode + nlohmann json.
+            ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_meshopt.cpp
+            ${MESHOPT_SOURCES}
     )
     target_include_directories(
         adacpp_clash_wasm
         PRIVATE $ENV{CONDA_PREFIX}/include
     )
     target_link_libraries(adacpp_clash_wasm PRIVATE adacpp_clash)
-    target_compile_options(adacpp_clash_wasm PRIVATE -fwasm-exceptions)
-    set_target_properties(
-        adacpp_clash_wasm
-        PROPERTIES OUTPUT_NAME "adacpp_clash" SUFFIX ".js"
-    )
-    target_link_options(
-        adacpp_clash_wasm
-        PRIVATE
-            "-lembind"
-            "-fwasm-exceptions"
-            "-sALLOW_MEMORY_GROWTH=1"
-            "-sMAXIMUM_MEMORY=4294967296"
-            "-sMODULARIZE=1"
-            "-sEXPORT_ES6=1"
-            "-sEXPORT_NAME=createAdacppClash"
-            "-sENVIRONMENT=web,worker,node"
-            "--emit-tsd"
-            "adacpp_clash.d.ts"
-            "-sSTACK_SIZE=1048576"
-    )
     return() # standalone target
 endif()
 
@@ -139,32 +157,14 @@ endif()
 # adacpp_geom2d library on Clipper2 and nothing else -- the same C++ as adacpp.geom2d in Python.
 # JS contract: the header of src/geom2d/geom2d_wasm.cpp and wasm-types/README.md.
 if(BUILD_GEOM2D_WASM)
-    add_executable(
+    # bad input -> a JS Error with the message (real EH)
+    adacpp_embind_module(
         adacpp_geom2d_wasm
-        ${CMAKE_SOURCE_DIR}/src/geom2d/geom2d_wasm.cpp
-    )
-    set_target_properties(
-        adacpp_geom2d_wasm
-        PROPERTIES OUTPUT_NAME "adacpp_geom2d" SUFFIX ".js"
+        OUTPUT_NAME adacpp_geom2d
+        EXPORT_NAME createAdacppGeom2d
+        SOURCES ${CMAKE_SOURCE_DIR}/src/geom2d/geom2d_wasm.cpp
     )
     target_link_libraries(adacpp_geom2d_wasm PRIVATE adacpp_geom2d)
-    # bad input -> a JS Error with the message (real EH, as adacpp_meshq)
-    target_compile_options(adacpp_geom2d_wasm PRIVATE -fwasm-exceptions)
-    target_link_options(
-        adacpp_geom2d_wasm
-        PRIVATE
-            "-lembind"
-            "-fwasm-exceptions"
-            "-sALLOW_MEMORY_GROWTH=1"
-            "-sMAXIMUM_MEMORY=4294967296"
-            "-sMODULARIZE=1"
-            "-sEXPORT_ES6=1"
-            "-sEXPORT_NAME=createAdacppGeom2d"
-            "-sENVIRONMENT=web,worker,node"
-            "--emit-tsd"
-            "adacpp_geom2d.d.ts"
-            "-sSTACK_SIZE=1048576"
-    )
     return() # standalone target
 endif()
 
@@ -173,34 +173,14 @@ endif()
 # The browser's mesh inspector loads it next to the viewer; the worker runs the same code through
 # adacpp.cad.mesh_quality. JS contract: wasm-types/README.md.
 if(BUILD_MESHQ_WASM)
-    add_executable(
+    # bad input -> a JS Error with the message (real EH); no fused multiply-add, so the arithmetic
+    # rounds as the numpy reference and the native build do.
+    adacpp_embind_module(
         adacpp_meshq
-        ${CMAKE_SOURCE_DIR}/src/geom/neutral/meshq_wasm.cpp
-    )
-    set_target_properties(
-        adacpp_meshq
-        PROPERTIES OUTPUT_NAME "adacpp_meshq" SUFFIX ".js"
-    )
-    # bad input -> a JS Error with the message (real EH, as adacpp_fea); no fused multiply-add, so
-    # the arithmetic rounds as the numpy reference and the native build do.
-    target_compile_options(
-        adacpp_meshq
-        PRIVATE -ffp-contract=off -fwasm-exceptions
-    )
-    target_link_options(
-        adacpp_meshq
-        PRIVATE
-            "-lembind"
-            "-fwasm-exceptions"
-            "-sALLOW_MEMORY_GROWTH=1"
-            "-sMAXIMUM_MEMORY=4294967296"
-            "-sMODULARIZE=1"
-            "-sEXPORT_ES6=1"
-            "-sEXPORT_NAME=createAdacppMeshq"
-            "-sENVIRONMENT=web,worker,node"
-            "--emit-tsd"
-            "adacpp_meshq.d.ts"
-            "-sSTACK_SIZE=1048576"
+        OUTPUT_NAME adacpp_meshq
+        EXPORT_NAME createAdacppMeshq
+        COMPILE_OPTIONS -ffp-contract=off
+        SOURCES ${CMAKE_SOURCE_DIR}/src/geom/neutral/meshq_wasm.cpp
     )
     return() # standalone target
 endif()
@@ -211,27 +191,11 @@ endif()
 # into vertex and index buffers. Section tables are prepared by whatever wrote the artefact; the
 # browser only replays them.
 if(BUILD_EXTRUDE_WASM)
-    add_executable(
+    adacpp_embind_module(
         adacpp_extrude
-        ${CMAKE_SOURCE_DIR}/src/geom/neutral/extrude_wasm.cpp
-    )
-    set_target_properties(
-        adacpp_extrude
-        PROPERTIES OUTPUT_NAME "adacpp_extrude" SUFFIX ".js"
-    )
-    target_link_options(
-        adacpp_extrude
-        PRIVATE
-            "-lembind"
-            "-sALLOW_MEMORY_GROWTH=1"
-            "-sMAXIMUM_MEMORY=4294967296"
-            "-sMODULARIZE=1"
-            "-sEXPORT_ES6=1"
-            "-sEXPORT_NAME=createAdacppExtrude"
-            "-sENVIRONMENT=web,worker,node"
-            "--emit-tsd"
-            "adacpp_extrude.d.ts"
-            "-sSTACK_SIZE=1048576"
+        OUTPUT_NAME adacpp_extrude
+        EXPORT_NAME createAdacppExtrude
+        SOURCES ${CMAKE_SOURCE_DIR}/src/geom/neutral/extrude_wasm.cpp
     )
     return() # standalone target
 endif()
@@ -241,34 +205,15 @@ endif()
 # in Pyodide. Reads through a host callback (no file system, no whole file in memory); zlib from
 # emscripten's port for the index's compressed arrays.
 if(BUILD_SIN_WASM)
-    add_executable(
+    adacpp_embind_module(
         adacpp_sin
-        ${CMAKE_SOURCE_DIR}/src/fea/sin_wasm.cpp
-        ${CMAKE_SOURCE_DIR}/src/fea/sin_index.cpp
-    )
-    set_target_properties(
-        adacpp_sin
-        PROPERTIES OUTPUT_NAME "adacpp_sin" SUFFIX ".js"
-    )
-    target_compile_options(
-        adacpp_sin
-        PRIVATE "-sUSE_ZLIB=1" "-fwasm-exceptions"
-    )
-    target_link_options(
-        adacpp_sin
-        PRIVATE
-            "-lembind"
-            "-sUSE_ZLIB=1"
-            "-fwasm-exceptions"
-            "-sALLOW_MEMORY_GROWTH=1"
-            "-sMAXIMUM_MEMORY=4294967296"
-            "-sMODULARIZE=1"
-            "-sEXPORT_ES6=1"
-            "-sEXPORT_NAME=createAdacppSin"
-            "-sENVIRONMENT=web,worker,node"
-            "--emit-tsd"
-            "adacpp_sin.d.ts"
-            "-sSTACK_SIZE=1048576"
+        OUTPUT_NAME adacpp_sin
+        EXPORT_NAME createAdacppSin
+        COMPILE_OPTIONS -sUSE_ZLIB=1
+        LINK_OPTIONS -sUSE_ZLIB=1
+        SOURCES
+            ${CMAKE_SOURCE_DIR}/src/fea/sin_wasm.cpp
+            ${CMAKE_SOURCE_DIR}/src/fea/sin_index.cpp
     )
     return() # standalone target
 endif()
@@ -278,37 +223,19 @@ endif()
 # summarize_glb_buf, RAM-decode path) + meshoptimizer + nlohmann json. Takes two GLB buffers, returns
 # the viewer-ops + a red overlay GLB, entirely in-browser (no worker job / server memory).
 if(BUILD_GLB_DIFF_WASM)
-    add_executable(
+    adacpp_embind_module(
         adacpp_glb_diff
-        ${CMAKE_SOURCE_DIR}/src/cad/glb_diff_wasm.cpp
-        ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_meshopt.cpp
-        ${MESHOPT_SOURCES}
+        OUTPUT_NAME adacpp_glb_diff
+        EXPORT_NAME createAdacppGlbDiff
+        SOURCES
+            ${CMAKE_SOURCE_DIR}/src/cad/glb_diff_wasm.cpp
+            ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_meshopt.cpp
+            ${MESHOPT_SOURCES}
     )
     # nlohmann json.hpp lives in the (wasm) conda env include — emscripten doesn't search it by default.
     target_include_directories(
         adacpp_glb_diff
         PRIVATE $ENV{CONDA_PREFIX}/include
-    )
-    # try/catch (nlohmann parse) needs real EH; match the wasm EH model used elsewhere (manifold).
-    target_compile_options(adacpp_glb_diff PRIVATE -fwasm-exceptions)
-    set_target_properties(
-        adacpp_glb_diff
-        PROPERTIES OUTPUT_NAME "adacpp_glb_diff" SUFFIX ".js"
-    )
-    target_link_options(
-        adacpp_glb_diff
-        PRIVATE
-            "-lembind"
-            "-fwasm-exceptions"
-            "-sALLOW_MEMORY_GROWTH=1"
-            "-sMAXIMUM_MEMORY=4294967296"
-            "-sMODULARIZE=1"
-            "-sEXPORT_ES6=1"
-            "-sEXPORT_NAME=createAdacppGlbDiff"
-            "-sENVIRONMENT=web,worker,node"
-            "--emit-tsd"
-            "adacpp_glb_diff.d.ts"
-            "-sSTACK_SIZE=1048576"
     )
     return() # standalone target
 endif()
@@ -317,35 +244,21 @@ endif()
 # no nanobind, no Python. Single-threaded (no -pthread, so no SharedArrayBuffer / COOP-COEP needed);
 # streams the STEP from OPFS via WASMFS so multi-GB files never have to fit in the wasm heap.
 if(BUILD_STEP_GLB_WASM)
-    add_executable(
+    adacpp_embind_module(
         adacpp_step_glb
-        ${CMAKE_SOURCE_DIR}/src/cad/cad_wasm.cpp
-        ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_tessellate.cpp
-        ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_boolean.cpp
-        ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_meshopt.cpp
-        ${LIBTESS2_SOURCES}
-        ${MESHOPT_SOURCES}
+        OUTPUT_NAME adacpp_step_glb
+        EXPORT_NAME createAdacppStepGlb
+        GLB_SHARDS
+        SOURCES
+            ${CMAKE_SOURCE_DIR}/src/cad/cad_wasm.cpp
+            ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_tessellate.cpp
+            ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_boolean.cpp
+            ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_meshopt.cpp
+            ${LIBTESS2_SOURCES}
+            ${MESHOPT_SOURCES}
     )
     target_link_libraries(adacpp_step_glb PRIVATE manifold)
-    set_target_properties(
-        adacpp_step_glb
-        PROPERTIES OUTPUT_NAME "adacpp_step_glb" SUFFIX ".js"
-    )
-    target_link_options(
-        adacpp_step_glb
-        PRIVATE
-            "-lembind"
-            "-sALLOW_MEMORY_GROWTH=1"
-            "-sMODULARIZE=1"
-            "-sEXPORT_ES6=1"
-            "-sEXPORT_NAME=createAdacppStepGlb"
-            "-sENVIRONMENT=web,worker,node"
-            "--emit-tsd"
-            "adacpp_step_glb.d.ts"
-            "-sSTACK_SIZE=1048576"
-    )
-    adacpp_wasm_fs(adacpp_step_glb GLB_SHARDS)
-    return() # standalone target; skip the legacy WASM_UTILS stub below
+    return() # standalone target; nothing else to configure
 endif()
 
 # The OCC-free native IFC->GLB pipeline as a STANDALONE embind wasm module — no OCCT, no pyodide, no
@@ -353,35 +266,21 @@ endif()
 # tessellation + GLB stack (ngeom + libtess2 + meshopt + manifold), IfcResolver front-end. Streams
 # the IFC from OPFS via WASMFS so large files never have to fit the wasm heap.
 if(BUILD_IFC_GLB_WASM)
-    add_executable(
+    adacpp_embind_module(
         adacpp_ifc_glb
-        ${CMAKE_SOURCE_DIR}/src/cad/ifc_glb_wasm.cpp
-        ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_tessellate.cpp
-        ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_boolean.cpp
-        ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_meshopt.cpp
-        ${LIBTESS2_SOURCES}
-        ${MESHOPT_SOURCES}
+        OUTPUT_NAME adacpp_ifc_glb
+        EXPORT_NAME createAdacppIfcGlb
+        GLB_SHARDS
+        SOURCES
+            ${CMAKE_SOURCE_DIR}/src/cad/ifc_glb_wasm.cpp
+            ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_tessellate.cpp
+            ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_boolean.cpp
+            ${CMAKE_SOURCE_DIR}/src/geom/neutral/ngeom_meshopt.cpp
+            ${LIBTESS2_SOURCES}
+            ${MESHOPT_SOURCES}
     )
     target_link_libraries(adacpp_ifc_glb PRIVATE manifold)
-    set_target_properties(
-        adacpp_ifc_glb
-        PROPERTIES OUTPUT_NAME "adacpp_ifc_glb" SUFFIX ".js"
-    )
-    target_link_options(
-        adacpp_ifc_glb
-        PRIVATE
-            "-lembind"
-            "-sALLOW_MEMORY_GROWTH=1"
-            "-sMODULARIZE=1"
-            "-sEXPORT_ES6=1"
-            "-sEXPORT_NAME=createAdacppIfcGlb"
-            "-sENVIRONMENT=web,worker,node"
-            "--emit-tsd"
-            "adacpp_ifc_glb.d.ts"
-            "-sSTACK_SIZE=1048576"
-    )
-    adacpp_wasm_fs(adacpp_ifc_glb GLB_SHARDS)
-    return() # standalone target; skip the legacy WASM_UTILS stub below
+    return() # standalone target; nothing else to configure
 endif()
 
 # The OCC-free native B-rep WRITER (STEP→IFC + IFC→STEP) as a STANDALONE embind wasm module — no
@@ -389,46 +288,12 @@ endif()
 # analytic NgeomRoot), so unlike the →GLB modules it needs NO libtess2 / meshopt / manifold. Shares one
 # implementation with the nanobind module via brep_file_convert.h. Streams source from OPFS via WASMFS.
 if(BUILD_BREP_WRITER_WASM)
-    add_executable(
+    adacpp_embind_module(
         adacpp_brep_writer
-        ${CMAKE_SOURCE_DIR}/src/cad/brep_writer_wasm.cpp
+        OUTPUT_NAME adacpp_brep_writer
+        EXPORT_NAME createAdacppBrepWriter
+        FS
+        SOURCES ${CMAKE_SOURCE_DIR}/src/cad/brep_writer_wasm.cpp
     )
-    set_target_properties(
-        adacpp_brep_writer
-        PROPERTIES OUTPUT_NAME "adacpp_brep_writer" SUFFIX ".js"
-    )
-    target_link_options(
-        adacpp_brep_writer
-        PRIVATE
-            "-lembind"
-            "-sALLOW_MEMORY_GROWTH=1"
-            "-sMODULARIZE=1"
-            "-sEXPORT_ES6=1"
-            "-sEXPORT_NAME=createAdacppBrepWriter"
-            "-sENVIRONMENT=web,worker,node"
-            "--emit-tsd"
-            "adacpp_brep_writer.d.ts"
-            "-sSTACK_SIZE=1048576"
-    )
-    adacpp_wasm_fs(adacpp_brep_writer)
-    return() # standalone target; skip the legacy WASM_UTILS stub below
+    return() # standalone target; nothing else to configure
 endif()
-
-set(WASM_SOURCES src/wasm_utils.cpp)
-set(WASM_HEADERS src/wasm_utils.h)
-
-add_library(WASM_UTILS ${WASM_SOURCES} ${WASM_HEADERS})
-# Custom output for WebAssembly
-set_target_properties(
-    WASM_UTILS
-    PROPERTIES OUTPUT_NAME "adacpp_utils" SUFFIX ".wasm"
-)
-
-# Export the `multiply` function for use in JS
-# Properly escape EXPORTED_FUNCTIONS flag
-target_link_options(
-    WASM_UTILS
-    PRIVATE
-        "-sEXPORTED_FUNCTIONS=[\"_multiply\"]"
-        "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap']"
-)

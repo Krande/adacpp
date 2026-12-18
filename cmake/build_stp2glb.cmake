@@ -25,7 +25,7 @@ set_target_properties(
     PROPERTIES OUTPUT_NAME "adacpp" INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/bin"
 )
 # OCC-free: link only manifold (mesh-boolean for the libtess2 path), pthreads, and the C++ stdlib.
-# Deliberately NOT ${ADA_CPP_LINK_LIBS} (which pulls in OCCT) and NOT the src/stp2glb/core/* OCCT path.
+# Deliberately NOT ${ADA_CPP_LINK_LIBS} (which pulls in OCCT).
 target_link_libraries(STP2GLB PRIVATE manifold Threads::Threads)
 # libtess2 / meshopt include dirs are already on the global include path (top-level CMakeLists);
 # CLI11 (CLI/CLI.hpp) comes from the conda/pixi env include dir.

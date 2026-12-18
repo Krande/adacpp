@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -36,6 +37,23 @@ struct ElementSummary {
 
 enum class Status : uint8_t { Unchanged = 0, Added = 1, Removed = 2, Modified = 3 };
 enum class Mode : uint8_t { ByName, ByGuid, ByCentroid, ByProperty, NameThenCentroid };
+
+// Match-mode names as the Python and wasm drivers spell them. Anything else is an error: silently
+// falling back to a default would hide a typo behind a plausible-looking diff.
+inline Mode parse_mode(const std::string &s) {
+    if (s == "byName")
+        return Mode::ByName;
+    if (s == "byGuid")
+        return Mode::ByGuid;
+    if (s == "byCentroid")
+        return Mode::ByCentroid;
+    if (s == "byProperty")
+        return Mode::ByProperty;
+    if (s == "nameThenCentroid")
+        return Mode::NameThenCentroid;
+    throw std::invalid_argument("unknown GLB diff mode '" + s +
+                                "' (valid: byName, byGuid, byCentroid, byProperty, nameThenCentroid)");
+}
 
 struct DiffOp {
     std::string node_id; // SCENE node_id

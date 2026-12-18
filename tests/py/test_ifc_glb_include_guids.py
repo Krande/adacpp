@@ -70,5 +70,6 @@ def test_unmatched_id_is_skipped_not_fatal(ifc_file, tmp_path):
 def test_filter_matching_nothing_fails_and_writes_no_glb(ifc_file, tmp_path):
     """The silent widen-on-failure this filter exists to prevent: never an empty GLB as success."""
     out = tmp_path / "none.glb"
-    assert adacpp.cad.stream_ifc_to_glb(ifc_file, str(out), include_guids=[ABSENT]) == -1
+    with pytest.raises(RuntimeError, match="include_guids"):
+        adacpp.cad.stream_ifc_to_glb(ifc_file, str(out), include_guids=[ABSENT])
     assert not out.exists()

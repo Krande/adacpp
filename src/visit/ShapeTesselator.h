@@ -67,6 +67,9 @@ protected:
 public:
     ShapeTesselator(TopoDS_Shape aShape);
     ~ShapeTesselator();
+    // Owns raw buffers freed in the destructor: a copy would free them twice.
+    ShapeTesselator(const ShapeTesselator &) = delete;
+    ShapeTesselator &operator=(const ShapeTesselator &) = delete;
     void Compute(bool compute_edges = false, float mesh_quality = 1.0, bool parallel = false);
     void Tesselate(bool compute_edges, float mesh_quality, bool parallel);
     void JoinPrimitives();

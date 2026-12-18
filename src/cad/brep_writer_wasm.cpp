@@ -16,6 +16,7 @@
 #include <emscripten/bind.h>
 
 #include "brep_file_convert.h"
+#include "wasm_guard.h"
 
 namespace {
 
@@ -23,17 +24,21 @@ namespace {
 // 0 = nothing emitted / I/O error). deflection/angular_deg only affect face-set fallbacks.
 long step_to_ifc(const std::string &in_path, const std::string &out_path, const std::string &schema, double deflection,
                  double angular_deg, long max_solids) {
-    adacpp::ifc_emit::FileStats fs =
-        adacpp::brep_convert::write_ifc_file_impl(in_path, out_path, schema, deflection, angular_deg, max_solids);
-    return fs.solids_out;
+    return adacpp::guard_failure_code("stepToIfc", 0, [&] {
+        return (long) adacpp::brep_convert::write_ifc_file_impl(in_path, out_path, schema, deflection, angular_deg,
+                                                                max_solids)
+            .solids_out;
+    });
 }
 
 // IFC → STEP (AP242). Returns the number of products written (>0 success, 0 = nothing / I/O error).
 long ifc_to_step(const std::string &in_path, const std::string &out_path, double deflection, double angular_deg,
                  long max_solids) {
-    adacpp::ifc_emit::FileStats fs =
-        adacpp::brep_convert::write_ifc_to_step_impl(in_path, out_path, deflection, angular_deg, max_solids);
-    return fs.solids_out;
+    return adacpp::guard_failure_code("ifcToStep", 0, [&] {
+        return (long) adacpp::brep_convert::write_ifc_to_step_impl(in_path, out_path, deflection, angular_deg,
+                                                                   max_solids)
+            .solids_out;
+    });
 }
 
 } // namespace
