@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.60.0 (2026-12-18)
+
+### Features
+
+- **render**: Load GLBs off the drawing thread with a prepare/commit split, cull and simplify line
+  overlays ([#115](https://github.com/Krande/adacpp/pull/115),
+  [`cf13499`](https://github.com/Krande/adacpp/commit/cf1349943caaa25da35bc8e2d064a512eaebc795))
+
+
 ## v0.59.0 (2026-12-16)
 
 ### Features

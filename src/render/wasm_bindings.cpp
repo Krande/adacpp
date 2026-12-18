@@ -78,6 +78,51 @@ emscripten::val glb_bounds(uintptr_t bytes, uint32_t length, bool y_up) {
     return out;
 }
 
+// loadGlb's `opts` as GlbOptions: what is left out is the default.
+GlbOptions glb_options(const emscripten::val &opts) {
+    GlbOptions o;
+    if (opts.isUndefined() || opts.isNull())
+        return o;
+    auto num = [&](const char *k, float d) {
+        const emscripten::val v = opts[k];
+        return v.isNumber() ? v.as<float>() : d;
+    };
+    auto flag = [&](const char *k) {
+        const emscripten::val v = opts[k];
+        return !v.isUndefined() && !v.isNull() && v.as<bool>();
+    };
+    o.y_up_to_z_up = flag("yUp");
+    o.line_width = num("lineWidth", 1.0f);
+    o.member_width = num("memberWidth", 1.0f);
+    o.point_size = num("pointSize", 1.0f);
+    o.double_sided = flag("doubleSided");
+    o.section_caps = flag("sectionCaps");
+    o.feature_edge_angle_deg = num("featureEdgeAngleDeg", 0.0f);
+    o.keep_positions = flag("keepPositions");
+    o.animations = flag("animations");
+    const emscripten::val c = opts["lineColor"];
+    if (c.isArray())
+        for (int i = 0; i < 4; ++i)
+            o.line_color[i] = c[i].as<float>();
+    const emscripten::val offset = opts["offset"];
+    if (offset.isArray())
+        for (int i = 0; i < 3; ++i)
+            o.offset[i] = offset[i].as<double>();
+    return o;
+}
+
+// The CPU share of loadGlb, for a worker: a module started there (it needs no GPU device and no WebRenderer)
+// reads the GLB at `bytes` with loadGlb's `opts` and returns what it worked out as a Uint8Array of its own (its
+// buffer can be transferred to the page), which WebRenderer.loadPreparedGlb then only uploads. null when the
+// GLB has to go through loadGlb instead: it has animations and `opts.animations` asks for them. Throws as
+// loadGlb does for a file it cannot read.
+emscripten::val prepare_glb(uintptr_t bytes, uint32_t length, emscripten::val opts) {
+    const std::vector<unsigned char> out = prepare_glb_span(ptr<unsigned char>(bytes), length, glb_options(opts));
+    if (out.empty())
+        return emscripten::val::null();
+    return typed_copy("Uint8Array", out);
+}
+
 // A JS object as JSON text, for the effect readers (glb_effects.h), so the browser takes the same keys as a GLB.
 std::string to_json(const emscripten::val &v) {
     if (v.isUndefined() || v.isNull())
@@ -170,36 +215,28 @@ public:
     // the GLB has no animations), animations: [{name, duration}] and animatedNodes: Int32Array, the glTF
     // nodes kept apart, in the order animationNodeMatrices reports them.
     emscripten::val load_glb(uintptr_t bytes, uint32_t length, emscripten::val opts) {
-        auto num = [&](const char *k, float d) {
-            const emscripten::val v = opts[k];
-            return v.isNumber() ? v.as<float>() : d;
-        };
+        const GlbOptions o = glb_options(opts);
+        const auto *p = ptr<unsigned char>(bytes);
+        return loaded_glb(load_glb_span(*renderer_, p, length, o), o, opts);
+    }
+
+    // What prepareGlb made of a GLB (its bytes copied to `bytes` in this module's heap, from _malloc: 8-byte
+    // aligned), added to the scene: what loadGlb returns for the GLB with the options it was prepared with, the
+    // offset among them. `opts`: {effects, effectsLook}, as loadGlb takes them. Throws for bytes another build of
+    // the module made.
+    emscripten::val load_prepared_glb(uintptr_t bytes, uint32_t length, emscripten::val opts) {
+        GlbOptions o;
+        GlbLoadResult r = adacpp::render::load_prepared_glb(*renderer_, ptr<unsigned char>(bytes), length, &o);
+        return loaded_glb(std::move(r), o, opts);
+    }
+
+private:
+    // A load's result as loadGlb returns it.
+    emscripten::val loaded_glb(GlbLoadResult r, const GlbOptions &o, const emscripten::val &opts) {
         auto flag = [&](const char *k) {
             const emscripten::val v = opts[k];
             return !v.isUndefined() && !v.isNull() && v.as<bool>();
         };
-        GlbOptions o;
-        if (!opts.isUndefined() && !opts.isNull()) {
-            o.y_up_to_z_up = flag("yUp");
-            o.line_width = num("lineWidth", 1.0f);
-            o.member_width = num("memberWidth", 1.0f);
-            o.point_size = num("pointSize", 1.0f);
-            o.double_sided = flag("doubleSided");
-            o.section_caps = flag("sectionCaps");
-            o.feature_edge_angle_deg = num("featureEdgeAngleDeg", 0.0f);
-            o.keep_positions = flag("keepPositions");
-            o.animations = flag("animations");
-            const emscripten::val c = opts["lineColor"];
-            if (c.isArray())
-                for (int i = 0; i < 4; ++i)
-                    o.line_color[i] = c[i].as<float>();
-            const emscripten::val offset = opts["offset"];
-            if (offset.isArray())
-                for (int i = 0; i < 3; ++i)
-                    o.offset[i] = offset[i].as<double>();
-        }
-        const auto *p = ptr<unsigned char>(bytes);
-        GlbLoadResult r = load_glb_span(*renderer_, p, length, o);
         emscripten::val out = emscripten::val::object();
         emscripten::val bounds = emscripten::val::array();
         for (float b : r.bounds)
@@ -286,6 +323,7 @@ public:
         return out;
     }
 
+public:
     // Effects (effects.h) as plain data: the keys of docs/render_effects.md, as a GLB's "ada_effects" holds them.
     // applyEffects(json, applyLook) adds a whole description at once and returns {set, lights, emitters, ramps,
     // unresolved}: removeEffects(set) takes it away again.
@@ -629,6 +667,9 @@ public:
     void set_culling(bool frustum, bool cone, bool occlusion) {
         renderer_->set_culling(frustum, cone, occlusion);
     }
+    void set_edge_lod(float far_radius_px) {
+        renderer_->set_edge_lod(far_radius_px);
+    }
     // `planes`: `count` x (nx, ny, nz, constant) floats in the wasm heap.
     void set_clip_planes(uintptr_t planes, uint32_t count) {
         renderer_->set_clip_planes(ptr<float>(planes), count);
@@ -762,6 +803,10 @@ private:
         o.set("trianglesTotal", double(s.triangles_total));
         o.set("trianglesDrawn", double(s.triangles_drawn));
         o.set("clustersOccluded", double(s.clusters_occluded));
+        o.set("lineChunksTotal", double(s.line_chunks_total));
+        o.set("lineChunksDrawn", double(s.line_chunks_drawn));
+        o.set("lineChunksFar", double(s.line_chunks_far));
+        o.set("lineVerticesDrawn", double(s.line_vertices_drawn));
         o.set("gpuCulled", s.gpu_culled);
         o.set("drawCalls", s.draw_calls);
         o.set("cullMs", s.cull_ms);
@@ -820,11 +865,13 @@ private:
 EMSCRIPTEN_BINDINGS(adacpp_render) {
     using adacpp::render::WebRenderer;
     emscripten::function("glbBounds", &adacpp::render::glb_bounds);
+    emscripten::function("prepareGlb", &adacpp::render::prepare_glb);
     emscripten::class_<WebRenderer>("WebRenderer")
         .constructor<const std::string &, const std::string &>()
         .function("resize", &WebRenderer::resize)
         .function("render", &WebRenderer::render)
         .function("loadGlb", &WebRenderer::load_glb)
+        .function("loadPreparedGlb", &WebRenderer::load_prepared_glb)
         .function("addGeometry", &WebRenderer::add_geometry)
         .function("updateColors", &WebRenderer::update_colors)
         .function("updateMorph", &WebRenderer::update_morph)
@@ -870,6 +917,7 @@ EMSCRIPTEN_BINDINGS(adacpp_render) {
         .function("setBackground", &WebRenderer::set_background)
         .function("setLighting", &WebRenderer::set_lighting)
         .function("setCulling", &WebRenderer::set_culling)
+        .function("setEdgeLod", &WebRenderer::set_edge_lod)
         .function("setClipPlanes", &WebRenderer::set_clip_planes)
         .function("setSectionCaps", &WebRenderer::set_section_caps)
         .function("setSectionCapColor", &WebRenderer::set_section_cap_color)

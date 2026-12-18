@@ -218,6 +218,15 @@ struct RenderStats {
     uint64_t triangles_total = 0;
     uint64_t triangles_drawn = 0;
     uint64_t clusters_occluded = 0;
+    // Line instances the GPU culling draws in chunks of consecutive segments (a model's feature edges): how
+    // many chunks there are, and how many were in view and not hidden behind the faces.
+    uint64_t line_chunks_total = 0;
+    uint64_t line_chunks_drawn = 0;
+    // Of those drawn, the chunks of feature edges small enough on screen to be drawn as plain lines.
+    uint64_t line_chunks_far = 0;
+    // The vertices those chunks were drawn with: what the lines cost a frame, whichever way they are drawn. A
+    // feature edge is 12 as a strip and 2 as a plain line, so a model seen whole should stay near 2 an edge.
+    uint64_t line_vertices_drawn = 0;
     uint32_t draw_calls = 0;
     double cull_ms = 0.0;
     // GPU culling: the drawn / occluded counts live on the GPU and are only filled in by read_cull_stats().
@@ -245,6 +254,13 @@ public:
     Renderer &operator=(const Renderer &) = delete;
 
     uint32_t add_geometry(const GeometryDesc &desc);
+    // add_geometry in two steps, for a host that keeps the work off the thread that draws. prepare_geometry is
+    // nearly all of it (clusters, cull records, the buffers' contents) and touches no device: it runs on any
+    // thread, or in another instance of the module (a browser worker). It appends one record to `out`, which
+    // add_prepared_geometry then only uploads: the same geometry add_geometry(desc) makes. `bytes` must be
+    // 4-byte aligned, and of this build (anything else throws); `*used` is how long the record was.
+    static void prepare_geometry(const GeometryDesc &desc, std::vector<uint8_t> &out);
+    uint32_t add_prepared_geometry(const uint8_t *bytes, size_t size, size_t *used = nullptr);
     void update_colors(uint32_t geometry, const uint32_t *colors, size_t count);
     void update_morph(uint32_t geometry, const float *morph, size_t vertex_count);
     void remove_geometry(uint32_t geometry);
@@ -289,6 +305,10 @@ public:
     // `occlusion` allows GPU culling with two-pass occlusion culling (used from 2M triangles); off, the CPU
     // culls (frustum, cone).
     void set_culling(bool frustum, bool cone, bool occlusion = true);
+    // Feature edges (GeometryDesc::edge_faces) a pixel wide, where the GPU culls: a chunk of 64 of them whose
+    // bounding sphere is under `far_radius_px` pixels on screen is drawn as plain lines, 2 vertices an edge
+    // for the strips' 12. 0: strips everywhere. Default 48.
+    void set_edge_lod(float far_radius_px);
     // Section planes: `count` (at most kMaxClipPlanes) planes as (nx, ny, nz, constant), three.js' Plane. A
     // point p of a kClipped instance is cut away where dot(n, p) + constant < 0 for any plane.
     static constexpr size_t kMaxClipPlanes = 6;

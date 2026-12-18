@@ -380,6 +380,9 @@ public:
     void set_culling(bool frustum, bool cone, bool occlusion) {
         renderer_.set_culling(frustum, cone, occlusion);
     }
+    void set_edge_lod(float far_radius_px) {
+        renderer_.set_edge_lod(far_radius_px);
+    }
     // Section planes as (nx, ny, nz, constant) rows, three.js' Plane; they cut instances added with clipped=True.
     void set_clip_planes(Array<float> planes) {
         if (planes.size() % 4 != 0)
@@ -548,6 +551,10 @@ public:
         d["clusters_total"] = s.clusters_total;
         d["clusters_drawn"] = s.clusters_drawn;
         d["clusters_occluded"] = s.clusters_occluded;
+        d["line_chunks_total"] = s.line_chunks_total;
+        d["line_chunks_drawn"] = s.line_chunks_drawn;
+        d["line_chunks_far"] = s.line_chunks_far;
+        d["line_vertices_drawn"] = s.line_vertices_drawn;
         d["triangles_total"] = s.triangles_total;
         d["triangles_drawn"] = s.triangles_drawn;
         d["draw_calls"] = s.draw_calls;
@@ -748,6 +755,8 @@ NB_MODULE(_render, m) {
         .def("set_background", &OffscreenRenderer::set_background, "r"_a, "g"_a, "b"_a, "a"_a = 1.0f)
         .def("set_lighting", &OffscreenRenderer::set_lighting, "ambient"_a, "headlight"_a)
         .def("set_culling", &OffscreenRenderer::set_culling, "frustum"_a = true, "cone"_a = true, "occlusion"_a = true)
+        .def("set_edge_lod", &OffscreenRenderer::set_edge_lod, "far_radius_px"_a,
+             "Feature edges in chunks under this radius in pixels are drawn as plain lines (0: never).")
         .def("set_clip_planes", &OffscreenRenderer::set_clip_planes, "planes"_a)
         .def("set_section_caps", &OffscreenRenderer::set_section_caps, "enabled"_a,
              "Fill the cut through meshes added with capped=True (closed solids) on every clip plane.")

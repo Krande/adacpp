@@ -6,6 +6,8 @@
 // adapter to draw with.
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +15,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "glb_effects.h"
@@ -1279,6 +1283,417 @@ void test_occlusion(NativeDevice &dev) {
     CHECK(stats.clusters_drawn < stats.clusters_total * 3 / 4);
 }
 
+// A model's lines (its feature edges) are culled with its faces where the GPU culls: in chunks of consecutive
+// segments, the ones behind a face not drawn, the others drawn as before. Thin lines, wide ones and vs_edge's.
+void test_line_culling(NativeDevice &dev) {
+    for (const int kind : {0, 1, 2, 3}) { // lines, wide lines, feature edges, wide feature edges
+        Stage s(dev, -1, 1, -1, 1);
+        s.perspective(2000, 30, kViewNear, kViewFar);
+        const int nx = 1001, ny = 1000; // over the GPU culling threshold, as in test_occlusion
+        std::vector<float> positions;
+        std::vector<uint32_t> indices;
+        for (int j = 0; j <= ny; ++j)
+            for (int i = 0; i <= nx; ++i)
+                positions.insert(positions.end(), {-300 + 600.0f * i / nx, -300 + 600.0f * j / ny, -100});
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i < nx; ++i) {
+                const uint32_t a = j * (nx + 1) + i, b = a + 1, c = a + nx + 1, d = c + 1;
+                indices.insert(indices.end(), {a, b, d, a, d, c});
+            }
+        add_shape(s.r, Topology::Triangles, positions, indices, {0, 0, 1, 1}, kUnlit);
+        add_rect(s.r, -500, -500, 0, 500, 0, {1, 0, 0, 1}, kUnlit); // hides everything at x < 0
+
+        // Rows of 320 short segments just over the grid: five chunks of 64 a row, two of them behind the plate.
+        const int rows = 21, per_row = 320;
+        std::vector<float> lp, faces;
+        std::vector<uint32_t> li;
+        for (int r = 0; r < rows; ++r)
+            for (int k = 0; k < per_row; ++k) {
+                const float y = -250.0f + 25.0f * r, x0 = -300.0f + 600.0f * k / per_row,
+                            x1 = -300.0f + 600.0f * (k + 1) / per_row;
+                li.insert(li.end(), {uint32_t(lp.size() / 3), uint32_t(lp.size() / 3 + 1)});
+                lp.insert(lp.end(), {x0, y, -99, x1, y, -99});
+                faces.insert(faces.end(), {0, 1, 0, 0, 1, 0});
+            }
+        GeometryDesc gd;
+        gd.topology = Topology::Lines;
+        gd.positions = lp.data();
+        gd.vertex_count = lp.size() / 3;
+        gd.indices = li.data();
+        gd.index_count = li.size();
+        if (kind >= 2)
+            gd.edge_faces = faces.data();
+        const uint32_t lines = s.r.add_instance(s.r.add_geometry(gd));
+        InstanceDesc id;
+        id.color = {0, 1, 0, 1};
+        id.flags = kUnlit | kNoPick;
+        id.line_width = kind % 2 == 0 ? 1.0f : 3.0f;
+        s.r.set_instance(lines, id);
+
+        // Along the rows: green over the grid at x > 0, the plate alone at x < 0.
+        auto check_image = [&](const char *when, bool shown) {
+            int wrong = 0, samples = 0;
+            for (int r = 1; r < rows; r += 3)
+                for (int xi = -260; xi <= 260; xi += 20) {
+                    const float x = float(xi);
+                    if (std::fabs(x) < 30)
+                        continue;
+                    ++samples;
+                    const float y = -250.0f + 25.0f * r;
+                    s.plane_z = x < 0 ? 0 : -99;
+                    const auto p = s.pixel_of(x, y);
+                    const uint8_t *c = &s.image[(size_t(p[1]) * Stage::kSize + p[0]) * 4];
+                    // vs_edge's strip lies to one side of its edge: the row of pixels above counts too.
+                    const uint8_t *up = p[1] > 0 ? c - size_t(Stage::kSize) * 4 : c;
+                    const bool green = (c[1] > 40 && c[0] < 40) || (kind >= 2 && up[1] > 40 && up[0] < 40);
+                    if (x < 0)
+                        wrong += !pixel_is(s, p, 255, 0, 0);
+                    else
+                        wrong += shown ? !green : !pixel_is(s, p, 0, 0, 255);
+                }
+            if (wrong)
+                std::fprintf(stderr, "  line culling (kind %d, %s): %d of %d samples wrong\n", kind, when, wrong,
+                             samples);
+            return wrong == 0;
+        };
+        auto read_stats = [&] {
+            RenderStats stats;
+            bool done = false;
+            s.r.read_cull_stats([&](const RenderStats &st) {
+                stats = st;
+                done = true;
+            });
+            while (!done)
+                dev.process_events();
+            return stats;
+        };
+        // Drawn whole first (no occlusion culling): what the culled frames after it must match.
+        s.r.set_culling(true, true, false);
+        s.draw();
+        CHECK(check_image("drawn whole", true));
+        s.r.set_culling(true, true, true);
+        s.draw();
+        CHECK(check_image("first frame", true));
+        s.draw();
+        CHECK(check_image("second frame", true));
+        s.draw();
+        CHECK(check_image("third frame", true));
+        RenderStats stats = read_stats();
+        std::printf("line culling (kind %d): %llu of %llu chunks drawn\n", kind,
+                    (unsigned long long) stats.line_chunks_drawn, (unsigned long long) stats.line_chunks_total);
+        CHECK(stats.gpu_culled);
+        CHECK(stats.line_chunks_total == uint64_t(rows) * per_row / 64);
+        // Three of a row's five chunks are over the grid or cross the plate's edge.
+        CHECK(stats.line_chunks_drawn >= uint64_t(rows) * 3);
+        CHECK(stats.line_chunks_drawn <= uint64_t(rows) * 3 + rows / 2);
+        // Edges this small on screen are plain lines; other lines never are.
+        CHECK(stats.line_chunks_far == (kind == 2 ? stats.line_chunks_drawn : 0));
+        if (kind == 2) { // and with no such thing, strips again: the same picture
+            s.r.set_edge_lod(0);
+            s.draw();
+            CHECK(check_image("strips", true));
+            CHECK(read_stats().line_chunks_far == 0);
+            s.r.set_edge_lod(48);
+            s.draw();
+            CHECK(check_image("plain lines again", true));
+        }
+
+        // Zoomed in on the middle: the chunks out of view are not drawn either.
+        s.perspective(2000, 6, kViewNear, kViewFar);
+        s.draw();
+        s.draw();
+        const RenderStats zoomed = read_stats();
+        CHECK(zoomed.line_chunks_drawn > 0 && zoomed.line_chunks_drawn < stats.line_chunks_drawn * 2 / 3);
+        CHECK(zoomed.line_chunks_far == 0); // five times the size on screen: strips
+        s.perspective(2000, 30, kViewNear, kViewFar);
+
+        // An overlay added and removed moves no line's chunks: the lines are still drawn.
+        const uint32_t overlay =
+            add_shape(s.r, Topology::Lines, {-1, 290, -99, 1, 290, -99}, {0, 1}, {1, 1, 1, 1}, kUnlit | kOnTop);
+        s.draw();
+        CHECK(check_image("with an overlay", true));
+        s.r.remove_instance(overlay);
+        s.draw();
+        CHECK(check_image("overlay removed", true));
+
+        // Transparent lines are drawn whole, as before; hidden ones not at all; opaque again, culled again.
+        id.color = {0, 1, 0, 0.99f};
+        id.flags = kUnlit | kNoPick | kTransparent;
+        s.r.set_instance(lines, id);
+        s.draw();
+        CHECK(check_image("transparent", true));
+        CHECK(read_stats().line_chunks_drawn == 0);
+        id.flags = kUnlit | kNoPick | kHidden;
+        s.r.set_instance(lines, id);
+        s.draw();
+        CHECK(check_image("hidden", false));
+        id.color = {0, 1, 0, 1};
+        id.flags = kUnlit | kNoPick;
+        s.r.set_instance(lines, id);
+        s.draw();
+        s.draw();
+        CHECK(check_image("opaque again", true));
+        CHECK(read_stats().line_chunks_drawn >= uint64_t(rows) * 3);
+    }
+}
+
+// nx * ny * nz boxes on a pitch of 10 with a hair between them, centred in x and y and below z = 0: one mesh,
+// as a model of that many parts is one batch. 12 triangles and 12 feature edges a box. With nx a multiple of
+// 16 no chunk of 64 edges runs from the end of one row into the next.
+Bytes lattice_glb(int nx, int ny, int nz) {
+    std::vector<float> positions;
+    std::vector<uint32_t> indices;
+    positions.reserve(size_t(nx) * ny * nz * 24);
+    indices.reserve(size_t(nx) * ny * nz * 36);
+    const uint32_t faces[36] = {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
+                                1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7};
+    for (int k = 0; k < nz; ++k)
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i < nx; ++i) {
+                const float x = 10.0f * (i - nx * 0.5f), y = 10.0f * (j - ny * 0.5f), z = -10.0f * (k + 1);
+                const uint32_t base = uint32_t(positions.size() / 3);
+                for (int c = 0; c < 8; ++c)
+                    positions.insert(positions.end(), {x + ((c == 1 || c == 2 || c == 5 || c == 6) ? 9.99f : 0.0f),
+                                                       y + ((c == 2 || c == 3 || c == 6 || c == 7) ? 9.99f : 0.0f),
+                                                       z + (c >= 4 ? 9.99f : 0.0f)});
+                for (const uint32_t f : faces)
+                    indices.push_back(base + f);
+            }
+    GlbBuilder b;
+    const int pos = b.floats(positions, "VEC3", 3);
+    const int idx = b.indices(indices);
+    return b.finish(R"("scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"lattice","mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":)" +
+                    std::to_string(pos) + R"(},"indices":)" + std::to_string(idx) + "}]}]");
+}
+
+// What a frame and a load cost, so that neither grows unnoticed: a model of 180 224 parts with its feature edges,
+// seen whole, is drawn with the triangles and the edges in view only, the edges as plain lines; and loading four
+// times the parts takes about four times as long. Counted where it can be (RenderStats), so it holds on any
+// adapter; the times are compared with each other, never with a number of milliseconds.
+void test_cost(NativeDevice &dev) {
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    };
+    GlbOptions options;
+    options.feature_edge_angle_deg = 30.0f;
+    options.section_caps = true;
+    options.line_color = {0, 0, 0, 1};
+
+    // Loading: a quarter of the model, then all of it. The quarter twice, the faster one counting (the first
+    // load also compiles the pipelines).
+    double small_ms = 1e30;
+    {
+        const Bytes quarter = lattice_glb(32, 32, 44);
+        for (int run = 0; run < 2; ++run) {
+            Stage s(dev, -1, 1, -1, 1);
+            const auto t0 = Clock::now();
+            load_glb_bytes(s.r, quarter, options);
+            dev.wait_idle();
+            small_ms = std::min(small_ms, ms_since(t0));
+        }
+    }
+    Stage s(dev, -1, 1, -1, 1);
+    s.perspective(2000, 30, kViewNear, kViewFar);
+    const Bytes glb = lattice_glb(64, 64, 44);
+    const auto t0 = Clock::now();
+    const GlbLoadResult res = load_glb_bytes(s.r, glb, options);
+    dev.wait_idle();
+    const double load_ms = ms_since(t0);
+    std::printf("cost: loaded %llu triangles and %llu edges in %.0f ms, a quarter of them in %.0f ms (x%.1f)\n",
+                (unsigned long long) res.triangles, (unsigned long long) res.feature_edges, load_ms, small_ms,
+                load_ms / small_ms);
+    CHECK(res.triangles == 180224ull * 12 && res.feature_edges == 180224ull * 12);
+    CHECK(load_ms < small_ms * 10); // four times the work: well over twice that is not linear any more
+
+    auto read_stats = [&] {
+        RenderStats stats;
+        bool done = false;
+        s.r.read_cull_stats([&](const RenderStats &st) {
+            stats = st;
+            done = true;
+        });
+        while (!done)
+            dev.process_events();
+        return stats;
+    };
+    for (int f = 0; f < 3; ++f) // the third frame draws with what the second found hidden
+        s.draw();
+    const RenderStats whole = read_stats();
+    std::printf("cost: seen whole, %llu of %llu triangles and %llu of %llu edge chunks (%llu vertices) in %u draws\n",
+                (unsigned long long) whole.triangles_drawn, (unsigned long long) whole.triangles_total,
+                (unsigned long long) whole.line_chunks_drawn, (unsigned long long) whole.line_chunks_total,
+                (unsigned long long) whole.line_vertices_drawn, whole.draw_calls);
+    CHECK(whole.gpu_culled);
+    CHECK(whole.draw_calls <= 8); // however many parts
+    // The top layers hide most of the ones below them.
+    CHECK(whole.triangles_drawn < whole.triangles_total / 2);
+    CHECK(whole.line_chunks_drawn > 0 && whole.line_chunks_drawn < whole.line_chunks_total / 2);
+    // A part is a pixel wide here: every edge drawn is a plain line, two vertices.
+    CHECK(whole.line_vertices_drawn == whole.line_chunks_drawn * 64 * 2);
+    // (The count does tell strips from lines: twelve vertices an edge without the plain lines.)
+    s.r.set_edge_lod(0);
+    s.draw();
+    CHECK(read_stats().line_vertices_drawn == whole.line_chunks_drawn * 64 * 12);
+    s.r.set_edge_lod(48);
+
+    // What the edges add to a frame stays within a few times the faces' own time. Not held against a software
+    // adapter, whose time goes to other things.
+    const GlbGeometry *edges = nullptr;
+    for (const GlbGeometry &g : res.loaded)
+        if (g.feature_edges)
+            edges = &g;
+    CHECK(edges);
+    if (edges) {
+        auto frame_ms = [&] {
+            double best = 1e30;
+            for (int run = 0; run < 3; ++run) {
+                dev.wait_idle();
+                const auto f0 = Clock::now();
+                for (int f = 0; f < 8; ++f) {
+                    s.r.render(s.target.view(), Stage::kSize, Stage::kSize);
+                    dev.wait_idle();
+                }
+                best = std::min(best, ms_since(f0) / 8);
+            }
+            return best;
+        };
+        s.draw();
+        frame_ms(); // warm
+        const double with = frame_ms();
+        InstanceDesc hidden = s.r.instance_desc(edges->instance);
+        hidden.flags |= kHidden;
+        s.r.set_instance(edges->instance, hidden);
+        s.draw();
+        const double without = frame_ms();
+        hidden.flags &= ~uint32_t(kHidden);
+        s.r.set_instance(edges->instance, hidden);
+        std::string name = dev.info().device + " " + dev.info().description;
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        bool software = false;
+        for (const char *word : {"llvmpipe", "lavapipe", "swiftshader", "softpipe", "warp", "basic render"})
+            software |= name.find(word) != std::string::npos;
+        std::printf("cost: a frame takes %.2f ms with the edges, %.2f ms without (x%.2f)%s\n", with, without,
+                    with / without, software ? ", on a software adapter: not checked" : "");
+        if (!software)
+            CHECK(with < without * 3.5); // about 2; over 5 with every edge a strip
+        s.r.set_edge_lod(0);
+        s.draw();
+        std::printf("cost: and %.2f ms with every edge a strip\n", frame_ms());
+        s.r.set_edge_lod(48);
+    }
+
+    // Close on a corner of it: what is out of view is not drawn, edges included, though they are strips here.
+    s.perspective(2000, 3, kViewNear, kViewFar);
+    s.draw();
+    s.draw();
+    const RenderStats zoomed = read_stats();
+    CHECK(zoomed.triangles_drawn > 0 && zoomed.triangles_drawn < whole.triangles_drawn / 8);
+    CHECK(zoomed.line_chunks_drawn > 0 && zoomed.line_chunks_drawn < whole.line_chunks_drawn / 4);
+
+    // Loaded in two steps, the thread that draws does little: the work was done where the model was prepared.
+    Bytes prepared;
+    std::thread([&] { prepared = prepare_glb_span(glb.data(), glb.size(), options); }).join();
+    Stage two(dev, -1, 1, -1, 1);
+    const auto t1 = Clock::now();
+    const GlbLoadResult added = load_prepared_glb(two.r, prepared.data(), prepared.size());
+    dev.wait_idle();
+    const double add_ms = ms_since(t1);
+    std::printf("cost: prepared elsewhere, added in %.0f ms (a load: x%.1f)\n", add_ms, load_ms / add_ms);
+    CHECK(added.triangles == res.triangles && added.feature_edges == res.feature_edges);
+    CHECK(add_ms * 3 < load_ms); // over x10 here
+}
+
+// A GLB prepared (prepare_glb_span, on another thread, with no renderer) and then added is the GLB loaded: the
+// same result, drawn and picked the same. Bytes that are not a prepared GLB are refused.
+void test_prepared(NativeDevice &dev) {
+    GlbOptions options;
+    options.feature_edge_angle_deg = 30.0f;
+    options.section_caps = true;
+    options.keep_positions = true;
+    options.line_color = {0, 0, 0, 1};
+    options.offset = {3, -2, 0};
+    auto same = [](const GlbLoadResult &a, const GlbLoadResult &b) {
+        bool ok = a.geometries == b.geometries && a.instances == b.instances && a.vertices == b.vertices &&
+                  a.triangles == b.triangles && a.segments == b.segments && a.feature_edges == b.feature_edges &&
+                  a.bounds == b.bounds && a.node_objects == b.node_objects && a.extras == b.extras &&
+                  a.ada_ext_data == b.ada_ext_data && a.loaded.size() == b.loaded.size() &&
+                  a.objects.size() == b.objects.size();
+        for (size_t i = 0; ok && i < a.loaded.size(); ++i) {
+            const GlbGeometry &g = a.loaded[i], &h = b.loaded[i];
+            ok = g.geometry == h.geometry && g.instance == h.instance && g.topology == h.topology &&
+                 g.vertex_count == h.vertex_count && g.vertex_colors == h.vertex_colors &&
+                 g.feature_edges == h.feature_edges && g.node == h.node && g.positions == h.positions &&
+                 g.indices == h.indices && g.segment_objects == h.segment_objects;
+        }
+        for (size_t i = 0; ok && i < a.objects.size(); ++i) {
+            const GlbObject &o = a.objects[i], &p = b.objects[i];
+            ok = o.id == p.id && o.name == p.name && o.parent == p.parent && o.bounds == p.bounds &&
+                 o.triangles == p.triangles && o.segments == p.segments;
+        }
+        return ok;
+    };
+    for (const bool nodes : {false, true}) {
+        // A lattice of boxes (one batch, its feature edges), and the three named squares (objects by node).
+        const Bytes glb = nodes ? animated_glb() : lattice_glb(8, 8, 4);
+        Stage a(dev, -50, 50, -50, 50), b(dev, -50, 50, -50, 50);
+        // Something there already, so the ids the load is given are not the ones it counted itself.
+        for (Stage *st : {&a, &b})
+            add_shape(st->r, Topology::Triangles, {60, 60, 0, 61, 60, 0, 60, 61, 0}, {0, 1, 2}, {1, 0, 0, 1}, kUnlit);
+        const GlbLoadResult loaded = load_glb_bytes(a.r, glb, options);
+        Bytes prepared;
+        std::thread([&] { prepared = prepare_glb_span(glb.data(), glb.size(), options); }).join();
+        CHECK(!prepared.empty());
+        GlbOptions with;
+        const GlbLoadResult added = load_prepared_glb(b.r, prepared.data(), prepared.size(), &with);
+        CHECK(same(loaded, added));
+        CHECK(!loaded.loaded.empty() && loaded.loaded[0].instance > 0 && !loaded.loaded[0].positions.empty());
+        CHECK(with.offset == options.offset && with.feature_edge_angle_deg == 30.0f && with.section_caps);
+        CHECK(a.r.bounds() == b.r.bounds());
+        a.draw();
+        b.draw();
+        CHECK(a.image == b.image);
+        const PickResult p = a.pick(3.2f, -1.8f), q = b.pick(3.2f, -1.8f);
+        CHECK(p.hit && q.hit && p.instance == q.instance && p.segment == q.segment && p.triangle == q.triangle);
+
+        // Cut short, or not one at all: refused, and nothing is added for it.
+        Stage c(dev, -1, 1, -1, 1);
+        int refused = 0;
+        Bytes other = prepared;
+        other[0] ^= 0xFF;
+        for (const auto &[bytes, size] : {std::pair<const Bytes *, size_t>{&prepared, prepared.size() - 8},
+                                          {&prepared, size_t(16)},
+                                          {&other, other.size()},
+                                          {&glb, glb.size()}}) {
+            try {
+                load_prepared_glb(c.r, bytes->data(), size);
+            } catch (const std::invalid_argument &) {
+                ++refused;
+            }
+        }
+        CHECK(refused == 4);
+        // Refused only once some of it was added (its end is not what the header promised): taken out again.
+        Bytes torn = prepared;
+        std::fill(torn.end() - 64, torn.end(), static_cast<unsigned char>(0xFF));
+        bool threw = false;
+        try {
+            load_prepared_glb(c.r, torn.data(), torn.size());
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK(c.r.bounds() == Stage(dev, -1, 1, -1, 1).r.bounds());
+        CHECK(c.r.stats().geometries == 0 && c.r.stats().instances == 0);
+    }
+    // What plays animations is the renderer's: such a GLB is loaded in one step.
+    options.animations = true;
+    const Bytes moving = animated_glb();
+    CHECK(prepare_glb_span(moving.data(), moving.size(), options).empty());
+    options.animations = false;
+    CHECK(!prepare_glb_span(moving.data(), moving.size(), options).empty());
+}
+
 // Section caps (stencil counting) fill the cut through a closed solid, depth-tested against the rest,
 // using either a uniform override colour or each sliced solid's own colour, with per-instance stencil
 // isolation and transparent solids excluded.
@@ -2226,6 +2641,9 @@ int main() {
     test_edges_stay_put(*dev);
     test_overlay_under_plate(*dev);
     test_occlusion(*dev);
+    test_line_culling(*dev);
+    test_cost(*dev);
+    test_prepared(*dev);
     test_section_caps(*dev);
     test_glb_caps(*dev);
     test_underlay(*dev, false);
