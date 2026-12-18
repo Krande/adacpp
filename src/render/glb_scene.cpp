@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "glb_animation.h"
@@ -128,7 +131,178 @@ GlbLoadResult load_glb(Renderer &renderer, const std::string &path, const GlbOpt
 
 namespace {
 
-GlbLoadResult load_glb_model(Renderer &renderer, const tinygltf::Model &model, GlbLoadResult res,
+struct RendererSink final : GeometrySink {
+    Renderer &r;
+    explicit RendererSink(Renderer &renderer) : r(renderer) {}
+    uint32_t add_geometry(const GeometryDesc &desc) override {
+        return r.add_geometry(desc);
+    }
+    uint32_t add_instance(uint32_t geometry) override {
+        return r.add_instance(geometry);
+    }
+    void set_instance(uint32_t instance, const InstanceDesc &desc) override {
+        r.set_instance(instance, desc);
+    }
+};
+
+// Geometries as records appended to `out`, and their instances kept for the end: the ids are counted from 0.
+struct PreparedSink final : GeometrySink {
+    std::vector<unsigned char> &out;
+    uint32_t geometries = 0;
+    std::vector<std::pair<uint32_t, InstanceDesc>> instances; // the geometry each is of, and how it is drawn
+    explicit PreparedSink(std::vector<unsigned char> &to) : out(to) {}
+    uint32_t add_geometry(const GeometryDesc &desc) override {
+        Renderer::prepare_geometry(desc, out);
+        return geometries++;
+    }
+    uint32_t add_instance(uint32_t geometry) override {
+        instances.push_back({geometry, InstanceDesc{}});
+        return uint32_t(instances.size() - 1);
+    }
+    void set_instance(uint32_t instance, const InstanceDesc &desc) override {
+        instances.at(instance).second = desc;
+    }
+};
+
+// A prepared load as bytes: this header, the geometry records (Renderer::prepare_geometry), then from `tail` the
+// options, the instances and the load's result. Read only by the build that wrote it.
+constexpr uint32_t kPreparedGlbMagic = 0x424C4741; // "AGLB"
+constexpr uint32_t kPreparedGlbVersion = 1;
+struct PreparedGlbHeader {
+    uint32_t magic = kPreparedGlbMagic;
+    uint32_t version = kPreparedGlbVersion;
+    uint32_t geometries = 0, instances = 0;
+    uint64_t tail = 0, size = 0;
+};
+static_assert(sizeof(PreparedGlbHeader) % 8 == 0);
+static_assert(std::is_trivially_copyable_v<GlbOptions> && std::is_trivially_copyable_v<InstanceDesc>);
+
+struct Writer {
+    std::vector<unsigned char> &out;
+    template <typename T> void pod(const T &v) {
+        const auto *p = reinterpret_cast<const unsigned char *>(&v);
+        out.insert(out.end(), p, p + sizeof(T));
+    }
+    template <typename T> void vec(const std::vector<T> &v) {
+        pod(uint64_t(v.size()));
+        const auto *p = reinterpret_cast<const unsigned char *>(v.data());
+        out.insert(out.end(), p, p + v.size() * sizeof(T));
+    }
+    void str(const std::string &s) {
+        pod(uint64_t(s.size()));
+        out.insert(out.end(), s.begin(), s.end());
+    }
+};
+
+struct Reader {
+    const unsigned char *p, *end;
+    void need(uint64_t n) const {
+        if (n > uint64_t(end - p))
+            throw std::invalid_argument("adacpp.render: a prepared GLB cut short");
+    }
+    template <typename T> T pod() {
+        need(sizeof(T));
+        T v{};
+        std::memcpy(&v, p, sizeof(T));
+        p += sizeof(T);
+        return v;
+    }
+    template <typename T> std::vector<T> vec() {
+        const uint64_t n = pod<uint64_t>();
+        need(n > UINT64_MAX / sizeof(T) ? UINT64_MAX : n * sizeof(T));
+        std::vector<T> v;
+        v.resize(size_t(n));
+        if (n)
+            std::memcpy(v.data(), p, size_t(n) * sizeof(T));
+        p += size_t(n) * sizeof(T);
+        return v;
+    }
+    std::string str() {
+        const uint64_t n = pod<uint64_t>();
+        need(n);
+        std::string s(reinterpret_cast<const char *>(p), size_t(n));
+        p += size_t(n);
+        return s;
+    }
+};
+
+void write_result(Writer &w, const GlbLoadResult &r) {
+    w.pod(r.geometries);
+    w.pod(r.instances);
+    w.pod(r.vertices);
+    w.pod(r.triangles);
+    w.pod(r.segments);
+    w.pod(r.feature_edges);
+    w.pod(r.bounds);
+    w.pod(uint8_t(r.node_objects));
+    w.str(r.extras);
+    w.str(r.ada_ext_data);
+    w.pod(uint64_t(r.loaded.size()));
+    for (const GlbGeometry &g : r.loaded) {
+        w.pod(g.geometry);
+        w.pod(g.instance);
+        w.pod(uint32_t(g.topology));
+        w.pod(g.vertex_count);
+        w.pod(uint8_t(g.vertex_colors));
+        w.pod(uint8_t(g.feature_edges));
+        w.pod(g.node);
+        w.vec(g.positions);
+        w.vec(g.indices);
+        w.vec(g.segment_objects);
+    }
+    w.pod(uint64_t(r.objects.size()));
+    for (const GlbObject &o : r.objects) {
+        w.str(o.id);
+        w.str(o.name);
+        w.pod(o.parent);
+        w.pod(o.bounds);
+        w.pod(o.triangles);
+        w.vec(o.segments);
+    }
+}
+
+// The result, its geometry and instance ids taken through `geometry` and `instance` (the renderer's, by the
+// load's own).
+GlbLoadResult read_result(Reader &rd, const std::vector<uint32_t> &geometry, const std::vector<uint32_t> &instance) {
+    GlbLoadResult r;
+    r.geometries = rd.pod<uint32_t>();
+    r.instances = rd.pod<uint32_t>();
+    r.vertices = rd.pod<uint64_t>();
+    r.triangles = rd.pod<uint64_t>();
+    r.segments = rd.pod<uint64_t>();
+    r.feature_edges = rd.pod<uint64_t>();
+    r.bounds = rd.pod<std::array<float, 6>>();
+    r.node_objects = rd.pod<uint8_t>() != 0;
+    r.extras = rd.str();
+    r.ada_ext_data = rd.str();
+    r.loaded.resize(size_t(rd.pod<uint64_t>()));
+    for (GlbGeometry &g : r.loaded) {
+        g.geometry = geometry.at(rd.pod<uint32_t>());
+        g.instance = instance.at(rd.pod<uint32_t>());
+        g.topology = Topology(rd.pod<uint32_t>());
+        g.vertex_count = rd.pod<uint32_t>();
+        g.vertex_colors = rd.pod<uint8_t>() != 0;
+        g.feature_edges = rd.pod<uint8_t>() != 0;
+        g.node = rd.pod<int32_t>();
+        g.positions = rd.vec<float>();
+        g.indices = rd.vec<uint32_t>();
+        g.segment_objects = rd.vec<int32_t>();
+    }
+    r.objects.resize(size_t(rd.pod<uint64_t>()));
+    for (GlbObject &o : r.objects) {
+        o.id = rd.str();
+        o.name = rd.str();
+        o.parent = rd.pod<int32_t>();
+        o.bounds = rd.pod<std::array<float, 6>>();
+        o.triangles = rd.pod<uint32_t>();
+        o.segments = rd.vec<std::array<uint32_t, 2>>();
+        for (auto &pair : o.segments)
+            pair[0] = instance.at(pair[0]);
+    }
+    return r;
+}
+
+GlbLoadResult load_glb_model(GeometrySink &renderer, const tinygltf::Model &model, GlbLoadResult res,
                              const GlbOptions &options) {
     const Mat4 root = root_matrix(options.y_up_to_z_up, options.offset);
     const int scene = model.defaultScene >= 0 ? model.defaultScene : 0;
@@ -167,7 +341,8 @@ GlbLoadResult load_glb_bytes(Renderer &renderer, std::vector<unsigned char> byte
     GlbLoadResult res;
     read_passthrough(bytes, res);
     const tinygltf::Model model = parse_glb(std::move(bytes), name);
-    return load_glb_model(renderer, model, std::move(res), options);
+    RendererSink sink(renderer);
+    return load_glb_model(sink, model, std::move(res), options);
 }
 
 GlbLoadResult load_glb_span(Renderer &renderer, const unsigned char *bytes, size_t size, const GlbOptions &options,
@@ -175,7 +350,85 @@ GlbLoadResult load_glb_span(Renderer &renderer, const unsigned char *bytes, size
     GlbLoadResult res;
     read_passthrough(bytes, size, res);
     const tinygltf::Model model = parse_glb_span(bytes, size, name);
-    return load_glb_model(renderer, model, std::move(res), options);
+    RendererSink sink(renderer);
+    return load_glb_model(sink, model, std::move(res), options);
+}
+
+std::vector<unsigned char> prepare_glb_span(const unsigned char *bytes, size_t size, const GlbOptions &options,
+                                            const std::string &name) {
+    GlbLoadResult res;
+    read_passthrough(bytes, size, res);
+    const tinygltf::Model model = parse_glb_span(bytes, size, name);
+    std::vector<unsigned char> out;
+    if (options.animations && !model.animations.empty())
+        return out; // what plays them is the renderer's: load_glb_span
+    out.reserve(size * 2 + 4096);
+    PreparedGlbHeader h;
+    Writer w{out};
+    w.pod(h);
+    PreparedSink sink(out);
+    res = load_glb_model(sink, model, std::move(res), options);
+    h.geometries = sink.geometries;
+    h.instances = uint32_t(sink.instances.size());
+    h.tail = out.size();
+    w.pod(options);
+    for (const auto &[geometry, desc] : sink.instances) {
+        w.pod(geometry);
+        w.pod(desc);
+    }
+    write_result(w, res);
+    h.size = out.size();
+    std::memcpy(out.data(), &h, sizeof h);
+    return out;
+}
+
+GlbLoadResult load_prepared_glb(Renderer &renderer, const unsigned char *prepared, size_t size, GlbOptions *options) {
+    PreparedGlbHeader h;
+    if (!prepared || size < sizeof h || (reinterpret_cast<uintptr_t>(prepared) & 7))
+        throw std::invalid_argument("adacpp.render: not a prepared GLB");
+    std::memcpy(&h, prepared, sizeof h);
+    if (h.magic != kPreparedGlbMagic || h.version != kPreparedGlbVersion || h.size != size || h.tail > size ||
+        h.tail < sizeof h)
+        throw std::invalid_argument("adacpp.render: not a prepared GLB of this build");
+    // The tail first, so nothing is added for bytes that end early.
+    Reader rd{prepared + h.tail, prepared + size};
+    const GlbOptions prepared_with = rd.pod<GlbOptions>();
+    std::vector<std::pair<uint32_t, InstanceDesc>> instances(h.instances);
+    for (auto &[geometry, desc] : instances) {
+        geometry = rd.pod<uint32_t>();
+        desc = rd.pod<InstanceDesc>();
+        if (geometry >= h.geometries)
+            throw std::invalid_argument("adacpp.render: a prepared GLB names a geometry it has not");
+    }
+    // As the load itself adds them: each geometry, then the instances of it.
+    std::vector<uint32_t> geometry(h.geometries), instance(h.instances);
+    const unsigned char *at = prepared + sizeof h;
+    size_t next = 0;
+    uint32_t added = 0;
+    try {
+        for (uint32_t g = 0; g < h.geometries; ++g, ++added) {
+            size_t used = 0;
+            geometry[g] = renderer.add_prepared_geometry(at, size_t(prepared + h.tail - at), &used);
+            at += used;
+            for (; next < instances.size() && instances[next].first == g; ++next) {
+                instance[next] = renderer.add_instance(geometry[g]);
+                renderer.set_instance(instance[next], instances[next].second);
+            }
+        }
+        if (next != instances.size())
+            throw std::invalid_argument("adacpp.render: a prepared GLB's instances are out of order");
+        GlbLoadResult res = read_result(rd, geometry, instance);
+        if (options)
+            *options = prepared_with;
+        return res;
+    } catch (...) {
+        // Refused part way: the renderer is left as it was, so the caller can load the GLB itself instead.
+        for (size_t i = 0; i < next; ++i)
+            renderer.remove_instance(instance[i]);
+        for (uint32_t g = 0; g < added; ++g)
+            renderer.remove_geometry(geometry[g]);
+        throw;
+    }
 }
 
 std::array<double, 6> glb_bounds_span(const unsigned char *bytes, size_t size, bool y_up_to_z_up) {

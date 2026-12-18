@@ -3,18 +3,26 @@
 //   adacpp_render <in.glb> <out.png> [--size WxH] [--view iso|front|back|left|right|top|bottom]
 //                 [--backend auto|vulkan|gl] [--y-up] [--no-cull] [--cpu-cull] [--stats]
 //                 [--pick X,Y] [--bench N] [--camera ex,ey,ez,tx,ty,tz] [--line-width PX] [--point-size PX]
+//                 [--edges DEG]   (feature edges: boundaries and folds over DEG degrees, as the viewer draws)
+//                 [--prepare THREADS] [--edge-lod PX]   (Renderer::set_edge_lod; 0: no plain lines far away)
+//                 [--also more.glb]...   (further models loaded into the same scene)
 //                 [--gizmo] [--overlay spec.json]   (orientation gizmo / colour legend, see overlay_json.h)
 //                 [--effects spec.json] [--time T] [--hdr] [--tonemap none|neutral|aces] [--exposure E]
 //                 [--bloom] [--env studio|file.hdr] [--lighting AMBIENT,HEADLIGHT]   (realistic visuals, see
 //                 docs/render_effects.md; the GLB's own "ada_effects" scene extras are applied too)
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
@@ -41,10 +49,11 @@ int main(int argc, char **argv) {
     std::string in = argv[1], out = argv[2], view = "iso", backend = "auto";
     uint32_t w = 1280, h = 960;
     bool cull = true, gpu_cull = true, print_stats = false, y_up = false;
-    int pick_x = -1, pick_y = -1, bench = 0;
-    float cam_eye[3], cam_target[3], line_width = 1.0f, point_size = 1.0f;
+    int pick_x = -1, pick_y = -1, bench = 0, prepare = 0;
+    float cam_eye[3], cam_target[3], line_width = 1.0f, point_size = 1.0f, edges_deg = 0.0f, edge_lod = -1.0f;
     bool cam_set = false, gizmo = false;
     std::string overlay_path, effects_path, tonemap, env_name;
+    std::vector<std::string> also;
     double time = 0.0;
     bool hdr = false, bloom = false;
     float exposure = -1.0f, lighting[2] = {0, 0};
@@ -66,6 +75,14 @@ int main(int argc, char **argv) {
             bench = std::atoi(argv[++i]);
         else if (a == "--line-width" && i + 1 < argc)
             line_width = std::strtof(argv[++i], nullptr);
+        else if (a == "--prepare" && i + 1 < argc)
+            prepare = int(std::strtol(argv[++i], nullptr, 10));
+        else if (a == "--also" && i + 1 < argc)
+            also.push_back(argv[++i]);
+        else if (a == "--edge-lod" && i + 1 < argc)
+            edge_lod = std::strtof(argv[++i], nullptr);
+        else if (a == "--edges" && i + 1 < argc)
+            edges_deg = std::strtof(argv[++i], nullptr);
         else if (a == "--point-size" && i + 1 < argc)
             point_size = std::strtof(argv[++i], nullptr);
         else if (a == "--gizmo")
@@ -113,12 +130,67 @@ int main(int argc, char **argv) {
                      info.description.c_str());
         Renderer renderer(dev.device(), OffscreenTarget::kFormat);
         renderer.set_culling(cull, cull, cull && gpu_cull);
+        if (edge_lod >= 0.0f)
+            renderer.set_edge_lod(edge_lod);
         const auto load_t0 = std::chrono::steady_clock::now();
         GlbOptions opts;
         opts.y_up_to_z_up = y_up;
         opts.line_width = opts.member_width = line_width;
         opts.point_size = point_size;
-        const auto res = load_glb(renderer, in, opts);
+        opts.feature_edge_angle_deg = edges_deg;
+        // --prepare N: every model prepared on N threads (prepare_glb_span), then added one after the other, as a
+        // page does with workers. What the thread that draws is then busy for is the "add" time.
+        std::vector<std::vector<unsigned char>> prepared(1 + also.size());
+        if (prepare > 0) {
+            std::atomic<size_t> next{0};
+            std::mutex failed_lock;
+            std::exception_ptr failed;
+            std::vector<std::thread> pool;
+            pool.reserve(size_t(prepare));
+            for (int t = 0; t < prepare; ++t)
+                pool.emplace_back([&] {
+                    for (size_t i = next++; i < prepared.size(); i = next++) {
+                        try {
+                            const std::string &path = i ? also[i - 1] : in;
+                            std::ifstream f(path, std::ios::binary);
+                            if (!f)
+                                throw std::runtime_error("adacpp.render: cannot open " + path);
+                            const std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(f)),
+                                                                   std::istreambuf_iterator<char>());
+                            prepared[i] = prepare_glb_span(bytes.data(), bytes.size(), opts, path);
+                        } catch (...) {
+                            const std::lock_guard<std::mutex> hold(failed_lock);
+                            failed = std::current_exception();
+                        }
+                    }
+                });
+            for (std::thread &t : pool)
+                t.join();
+            if (failed)
+                std::rethrow_exception(failed);
+        }
+        const auto add_t0 = std::chrono::steady_clock::now();
+        const auto load = [&](size_t i) {
+            std::vector<unsigned char> blob = std::move(prepared[i]);
+            return blob.empty() ? load_glb(renderer, i ? also[i - 1] : in, opts)
+                                : load_prepared_glb(renderer, blob.data(), blob.size());
+        };
+        auto res = load(0);
+        for (size_t i = 1; i <= also.size(); ++i) { // more models into the same scene: their counts add up
+            const auto more = load(i);
+            res.geometries += more.geometries;
+            res.instances += more.instances;
+            res.vertices += more.vertices;
+            res.triangles += more.triangles;
+            res.segments += more.segments;
+            res.feature_edges += more.feature_edges;
+        }
+        if (prepare > 0) {
+            const auto now = std::chrono::steady_clock::now();
+            std::fprintf(stderr, "prepared on %d threads in %.0f ms, added in %.0f ms\n", prepare,
+                         std::chrono::duration<double, std::milli>(add_t0 - load_t0).count(),
+                         std::chrono::duration<double, std::milli>(now - add_t0).count());
+        }
         apply_glb_effects(renderer, res, opts, true);
         if (!effects_path.empty()) {
             std::ifstream f(effects_path);
@@ -215,14 +287,19 @@ int main(int argc, char **argv) {
                 dev.process_events();
             std::printf("{\"geometries\":%u,\"instances\":%u,\"vertices\":%llu,\"triangles\":%llu,"
                         "\"clusters_total\":%llu,\"clusters_drawn\":%llu,\"triangles_drawn\":%llu,"
-                        "\"clusters_occluded\":%llu,\"gpu_cull\":%s,\"draw_calls\":%u,\"cull_ms\":%.3f,\"segments\":%"
+                        "\"clusters_occluded\":%llu,\"line_chunks_total\":%llu,\"line_chunks_drawn\":%llu,\"line_"
+                        "chunks_far\":%llu,\"line_vertices_drawn\":%llu,\"feature_"
+                        "edges\":%llu,\"gpu_cull\":%s,\"draw_calls\":%u,\"cull_ms\":%.3f,\"segments\":%"
                         "llu,\"frame_ms\":%.3f,\"load_ms\":%.0f,"
                         "\"backend\":\"%s\"}\n",
                         res.geometries, res.instances, (unsigned long long) res.vertices,
                         (unsigned long long) res.triangles, (unsigned long long) st.clusters_total,
                         (unsigned long long) st.clusters_drawn, (unsigned long long) st.triangles_drawn,
-                        (unsigned long long) st.clusters_occluded, st.gpu_culled ? "true" : "false", st.draw_calls,
-                        st.cull_ms, (unsigned long long) res.segments, bench_ms, load_ms, info.backend.c_str());
+                        (unsigned long long) st.clusters_occluded, (unsigned long long) st.line_chunks_total,
+                        (unsigned long long) st.line_chunks_drawn, (unsigned long long) st.line_chunks_far,
+                        (unsigned long long) st.line_vertices_drawn, (unsigned long long) res.feature_edges,
+                        st.gpu_culled ? "true" : "false", st.draw_calls, st.cull_ms, (unsigned long long) res.segments,
+                        bench_ms, load_ms, info.backend.c_str());
         }
     } catch (const std::exception &e) {
         std::fprintf(stderr, "adacpp_render: %s\n", e.what());

@@ -15,13 +15,46 @@
 
 namespace adacpp::render::detail {
 
+// The working memory of append_feature_edges, kept between calls: a model is thousands of small segments, and
+// tables allocated for each were most of the time the edges took.
+struct EdgeScratch {
+    struct Key {
+        int64_t x, y, z;
+        bool operator==(const Key &o) const {
+            return x == o.x && y == o.y && z == o.z;
+        }
+    };
+    struct Use {
+        uint64_t key;
+        uint32_t first, second, count;
+        int32_t net;
+        bool sharp;
+    };
+    std::vector<uint32_t> stamp, welded; // per vertex: the call that welded it last, and to which vertex
+    uint32_t tick = 0;
+    std::vector<Key> keys;                      // per welded position, in first-seen order
+    std::vector<uint32_t> first, slots, eslots; // its first vertex; the open-addressed tables of both
+    std::vector<uint32_t> id;
+    std::vector<float> normal;
+    std::vector<Use> uses; // per edge, in first-seen order
+};
+
+// Where a load's geometries go: into a renderer, or into the bytes of a prepared load (prepare_glb_span), where
+// the ids are the load's own until load_prepared_glb gives them the renderer's.
+struct GeometrySink {
+    virtual ~GeometrySink() = default;
+    virtual uint32_t add_geometry(const GeometryDesc &desc) = 0;
+    virtual uint32_t add_instance(uint32_t geometry) = 0;
+    virtual void set_instance(uint32_t instance, const InstanceDesc &desc) = 0;
+};
+
 // Every primitive of one material and topology, merged into one geometry in world space, as the viewer
 // batches a model (CustomBatchedMesh): a model of 15k objects is then a handful of draws instead of 15k.
 // Each primitive -- or each adapy draw range in it -- stays a segment, so picking still names the object.
 // What an animation moves (GlbOptions::animations) is batched per node instead, in the node's own space.
 class Batcher {
 public:
-    Batcher(Renderer &r, const tinygltf::Model &model, GlbLoadResult &res, const GlbOptions &options,
+    Batcher(GeometrySink &r, const tinygltf::Model &model, GlbLoadResult &res, const GlbOptions &options,
             ObjectTable &objects, AnimationBuilder *animation)
         : r_(r), model_(model), res_(res), options_(options), objects_(objects), animation_(animation) {
         for (const auto &mesh : model.meshes)
@@ -69,13 +102,14 @@ private:
     // Them as a line overlay, drawn like the GLB's own uncoloured lines but at the depth of their faces.
     void add_feature_edges(const Batch &b, Edges &&edges);
 
-    Renderer &r_;
+    GeometrySink &r_;
     const tinygltf::Model &model_;
     GlbLoadResult &res_;
     GlbOptions options_;
     ObjectTable &objects_;
     AnimationBuilder *animation_; // null unless GlbOptions::animations found something to animate
     bool own_lines_ = false;      // the GLB has line primitives, which may lie on its faces
+    mutable EdgeScratch edge_scratch_;
     // By (animated node or -1, topology, material, coloured lines): the merged batches first.
     std::map<std::tuple<int, int, int, bool>, Batch> batches_;
 };
@@ -84,6 +118,7 @@ private:
 // of 0), and to `faces`, when given, their GeometryDesc::edge_faces. Returns whether the triangles are a closed
 // surface: along every edge as many faces run one way as the other, so they bound a volume.
 bool append_feature_edges(const std::vector<float> &positions, const uint32_t *indices, size_t index_count,
-                          float angle_deg, std::vector<float> &out, std::vector<float> *faces = nullptr);
+                          float angle_deg, std::vector<float> &out, std::vector<float> *faces = nullptr,
+                          EdgeScratch *scratch = nullptr);
 
 } // namespace adacpp::render::detail

@@ -359,8 +359,25 @@ fn vs_tri_corners(@builtin(vertex_index) vid: u32) -> COut {
     // (One raw string is limited to 16 KiB by some compilers: the rest of it follows.)
     R"WGSL(
 
-@vertex
-fn vs_list(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) -> VOut {
+// Where vertex `vid` of a culled line draw is (vs_list_culled, vs_wide_culled, vs_edge_culled; `per` vertices a
+// segment): x the instance, y the segment, z which of the segment's vertices; x = NONE past the last segment
+// of the instance's last chunk. The draw's vertices are the chunks the culling found visible, LINE_CHUNK
+// segments each (kLineChunk in renderer.cpp), listed in `visible` as the triangle clusters are.
+const LINE_CHUNK: u32 = 64u;
+fn line_at(vid: u32, per: u32) -> vec3<u32> {
+    let chunk_verts = LINE_CHUNK * per;
+    let slot = vid / chunk_verts;
+    let ii = visible[slot * 2u];
+    let local = vid % chunk_verts;
+    let item = visible[slot * 2u + 1u] * LINE_CHUNK + local / per;
+    if (item * 2u >= bitcast<u32>(instances[ii].material.w)) {
+        return vec3<u32>(NONE);
+    }
+    return vec3<u32>(ii, item, local % per);
+}
+
+// Vertex `vid` of line / point instance `ii`'s index list.
+fn list_vertex(ii: u32, vid: u32) -> VOut {
     let inst = instances[ii];
     let seg = prim[bitcast<u32>(inst.material.w) + vid];
     if ((segstate[(inst.seg_base + seg) * 2u + 1u] & 1u) != 0u) {
@@ -373,15 +390,29 @@ fn vs_list(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) ->
     return out;
 }
 
+@vertex
+fn vs_list(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) -> VOut {
+    return list_vertex(ii, vid);
+}
+
+@vertex
+fn vs_list_culled(@builtin(vertex_index) vid: u32) -> VOut {
+    let at = line_at(vid, 2u);
+    if (at.x == NONE) {
+        var dead: VOut;
+        dead.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return dead;
+    }
+    return list_vertex(at.x, at.y * 2u + at.z);
+}
+
 // Lines wider than a pixel and points larger than one: WebGPU rasterises only 1-pixel lines and points,
 // so each segment / point is a screen-space quad of 6 vertices (material.x pixels across), as three.js'
 // LineSegments2 does; points are squares, like three.js' untextured PointsMaterial. A segment crossing
 // the near plane is clipped there first.
-@vertex
-fn vs_wide(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) -> VOut {
+// Corner `corner` (0..5) of the quad of segment / point `item` of instance `ii`.
+fn wide_vertex(ii: u32, item: u32, corner: u32) -> VOut {
     let inst = instances[ii];
-    let item = vid / 6u;
-    let corner = vid % 6u;
     let along = select(0.0, 1.0, corner == 1u || corner == 2u || corner == 4u); // which end
     let side = select(-1.0, 1.0, corner == 2u || corner == 4u || corner == 5u);
     let points = (inst.flags & FLAG_POINTS) != 0u;
@@ -438,6 +469,22 @@ fn vs_wide(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) ->
     var out = shade_vertex_at(inst, vi, i32(seg), wp, c);
     out.pos = in_front(inst, underlay(inst, c, out.world));
     return out;
+}
+
+@vertex
+fn vs_wide(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) -> VOut {
+    return wide_vertex(ii, vid / 6u, vid % 6u);
+}
+
+@vertex
+fn vs_wide_culled(@builtin(vertex_index) vid: u32) -> VOut {
+    let at = line_at(vid, 6u);
+    if (at.x == NONE) {
+        var dead: VOut;
+        dead.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return dead;
+    }
+    return wide_vertex(at.x, at.y, at.z);
 }
 )WGSL"
     R"WGSL(
@@ -537,12 +584,11 @@ fn edge_corner(f: EdgeFace, k: f32, lean: f32) -> vec3<f32> {
     return vec3<f32>(-st.x * share * f.a.xy, min(st.y * share * f.bz, plane));
 }
 
-@vertex
-fn vs_edge(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) -> VOut {
+// Vertex `k` (0..11: the two strips' six corners) of edge `item` of instance `ii`.
+fn edge_vertex(ii: u32, item: u32, k: u32) -> VOut {
     let inst = instances[ii];
-    let item = vid / 12u;
-    let side = select(-1.0, 1.0, vid % 12u >= 6u);
-    let corner = vid % 6u;
+    let side = select(-1.0, 1.0, k >= 6u);
+    let corner = k % 6u;
     let use_b = corner == 1u || corner == 2u || corner == 4u; // which end
     let outer = corner == 2u || corner == 4u || corner == 5u;
     var dead: VOut;
@@ -614,6 +660,70 @@ fn vs_edge(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) ->
     let xy = c.xy + select(vec2<f32>(0.0), offset * wide + at.xy, outer) * c.w;
     return shade_vertex_at(inst, select(via, vib, use_b), i32(seg), select(wa, wb, use_b),
                            vec4<f32>(xy, depth * c.w, c.w));
+}
+
+@vertex
+fn vs_edge(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) -> VOut {
+    return edge_vertex(ii, vid / 12u, vid % 12u);
+}
+
+// A feature edge far away, where its strips are too small to tell from a line: end `end` (0, 1) of edge `item`
+// of instance `ii` as a plain line. It comes towards the camera by EDGE_FAR_SLOPE of its faces' depth slope over a pixel (the line's
+// pixels are that far onto the faces), by no more than EDGE_FAR_MAX pixels' worth of the world: what a face seen
+// almost edge-on would take is more than that, and such a line may lose some pixels to the face.
+const EDGE_FAR_MAX: f32 = 0.75;
+const EDGE_FAR_SLOPE: f32 = 0.5;
+fn edge_far_vertex(ii: u32, item: u32, end: u32) -> VOut {
+    let inst = instances[ii];
+    var dead: VOut;
+    dead.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    let seg = prim[bitcast<u32>(inst.material.w) + item * 2u];
+    if ((segstate[(inst.seg_base + seg) * 2u + 1u] & 1u) != 0u) {
+        return dead;
+    }
+    let via = prim[item * 2u];
+    let vib = prim[item * 2u + 1u];
+    let wa = vertex_world(inst, via);
+    let wb = vertex_world(inst, vib);
+    let vi = select(via, vib, end == 1u);
+    let wp = select(wa, wb, end == 1u);
+    let c = frame.view_proj * wp;
+    if (c.w <= 1e-6 || c.z > c.w) {
+        return shade_vertex_at(inst, vi, i32(seg), wp, c); // in front of the near plane: the rasteriser clips the line
+    }
+    let along = wb.xyz - wa.xyz;
+    let a = ndc_along(along / max(length(along), 1e-20), c);
+    let d0 = (inst.model * vec4<f32>(vtx[via * 6u + 3u], vtx[via * 6u + 4u], vtx[via * 6u + 5u], 0.0)).xyz;
+    let d1 = (inst.model * vec4<f32>(vtx[vib * 6u + 3u], vtx[vib * 6u + 4u], vtx[vib * 6u + 5u], 0.0)).xyz;
+    let f0 = edge_face(d0, a, vec2<f32>(0.0), c);
+    let f1 = edge_face(d1, a, vec2<f32>(0.0), c);
+    let slope = max(select(0.0, f0.slope, f0.ok), select(0.0, f1.slope, f1.ok));
+    let z = c.z / c.w;
+    let pull = min(EDGE_FAR_SLOPE * slope, depth_towards(c, EDGE_FAR_MAX) - z) +
+               max(EDGE_PULL * z, select(0.0, 2.4e-7, frame.clip_info.w != 0u));
+    return shade_vertex_at(inst, vi, i32(seg), wp, vec4<f32>(c.xy, clamp(z + pull, 0.0, 1.0) * c.w, c.w));
+}
+
+@vertex
+fn vs_edge_far_culled(@builtin(vertex_index) vid: u32) -> VOut {
+    let at = line_at(vid, 2u);
+    if (at.x == NONE) {
+        var dead: VOut;
+        dead.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return dead;
+    }
+    return edge_far_vertex(at.x, at.y, at.z);
+}
+
+@vertex
+fn vs_edge_culled(@builtin(vertex_index) vid: u32) -> VOut {
+    let at = line_at(vid, 12u);
+    if (at.x == NONE) {
+        var dead: VOut;
+        dead.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return dead;
+    }
+    return edge_vertex(at.x, at.y, at.z);
 }
 
 @vertex
@@ -1110,7 +1220,8 @@ fn fs_quad(in: QOut) -> @location(0) vec4<f32> {
 //   history    u32 per item: drawn last frame
 //   visible    (instance, cluster) pairs, see the render shader
 //   args       drawIndirect args per instance (vertex count, 1, vis_base x CLUSTER_VERTS, 0)
-//   counters   early clusters, early triangles, late clusters, late triangles, occluded clusters
+//   counters   early clusters, early triangles, late clusters, late triangles, occluded clusters, line
+//              chunks drawn, of them far edge chunks (plain lines)
 inline constexpr const char *kCullWGSL = R"WGSL(
 struct Instance {
     model: mat4x4<f32>,
@@ -1128,8 +1239,9 @@ struct CullFrame {
     view_proj: mat4x4<f32>,
     planes: array<vec4<f32>, 6>, // world space, normalised
     cam_pos: vec4<f32>,          // w: 1 = perspective
-    size: vec4<f32>,             // target width, height in pixels
-    params: vec4<u32>,           // pyramid levels, options (1 frustum, 2 cone, 4 occlusion), item count
+    size: vec4<f32>,             // target width, height in pixels; z: edge chunks under this radius in pixels are far
+    params: vec4<u32>,           // pyramid levels, options (1 frustum, 2 cone, 4 occlusion), item count, where the
+                                 // far edge chunks' draw arguments start (in draws)
 };
 
 struct Item {
@@ -1141,7 +1253,7 @@ struct Item {
     triangles: u32,
     seg_first: u32,
     seg_last: u32,
-    pad0: u32,
+    kind: u32, // 1: a chunk of LINE_CHUNK segments of a line instance, not a triangle cluster
     pad1: u32,
 };
 
@@ -1150,7 +1262,10 @@ const FLAG_HIDDEN: u32 = 16u;
 const FLAG_HAS_MORPH: u32 = 64u;
 const FLAG_ANY_SEG_HIDDEN: u32 = 128u; // set by the renderer only when >= 1 segment of the instance is hidden
 const FLAG_CONE_OK: u32 = 512u; // set by the renderer: single-sided, opaque, unmorphed, similarity transform
+const FLAG_LINE_CULLED: u32 = 2097152u; // set by the renderer: lines drawn from the visible list
+const FLAG_LINE_EDGE: u32 = 4194304u;   // set by the renderer: lines drawn by vs_edge
 const CLUSTER_VERTS: u32 = {{CLUSTER_VERTS}}u;
+const LINE_CHUNK: u32 = 64u; // kLineChunk in renderer.cpp
 
 @group(0) @binding(0) var<uniform> cf: CullFrame;
 @group(0) @binding(1) var<storage, read> instances: array<Instance>;
@@ -1197,7 +1312,7 @@ fn passes(it: Item, inst: Instance, s: vec4<f32>) -> bool {
             }
         }
     }
-    if ((cf.params.y & 2u) != 0u && (inst.flags & FLAG_CONE_OK) != 0u && cf.cam_pos.w > 0.5) {
+    if (it.kind == 0u && (cf.params.y & 2u) != 0u && (inst.flags & FLAG_CONE_OK) != 0u && cf.cam_pos.w > 0.5) {
         let axis = normalize((inst.model * vec4<f32>(it.axis.xyz, 0.0)).xyz);
         let d = s.xyz - cf.cam_pos.xyz;
         if (dot(d, axis) >= it.axis.w * length(d) + s.w) {
@@ -1250,11 +1365,45 @@ var<workgroup> wg_clusters: atomic<u32>;
 var<workgroup> wg_tris: atomic<u32>;
 var<workgroup> wg_occluded: atomic<u32>;
 
-fn emit_slot(it: Item, inst: Instance) {
-    let n = atomicAdd(&args[it.instance * 4u], CLUSTER_VERTS) / CLUSTER_VERTS;
+// The vertices one chunk of a culled line instance is drawn with: Impl::line_verts in renderer.cpp.
+fn line_chunk_verts(inst: Instance) -> u32 {
+    if ((inst.flags & FLAG_LINE_EDGE) != 0u) {
+        return LINE_CHUNK * 12u;
+    }
+    return LINE_CHUNK * select(2u, 6u, inst.material.x > 1.0);
+}
+
+// One more slot of `verts` vertices in the instance's draw.
+fn emit_slot(it: Item, inst: Instance, verts: u32) {
+    let n = atomicAdd(&args[it.instance * 4u], verts) / verts;
     let o = (inst.vis_base + n) * 2u;
     visible[o] = it.instance;
     visible[o + 1u] = it.cluster;
+}
+
+// Whether a chunk of feature edges is small enough on screen for plain lines (vs_edge_far_culled): its sphere's
+// radius in pixels is under cf.size.z. A line a pixel wide: wider edges keep their strips.
+fn edge_far(inst: Instance, s: vec4<f32>) -> bool {
+    if ((inst.flags & FLAG_LINE_EDGE) == 0u || inst.material.x > 1.0) {
+        return false;
+    }
+    let vp = cf.view_proj;
+    let w = (vp * vec4<f32>(s.xyz, 1.0)).w - s.w * length(vec3<f32>(vp[0].w, vp[1].w, vp[2].w));
+    if (w <= 1e-6) {
+        return false;
+    }
+    let px = s.w * length(vec3<f32>(vp[0].x, vp[1].x, vp[2].x)) / w * cf.size.x * 0.5;
+    return px < cf.size.z;
+}
+
+// One more far chunk of an edge instance: LINE_CHUNK plain lines, in the instance's slots from the last one down.
+fn emit_far(it: Item, inst: Instance) {
+    let a = (cf.params.w + it.instance) * 4u;
+    let verts = LINE_CHUNK * 2u;
+    atomicAdd(&args[a], verts);
+    let slot = (atomicSub(&args[a + 2u], verts) / verts - 1u) * 2u;
+    visible[slot] = it.instance;
+    visible[slot + 1u] = it.cluster;
 }
 
 // Items beyond 65535 workgroups spill into the dispatch's second dimension.
@@ -1274,8 +1423,8 @@ fn cs_early(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoca
     if (i < cf.params.z && history[i] != 0u) {
         let it = items[i];
         let inst = instances[it.instance];
-        if ((inst.flags & FLAG_TRANSPARENT) == 0u && passes(it, inst, world_sphere(it, inst))) {
-            emit_slot(it, inst);
+        if (it.kind == 0u && (inst.flags & FLAG_TRANSPARENT) == 0u && passes(it, inst, world_sphere(it, inst))) {
+            emit_slot(it, inst, CLUSTER_VERTS);
             atomicAdd(&wg_clusters, 1u);
             atomicAdd(&wg_tris, it.triangles);
         }
@@ -1305,7 +1454,22 @@ fn cs_late(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocat
         let inst = instances[it.instance];
         let s = world_sphere(it, inst);
         let drawn_last = history[i] != 0u;
-        if (!passes(it, inst, s)) {
+        if (it.kind != 0u) {
+            // Lines are drawn once, after the faces, and occlude nothing: no history, and what is not behind
+            // the early pass's depth is drawn now.
+            if ((inst.flags & FLAG_LINE_CULLED) != 0u && passes(it, inst, s) &&
+                !((cf.params.y & 4u) != 0u && occluded(s))) {
+                if (edge_far(inst, s)) {
+                    emit_far(it, inst);
+                    atomicAdd(&counters[6], 1u);
+                    atomicAdd(&counters[7], LINE_CHUNK * 2u);
+                } else {
+                    emit_slot(it, inst, line_chunk_verts(inst));
+                    atomicAdd(&counters[7], line_chunk_verts(inst));
+                }
+                atomicAdd(&counters[5], 1u);
+            }
+        } else if (!passes(it, inst, s)) {
             history[i] = 0u;
         } else if ((cf.params.y & 4u) != 0u && occluded(s)) {
             history[i] = 0u;
@@ -1314,7 +1478,7 @@ fn cs_late(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocat
             let transparent = (inst.flags & FLAG_TRANSPARENT) != 0u;
             history[i] = select(1u, 0u, transparent); // transparent clusters never occlude, so never draw early
             if (!drawn_last || transparent) {
-                emit_slot(it, inst);
+                emit_slot(it, inst, CLUSTER_VERTS);
                 atomicAdd(&wg_clusters, 1u);
                 atomicAdd(&wg_tris, it.triangles);
             }
