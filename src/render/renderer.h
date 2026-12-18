@@ -309,6 +309,11 @@ public:
     // bounding sphere is under `far_radius_px` pixels on screen is drawn as plain lines, 2 vertices an edge
     // for the strips' 12. 0: strips everywhere. Default 48.
     void set_edge_lod(float far_radius_px);
+    // Feature edges (GeometryDesc::edge_faces) neither of whose faces is `min_face_px` pixels wide on screen
+    // are left out: they outline nothing a pixel can hold, and where they are dense (a grating far away) they
+    // paint the surface over in the line colour. Between that width and twice it an edge stays or goes by its
+    // own number, so edges come in gradually. 0: every edge is drawn. Default 1.5.
+    void set_edge_min_face(float min_face_px);
     // Section planes: `count` (at most kMaxClipPlanes) planes as (nx, ny, nz, constant), three.js' Plane. A
     // point p of a kClipped instance is cut away where dot(n, p) + constant < 0 for any plane.
     static constexpr size_t kMaxClipPlanes = 6;

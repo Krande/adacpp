@@ -670,6 +670,9 @@ public:
     void set_edge_lod(float far_radius_px) {
         renderer_->set_edge_lod(far_radius_px);
     }
+    void set_edge_min_face(float min_face_px) {
+        renderer_->set_edge_min_face(min_face_px);
+    }
     // `planes`: `count` x (nx, ny, nz, constant) floats in the wasm heap.
     void set_clip_planes(uintptr_t planes, uint32_t count) {
         renderer_->set_clip_planes(ptr<float>(planes), count);
@@ -918,6 +921,7 @@ EMSCRIPTEN_BINDINGS(adacpp_render) {
         .function("setLighting", &WebRenderer::set_lighting)
         .function("setCulling", &WebRenderer::set_culling)
         .function("setEdgeLod", &WebRenderer::set_edge_lod)
+        .function("setEdgeMinFace", &WebRenderer::set_edge_min_face)
         .function("setClipPlanes", &WebRenderer::set_clip_planes)
         .function("setSectionCaps", &WebRenderer::set_section_caps)
         .function("setSectionCapColor", &WebRenderer::set_section_cap_color)

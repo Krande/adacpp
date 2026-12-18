@@ -30,7 +30,7 @@ inline constexpr const char *kShaderWGSL =
 struct Frame {
     view_proj: mat4x4<f32>,
     cam_pos: vec4<f32>,
-    light_dir: vec4<f32>,
+    light_dir: vec4<f32>, // w: feature edges whose faces are under this many pixels wide are left out (0: none)
     params: vec4<f32>, // ambient, headlight, target width, target height (pixels)
     // x: section plane count, y: the plane being capped + 1 (cap passes, else 0), z: the least size of a
     // point in pixels (the pick pass, else 0), w: 1 when the depth target is 24-bit fixed point (else float)
@@ -584,6 +584,30 @@ fn edge_corner(f: EdgeFace, k: f32, lean: f32) -> vec3<f32> {
     return vec3<f32>(-st.x * share * f.a.xy, min(st.y * share * f.bz, plane));
 }
 
+)WGSL"
+    R"WGSL(
+// Whether edge `item` is left out as too small to show: neither of its faces (`d0`, `d1`: into them, as far as
+// they go, in world space) is frame.light_dir.w pixels wide at `c`, the nearer end of the edge. Such an edge
+// outlines nothing a pixel can hold, and many of them together (a grating, a ladder far away) paint the surface
+// over in the line colour. Up to twice that width an edge stays or goes by its own number, so edges come in a
+// few at a time as the camera closes in, the same ones every frame. The width is the face's on screen, and no
+// more than its length at that depth: what the culling's edge_small bounds for a whole chunk.
+fn edge_too_small(item: u32, d0: vec3<f32>, d1: vec3<f32>, c: vec4<f32>) -> bool {
+    let least = frame.light_dir.w;
+    let l0 = length(d0);
+    let l1 = length(d1);
+    if (least <= 0.0 || c.w <= 1e-6 || max(l0, l1) < 1e-12) {
+        return false;
+    }
+    let vp = frame.view_proj;
+    let hv = 0.5 * frame.params.zw;
+    let focal = length(vec3<f32>(vp[0].x, vp[1].x, vp[2].x)) / c.w * hv.x;
+    let px = max(min(length(ndc_along(d0, c).xy * hv), l0 * focal),
+                 min(length(ndc_along(d1, c).xy * hv), l1 * focal));
+    let own_share = f32((item * 2654435761u) >> 8u) / 16777216.0;
+    return px < least * (1.0 + own_share);
+}
+
 // Vertex `k` (0..11: the two strips' six corners) of edge `item` of instance `ii`.
 fn edge_vertex(ii: u32, item: u32, k: u32) -> VOut {
     let inst = instances[ii];
@@ -628,6 +652,9 @@ fn edge_vertex(ii: u32, item: u32, k: u32) -> VOut {
     // The faces' inward directions are in the normal slots of the edge's two ends.
     let d0 = (inst.model * vec4<f32>(vtx[via * 6u + 3u], vtx[via * 6u + 4u], vtx[via * 6u + 5u], 0.0)).xyz;
     let d1 = (inst.model * vec4<f32>(vtx[vib * 6u + 3u], vtx[vib * 6u + 4u], vtx[vib * 6u + 5u], 0.0)).xyz;
+    if (edge_too_small(item, d0, d1, select(ca, cb, cb.w < ca.w))) {
+        return dead;
+    }
     // Which face the strip follows, worked out at one place, the farther end, for all its corners: decided at each,
     // rounding can tell a face seen nearly edge-on differently at the two ends, and tears the strip apart.
     let far = select(ca, cb, cb.w > ca.w);
@@ -695,6 +722,13 @@ fn edge_far_vertex(ii: u32, item: u32, end: u32) -> VOut {
     let a = ndc_along(along / max(length(along), 1e-20), c);
     let d0 = (inst.model * vec4<f32>(vtx[via * 6u + 3u], vtx[via * 6u + 4u], vtx[via * 6u + 5u], 0.0)).xyz;
     let d1 = (inst.model * vec4<f32>(vtx[vib * 6u + 3u], vtx[vib * 6u + 4u], vtx[vib * 6u + 5u], 0.0)).xyz;
+    let ca = frame.view_proj * wa;
+    let cb = frame.view_proj * wb;
+    // The nearer end that is in front of the camera, the same for both ends of the line.
+    let nearer = select(ca, cb, cb.w > 1e-6 && (cb.w < ca.w || ca.w <= 1e-6));
+    if (edge_too_small(item, d0, d1, nearer)) {
+        return dead;
+    }
     let f0 = edge_face(d0, a, vec2<f32>(0.0), c);
     let f1 = edge_face(d1, a, vec2<f32>(0.0), c);
     let slope = max(select(0.0, f0.slope, f0.ok), select(0.0, f1.slope, f1.ok));
@@ -1239,7 +1273,8 @@ struct CullFrame {
     view_proj: mat4x4<f32>,
     planes: array<vec4<f32>, 6>, // world space, normalised
     cam_pos: vec4<f32>,          // w: 1 = perspective
-    size: vec4<f32>,             // target width, height in pixels; z: edge chunks under this radius in pixels are far
+    size: vec4<f32>,             // target width, height in pixels; z: edge chunks under this radius in pixels are far;
+                                 // w: edges whose faces are under this many pixels wide are left out (0: none)
     params: vec4<u32>,           // pyramid levels, options (1 frustum, 2 cone, 4 occlusion), item count, where the
                                  // far edge chunks' draw arguments start (in draws)
 };
@@ -1254,7 +1289,7 @@ struct Item {
     seg_first: u32,
     seg_last: u32,
     kind: u32, // 1: a chunk of LINE_CHUNK segments of a line instance, not a triangle cluster
-    pad1: u32,
+    edge_extent: f32, // a chunk of feature edges: how far the widest of their faces goes (model space)
 };
 
 const FLAG_TRANSPARENT: u32 = 8u;
@@ -1396,6 +1431,23 @@ fn edge_far(inst: Instance, s: vec4<f32>) -> bool {
     return px < cf.size.z;
 }
 
+// Whether every edge of a chunk of feature edges is too small to show (edge_too_small in the drawing shader): the
+// widest of their faces, as near as the chunk's sphere comes, is under cf.size.w pixels.
+fn edge_small(it: Item, inst: Instance, s: vec4<f32>) -> bool {
+    if ((inst.flags & FLAG_LINE_EDGE) == 0u || cf.size.w <= 0.0 || it.edge_extent <= 0.0) {
+        return false;
+    }
+    let vp = cf.view_proj;
+    let w = (vp * vec4<f32>(s.xyz, 1.0)).w - s.w * length(vec3<f32>(vp[0].w, vp[1].w, vp[2].w));
+    if (w <= 1e-6) {
+        return false;
+    }
+    let m = inst.model;
+    let scale = max(length(m[0].xyz), max(length(m[1].xyz), length(m[2].xyz)));
+    let px = it.edge_extent * scale * length(vec3<f32>(vp[0].x, vp[1].x, vp[2].x)) / w * cf.size.x * 0.5;
+    return px < cf.size.w;
+}
+
 // One more far chunk of an edge instance: LINE_CHUNK plain lines, in the instance's slots from the last one down.
 fn emit_far(it: Item, inst: Instance) {
     let a = (cf.params.w + it.instance) * 4u;
@@ -1457,7 +1509,7 @@ fn cs_late(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocat
         if (it.kind != 0u) {
             // Lines are drawn once, after the faces, and occlude nothing: no history, and what is not behind
             // the early pass's depth is drawn now.
-            if ((inst.flags & FLAG_LINE_CULLED) != 0u && passes(it, inst, s) &&
+            if ((inst.flags & FLAG_LINE_CULLED) != 0u && passes(it, inst, s) && !edge_small(it, inst, s) &&
                 !((cf.params.y & 4u) != 0u && occluded(s))) {
                 if (edge_far(inst, s)) {
                     emit_far(it, inst);

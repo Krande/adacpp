@@ -1289,6 +1289,7 @@ void test_line_culling(NativeDevice &dev) {
     for (const int kind : {0, 1, 2, 3}) { // lines, wide lines, feature edges, wide feature edges
         Stage s(dev, -1, 1, -1, 1);
         s.perspective(2000, 30, kViewNear, kViewFar);
+        s.r.set_edge_min_face(0);       // the edges' faces here are a unit wide, a fraction of a pixel: see below
         const int nx = 1001, ny = 1000; // over the GPU culling threshold, as in test_occlusion
         std::vector<float> positions;
         std::vector<uint32_t> indices;
@@ -1396,6 +1397,29 @@ void test_line_culling(NativeDevice &dev) {
             s.r.set_edge_lod(48);
             s.draw();
             CHECK(check_image("plain lines again", true));
+        }
+        if (kind >= 2) {
+            // Edges whose faces are too small for a pixel to hold are left out, by the chunk where the GPU
+            // culls and one by one where it does not: the grid shows through, in its own colour.
+            s.r.set_edge_min_face(1.5f);
+            s.draw();
+            s.draw();
+            CHECK(check_image("faces too small", false));
+            CHECK(read_stats().line_chunks_drawn == 0);
+            s.r.set_culling(true, true, false);
+            s.draw();
+            CHECK(check_image("faces too small, drawn whole", false));
+            s.r.set_culling(true, true, true);
+            // Closer, the same faces are a few pixels wide and their edges are back.
+            s.perspective(300, 10, kViewNear, kViewFar);
+            s.draw();
+            s.draw();
+            CHECK(read_stats().line_chunks_drawn > 0);
+            s.perspective(2000, 30, kViewNear, kViewFar);
+            s.r.set_edge_min_face(0);
+            s.draw();
+            s.draw();
+            CHECK(check_image("every edge again", true));
         }
 
         // Zoomed in on the middle: the chunks out of view are not drawn either.

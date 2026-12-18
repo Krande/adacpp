@@ -1,4 +1,4 @@
-﻿#include "renderer.h"
+#include "renderer.h"
 
 #include <algorithm>
 #include <bit>
@@ -263,6 +263,7 @@ struct ClusterCull {
     float morph_extent; // max |morph displacement| over the cluster's vertices
     uint32_t triangles;
     uint32_t seg_first, seg_last; // the segments its triangles belong to (a contiguous run)
+    float edge_extent;            // a chunk of feature edges: how far the widest of their faces goes
 };
 
 struct Range {
@@ -1178,6 +1179,7 @@ struct Renderer::Impl {
     uint32_t tri_item_count = 0; // the triangle clusters
     bool line_items_dirty = true;
     float edge_far_px = 48.0f; // see Renderer::set_edge_lod
+    float edge_min_px = 1.5f;  // see Renderer::set_edge_min_face
     uint32_t tri_inst_count = 0;
     uint64_t scene_triangles = 0;
     BindGroupRef frame_bind_early, frame_bind_late, cull_bind_early, cull_bind_late, hzb_init_bind;
@@ -1565,6 +1567,10 @@ struct Renderer::Impl {
                 for (int k = 0; k < 3; ++k) {
                     lo[k] = std::min(lo[k], desc.positions[size_t(v) * 3 + k]);
                     hi[k] = std::max(hi[k], desc.positions[size_t(v) * 3 + k]);
+                }
+                if (desc.edge_faces) {
+                    const float *d = desc.edge_faces + size_t(v) * 3;
+                    cl.edge_extent = std::max(cl.edge_extent, std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
                 }
                 const uint32_t seg = prim[g.list_count + i];
                 cl.seg_first = std::min(cl.seg_first, seg);
@@ -2129,6 +2135,7 @@ struct Renderer::Impl {
             rec[12] = cl.seg_first;
             rec[13] = cl.seg_last;
             rec[14] = line;
+            std::memcpy(rec + 15, &cl.edge_extent, 4);
         };
         if (gpu_cull_dirty || lost) {
             std::vector<uint32_t> items(size_t(tri_item_count) * kItemWords, 0);
@@ -2533,6 +2540,7 @@ struct Renderer::Impl {
         frame[20] = fwd[0];
         frame[21] = fwd[1];
         frame[22] = fwd[2];
+        frame[23] = pick ? 0.0f : edge_min_px; // a pick's pixel is the whole of clip space: no telling sizes
         frame[24] = ambient;
         frame[25] = diffuse;
         frame[26] = pick ? 1.0f : float(std::max(target_w, 1u));
@@ -3471,6 +3479,7 @@ struct Renderer::Impl {
         frame[50] = item_count;
         frame[51] = uint32_t(order.size()); // where the far edge chunks' arguments start
         std::memcpy(frame + 46, &edge_far_px, 4);
+        std::memcpy(frame + 47, &edge_min_px, 4);
         wgpuQueueWriteBuffer(queue, cull_frame_buf.get(), 0, frame, sizeof(frame));
         write_args_template();
         const uint32_t zeros[kCounters] = {};
@@ -4036,6 +4045,10 @@ void Renderer::set_culling(bool frustum, bool cone, bool occlusion) {
     impl_->cull_frustum = frustum;
     impl_->cull_cone = cone;
     impl_->cull_occlusion = occlusion;
+}
+
+void Renderer::set_edge_min_face(float min_face_px) {
+    impl_->edge_min_px = min_face_px > 0.0f ? min_face_px : 0.0f; // NaN: off
 }
 
 void Renderer::set_edge_lod(float far_radius_px) {
