@@ -25,16 +25,17 @@ const validIfc = readFileSync(join(root, "files/my_test.ifc"));
 const enc = (s) => new TextEncoder().encode(s);
 
 const badSteps = {
-    garbage: enc("this is not a STEP file at all\n\x00\x01\x02"),
-    empty: new Uint8Array(0),
-    truncated: validStep.subarray(0, Math.floor(validStep.length / 2)),
-    header_only: enc("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('x'),'2;1');\nENDSEC;\nDATA;\n#1=CARTESIAN_POINT('',(0.,0.,"),
+    garbage : enc("this is not a STEP file at all\n\x00\x01\x02"),
+    empty : new Uint8Array(0),
+    truncated : validStep.subarray(0, Math.floor(validStep.length / 2)),
+    header_only :
+        enc("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('x'),'2;1');\nENDSEC;\nDATA;\n#1=CARTESIAN_POINT('',(0.,0.,"),
 };
 const badIfcs = {
-    garbage: enc("not an ifc file"),
-    empty: new Uint8Array(0),
-    truncated: validIfc.subarray(0, Math.floor(validIfc.length / 2)),
-    header_only: enc("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0."),
+    garbage : enc("not an ifc file"),
+    empty : new Uint8Array(0),
+    truncated : validIfc.subarray(0, Math.floor(validIfc.length / 2)),
+    header_only : enc("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0."),
 };
 
 let failures = 0;
@@ -46,9 +47,9 @@ const fail = (msg) => {
 // Run `fn`; classify as {ok:false, value} (an error value or a catchable throw) -- anything else is a bug.
 function attempt(fn) {
     try {
-        return {threw: false, value: fn()};
+        return {threw : false, value : fn()};
     } catch (e) {
-        return {threw: true, error: e};
+        return {threw : true, error : e};
     }
 }
 const isTrap = (e) => e instanceof WebAssembly.RuntimeError;
@@ -61,22 +62,31 @@ async function check(name, jsPath, bad, run, valid, isError) {
     const M = await (await import(jsPath)).default();
     try {
         M.FS.mkdir("/spill");
-    } catch {}
+    } catch {
+    }
     for (const [label, bytes] of Object.entries(bad)) {
         M.FS.writeFile("/bad.in", bytes);
         const r = attempt(() => run(M, "/bad.in", `/bad_${label}.out`));
-        if (r.threw && isTrap(r.error)) fail(`${name}/${label}: the module trapped (${r.error.message})`);
-        else if (!r.threw && label !== "truncated" && !isError(r.value)) fail(`${name}/${label}: returned ${r.value}, expected an error value`);
-        else console.log(`ok   ${name}/${label}: ${r.threw ? "threw " + String(r.error?.message ?? r.error).slice(0, 60) : "returned " + r.value}`);
+        if (r.threw && isTrap(r.error))
+            fail(`${name}/${label}: the module trapped (${r.error.message})`);
+        else if (!r.threw && label !== "truncated" && !isError(r.value))
+            fail(`${name}/${label}: returned ${r.value}, expected an error value`);
+        else
+            console.log(`ok   ${name}/${label}: ${
+                r.threw ? "threw " + String(r.error?.message ?? r.error).slice(0, 60) : "returned " + r.value}`);
         // the instance must still work
         const v = attempt(() => valid(M));
-        if (v.threw || isError(v.value)) fail(`${name}/${label}: a valid call after the bad one failed (${v.threw ? v.error : v.value})`);
+        if (v.threw || isError(v.value))
+            fail(`${name}/${label}: a valid call after the bad one failed (${v.threw ? v.error : v.value})`);
     }
     const missing = attempt(() => run(M, "/does/not/exist.in", "/missing.out"));
-    if (missing.threw ? isTrap(missing.error) : !isError(missing.value)) fail(`${name}/missing: ${missing.threw ? missing.error : missing.value}`);
-    else console.log(`ok   ${name}/missing file`);
+    if (missing.threw ? isTrap(missing.error) : !isError(missing.value))
+        fail(`${name}/missing: ${missing.threw ? missing.error : missing.value}`);
+    else
+        console.log(`ok   ${name}/missing file`);
     const v = attempt(() => valid(M));
-    if (v.threw || isError(v.value)) fail(`${name}: a valid call after the missing file failed`);
+    if (v.threw || isError(v.value))
+        fail(`${name}: a valid call after the missing file failed`);
     return M;
 }
 
@@ -84,46 +94,75 @@ const neg = (v) => v <= 0; // nothing converted (-1 on an I/O error, 0 when the 
 const zero = (v) => v <= 0;
 
 const stepM = await check(
-    "step-glb", stepJs, badSteps,
+    "step-glb",
+    stepJs,
+    badSteps,
     (M, i, o) => M.stepToGlb(i, o, "/spill", 2.0, 20.0, false),
-    (M) => { M.FS.writeFile("/v.stp", validStep); return M.stepToGlb("/v.stp", "/v.glb", "/spill", 2.0, 20.0, false); },
+    (M) => {
+        M.FS.writeFile("/v.stp", validStep);
+        return M.stepToGlb("/v.stp", "/v.glb", "/spill", 2.0, 20.0, false);
+    },
     neg,
 );
 if (stepM) {
     // the shard verbs have no number convention for a bad index: they must throw something catchable
     const r = attempt(() => stepM.StepGlbShard.prepare("/bad_garbage.in", "/idx.bin", 2));
-    if (r.threw && isTrap(r.error)) fail("step-glb/StepGlbShard.prepare trapped");
-    else console.log(`ok   step-glb/StepGlbShard.prepare on garbage: ${r.threw ? "threw" : "returned " + r.value}`);
+    if (r.threw && isTrap(r.error))
+        fail("step-glb/StepGlbShard.prepare trapped");
+    else
+        console.log(`ok   step-glb/StepGlbShard.prepare on garbage: ${r.threw ? "threw" : "returned " + r.value}`);
 }
 
 await check(
-    "ifc-glb", ifcJs, badIfcs,
+    "ifc-glb",
+    ifcJs,
+    badIfcs,
     (M, i, o) => M.ifcToGlb(i, o, "/spill", 2.0, 20.0, false),
-    (M) => { M.FS.writeFile("/v.ifc", validIfc); return M.ifcToGlb("/v.ifc", "/v.glb", "/spill", 2.0, 20.0, false); },
+    (M) => {
+        M.FS.writeFile("/v.ifc", validIfc);
+        return M.ifcToGlb("/v.ifc", "/v.glb", "/spill", 2.0, 20.0, false);
+    },
     neg,
 );
 const ifcM = await check(
-    "ifc-glb scanMembers", ifcJs, badIfcs,
+    "ifc-glb scanMembers",
+    ifcJs,
+    badIfcs,
     (M, i, o) => M.scanMembers(i, o),
-    (M) => { M.FS.writeFile("/v.ifc", validIfc); return M.scanMembers("/v.ifc", "/v.jsonl"); },
+    (M) => {
+        M.FS.writeFile("/v.ifc", validIfc);
+        return M.scanMembers("/v.ifc", "/v.jsonl");
+    },
     neg,
 );
 if (ifcM) {
     const r = attempt(() => ifcM.clashJoints("/bad_garbage.in", "/j.json", 0.01, 0.01));
-    if (r.threw ? isTrap(r.error) : !neg(r.value)) fail(`ifc-glb/clashJoints: ${r.threw ? r.error : r.value}`);
-    else console.log("ok   ifc-glb/clashJoints on garbage");
+    if (r.threw ? isTrap(r.error) : !neg(r.value))
+        fail(`ifc-glb/clashJoints: ${r.threw ? r.error : r.value}`);
+    else
+        console.log("ok   ifc-glb/clashJoints on garbage");
 }
 
 await check(
-    "brep-writer stepToIfc", brepJs, badSteps,
+    "brep-writer stepToIfc",
+    brepJs,
+    badSteps,
     (M, i, o) => M.stepToIfc(i, o, "IFC4X3_ADD2", 2.0, 20.0, 0),
-    (M) => { M.FS.writeFile("/v.stp", validStep); return M.stepToIfc("/v.stp", "/v.ifc", "IFC4X3_ADD2", 2.0, 20.0, 0); },
+    (M) => {
+        M.FS.writeFile("/v.stp", validStep);
+        return M.stepToIfc("/v.stp", "/v.ifc", "IFC4X3_ADD2", 2.0, 20.0, 0);
+    },
     zero,
 );
 await check(
-    "brep-writer ifcToStep", brepJs, badIfcs,
+    "brep-writer ifcToStep",
+    brepJs,
+    badIfcs,
     (M, i, o) => M.ifcToStep(i, o, 2.0, 20.0, 0),
-    (M) => { M.FS.writeFile("/v.ifc", validIfc); return M.ifcToStep("/v.ifc", "/v.stp", 2.0, 20.0, 0); },
+    (M) => {
+        M.FS.writeFile("/v.ifc", validIfc);
+        return M.ifcToStep("/v.ifc", "/v.stp", 2.0, 20.0, 0);
+    },
     zero,
 );
 

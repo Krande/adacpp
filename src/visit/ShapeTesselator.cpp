@@ -235,7 +235,7 @@ void ShapeTesselator::ComputeEdges() {
         Handle(Poly_Polygon3D) aPoly = BRep_Tool::Polygon3D(anEdge, aLoc);
 
         // Owned here until it is pushed on edgelist, so the skip path below cannot leak it.
-        std::unique_ptr<aedge> theEdge(new aedge{nullptr, 0});
+        auto theEdge = std::make_unique<aedge>(); // value-initialised: no buffer, no coords
         Standard_Integer nbNodesInFace;
 
         // edge triangulation successfull

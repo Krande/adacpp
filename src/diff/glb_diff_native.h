@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <system_error>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -526,7 +527,8 @@ inline std::vector<ElementSummary> summarize_glb_file(const std::string &path,
                                                       std::vector<float> *keep_tris = nullptr) {
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0)
-        throw std::runtime_error("cannot open GLB '" + path + "': " + std::strerror(errno));
+        throw std::runtime_error("cannot open GLB '" + path +
+                                 "': " + std::error_code(errno, std::generic_category()).message());
     struct stat st;
     if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
         ::close(fd);
@@ -536,7 +538,8 @@ inline std::vector<ElementSummary> summarize_glb_file(const std::string &path,
     void *m = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
     ::close(fd);
     if (m == MAP_FAILED)
-        throw std::runtime_error("cannot map GLB '" + path + "': " + std::strerror(errno));
+        throw std::runtime_error("cannot map GLB '" + path +
+                                 "': " + std::error_code(errno, std::generic_category()).message());
     ::madvise(m, sz, MADV_SEQUENTIAL);
     try {
         auto out = summarize_glb_buf((const unsigned char *) m, sz, keep, keep_tris, /*disk=*/true);
