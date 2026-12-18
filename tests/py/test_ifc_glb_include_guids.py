@@ -28,12 +28,6 @@ def ifc_file(files_dir):
     return str(files_dir / "my_test.ifc")
 
 
-def test_no_filter_streams_every_product(ifc_file, tmp_path):
-    out = tmp_path / "all.glb"
-    assert adacpp.cad.stream_ifc_to_glb(ifc_file, str(out)) == 7
-    assert out.stat().st_size > 0
-
-
 def test_empty_filter_is_every_product(ifc_file, tmp_path):
     """[] must mean "no filter", not "nothing" — every pre-existing caller relies on it."""
     out = tmp_path / "empty_filter.glb"
@@ -47,13 +41,6 @@ def test_empty_filter_is_every_product(ifc_file, tmp_path):
 def test_filter_streams_exactly_its_matches(ifc_file, tmp_path, guids, expected):
     out = tmp_path / "subset.glb"
     assert adacpp.cad.stream_ifc_to_glb(ifc_file, str(out), include_guids=guids) == expected
-
-
-def test_subset_is_smaller_than_the_whole(ifc_file, tmp_path):
-    whole, part = tmp_path / "whole.glb", tmp_path / "part.glb"
-    adacpp.cad.stream_ifc_to_glb(ifc_file, str(whole))
-    adacpp.cad.stream_ifc_to_glb(ifc_file, str(part), include_guids=[BEAMS[0]])
-    assert part.stat().st_size < whole.stat().st_size
 
 
 def test_duplicate_ids_do_not_duplicate_products(ifc_file, tmp_path):

@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 import adacpp.cad as C
 
@@ -29,12 +30,7 @@ def test_mesh_spike_clean_mesh_scores_low():
 
 def test_mesh_spike_stats_matches_mesh_method_on_stream(files_dir):
     # The free function and the Mesh.spike_stats method must agree on a real tessellated geom.
-    import pathlib
-
-    ifcs = sorted(pathlib.Path(files_dir).rglob("with_arc_boundary.ifc"))
-    if not ifcs:
-        return  # fixture not present in this checkout
-    st = C.IfcNgeomStream(str(ifcs[0]))
+    st = C.IfcNgeomStream(str(files_dir / "my_test.ifc"))
     for nbytes, _meta in st:
         m = C.tessellate_stream(bytes(nbytes), "libtess2", 0.0, 10.0, {}, 1, 0.0)
         idx = np.asarray(m.indices)
@@ -44,3 +40,5 @@ def test_mesh_spike_stats_matches_mesh_method_on_stream(files_dir):
         free = C.mesh_spike_stats(np.asarray(m.positions), idx, 8.0, 4.0)
         assert method == free
         break
+    else:
+        pytest.fail("no product in the fixture tessellated")

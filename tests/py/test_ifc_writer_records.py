@@ -371,7 +371,8 @@ def _bbox(f, ent):
 
 
 def test_probe():
-    assert cad.ifc_writer_records_version() >= 1
+    # level 4: the curve/half-space/grid/alignment records tested at the end of this file
+    assert cad.ifc_writer_records_version() >= 4
     assert cad.ifc_member_records_version() >= 1
 
 
@@ -840,10 +841,6 @@ def beams_written(tmp_path_factory):
     return path
 
 
-def test_probe_level_2():
-    assert cad.ifc_writer_records_version() >= 2
-
-
 @pytest.mark.parametrize("schema", ["IFC4X3_ADD2", "IFC4"])
 def test_level2_schema_validation_clean(tmp_path, schema):
     import ifcopenshell.validate
@@ -1100,10 +1097,6 @@ def l3_written(tmp_path_factory, spline_blob):
     m["groups"], m["types"], m["relations"] = [], [], []
     stats = cad.stream_ngeom_to_ifc(_l3_records(spline_blob), str(path), model=m, strict=True)
     return path, stats
-
-
-def test_probe_level_3():
-    assert cad.ifc_writer_records_version() >= 3
 
 
 @pytest.mark.parametrize("schema", ["IFC4X3_ADD2", "IFC4"])
@@ -1373,10 +1366,6 @@ def l4_written(tmp_path_factory, box_blob):
     path = tmp_path_factory.mktemp("l4") / "l4.ifc"
     stats = cad.stream_ngeom_to_ifc(_l4_records(box_blob), str(path), model=_l4_model(), strict=True)
     return path, stats
-
-
-def test_probe_level_4():
-    assert cad.ifc_writer_records_version() >= 4
 
 
 @pytest.mark.parametrize("schema", ["IFC4X3_ADD2", "IFC4"])

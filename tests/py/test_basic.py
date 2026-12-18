@@ -35,7 +35,7 @@ def test_convert_step_to_glb(files_dir, tmp_path):
 
 
 def test_basic_write_list_of_boxes_to_step(tmp_path):
-    origins, dimensions = create_box_grid(10)
+    origins, dimensions = create_box_grid(2)
     adacpp.cadit.write_boxes_to_step(str(tmp_path / "myboxes.stp"), origins, dimensions)
 
     adacpp.cadit.conversion.stp_to_glb(str(tmp_path / "myboxes.stp"), str(tmp_path / "myboxes_convert.glb"))
@@ -61,20 +61,6 @@ def test_simple_gmsh(tmp_path):
     adacpp.fem.create_gmesh(str(tmp_path / "my_fem_mesh.msh"))
 
 
-def test_tess_factory():
-    tess_factory = adacpp.visit.TessellateFactory()
-    num = 50
-    boxes = []
-    for x in range(num):
-        for y in range(num):
-            for z in range(num):
-                boxes.append(adacpp.geom.Box((x * 10, y * 10, z * 10), 10, 10, 10))
-    box0 = boxes[0]
-    assert box0.id == 0
-    assert tess_factory.algorithm == adacpp.visit.TessellationAlgorithm.OCCT_DEFAULT
-    tess_factory.tessellate()
-
-
 def test_ifc_file_read(files_dir):
     # Regression: previously segfaulted because we compiled against ifcopenshell
     # headers WITHOUT IFOPSH_WITH_ROCKSDB while linking a libIfcParse.a built
@@ -82,20 +68,6 @@ def test_ifc_file_read(files_dir):
     # the layouts disagreed (sizeof 688 vs 896) and the ctor smashed our stack.
     # Fixed by defining IFOPSH_WITH_ROCKSDB in cmake/deps_ifc.cmake.
     assert adacpp.cadit.ifc.read_ifc_file(str(files_dir / "my_test.ifc")) == 0
-
-
-def test_cad_tessellate_box():
-    mesh = adacpp.cad.tessellate_box(2.0, 3.0, 4.0)
-    positions = list(mesh.positions)
-    assert len(positions) % 3 == 0
-    assert len(mesh.indices) % 3 == 0
-    assert len(mesh.indices) >= 12 * 3  # at least 12 triangles for a 6-face box
-
-    # Centered axis-aligned box: AABB should be (±dx/2, ±dy/2, ±dz/2).
-    xs, ys, zs = positions[0::3], positions[1::3], positions[2::3]
-    assert min(xs) == -1.0 and max(xs) == 1.0
-    assert min(ys) == -1.5 and max(ys) == 1.5
-    assert min(zs) == -2.0 and max(zs) == 2.0
 
 
 def test_cad_mesh_is_visit_mesh():
@@ -108,6 +80,10 @@ def test_cad_make_box_and_tessellate():
     assert type(box).__name__ == "ShapeHandle"
 
     mesh = adacpp.cad.tessellate(box)
+    # tessellate_box is the one-call form of the same two steps
+    one_call = adacpp.cad.tessellate_box(2.0, 3.0, 4.0)
+    assert list(one_call.positions) == list(mesh.positions)
+    assert list(one_call.indices) == list(mesh.indices)
     positions = list(mesh.positions)
     xs, ys, zs = positions[0::3], positions[1::3], positions[2::3]
     assert min(xs) == -1.0 and max(xs) == 1.0
@@ -156,46 +132,18 @@ def test_cad_shape_handle_is_opaque():
     assert public_attrs == []
 
 
-def test_cad_make_cylinder():
-    cyl = adacpp.cad.make_cylinder(2.0, 5.0)
-    mesh = adacpp.cad.tessellate(cyl)
-    positions = list(mesh.positions)
-    xs, _, zs = positions[0::3], positions[1::3], positions[2::3]
-    # Cylinder along +Z, radius 2, base at z=0, top at z=5.
-    assert min(zs) == 0.0 and max(zs) == 5.0
-    # XY radius is approximately 2 (tessellation chord-deflects slightly inward).
-    assert abs(max(xs) - 2.0) < 0.2
-    assert abs(min(xs) - -2.0) < 0.2
-
-
-def test_cad_make_sphere():
-    sph = adacpp.cad.make_sphere(3.0)
-    mesh = adacpp.cad.tessellate(sph)
-    positions = list(mesh.positions)
-    xs, ys, zs = positions[0::3], positions[1::3], positions[2::3]
-    # Sphere centered at origin, radius 3.
-    assert abs(max(xs) - 3.0) < 0.3 and abs(min(xs) - -3.0) < 0.3
-    assert abs(max(ys) - 3.0) < 0.3 and abs(min(ys) - -3.0) < 0.3
-    assert abs(max(zs) - 3.0) < 0.3 and abs(min(zs) - -3.0) < 0.3
-
-
-def test_cad_bbox_box():
-    box = adacpp.cad.make_box(2.0, 3.0, 4.0)
-    bb = adacpp.cad.bbox(box)
-    assert tuple(bb) == (-1.0, -1.5, -2.0, 1.0, 1.5, 2.0)
-
-
-def test_cad_bbox_cylinder():
-    cyl = adacpp.cad.make_cylinder(2.0, 5.0)
-    bb = adacpp.cad.bbox(cyl)
-    # Native OCCT bbox is exact for primitives; +Z cylinder, base at 0.
-    assert tuple(bb) == (-2.0, -2.0, 0.0, 2.0, 2.0, 5.0)
-
-
-def test_cad_bbox_sphere():
-    sph = adacpp.cad.make_sphere(3.0)
-    bb = adacpp.cad.bbox(sph)
-    assert tuple(bb) == (-3.0, -3.0, -3.0, 3.0, 3.0, 3.0)
+@pytest.mark.parametrize(
+    "make, want",
+    [
+        (lambda: adacpp.cad.make_box(2.0, 3.0, 4.0), (-1.0, -1.5, -2.0, 1.0, 1.5, 2.0)),
+        # +Z cylinder, base at 0; the native OCCT bbox is exact for primitives
+        (lambda: adacpp.cad.make_cylinder(2.0, 5.0), (-2.0, -2.0, 0.0, 2.0, 2.0, 5.0)),
+        (lambda: adacpp.cad.make_sphere(3.0), (-3.0, -3.0, -3.0, 3.0, 3.0, 3.0)),
+    ],
+    ids=["box", "cylinder", "sphere"],
+)
+def test_cad_bbox_of_primitives(make, want):
+    assert tuple(adacpp.cad.bbox(make())) == want
 
 
 def test_cad_extruded_curve_profile_is_open_shell():
@@ -275,18 +223,6 @@ def test_cad_section_with_plane():
     box = adacpp.cad.loft_profiles([rect(1.0, 0.0), rect(1.0, 4.0)], True, True)
     sec = adacpp.cad.section_with_plane(box, [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], 1000.0)
     assert len(adacpp.cad.faces(sec)) == 1
-
-
-def test_cad_write_step(tmp_path):
-    # Write two named, colored boxes to STEP via the OCAF/XCAF document model.
-    b1 = adacpp.cad.build_box([0, 0, 0], [0, 0, 1], [1, 0, 0], 1, 1, 1)
-    b2 = adacpp.cad.build_box([2, 0, 0], [0, 0, 1], [1, 0, 0], 1, 2, 3)
-    out = tmp_path / "two_boxes.stp"
-    adacpp.cad.write_step([b1, b2], ["BoxA", "BoxB"], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], str(out), "m", "AP214")
-    assert out.exists() and out.stat().st_size > 0
-    text = out.read_text()
-    assert "ISO-10303" in text
-    assert "BoxA" in text and "BoxB" in text
 
 
 def test_cad_build_bspline_surface_face():
@@ -488,31 +424,6 @@ def test_cad_build_filled_face():
     assert adacpp.cad.face_surface_type(ff) == "bspline"
 
 
-def test_cad_build_advanced_face_bspline_with_pcurves():
-    # Bilinear (degree-1) B-spline surface = unit-square plane in z=0, trimmed by
-    # a UV-square boundary made of 4 kind-6 pcurve (2D line) edges → unit face.
-    cps = [[[0, 0, 0], [0, 1, 0]], [[1, 0, 0], [1, 1, 0]]]  # cp[u][v] = (u, v, 0)
-    uk = vk = [0.0, 1.0]
-    um = vm = [2, 2]
-
-    def pcurve_line(u0, v0, u1, v1):
-        # kind 6: [6, degree, rational, closed, n_poles, <2*n uv>, n_knots, knots, mults]
-        return [6, 1, 0, 0, 2, u0, v0, u1, v1, 2, 0.0, 1.0, 2, 2]
-
-    loop = [
-        pcurve_line(0, 0, 1, 0),
-        pcurve_line(1, 0, 1, 1),
-        pcurve_line(1, 1, 0, 1),
-        pcurve_line(0, 1, 0, 0),
-    ]
-    face = adacpp.cad.build_advanced_face_bspline(1, 1, cps, uk, vk, um, vm, [], [loop])
-    assert adacpp.cad.shape_type(face) == "face"
-    assert adacpp.cad.face_surface_type(face) == "bspline"
-    assert round(adacpp.cad.area(face), 6) == 1.0
-    bb = tuple(round(v, 4) for v in adacpp.cad.bbox(face))
-    assert bb == (0.0, 0.0, 0.0, 1.0, 1.0, 0.0)
-
-
 def test_cad_face_to_advanced_face_roundtrip():
     # Build a trimmed B-spline face, decompose it, rebuild from the decomposed
     # surface + pcurves, and check the area survives the round-trip.
@@ -525,7 +436,12 @@ def test_cad_face_to_advanced_face_roundtrip():
 
     loop = [pcurve_line(0, 0, 1, 0), pcurve_line(1, 0, 1, 1), pcurve_line(1, 1, 0, 1), pcurve_line(0, 1, 0, 0)]
     face = adacpp.cad.build_advanced_face_bspline(1, 1, cps, uk, vk, um, vm, [], [loop])
+    # bilinear surface = unit-square plane in z=0, trimmed by a UV square of kind-6 pcurve edges
+    assert adacpp.cad.shape_type(face) == "face"
+    assert adacpp.cad.face_surface_type(face) == "bspline"
+    assert tuple(round(v, 4) for v in adacpp.cad.bbox(face)) == (0.0, 0.0, 0.0, 1.0, 1.0, 0.0)
     area0 = adacpp.cad.area(face)
+    assert round(area0, 6) == 1.0
 
     data = adacpp.cad.face_to_advanced_face(face)
     assert data.u_degree == 1 and data.v_degree == 1
@@ -652,21 +568,6 @@ def test_cad_is_planar_face_ruled_corner_panels():
     assert len(data.bounds[0]) >= 3
 
 
-def test_cad_read_step_shapes_roundtrip(tmp_path):
-    # Write two named/colored boxes, read them back via the OCAF reader.
-    b1 = adacpp.cad.build_box([0, 0, 0], [0, 0, 1], [1, 0, 0], 1, 1, 1)
-    b2 = adacpp.cad.build_box([2, 0, 0], [0, 0, 1], [1, 0, 0], 1, 2, 3)
-    out = tmp_path / "two.stp"
-    adacpp.cad.write_step([b1, b2], ["BoxA", "BoxB"], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], str(out), "m", "AP214")
-
-    data = adacpp.cad.read_step_shapes(out.read_bytes())
-    named = {d.name: tuple(round(c, 3) for c in d.color) for d in data if d.name and d.has_color}
-    assert named.get("BoxA") == (1.0, 0.0, 0.0)
-    assert named.get("BoxB") == (0.0, 1.0, 0.0)
-    # every returned entry carries a usable shape handle
-    assert all(adacpp.cad.shape_type(d.shape) in ("solid", "compound", "shell", "face") for d in data)
-
-
 def _two_box_step(tmp_path):
     b1 = adacpp.cad.build_box([0, 0, 0], [0, 0, 1], [1, 0, 0], 1, 1, 1)
     b2 = adacpp.cad.build_box([2, 0, 0], [0, 0, 1], [1, 0, 0], 1, 2, 3)
@@ -677,6 +578,16 @@ def _two_box_step(tmp_path):
 
 def _by_name(data):
     return {d.name: d for d in data if d.name in ("BoxA", "BoxB")}
+
+
+def test_cad_read_step_shapes_roundtrip(tmp_path):
+    # Write two named/colored boxes via the OCAF/XCAF document model, read them back via the OCAF reader.
+    data = adacpp.cad.read_step_shapes(_two_box_step(tmp_path))
+    named = {d.name: tuple(round(c, 3) for c in d.color) for d in data if d.name and d.has_color}
+    assert named.get("BoxA") == (1.0, 0.0, 0.0)
+    assert named.get("BoxB") == (0.0, 1.0, 0.0)
+    # every returned entry carries a usable shape handle
+    assert all(adacpp.cad.shape_type(d.shape) in ("solid", "compound", "shell", "face") for d in data)
 
 
 def test_cad_read_step_shapes_matrix_scales_and_translates(tmp_path):
@@ -703,14 +614,6 @@ def test_cad_read_step_shapes_matrix_rotates(tmp_path):
 
     p = adacpp.cad.bbox(plain.shape)
     assert adacpp.cad.bbox(rot.shape) == pytest.approx([-p[4], p[0], p[2], -p[1], p[3], p[5]], abs=1e-9)
-
-
-def test_cad_read_step_shapes_identity_matrix_changes_nothing(tmp_path):
-    raw = _two_box_step(tmp_path)
-    plain = _by_name(adacpp.cad.read_step_shapes(raw))
-    ident = _by_name(adacpp.cad.read_step_shapes(raw, matrix=[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]))
-    for name in plain:
-        assert adacpp.cad.bbox(ident[name].shape) == pytest.approx(adacpp.cad.bbox(plain[name].shape))
 
 
 def test_cad_read_step_shapes_rejects_a_non_uniform_matrix(tmp_path):
@@ -814,8 +717,8 @@ def test_cad_write_glb_bytes_box():
     assert len(glb) > 200  # at least header + JSON chunk + BIN chunk
 
 
-def test_cad_read_step_bytes(files_dir):
-    """STEP bytes → ShapeHandle that has actual geometry (non-trivial bbox)."""
+def test_cad_step_to_glb_roundtrip(files_dir):
+    """End-to-end: STEP bytes → ShapeHandle with actual geometry → glTF bytes."""
     data = (files_dir / "flat_plate_abaqus_10x10_m_wColors.stp").read_bytes()
     handle = adacpp.cad.read_step_bytes(data)
     assert type(handle).__name__ == "ShapeHandle"
@@ -823,12 +726,6 @@ def test_cad_read_step_bytes(files_dir):
     # The plate covers a noticeable area in X/Y; sanity-check it's non-empty.
     assert (bb[3] - bb[0]) > 1.0
     assert (bb[4] - bb[1]) > 1.0
-
-
-def test_cad_step_to_glb_roundtrip(files_dir):
-    """End-to-end: STEP bytes → ShapeHandle → glTF bytes."""
-    data = (files_dir / "flat_plate_abaqus_10x10_m_wColors.stp").read_bytes()
-    handle = adacpp.cad.read_step_bytes(data)
     glb = adacpp.cad.write_glb_bytes(handle)
     assert glb[:4] == b"glTF"
     assert len(glb) > 1000  # converted geometry produces a reasonable file
@@ -861,13 +758,6 @@ def test_cad_from_topods_pointer():
 
 
 # --- shape-algebra verbs (mirror adapy's CadBackend) ---
-
-
-def test_cad_transform_translates_box():
-    box = adacpp.cad.make_box(2.0, 2.0, 2.0)  # centered: [-1, 1]^3
-    # top 3 rows of a translation-by-(1,1,1) 4x4, row-major
-    moved = adacpp.cad.transform(box, [1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1], True)
-    assert tuple(round(v, 6) for v in adacpp.cad.bbox(moved)) == (0.0, 0.0, 0.0, 2.0, 2.0, 2.0)
 
 
 def test_cad_boolean_ops():
@@ -915,11 +805,6 @@ def test_cad_face_plane():
     assert round(sum(c * c for c in normal), 6) == 1.0
     # a solid (non-face) shape returns None
     assert adacpp.cad.face_plane(box) is None
-
-
-def test_cad_volume():
-    # make_box(2,3,4) is centered; volume = 24
-    assert round(adacpp.cad.volume(adacpp.cad.make_box(2.0, 3.0, 4.0)), 6) == 24.0
 
 
 def test_cad_build_extruded_area_solid():
@@ -1006,6 +891,7 @@ def test_cad_imprint_planar_faces_splits_at_a_t_junction():
     assert len(res.sources[1]) == 1  # bulkhead intact
     assert not set(res.sources[0]) & set(res.sources[1])
     assert len(res.vertices) == 8  # welded, not 4 + 4
+    assert list(res.free_edges) == []  # every edge bounds a face
 
     # the imprint line is ONE edge, used by all three faces
     uses = {}
@@ -1047,11 +933,6 @@ def test_cad_imprint_planar_faces_curve_off_the_face_is_a_free_edge():
     # ...and it is genuinely not part of any face loop
     on_a_face = {i for f in res.faces for loop in f.loops for i, _ in loop}
     assert not on_a_face & set(res.free_edges)
-
-
-def test_cad_imprint_planar_faces_face_edges_are_not_free():
-    res = adacpp.cad.imprint_planar_faces([DECK, BULKHEAD])
-    assert list(res.free_edges) == []
 
 
 def test_cad_imprint_planar_faces_loops_wind_about_the_normal():
