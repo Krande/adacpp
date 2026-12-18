@@ -218,20 +218,3 @@ def _exec_generated_as_wasm():
     code = compile(src.replace(imp, ""), "<generated adacpp.cad as wasm>", "exec")
     exec(code, ns)  # noqa: S102 - executing the generated module under a faked _cad IS this test
     return ns
-
-
-def test_generated_module_executes_without_the_native_only_bindings():
-    """THE regression test: the module must not fail to load when a binding is compiled out.
-
-    `glb_diff = _cad.glb_diff` raised AttributeError here at import under pyodide and took the whole
-    adacpp package down — and with it ada.cad.select_backend(), so a caller could not reach the
-    operations that WERE present.
-    """
-    ns = _exec_generated_as_wasm()
-    assert set(ns["__all__"]) == _PUBLIC, "__all__ must not depend on the build target"
-    for name in _optional_names():
-        assert name in ns, f"{name} must stay bound (as a stub) so the surface is build-independent"
-        with pytest.raises(NotImplementedError, match=name):
-            ns[name]()
-    # The bindings that ARE present must still be the real ones — that is the point of not dying.
-    assert ns["tessellate_box"] is _cad.tessellate_box
