@@ -29,6 +29,7 @@
 #include "ifc_glb_shard.h"
 #include "ifc_member_scan.h"
 #include "ifc_to_glb_stream.h"
+#include "wasm_guard.h"
 
 namespace {
 
@@ -37,7 +38,9 @@ namespace {
 // the IFC file's unit scale (viewer default), like the native/nanobind path.
 long ifc_to_glb(const std::string &in_path, const std::string &out_path, const std::string &spill_dir,
                 double deflection, double angular_deg, bool meshopt) {
-    return adacpp::stream_ifc_to_glb(in_path, out_path, deflection, angular_deg, meshopt, spill_dir);
+    return adacpp::guard_failure_code("ifcToGlb", -1, [&] {
+        return adacpp::stream_ifc_to_glb(in_path, out_path, deflection, angular_deg, meshopt, spill_dir);
+    });
 }
 
 // Scan the IFC's MEMBERS -- beams and plates, their sections, axes, outlines, placements and
@@ -54,7 +57,8 @@ long ifc_to_glb(const std::string &in_path, const std::string &out_path, const s
 // the scan's streaming property on both sides. Point `out_path` at OPFS and nothing has to fit the
 // wasm heap.
 long ifc_scan_members(const std::string &in_path, const std::string &out_path) {
-    return adacpp::ifc_read::write_members_jsonl(in_path, out_path);
+    return adacpp::guard_failure_code("scanMembers", -1,
+                                      [&] { return adacpp::ifc_read::write_members_jsonl(in_path, out_path); });
 }
 
 // A whole clash check -- read the IFC, find the beam-to-beam joints, classify them -- written to
@@ -65,7 +69,9 @@ long ifc_scan_members(const std::string &in_path, const std::string &out_path) {
 // it -- the rules ARE the compiled ones the worker runs, through the same header.
 long ifc_clash_joints(const std::string &in_path, const std::string &out_path, double out_of_plane_tol,
                       double point_tol) {
-    return adacpp::ifc_read::write_beam_joints_json(in_path, out_path, out_of_plane_tol, point_tol);
+    return adacpp::guard_failure_code("clashJoints", -1, [&] {
+        return adacpp::ifc_read::write_beam_joints_json(in_path, out_path, out_of_plane_tol, point_tol);
+    });
 }
 
 } // namespace

@@ -62,10 +62,8 @@ def test_report_follows_the_subset_filter(ifc_plate_cut_to_nothing, tmp_path):
 def test_a_failed_run_leaves_no_stale_report(ifc_plate_cut_to_nothing, tmp_path):
     adacpp.cad.stream_ifc_to_glb(ifc_plate_cut_to_nothing, str(tmp_path / "cut.glb"))
     assert adacpp.cad.last_stream_ifc_to_glb_report()["dropped"]
-    assert (
+    with pytest.raises(RuntimeError, match="include_guids"):
         adacpp.cad.stream_ifc_to_glb(
             ifc_plate_cut_to_nothing, str(tmp_path / "x.glb"), include_guids=["NOTAREALGUID0000000000"]
         )
-        == -1
-    )
     assert adacpp.cad.last_stream_ifc_to_glb_report()["dropped"] == []

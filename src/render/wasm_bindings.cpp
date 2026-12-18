@@ -9,6 +9,7 @@
 
 #include <array>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -29,7 +30,9 @@ template <typename T> const T *ptr(uintptr_t p) {
 WGPUTextureFormat parse_format(const std::string &f) {
     if (f == "rgba8unorm")
         return WGPUTextureFormat_RGBA8Unorm;
-    return WGPUTextureFormat_BGRA8Unorm;
+    if (f == "bgra8unorm")
+        return WGPUTextureFormat_BGRA8Unorm;
+    throw std::invalid_argument("unsupported texture format '" + f + "' (expected 'rgba8unorm' or 'bgra8unorm')");
 }
 
 // A JS typed array holding a copy of `data` (a view of the heap would dangle once `data` goes).

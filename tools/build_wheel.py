@@ -7,7 +7,7 @@ Layout consumed:
     ...
 
 Layout produced:
-    dist/ada_cpp-<version>-cp312-cp312-emscripten_3_1_58_wasm32.whl
+    dist/ada_cpp-<version>-cp313-cp313-pyodide_2025_0_wasm32.whl
 
 Usage:
     python tools/build_wheel.py <staged_dir> <out_dir>

@@ -74,7 +74,7 @@ option(BUILD_PYTHON "Build the project for Python" ON)
 option(BUILD_STP2GLB "Build the STP2GLB executable" ON)
 option(BUILD_STP2GLB_TESTING "Build the testing tree." OFF)
 option(
-    BUILD_DEBUG_TESTS
+    BUILD_DEBUG_TESTING
     "Build the testing tree used primarily for debugging."
     OFF
 )

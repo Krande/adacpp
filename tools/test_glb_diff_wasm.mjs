@@ -25,5 +25,9 @@ if (!scene || !ref) {
 const m = await createAdacppGlbDiff();
 const u8 = (f) => new Uint8Array(fs.readFileSync(f));
 const r = m.diffGlb(u8(scene), u8(ref), mode, 1e-3, 0xd50000ff);
+if (r.error) {
+    console.error("diffGlb error:", r.error);
+    process.exit(1);
+}
 console.log("counts:", JSON.stringify(r.counts));
 console.log("ops:", r.ops.length, "overlay bytes:", r.overlay.length);
