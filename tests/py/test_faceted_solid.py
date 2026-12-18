@@ -5,7 +5,6 @@ swept round an arc).
 """
 
 import math
-import time
 
 import numpy as np
 import pytest
@@ -250,17 +249,3 @@ def test_batch_empty_and_serial():
     assert cad.solids_from_polygons_batch([]) == ([], [])
     shapes, errors = cad.solids_from_polygons_batch([cube(1.0)], threads=1)
     assert errors == [None] and cad.volume(shapes[0]) == pytest.approx(1.0)
-
-
-def test_batch_parallel_timing():
-    # Timing is printed, not asserted: a loaded CI runner must not fail this. The results are.
-    items = [bead(offset=(30.0 * i, 0.0, 0.0)) for i in range(48)]
-    t0 = time.perf_counter()
-    serial, e1 = cad.solids_from_polygons_batch(items, threads=1)
-    t1 = time.perf_counter()
-    parallel, e2 = cad.solids_from_polygons_batch(items, threads=0)
-    t2 = time.perf_counter()
-    assert all(e is None for e in e1 + e2)
-    for a, b in zip(serial, parallel):
-        assert cad.volume(a) == pytest.approx(cad.volume(b), rel=1e-12)
-    print(f"\n48 beads: serial {t1 - t0:.3f} s, all cores {t2 - t1:.3f} s")

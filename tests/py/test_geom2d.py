@@ -1,5 +1,8 @@
-"""adacpp.geom2d: known answers worked out by hand (see tests/geom2d/test_geom2d.cpp for the C++ side),
-plus the Python facade's input handling and the canonical result form."""
+"""adacpp.geom2d through the Python facade: every verb reaches the core, the facade's input handling,
+the canonical result form and its errors.
+
+The known answers themselves (touching, collinear and holed operands, winding, joins, ...) are worked
+out by hand in tests/geom2d/test_geom2d.cpp, which CI runs natively and compiled to wasm."""
 
 from __future__ import annotations
 
@@ -44,49 +47,6 @@ def test_results_are_float64_contiguous_arrays():
     (ring,) = poly
     assert isinstance(ring, np.ndarray) and ring.dtype == np.float64 and ring.shape == (4, 2)
     assert ring.flags.c_contiguous
-
-
-def test_touching_and_disjoint():
-    a = box(0, 0, 1, 1)
-    assert as_lists(g2.union(a, box(1, 0, 2, 1))) == lists(box(0, 0, 2, 1))
-    assert g2.intersection(a, box(1, 0, 2, 1)) == []
-    assert as_lists(g2.union(a, box(1, 1, 2, 2))) == lists(box(0, 0, 1, 1), box(1, 1, 2, 2))
-    assert as_lists(g2.union(box(5, 0, 6, 1), a)) == lists(box(0, 0, 1, 1), box(5, 0, 6, 1))
-    assert as_lists(g2.difference(a, box(5, 0, 6, 1))) == lists(a)
-    assert as_lists(g2.union(a, [])) == lists(a)
-
-
-def test_collinear_overlap():
-    a, b = box(0, 0, 2, 1), box(1, 0, 3, 1)
-    assert as_lists(g2.union(a, b)) == lists(box(0, 0, 3, 1))
-    assert as_lists(g2.intersection(a, b)) == lists(box(1, 0, 2, 1))
-    assert as_lists(g2.xor(a, b)) == lists(box(0, 0, 1, 1), box(2, 0, 3, 1))
-    assert as_lists(g2.union(a, box(1, 0, 3, 2))) == lists([[(0, 0), (3, 0), (3, 2), (1, 2), (1, 1), (0, 1)]])
-
-
-def test_polygon_with_hole():
-    # [0,4]^2 minus [1,3]^2, the hole given CCW and closed: area 12.
-    p = [box(0, 0, 4, 4)[0], [(1, 1), (3, 1), (3, 3), (1, 3), (1, 1)]]
-    canon = [box(0, 0, 4, 4)[0], [(1, 1), (1, 3), (3, 3), (3, 1)]]
-    assert g2.area(p) == pytest.approx(12)
-    assert as_lists(g2.union_all([p])) == lists(canon)
-    # an island inside the hole is its own polygon
-    assert as_lists(g2.union(p, box(1.5, 1.5, 2.5, 2.5))) == lists(canon, box(1.5, 1.5, 2.5, 2.5))
-    # [2,4]^2 - [2,3]^2: an L of area 3
-    assert as_lists(g2.intersection(p, box(2, 2, 5, 5))) == lists([[(2, 3), (3, 3), (3, 2), (4, 2), (4, 4), (2, 4)]])
-    cut = g2.difference(p, box(-1, 1.5, 5, 2.5))
-    assert [g2.area(c) for c in cut] == pytest.approx([5, 5])
-
-
-def test_operand_is_the_union_of_its_polygons():
-    a = [box(0, 0, 2, 2), box(1, 0, 3, 2)]
-    assert as_lists(g2.union_all(a)) == lists(box(0, 0, 3, 2))
-    assert as_lists(g2.intersection(a, box(1, 1, 4, 4))) == lists(box(1, 1, 3, 2))
-
-
-def test_winding_and_start_vertex_do_not_matter():
-    cw = [[[(2, 2), (2, 0), (0, 0), (0, 2)]], [[(3, 0), (1, 0), (1, 2), (3, 2)]]]
-    assert as_lists(g2.union_all(cw)) == as_lists(g2.union_all([box(0, 0, 2, 2), box(1, 0, 3, 2)]))
 
 
 def test_input_forms():
@@ -135,16 +95,7 @@ def test_offset_square_per_join():
                     np.clip(-ring[:, 1], 0, None) + np.clip(ring[:, 1] - 1, 0, None))  # fmt: skip
     assert dist == pytest.approx(np.full(len(ring), d), abs=2e-8)
     assert len(g2.offset(sq, d, arc_tolerance=0.01)[0][0]) < len(ring)
-
-
-def test_offset_shrink_and_holes():
-    sq, d = box(0, 0, 1, 1), 0.25
-    for join in ("round", "miter", "square", "bevel"):
-        assert as_lists(g2.offset(sq, -d, join=join)) == lists(box(d, d, 1 - d, 1 - d))
     assert g2.offset(sq, -0.6) == []
-    p = [box(0, 0, 4, 4)[0], box(1, 1, 3, 3)[0]]
-    assert g2.area(g2.offset(p, d, join="miter")) == pytest.approx(18)
-    assert as_lists(g2.offset(p, 1.0, join="miter")) == lists(box(-1, -1, 5, 5))
     with pytest.raises(ValueError):
         g2.offset(sq, 1.0, join="pointy")
 
