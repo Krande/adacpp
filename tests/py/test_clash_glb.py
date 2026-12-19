@@ -170,6 +170,123 @@ def test_bytes_that_are_not_a_glb_raise(bad, match):
         clash.find_glb_contacts(bad)
 
 
+def _set_json(data: bytes, fn) -> bytes:
+    """A GLB with its JSON chunk edited by ``fn`` (re-padded, lengths fixed up)."""
+    (jlen,) = struct.unpack_from("<I", data, 12)
+    doc = json.loads(data[20 : 20 + jlen])
+    fn(doc)
+    js = json.dumps(doc).encode()
+    js += b" " * (-len(js) % 4)
+    rest = data[20 + jlen :]
+    return (
+        struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(js) + len(rest))
+        + struct.pack("<I4s", len(js), b"JSON")
+        + js
+        + rest
+    )
+
+
+def _prim(j):
+    return j["meshes"][0]["primitives"][0]
+
+
+def _first_ranges(j):
+    return j["scenes"][0]["extras"]["draw_ranges_node0"]
+
+
+@pytest.mark.parametrize(
+    "make, reason",
+    [
+        (lambda d: b"XXXX" + d[4:], "bad magic"),
+        (lambda d: d[:10], "too short"),
+        (lambda d: d[:30], "JSON chunk"),
+        (lambda d: d[:-10], "BIN chunk"),
+        (lambda d: d[:20] + b"{not json" + d[29:], "does not parse"),
+        (lambda d: _set_json(d, lambda j: _prim(j).update(indices=99)), "index accessor index 99"),
+        (lambda d: _set_json(d, lambda j: j["accessors"][0].update(bufferView=99)), "bufferView index 99"),
+        (lambda d: _set_json(d, lambda j: j["bufferViews"][1].update(byteLength=10**6)), "past the end of the BIN"),
+        (lambda d: _set_json(d, lambda j: j["accessors"][1].update(count=10**6)), "past its bufferView"),
+        (lambda d: _set_json(d, lambda j: j["accessors"][0].update(count=4)), "past the position count"),
+        (lambda d: _set_json(d, lambda j: j["accessors"][1].update(componentType=5126)), "componentType"),
+        (lambda d: _set_json(d, lambda j: _prim(j).update(mode=6)), "primitive mode 6"),
+        (lambda d: _set_json(d, lambda j: _first_ranges(j).update({"1": [0, 10**6]})), "draw range of element 1"),
+        (lambda d: _set_json(d, lambda j: j["scenes"][0].pop("extras")), "not a viewer GLB"),
+        (lambda d: _set_json(d, lambda j: j["nodes"][0].update(children=[0])), "reached twice"),
+        (lambda d: _set_json(d, lambda j: j["nodes"][1].update(translation=[1.0])), "expected structure"),
+    ],
+    ids=[
+        "magic",
+        "header",
+        "json_cut",
+        "bin_cut",
+        "bad_json",
+        "accessor_oob",
+        "view_oob",
+        "view_past_bin",
+        "accessor_past_view",
+        "index_past_positions",
+        "float_indices",
+        "triangle_fan",
+        "range_past_indices",
+        "no_element_table",
+        "node_cycle",
+        "short_translation",
+    ],
+)
+def test_a_malformed_glb_is_an_error_with_a_reason(make, reason):
+    """Never a crash and never an empty member list: the same reader, and so the same reasons, as
+    ``adacpp.cad.glb_diff``."""
+    bad = make(_frame_glb())
+    with pytest.raises(ValueError, match=reason):
+        clash.glb_members(bad)
+    with pytest.raises(ValueError, match=reason):
+        clash.find_glb_contacts(bad)
+
+
+def test_a_glb_that_draws_nothing_has_no_members():
+    js = b'{"asset":{"version":"2.0"}}'
+    js += b" " * (-len(js) % 4)
+    empty = struct.pack("<4sII", b"glTF", 2, 20 + len(js)) + struct.pack("<I4s", len(js), b"JSON") + js
+    assert clash.glb_members(empty) == []
+    assert clash.find_glb_contacts(empty)["members"] == []
+
+
+@pytest.mark.parametrize("code, component", [("B", 5121), ("H", 5123)])
+def test_one_and_two_byte_indices_read_as_the_same_members(code, component):
+    """A 1-byte index read as 2 bytes would pair up neighbours into vertices that are not there."""
+    box = {"1": _box((0, 0, 0), (1, 1, 1)), "2": _box((0.999, 0, 0), (2, 1, 1))}
+    wide = _write_glb([("n", box, {})], {"1": "a", "2": "b"})
+
+    def narrow(j):
+        acc = j["accessors"][1]
+        view = j["bufferViews"][acc["bufferView"]]
+        acc["componentType"] = component
+        view["byteLength"] = acc["count"] * struct.calcsize(code)
+        return view["byteOffset"], acc["count"]
+
+    (jlen,) = struct.unpack_from("<I", wide, 12)
+    doc = json.loads(wide[20 : 20 + jlen])
+    off, count = narrow(doc)
+    bin_start = 20 + jlen + 8
+    idx = struct.unpack_from(f"<{count}I", wide, bin_start + off)
+    packed = struct.pack(f"<{count}{code}", *idx)
+    data = bytearray(wide)
+    data[bin_start + off : bin_start + off + len(packed)] = packed
+    small = _set_json(bytes(data), narrow)
+
+    for (i1, n1, v1), (i2, n2, v2) in zip(clash.glb_members(wide), clash.glb_members(small), strict=True):
+        assert (i1, n1) == (i2, n2)
+        assert np.array_equal(v1, v2)
+    assert clash.find_glb_contacts(small)["pairs"].tolist() == [[0, 1]]
+
+
+def test_a_lines_node_gives_members_their_vertices():
+    """Lines are not triangles, but their vertices are still where the element is."""
+    glb = _write_glb([("n", {"1": _box((0, 0, 0), (1, 1, 1))}, {})], {"1": "a"})
+    lines = _set_json(glb, lambda j: _prim(j).update(mode=1))
+    assert np.array_equal(clash.glb_members(lines)[0][2], clash.glb_members(glb)[0][2])
+
+
 def test_up_axis_is_checked():
     with pytest.raises(ValueError, match="up_axis"):
         clash.glb_members(_frame_glb(), up_axis="x")

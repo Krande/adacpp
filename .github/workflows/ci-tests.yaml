@@ -62,3 +62,9 @@ jobs:
       - name: geom2d unit tests (C++)
         run: |
           pixi run -e ${{ matrix.env }} bash tests/geom2d/run.sh
+
+      # The GLB reader the diff and the clash check share, and the diff core: hand-built valid,
+      # malformed, truncated and unsupported GLBs, under the address and undefined-behaviour sanitizers.
+      - name: GLB reader + diff unit tests (C++, ASan + UBSan)
+        run: |
+          pixi run -e ${{ matrix.env }} bash tests/diff/run.sh -fsanitize=address,undefined

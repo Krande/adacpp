@@ -2040,7 +2040,7 @@ ShapeHandle non_manifold_merge_impl(const std::vector<ShapeHandle> &shapes, doub
 // Python/C++ boundary per face or per edge would dominate the cost.
 ImprintResult imprint_planar_faces_impl(const std::vector<std::vector<std::array<double, 3>>> &outlines,
                                         const std::vector<std::vector<std::array<double, 3>>> &imprint_curves,
-                                        double tolerance) {
+                                        double tolerance, bool reuse_outline_edges) {
     ImprintResult out;
     if (outlines.empty())
         return out;
@@ -2076,13 +2076,130 @@ ImprintResult imprint_planar_faces_impl(const std::vector<std::vector<std::array
     for (const auto &o : outlines)
         inputs.push_back(mkface(o));
 
-    // per curve, the argument edges it contributed
-    std::vector<std::vector<TopoDS_Edge>> curve_edges;
+    // A curve segment that runs exactly along outline edges, corner to corner, adds nothing to the
+    // fuse: those edges are already there, and the segment's ends are vertices already. As an
+    // argument of its own it is the expensive case -- an edge overlapping other edges along its whole
+    // length, which the fuse resolves pair by pair -- so such a segment is left out and reported as
+    // the edges its outline edges became. (A stiffened deck whose beams follow the plate seams is
+    // all such segments: with them as arguments the fuse took 5x as long as the plates alone.)
+    //
+    // "Exactly" is tighter than the fuse's own tolerance on purpose: a segment that only nearly
+    // meets a corner would move the merged vertex, so it stays an argument and the fuse decides.
+    struct OutlineEdge {
+        gp_Pnt a, b;
+        TopoDS_Edge edge;
+    };
+    std::vector<OutlineEdge> outline_edges;
+    const double eps = std::min(tol, 1e-9);
+    const double cell = 4.0 * eps;
+    using CellKey = std::array<std::int64_t, 3>;
+    struct CellHash {
+        std::size_t operator()(const CellKey &k) const {
+            std::size_t h = 1469598103934665603ull;
+            for (std::int64_t v : k)
+                h = (h ^ std::hash<std::int64_t>{}(v)) * 1099511628211ull;
+            return h;
+        }
+    };
+    // corner cell -> the outline edges that end there
+    std::unordered_map<CellKey, std::vector<int>, CellHash> corner_edges;
+    auto cell_of = [&](const gp_Pnt &p) {
+        return CellKey{(std::int64_t) std::floor(p.X() / cell), (std::int64_t) std::floor(p.Y() / cell),
+                       (std::int64_t) std::floor(p.Z() / cell)};
+    };
+    if (reuse_outline_edges && !imprint_curves.empty()) {
+        for (const TopoDS_Face &f : inputs)
+            for (TopExp_Explorer ex(f, TopAbs_EDGE); ex.More(); ex.Next()) {
+                const TopoDS_Edge e = TopoDS::Edge(ex.Current());
+                TopoDS_Vertex v0, v1;
+                TopExp::Vertices(e, v0, v1);
+                if (v0.IsNull() || v1.IsNull())
+                    continue;
+                const int k = (int) outline_edges.size();
+                outline_edges.push_back({BRep_Tool::Pnt(v0), BRep_Tool::Pnt(v1), e});
+                corner_edges[cell_of(outline_edges[k].a)].push_back(k);
+                corner_edges[cell_of(outline_edges[k].b)].push_back(k);
+            }
+    }
+    // The outline edges that end at `p`, as (edge, its other end).
+    auto edges_at = [&](const gp_Pnt &p, std::vector<std::pair<int, gp_Pnt>> &found) {
+        found.clear();
+        const CellKey c = cell_of(p);
+        for (std::int64_t dx = -1; dx <= 1; ++dx)
+            for (std::int64_t dy = -1; dy <= 1; ++dy)
+                for (std::int64_t dz = -1; dz <= 1; ++dz) {
+                    auto it = corner_edges.find({c[0] + dx, c[1] + dy, c[2] + dz});
+                    if (it == corner_edges.end())
+                        continue;
+                    for (int k : it->second) {
+                        const OutlineEdge &oe = outline_edges[k];
+                        if (oe.a.Distance(p) <= eps)
+                            found.emplace_back(k, oe.b);
+                        else if (oe.b.Distance(p) <= eps)
+                            found.emplace_back(k, oe.a);
+                    }
+                }
+    };
+    // The chain of outline edges from `a` to `b` along the straight segment between them, or
+    // empty when there is none. `longest` picks, at each corner, the edge that goes furthest.
+    auto chain_along = [&](const gp_Pnt &a, const gp_Pnt &b, bool longest) {
+        std::vector<int> chain;
+        const gp_Vec ab(a, b);
+        const double len = ab.Magnitude();
+        std::vector<std::pair<int, gp_Pnt>> found;
+        gp_Pnt at = a;
+        double t_at = 0.0; // distance travelled from a
+        while (b.Distance(at) > eps) {
+            edges_at(at, found);
+            int best = -1;
+            double t_best = 0.0;
+            gp_Pnt p_best;
+            for (const auto &[k, other] : found) {
+                const gp_Vec ao(a, other);
+                const double t = ao.Dot(ab) / len;
+                if (t <= t_at + eps || t > len + eps || ao.Crossed(ab).Magnitude() / len > eps)
+                    continue; // not onward along the segment, or past its end, or off its line
+                if (best < 0 || (longest ? t > t_best : t < t_best)) {
+                    best = k;
+                    t_best = t;
+                    p_best = other;
+                }
+            }
+            if (best < 0)
+                return std::vector<int>{};
+            chain.push_back(best);
+            at = p_best;
+            t_at = t_best;
+        }
+        return chain;
+    };
+
+    // Per curve, per segment: the argument edge it contributed, or the outline edges it runs along.
+    struct Segment {
+        TopoDS_Edge edge;       // null when `along` stands in for it
+        std::vector<int> along; // indices into outline_edges
+    };
+    std::vector<std::vector<Segment>> curve_edges;
     std::vector<TopoDS_Edge> cutters;
     for (const auto &c : imprint_curves) {
-        curve_edges.push_back(mkedges(c));
-        for (const auto &e : curve_edges.back())
-            cutters.push_back(e);
+        std::vector<Segment> segments;
+        for (const TopoDS_Edge &e : mkedges(c)) {
+            Segment seg;
+            if (!outline_edges.empty()) {
+                TopoDS_Vertex v0, v1;
+                TopExp::Vertices(e, v0, v1);
+                const gp_Pnt a = BRep_Tool::Pnt(v0), b = BRep_Tool::Pnt(v1);
+                seg.along = chain_along(a, b, true);
+                if (seg.along.empty())
+                    seg.along = chain_along(a, b, false);
+            }
+            if (seg.along.empty()) {
+                seg.edge = e;
+                cutters.push_back(e);
+            }
+            segments.push_back(std::move(seg));
+        }
+        curve_edges.push_back(std::move(segments));
     }
 
     TopoDS_Shape res;
@@ -2203,18 +2320,24 @@ ImprintResult imprint_planar_faces_impl(const std::vector<std::vector<std::array
         }
         return got;
     };
-
     out.sources.reserve(inputs.size());
     for (const auto &f : inputs)
         out.sources.push_back(history(f, fmap));
 
     out.curve_sources.reserve(curve_edges.size());
-    for (const auto &edges_ : curve_edges) {
+    for (const auto &segments : curve_edges) {
         std::vector<int> got;
-        for (const auto &e : edges_)
+        auto add = [&](const TopoDS_Edge &e) {
             for (int idx : history(e, emap))
                 if (std::find(got.begin(), got.end(), idx) == got.end())
                     got.push_back(idx);
+        };
+        for (const Segment &seg : segments) {
+            if (!seg.edge.IsNull())
+                add(seg.edge);
+            for (int k : seg.along)
+                add(outline_edges[k].edge);
+        }
         out.curve_sources.push_back(std::move(got));
     }
     return out;
@@ -4106,22 +4229,51 @@ std::pair<std::vector<float>, std::vector<uint32_t>> meshopt_simplify_mesh_impl(
 
 // EXT_meshopt_compression codecs (replace the sdist-only PyPI `meshoptimizer`). The adapy GLB
 // packer feeds raw bytes; we wrap the vendored meshoptimizer C encoder/decoder.
+// Arguments come from Python, so each is checked here: meshoptimizer only asserts on them, and reads
+// count x stride bytes of whatever it is given.
+void meshopt_check_vertex_args(size_t have, size_t count, size_t stride, bool encode) {
+    if (stride == 0 || stride > 256 || stride % 4 != 0)
+        throw std::invalid_argument("meshopt vertex buffer: stride " + std::to_string(stride) +
+                                    " is not a multiple of 4 in 4..256");
+    if (count > SIZE_MAX / 2 / stride)
+        throw std::invalid_argument("meshopt vertex buffer: count x stride overflows");
+    if (encode && have < count * stride)
+        throw std::invalid_argument("meshopt vertex buffer: data has " + std::to_string(have) + " bytes, " +
+                                    std::to_string(count) + " x " + std::to_string(stride) + " needs " +
+                                    std::to_string(count * stride));
+}
 nb::bytes meshopt_encode_vertex_buffer_impl(nb::bytes data, size_t count, size_t stride) {
+    meshopt_check_vertex_args(data.size(), count, stride, true);
     auto v = ngeom::meshopt_encode_vertices(data.c_str(), count, stride);
     return nb::bytes(reinterpret_cast<const char *>(v.data()), v.size());
 }
 nb::bytes meshopt_encode_index_sequence_impl(nb::bytes idx, size_t count, size_t vertex_count) {
+    if (count > SIZE_MAX / 8 || idx.size() < count * 4)
+        throw std::invalid_argument("meshopt index sequence: data has " + std::to_string(idx.size()) + " bytes, " +
+                                    std::to_string(count) + " uint32 indices need more");
     auto v = ngeom::meshopt_encode_indices(reinterpret_cast<const uint32_t *>(idx.c_str()), count, vertex_count);
     return nb::bytes(reinterpret_cast<const char *>(v.data()), v.size());
 }
 nb::bytes meshopt_decode_vertex_buffer_impl(nb::bytes enc, size_t count, size_t stride) {
+    meshopt_check_vertex_args(0, count, stride, false);
     auto v =
         ngeom::meshopt_decode_vertices(reinterpret_cast<const unsigned char *>(enc.c_str()), enc.size(), count, stride);
+    if (v.size() != count * stride) // empty for count > 0: the data does not decode
+        throw std::invalid_argument("meshopt vertex buffer failed to decode (corrupt data, or not " +
+                                    std::to_string(count) + " x " + std::to_string(stride) + " bytes)");
     return nb::bytes(reinterpret_cast<const char *>(v.data()), v.size());
 }
 nb::bytes meshopt_decode_index_sequence_impl(nb::bytes enc, size_t count, size_t index_size) {
+    if (index_size != 2 && index_size != 4)
+        throw std::invalid_argument("meshopt index sequence: index_size " + std::to_string(index_size) +
+                                    " is not 2 or 4");
+    if (count > SIZE_MAX / 2 / index_size)
+        throw std::invalid_argument("meshopt index sequence: count x index_size overflows");
     auto v = ngeom::meshopt_decode_indices(reinterpret_cast<const unsigned char *>(enc.c_str()), enc.size(), count,
                                            index_size);
+    if (v.size() != count * index_size)
+        throw std::invalid_argument("meshopt index sequence failed to decode (corrupt data, or not " +
+                                    std::to_string(count) + " indices)");
     return nb::bytes(reinterpret_cast<const char *>(v.data()), v.size());
 }
 
@@ -7741,9 +7893,11 @@ void cad_module(nb::module_ &m) {
           "vertex_count"_a,
           "EXT_meshopt_compression: encode an index sequence (count uint32 indices; order-preserving).");
     m.def("meshopt_decode_vertex_buffer", &meshopt_decode_vertex_buffer_impl, "data"_a, "count"_a, "stride"_a,
-          "Decode a meshopt vertex buffer back to count x stride raw bytes.");
+          "Decode a meshopt vertex buffer back to count x stride raw bytes. Raises ValueError when the "
+          "data does not decode or stride is not a multiple of 4 in 4..256.");
     m.def("meshopt_decode_index_sequence", &meshopt_decode_index_sequence_impl, "data"_a, "count"_a, "index_size"_a,
-          "Decode a meshopt index sequence back to count indices of index_size (2/4) bytes.");
+          "Decode a meshopt index sequence back to count indices of index_size (2/4) bytes. Raises "
+          "ValueError when the data does not decode or index_size is not 2 or 4.");
 
     m.def("tessellate_box", &tessellate_box_impl, "dx"_a, "dy"_a, "dz"_a,
           "Convenience: build a box and tessellate it in one call.");
@@ -8491,10 +8645,15 @@ void cad_module(nb::module_ &m) {
 
     m.def("imprint_planar_faces", &imprint_planar_faces_impl, "outlines"_a,
           "imprint_curves"_a = std::vector<std::vector<std::array<double, 3>>>(), "tolerance"_a = 1e-6,
+          "reuse_outline_edges"_a = true,
           "General-Fuse planar outlines against each other and against imprint_curves "
           "(e.g. beam axes), returning the merged topology as plain data: welded "
           "vertices, shared edges, per-face loops, and sources mapping each input "
-          "outline to the faces it became. Ports adapy OccBackend.imprint_planar_faces.");
+          "outline to the faces it became. Ports adapy OccBackend.imprint_planar_faces. With "
+          "reuse_outline_edges (the default) a curve segment that runs exactly along outline edges, "
+          "corner to corner, is not fused as an edge of its own but reported as the edges those "
+          "outline edges became: the same result, without the fuse's most expensive case. False "
+          "fuses every segment, as a reference.");
 
     nb::class_<CurvedImprintResult>(m, "CurvedImprint")
         // Read-only: this is a report, and a caller that could edit it would be

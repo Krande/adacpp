@@ -15,14 +15,47 @@ pytestmark = pytest.mark.skipif(glb_diff is None, reason="glb_diff is native-onl
 BASE = [("1", "a", 0.0), ("2", "b", 10.0), ("3", "c", 20.0)]
 
 
-def _glb_bytes(elems, *, pos_count_delta=0, idx_slot=1, idx_view_extra=0):
-    """One mesh node whose draw ranges hold one triangle per (node_id, name, x) element."""
+_INDEX_TYPES = {"B": 5121, "H": 5123, "I": 5125}
+
+
+def _glb_bytes(elems, *, pos_count_delta=0, idx_slot=1, idx_view_extra=0, index_type="I", meshopt=None, corrupt=False):
+    """One mesh node whose draw ranges hold one triangle per (node_id, name, x) element.
+
+    ``index_type``: the struct code of the index component (B 1-byte, H 2-byte, I 4-byte).
+    ``meshopt``: an extension name to compress both bufferViews under (positions as ATTRIBUTES,
+    indices as an INDICES sequence), ``corrupt`` to overwrite the compressed bytes with junk."""
     pos, idx = [], []
     for _, _, x in elems:
         pos += [x, 0, 0, x + 1, 0, 0, x, 1, 0]
         idx += [len(idx) + k for k in range(3)]
     pos_b = struct.pack(f"<{len(pos)}f", *pos)
-    idx_b = struct.pack(f"<{len(idx)}I", *idx)
+    idx_b = struct.pack(f"<{len(idx)}{index_type}", *idx)
+    idx_b += b"\0" * (-len(idx_b) % 4)
+    views = [
+        {"buffer": 0, "byteOffset": 0, "byteLength": len(pos_b)},
+        {"buffer": 0, "byteOffset": len(pos_b), "byteLength": len(idx_b) + idx_view_extra},
+    ]
+    if meshopt:
+        enc_p = bytes(cad.meshopt_encode_vertex_buffer(pos_b, len(pos) // 3, 12))
+        enc_i = bytes(cad.meshopt_encode_index_sequence(struct.pack(f"<{len(idx)}I", *idx), len(idx), len(pos) // 3))
+        if corrupt:
+            enc_p, enc_i = b"\xff" * len(enc_p), b"\xff" * len(enc_i)
+        i_off = len(enc_p) + (-len(enc_p) % 4)
+        for view, enc, off, stride, mode, count in (
+            (views[0], enc_p, 0, 12, "ATTRIBUTES", len(pos) // 3),
+            (views[1], enc_i, i_off, 4, "INDICES", len(idx)),
+        ):
+            view["extensions"] = {
+                meshopt: {
+                    "buffer": 0,
+                    "byteOffset": off,
+                    "byteLength": len(enc),
+                    "byteStride": stride,
+                    "mode": mode,
+                    "count": count,
+                }
+            }
+        pos_b, idx_b = enc_p + b"\0" * (i_off - len(enc_p)), enc_i
     doc = {
         "asset": {"version": "2.0"},
         "scene": 0,
@@ -39,12 +72,9 @@ def _glb_bytes(elems, *, pos_count_delta=0, idx_slot=1, idx_view_extra=0):
         "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": idx_slot}]}],
         "accessors": [
             {"bufferView": 0, "componentType": 5126, "count": len(pos) // 3 - pos_count_delta, "type": "VEC3"},
-            {"bufferView": 1, "componentType": 5125, "count": len(idx), "type": "SCALAR"},
+            {"bufferView": 1, "componentType": _INDEX_TYPES[index_type], "count": len(idx), "type": "SCALAR"},
         ],
-        "bufferViews": [
-            {"buffer": 0, "byteOffset": 0, "byteLength": len(pos_b)},
-            {"buffer": 0, "byteOffset": len(pos_b), "byteLength": len(idx_b) + idx_view_extra},
-        ],
+        "bufferViews": views,
         "buffers": [{"byteLength": len(pos_b) + len(idx_b)}],
     }
     js = json.dumps(doc).encode()
@@ -176,6 +206,97 @@ def test_malformed_glb_is_an_error_with_a_reason(tmp_path, name, make, reason):
         glb_diff(bad, good, "byName")
     with pytest.raises((RuntimeError, ValueError), match=reason):  # as the reference too
         glb_diff(good, bad, "byName")
+
+
+def _prim(j):
+    return j["meshes"][0]["primitives"][0]
+
+
+@pytest.mark.parametrize(
+    "name, edit, reason",
+    [
+        ("strip", lambda j: _prim(j).update(mode=5), "primitive mode 5"),
+        ("unknown_mode", lambda j: _prim(j).update(mode=11), "unknown primitive mode 11"),
+        ("draco", lambda j: _prim(j).update(extensions={"KHR_draco_mesh_compression": {}}), "KHR_draco"),
+        ("sparse", lambda j: j["accessors"][0].update(sparse={"count": 1}), "sparse"),
+        ("quantized", lambda j: j["accessors"][0].update(componentType=5123), "not float32 VEC3"),
+        (
+            "range_past_indices",
+            lambda j: j["scenes"][0]["extras"]["draw_ranges_n0"].update({"3": [6, 300]}),
+            "draw range of element 3",
+        ),
+        ("no_element_table", lambda j: j["scenes"][0].pop("extras"), "not a viewer GLB"),
+    ],
+)
+def test_what_the_reader_does_not_implement_is_named_not_misread(tmp_path, name, edit, reason):
+    good = _good(tmp_path)
+    bad = _bad(tmp_path, _set_json(_raw(tmp_path), lambda j: edit(j) and None or j))
+    with pytest.raises(RuntimeError, match=reason):
+        glb_diff(bad, good, "byName")
+    with pytest.raises(RuntimeError, match=reason):
+        glb_diff(good, bad, "byName")
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"index_type": "B"},
+        {"index_type": "H"},
+        {"meshopt": "EXT_meshopt_compression"},
+        {"meshopt": "KHR_meshopt_compression"},
+    ],
+    ids=["u8", "u16", "meshopt_ext", "meshopt_khr"],
+)
+def test_other_encodings_of_the_same_mesh_diff_as_unchanged(tmp_path, kw):
+    """1- and 2-byte indices and meshopt-compressed views read as the same elements: byCentroid only
+    pairs them if every index width and compressed view was decoded to the right positions."""
+    good = _good(tmp_path)
+    other = _glb(BASE, tmp_path / "other.glb", **kw)
+    for mode in ("byName", "byCentroid"):
+        r = glb_diff(other, good, mode)
+        assert r["counts"] == {"added": 0, "removed": 0, "modified": 0, "unchanged": 3}, mode
+    moved = _glb([BASE[0], BASE[1], ("3", "c", 21.0)], tmp_path / "moved.glb", **kw)
+    assert glb_diff(moved, good, "byCentroid")["counts"]["added"] == 1
+
+
+@pytest.mark.parametrize("ext", ["EXT_meshopt_compression", "KHR_meshopt_compression"])
+def test_corrupt_meshopt_data_is_an_error(tmp_path, ext):
+    good = _good(tmp_path)
+    bad = _glb(BASE, tmp_path / "bad.glb", meshopt=ext, corrupt=True)
+    with pytest.raises(RuntimeError, match="failed to decode"):
+        glb_diff(bad, good, "byName")
+    with pytest.raises(RuntimeError, match="failed to decode"):
+        glb_diff(good, bad, "byName")
+
+
+def test_one_byte_index_beyond_the_vertex_count(tmp_path):
+    good = _good(tmp_path)
+    bad = _glb(BASE, tmp_path / "bad.glb", index_type="B", pos_count_delta=4)
+    with pytest.raises(RuntimeError, match="position count"):
+        glb_diff(bad, good, "byName")
+
+
+def test_the_error_names_the_file(tmp_path):
+    good = _good(tmp_path)
+    bad = _bad(tmp_path, _raw(tmp_path)[:-10])
+    with pytest.raises(RuntimeError, match=r"bad\.glb: truncated GLB"):
+        glb_diff(good, bad, "byName")
+
+
+def test_a_lines_node_is_elements_without_triangles(tmp_path):
+    """Lines are summarised by their vertices, not read as triangle triples: the elements still match
+    by name and by centroid, and the removed overlay gets no triangles from them."""
+    good = _good(tmp_path)
+    lines = _bad(tmp_path, _set_json(_raw(tmp_path), lambda j: _prim(j).update(mode=1) or j))
+    assert glb_diff(lines, lines, "byCentroid")["counts"]["unchanged"] == 3
+    fewer = tmp_path / "fewer.glb"
+    fewer.write_bytes(_set_json(_glb_bytes(BASE[:2]), lambda j: _prim(j).update(mode=1) or j))
+    r = glb_diff(str(fewer), lines, "byName")
+    assert r["counts"]["removed"] == 1
+    (jlen,) = struct.unpack_from("<I", bytes(r["overlay"]), 12)
+    overlay = json.loads(bytes(r["overlay"])[20 : 20 + jlen])
+    assert overlay["accessors"][0]["count"] == 0
+    assert glb_diff(good, good, "byName")["counts"]["unchanged"] == 3
 
 
 def test_index_beyond_the_vertex_count(tmp_path):

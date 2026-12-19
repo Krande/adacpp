@@ -154,6 +154,11 @@ jobs:
       - name: build + test the convex-contact clash embind module
         run: pixi run -e wasm test-clash-wasm
 
+      # The GLB reader the diff and clash modules share: malformed, truncated and unsupported GLBs
+      # must come back from both as an error with the reason, never a trap or an empty result.
+      - name: build the GLB diff embind module + test the GLB reader's failures (diff and clash)
+        run: pixi run -e wasm test-glb-reader-wasm
+
       # The SIN record index the browser builds from its local copy of a result file. Checked byte for
       # byte against the index adapy's own build_index wrote for the committed fixture deck.
       - name: build + test the SIN record index embind module

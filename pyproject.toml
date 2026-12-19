@@ -98,3 +98,8 @@ profile = "black"
 py_version = 310
 skip = [".pixi", "node_modules", "temp", "output", "build", "third_party"]
 skip_glob = ["**/node_modules/**", "**/temp/**", "**/output/**", "**/build/**", "**/third_party/**"]
+
+[tool.pytest.ini_options]
+markers = [
+    "scaling: compares timings of two runs as a ratio (deselect with -m 'not scaling' on a machine too noisy for it)",
+]

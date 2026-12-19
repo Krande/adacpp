@@ -31,7 +31,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "../diff/glb_diff_native.h" // resolve_accessor: raw or EXT_meshopt_compression bufferViews
+#include "../diff/glb_reader.h" // the bounds-checked GLB reader (shared with the diff)
 #include "convex_contact.h"
 
 namespace adacpp::clash {
@@ -71,23 +71,24 @@ inline Mat4 mul(const Mat4 &a, const Mat4 &b) {
 }
 
 inline Mat4 local_matrix(const gdiff::njson &node) {
-    if (node.contains("matrix") && node["matrix"].is_array() && node["matrix"].size() == 16) {
+    // .at(): a matrix / TRS array shorter than its type throws instead of reading past its end.
+    if (node.contains("matrix")) {
         Mat4 m{};
         for (int k = 0; k < 16; ++k)
-            m[k] = node["matrix"][k].get<double>();
+            m[k] = node["matrix"].at(k).get<double>();
         return m;
     }
     // T * R * S
     double t[3] = {0, 0, 0}, q[4] = {0, 0, 0, 1}, s[3] = {1, 1, 1};
     if (node.contains("translation"))
         for (int k = 0; k < 3; ++k)
-            t[k] = node["translation"][k].get<double>();
+            t[k] = node["translation"].at(k).get<double>();
     if (node.contains("rotation"))
         for (int k = 0; k < 4; ++k)
-            q[k] = node["rotation"][k].get<double>();
+            q[k] = node["rotation"].at(k).get<double>();
     if (node.contains("scale"))
         for (int k = 0; k < 3; ++k)
-            s[k] = node["scale"][k].get<double>();
+            s[k] = node["scale"].at(k).get<double>();
     const double x = q[0], y = q[1], z = q[2], w = q[3];
     const double r[9] = {1 - 2 * (y * y + z * z), 2 * (x * y + z * w),     2 * (x * z - y * w),
                          2 * (x * y - z * w),     1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
@@ -119,84 +120,59 @@ inline bool is_identity(const Mat4 &m) {
  *  inverse of the Z-up -> Y-up export rotation, (x, y, z) -> (x, -z, y)). A member's vertices are the
  *  distinct vertices its triangles use, in first-use order (per draw range: an element split over
  *  several nodes keeps each node's vertices apart); its triangles are its draw ranges' index triples
- *  renumbered into those vertices. Throws std::invalid_argument for bytes
- *  that are not a GLB the viewer could have loaded. */
+ *  renumbered into those vertices (none for an element drawn as points or lines). A GLB that draws
+ *  nothing has no members. Throws std::runtime_error naming the failed check for bytes that are not
+ *  a GLB the viewer could have loaded. */
 inline std::vector<GlbMember> glb_members_impl(const unsigned char *data, std::size_t size,
                                                const std::string &up_axis) {
     using gdiff::njson;
     if (up_axis != "z" && up_axis != "y")
         throw std::invalid_argument("up_axis must be \"z\" or \"y\", got \"" + up_axis + "\"");
-    if (size < 20 || std::memcmp(data, "glTF", 4) != 0)
-        throw std::invalid_argument("not a GLB (no glTF magic)");
-    std::uint32_t json_len;
-    std::memcpy(&json_len, data + 12, 4);
-    if (std::size_t(20) + json_len > size)
-        throw std::invalid_argument("truncated GLB (JSON chunk runs past the end)");
-    const bool has_bin = std::size_t(20) + json_len + 8 <= size;
-    const unsigned char *bin = has_bin ? data + 20 + json_len + 8 : nullptr;
-    std::size_t bin_size = 0;
-    if (has_bin) {
-        std::uint32_t bin_len;
-        std::memcpy(&bin_len, data + 20 + json_len, 4);
-        if (std::size_t(20) + json_len + 8 + bin_len > size)
-            throw std::invalid_argument("truncated GLB (BIN chunk runs past the end)");
-        bin_size = bin_len;
-    }
-
-    njson j;
-    try {
-        const char *jbeg = reinterpret_cast<const char *>(data + 20);
-        j = njson::parse(jbeg, jbeg + json_len);
-    } catch (const std::exception &e) {
-        throw std::invalid_argument(std::string("GLB JSON does not parse: ") + e.what());
-    }
+    const gdiff::GlbDoc doc = gdiff::glb_parse(data, size);
     std::vector<GlbMember> members;
-    if (!j.contains("scenes") || !j.contains("nodes") || !j.contains("meshes") || !j.contains("accessors") ||
-        !j.contains("bufferViews"))
+    gdiff::ViewerGlb tables;
+    if (!gdiff::viewer_tables(doc.json, tables))
         return members;
-    const njson &scene0 = j["scenes"][j.value("scene", 0)];
-    if (!scene0.contains("extras"))
-        return members; // not a viewer GLB: no element table, so no members to name
-    const njson &extras = scene0["extras"];
-    const njson &nodes = j["nodes"];
-    const njson &meshes = j["meshes"];
-    const njson &accessors = j["accessors"];
-    const njson &bufferViews = j["bufferViews"];
+    const njson &scene0 = *tables.scene;
+    const njson &extras = *tables.extras;
+    const njson &nodes = *tables.nodes;
 
-    // World matrix per node, down from the scene's roots.
+    // World matrix per node, down from the scene's roots. glTF's node graph is a strict tree: a node
+    // reached twice (a cycle, or two parents) is malformed, and walking it would not end.
     std::vector<glb_detail::Mat4> world(nodes.size(), glb_detail::identity());
-    std::vector<int> stack;
+    std::vector<char> seen(nodes.size(), 0);
+    std::vector<std::size_t> stack;
     std::vector<glb_detail::Mat4> parent_of_stack;
+    auto push = [&](const njson &ref, const glb_detail::Mat4 &parent) {
+        if (!ref.is_number_integer() || ref.get<std::int64_t>() < 0 ||
+            std::uint64_t(ref.get<std::int64_t>()) >= nodes.size())
+            throw std::runtime_error("malformed GLB: a scene or node refers to a node that is out of range");
+        const std::size_t n = std::size_t(ref.get<std::int64_t>());
+        if (seen[n])
+            throw std::runtime_error("malformed GLB: node " + std::to_string(n) +
+                                     " is reached twice (the node graph is not a tree)");
+        seen[n] = 1;
+        stack.push_back(n);
+        parent_of_stack.push_back(parent);
+    };
     if (scene0.contains("nodes"))
-        for (const njson &r : scene0["nodes"]) {
-            stack.push_back(r.get<int>());
-            parent_of_stack.push_back(glb_detail::identity());
-        }
+        for (const njson &r : scene0["nodes"])
+            push(r, glb_detail::identity());
     while (!stack.empty()) {
-        const int n = stack.back();
+        const std::size_t n = stack.back();
         const glb_detail::Mat4 parent = parent_of_stack.back();
         stack.pop_back();
         parent_of_stack.pop_back();
-        if (n < 0 || std::size_t(n) >= nodes.size())
-            continue;
+        if (!nodes[n].is_object())
+            throw std::runtime_error("malformed GLB: node " + std::to_string(n) + " is not an object");
         world[n] = glb_detail::mul(parent, glb_detail::local_matrix(nodes[n]));
         if (nodes[n].contains("children"))
-            for (const njson &c : nodes[n]["children"]) {
-                stack.push_back(c.get<int>());
-                parent_of_stack.push_back(world[n]);
-            }
+            for (const njson &c : nodes[n]["children"])
+                push(c, world[n]);
     }
 
-    std::unordered_map<std::string, std::string> name_of;
-    if (extras.contains("id_hierarchy"))
-        for (auto it = extras["id_hierarchy"].begin(); it != extras["id_hierarchy"].end(); ++it)
-            if (it.value().is_array() && !it.value().empty() && it.value()[0].is_string())
-                name_of[it.key()] = it.value()[0].get<std::string>();
-
-    std::unordered_map<std::string, int> node_idx;
-    for (std::size_t i = 0; i < nodes.size(); ++i)
-        if (nodes[i].contains("name") && nodes[i]["name"].is_string())
-            node_idx[nodes[i]["name"].get<std::string>()] = int(i);
+    const std::unordered_map<std::string, std::string> name_of = gdiff::element_names(extras);
+    const std::unordered_map<std::string, int> node_idx = gdiff::node_indices(nodes);
 
     std::unordered_map<std::string, std::size_t> member_of; // element id -> index into `members`
     const bool y_up = up_axis == "y";
@@ -207,56 +183,15 @@ inline std::vector<GlbMember> glb_members_impl(const unsigned char *data, std::s
         auto nit = node_idx.find(kit.key().substr(prefix.size()));
         if (nit == node_idx.end())
             continue;
-        const njson &node = nodes[nit->second];
-        if (!node.contains("mesh"))
+        gdiff::PrimitiveView prim;
+        if (!gdiff::node_primitive(nodes[nit->second], tables, doc.bin, doc.bin_size, false, prim))
             continue;
-        const njson &mesh_j = gdiff::glb_at(meshes, node["mesh"].get<std::int64_t>(), "mesh");
-        if (!mesh_j.contains("primitives"))
-            continue;
-        const njson &prim = gdiff::glb_at(mesh_j["primitives"], 0, "primitive");
-        if (!prim.contains("indices") || !prim["attributes"].contains("POSITION"))
-            continue;
-        if (!bin)
-            throw std::invalid_argument("GLB has meshes but no BIN chunk");
-        const njson &pacc = gdiff::glb_at(accessors, prim["attributes"]["POSITION"].get<std::int64_t>(), "accessor");
-        if (pacc.value("componentType", 5126) != 5126 || pacc.value("normalized", false))
-            throw std::invalid_argument("GLB positions are not float32 (quantized meshes are not supported)");
-        const njson &iacc = gdiff::glb_at(accessors, prim["indices"].get<std::int64_t>(), "accessor");
-        gdiff::ByteView posv, idxv;
-        std::size_t isz;
-        try { // accessor / bufferView problems are "not a GLB the viewer could have loaded"
-            isz = gdiff::index_size(iacc);
-            posv = gdiff::resolve_accessor(pacc, bufferViews, bin, bin_size, 12, false);
-            idxv = gdiff::resolve_accessor(iacc, bufferViews, bin, bin_size, isz, false);
-        } catch (const std::runtime_error &e) {
-            throw std::invalid_argument(e.what());
-        }
-        const std::size_t idx_count = iacc.at("count").get<std::size_t>();
-        const std::size_t pos_count = pacc.at("count").get<std::size_t>();
         const glb_detail::Mat4 &m = world[nit->second];
         const bool identity = glb_detail::is_identity(m);
 
-        auto read_idx = [&](std::size_t i) -> std::uint32_t {
-            const unsigned char *p = idxv.ptr + i * idxv.stride;
-            if (isz == 4) {
-                std::uint32_t v;
-                std::memcpy(&v, p, 4);
-                return v;
-            }
-            if (isz == 2) {
-                std::uint16_t v;
-                std::memcpy(&v, p, 2);
-                return v;
-            }
-            return *p;
-        };
-
         for (auto rit = kit.value().begin(); rit != kit.value().end(); ++rit) {
-            const njson &rng = rit.value();
-            if (!rng.is_array() || rng.size() < 2)
-                continue;
-            const std::size_t start = rng[0].get<std::size_t>(), count = rng[1].get<std::size_t>();
-            if (count == 0 || start + count > idx_count)
+            std::size_t start, count;
+            if (!gdiff::draw_range(rit.value(), rit.key(), prim.index_count, start, count))
                 continue;
             const std::string &id = rit.key();
             auto [mit, fresh] = member_of.emplace(id, members.size());
@@ -268,19 +203,18 @@ inline std::vector<GlbMember> glb_members_impl(const unsigned char *data, std::s
             // Distinct vertices only, in first-use order: an element's triangles share most of them.
             // `local` renumbers a buffer index into the member's own vertices.
             std::unordered_map<std::uint32_t, std::uint32_t> local;
-            const std::size_t tri_end = start + count - count % 3; // a trailing partial triple is no triangle
+            // A trailing partial triple is no triangle; points and lines have none at all.
+            const std::size_t tri_end = prim.triangles ? start + count - count % 3 : start;
             for (std::size_t i = start; i < start + count; ++i) {
-                const std::uint32_t vi = read_idx(i);
-                if (vi >= pos_count)
-                    throw std::invalid_argument("GLB index past its positions (element " + id + ")");
+                const std::uint32_t vi = prim.index(i);
+                float f[3];
+                prim.position(vi, f); // checks vi against the position count
                 const auto [lit, fresh_vertex] =
                     local.emplace(vi, static_cast<std::uint32_t>(member.vertices.size() / 3));
                 if (i < tri_end)
                     member.triangles.push_back(lit->second);
                 if (!fresh_vertex)
                     continue;
-                float f[3];
-                std::memcpy(f, posv.ptr + std::size_t(vi) * posv.stride, 12);
                 double p[3] = {f[0], f[1], f[2]};
                 if (!identity) {
                     const double q[3] = {m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
@@ -306,7 +240,7 @@ inline std::vector<GlbMember> glb_members(const unsigned char *data, std::size_t
                                           const std::string &up_axis = "z") {
     try {
         return glb_members_impl(data, size, up_axis);
-    } catch (const std::runtime_error &e) { // an out-of-range index or byte range in the file
+    } catch (const std::runtime_error &e) { // the reader's reason: which check of the file failed
         throw std::invalid_argument(e.what());
     } catch (const gdiff::njson::exception &e) {
         throw std::invalid_argument(std::string("GLB JSON does not have the expected structure: ") + e.what());
