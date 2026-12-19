@@ -1,5 +1,6 @@
 #include "ngeom_meshopt.h"
 
+#include <cstdint>
 #include <unordered_map>
 
 #include "meshoptimizer.h"
@@ -62,8 +63,14 @@ std::vector<unsigned char> meshopt_encode_indices(const uint32_t *indices, size_
     return buf;
 }
 
+// The decoders below return an empty vector for a decode failure AND for arguments meshoptimizer only
+// asserts on (a stride that is not a multiple of 4 in 4..256, an index size that is not 2 or 4, a
+// size that overflows): in a release build those asserts are gone and the decoder would write past
+// its buffer.
 std::vector<unsigned char> meshopt_decode_vertices(const unsigned char *enc, size_t enc_size, size_t count,
                                                    size_t stride) {
+    if (stride == 0 || stride > 256 || stride % 4 != 0 || count > SIZE_MAX / 2 / stride)
+        return {};
     std::vector<unsigned char> dest(count * stride);
     if (meshopt_decodeVertexBuffer(dest.data(), count, stride, enc, enc_size) != 0)
         dest.clear();
@@ -72,6 +79,8 @@ std::vector<unsigned char> meshopt_decode_vertices(const unsigned char *enc, siz
 
 std::vector<unsigned char> meshopt_decode_indices(const unsigned char *enc, size_t enc_size, size_t count,
                                                   size_t index_size) {
+    if ((index_size != 2 && index_size != 4) || count > SIZE_MAX / 2 / index_size)
+        return {};
     std::vector<unsigned char> out(count * index_size);
     if (meshopt_decodeIndexSequence(out.data(), count, index_size, enc, enc_size) != 0)
         out.clear();
