@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.61.1 (2026-12-19)
+
+### Bug Fixes
+
+- One bounds-checked GLB reader for diff and clash, and imprint_planar_faces no longer fuses axes
+  that lie on outline edges ([#119](https://github.com/Krande/adacpp/pull/119),
+  [`9f82792`](https://github.com/Krande/adacpp/commit/9f827923fe758fb9a05dd62acede5ed5cdcb6286))
+
+
 ## v0.61.0 (2026-12-18)
 
 ### Chores
