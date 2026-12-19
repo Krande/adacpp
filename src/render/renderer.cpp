@@ -1,4 +1,4 @@
-﻿#include "renderer.h"
+#include "renderer.h"
 
 #include <algorithm>
 #include <bit>
@@ -40,7 +40,7 @@ constexpr size_t kRampBytes = 48;               // WGSL `Ramp`
 constexpr size_t kRampSlots = 256;              // slot 0 = none, then Renderer::kMaxEmissiveRamps
 constexpr uint32_t kFxLinear = 1u, kFxIbl = 2u; // WGSL FX_* flags
 constexpr size_t kItemWords = 16;               // WGSL `Item` (cull shader)
-constexpr size_t kCullFrameBytes = 208;         // WGSL `CullFrame`
+constexpr size_t kCullFrameBytes = 224;         // WGSL `CullFrame`
 constexpr size_t kSpriteBytes = 64;             // WGSL `Sprite`
 constexpr size_t kSpriteFrameBytes = 240;       // WGSL `SpriteFrame`
 constexpr size_t kQuadBytes = 96;               // WGSL `Quad`
@@ -263,6 +263,7 @@ struct ClusterCull {
     float morph_extent; // max |morph displacement| over the cluster's vertices
     uint32_t triangles;
     uint32_t seg_first, seg_last; // the segments its triangles belong to (a contiguous run)
+    float edge_extent;            // a chunk of feature edges: how far the widest of their faces goes
 };
 
 struct Range {
@@ -410,7 +411,8 @@ enum class MainPipe : uint8_t {
     LinesCulled, // Lines, Wide and Edge through the visible list: the GPU culling's chunks (see kLineChunk)
     WideCulled,
     EdgeCulled,
-    EdgeFarCulled, // an edge instance's chunks that are small on screen: plain lines (vs_edge_far_culled)
+    EdgeFarCulled,  // an edge instance's chunks that are small on screen: plain lines (vs_edge_far_culled)
+    EdgeLineCulled, // a 1-pixel edge instance's near chunks: plain lines at their faces' depth (fs_edge)
     TopDouble,
     TopSingle,
     TopBlendCull,
@@ -469,6 +471,10 @@ struct DeviceCache {
     PipelineLayoutRef cull_pipeline_layout, hzb_init_pipeline_layout, hzb_reduce_pipeline_layout;
     ShaderModuleRef cull_shader;
     ComputePipelineRef cull_early, cull_late, hzb_init, hzb_reduce;
+    BindGroupLayoutRef hzb_init_ss_layout; // the single-sampled depth variant of hzb_init
+    PipelineLayoutRef hzb_init_ss_pipeline_layout;
+    ShaderModuleRef cull_shader_ss;
+    ComputePipelineRef hzb_init_ss;
 
     std::unordered_map<uint64_t, RenderPipelineRef> main_pipes;
     std::unordered_map<uint64_t, RenderPipelineRef> sprite_pipes;
@@ -611,9 +617,11 @@ struct DeviceCache {
 
     enum class Stencil { None, Count, Fill, Reset };
 
-    WGPURenderPipeline get_main(MainPipe kind, WGPUTextureFormat color_fmt, WGPUTextureFormat depth_fmt, bool fx_on) {
-        const uint64_t key = (uint64_t(kind) << 40) | (uint64_t(fx_on ? 1 : 0) << 32) |
-                             (uint64_t(uint32_t(color_fmt) & 0xFFFFu) << 16) | uint64_t(uint32_t(depth_fmt) & 0xFFFFu);
+    WGPURenderPipeline get_main(MainPipe kind, WGPUTextureFormat color_fmt, WGPUTextureFormat depth_fmt, bool fx_on,
+                                uint32_t samples = Renderer::kSampleCount) {
+        const uint64_t key = (uint64_t(kind) << 40) | (uint64_t(samples > 1 ? 1 : 0) << 33) |
+                             (uint64_t(fx_on ? 1 : 0) << 32) | (uint64_t(uint32_t(color_fmt) & 0xFFFFu) << 16) |
+                             uint64_t(uint32_t(depth_fmt) & 0xFFFFu);
         std::lock_guard<std::mutex> lock(mu);
         auto it = main_pipes.find(key);
         if (it != main_pipes.end())
@@ -621,6 +629,7 @@ struct DeviceCache {
 
         const char *label = "adacpp.pipe";
         const char *vs = "vs_tri";
+        const char *frag = nullptr;
         WGPUPrimitiveTopology topo = WGPUPrimitiveTopology_TriangleList;
         WGPUCullMode cull = WGPUCullMode_None;
         bool blend = false;
@@ -712,9 +721,11 @@ struct DeviceCache {
             vs = "vs_wide";
             blend = true;
             break;
+        // Feature edges blend: they fade out as their faces get small on screen (edge_fade in the shader).
         case MainPipe::Edge:
             label = "adacpp.edge";
             vs = "vs_edge";
+            blend = true;
             break;
         case MainPipe::LinesCulled:
             label = "adacpp.lines_culled";
@@ -728,11 +739,20 @@ struct DeviceCache {
         case MainPipe::EdgeCulled:
             label = "adacpp.edge_culled";
             vs = "vs_edge_culled";
+            blend = true;
             break;
         case MainPipe::EdgeFarCulled:
             label = "adacpp.edge_far_culled";
             vs = "vs_edge_far_culled";
             topo = WGPUPrimitiveTopology_LineList;
+            blend = true;
+            break;
+        case MainPipe::EdgeLineCulled:
+            label = "adacpp.edge_line_culled";
+            vs = "vs_edge_line_culled";
+            frag = "fs_edge";
+            topo = WGPUPrimitiveTopology_LineList;
+            blend = true;
             break;
         case MainPipe::TopDouble:
             label = "adacpp.top_double";
@@ -817,7 +837,7 @@ struct DeviceCache {
 
         WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
         fs.module = shader.get();
-        fs.entryPoint = sv(stencil_only ? "fs_stencil" : "fs_main");
+        fs.entryPoint = sv(stencil_only ? "fs_stencil" : frag ? frag : "fs_main");
         fs.targetCount = 1;
         fs.targets = &ct;
 
@@ -853,7 +873,7 @@ struct DeviceCache {
         d.primitive.frontFace = WGPUFrontFace_CCW;
         d.primitive.cullMode = cull;
         d.depthStencil = &ds;
-        d.multisample.count = Renderer::kSampleCount;
+        d.multisample.count = samples > 1 ? Renderer::kSampleCount : 1;
         d.multisample.mask = 0xFFFFFFFFu;
         d.fragment = &fs;
         WGPUConstantEntry fx = WGPU_CONSTANT_ENTRY_INIT;
@@ -861,8 +881,12 @@ struct DeviceCache {
         fx.value = fx_on ? 1.0 : 0.0;
         d.vertex.constantCount = 1;
         d.vertex.constants = &fx;
-        fs.constantCount = 1;
-        fs.constants = &fx;
+        // fs_edge places its depth by sample: where the samples are depends on how many there are.
+        WGPUConstantEntry fs_consts[2] = {fx, WGPU_CONSTANT_ENTRY_INIT};
+        fs_consts[1].key = sv("MSAA");
+        fs_consts[1].value = samples > 1 ? 1.0 : 0.0;
+        fs.constantCount = frag ? 2 : 1;
+        fs.constants = fs_consts;
         RenderPipelineRef p(wgpuDeviceCreateRenderPipeline(device, &d));
         WGPURenderPipeline raw = p.get();
         main_pipes.emplace(key, std::move(p));
@@ -885,9 +909,10 @@ struct DeviceCache {
         return nearest_sampler.get();
     }
 
-    WGPURenderPipeline get_sprite(SpritePipe kind, WGPUTextureFormat color_fmt, WGPUTextureFormat depth_fmt) {
-        const uint64_t key = (uint64_t(kind) << 32) | (uint64_t(uint32_t(color_fmt) & 0xFFFFu) << 16) |
-                             uint64_t(uint32_t(depth_fmt) & 0xFFFFu);
+    WGPURenderPipeline get_sprite(SpritePipe kind, WGPUTextureFormat color_fmt, WGPUTextureFormat depth_fmt,
+                                  uint32_t samples = Renderer::kSampleCount) {
+        const uint64_t key = (uint64_t(kind) << 32) | (uint64_t(samples > 1 ? 1 : 0) << 48) |
+                             (uint64_t(uint32_t(color_fmt) & 0xFFFFu) << 16) | uint64_t(uint32_t(depth_fmt) & 0xFFFFu);
         std::lock_guard<std::mutex> lock(mu);
         auto it = sprite_pipes.find(key);
         if (it != sprite_pipes.end())
@@ -957,7 +982,7 @@ struct DeviceCache {
         d.primitive.frontFace = WGPUFrontFace_CCW;
         d.primitive.cullMode = WGPUCullMode_None;
         d.depthStencil = &ds;
-        d.multisample.count = Renderer::kSampleCount;
+        d.multisample.count = samples > 1 ? Renderer::kSampleCount : 1;
         d.multisample.mask = 0xFFFFFFFFu;
         d.fragment = &fs;
         RenderPipelineRef p(wgpuDeviceCreateRenderPipeline(device, &d));
@@ -1103,6 +1128,37 @@ struct DeviceCache {
         cull_late = make_compute("cs_late", cull_layout, cull_pipeline_layout);
         hzb_init = make_compute("hzb_init", hzb_init_layout, hzb_init_pipeline_layout);
         hzb_reduce = make_compute("hzb_reduce", hzb_reduce_layout, hzb_reduce_pipeline_layout);
+
+        // Level 0 of the pyramid from a single-sampled depth buffer (Renderer::set_sample_count(1)).
+        hzb_init_ss_layout =
+            make_layout("adacpp.hzb_init_ss_layout", {texture(WGPUTextureSampleType_Depth, false), store});
+        std::string ss_text = src_text;
+        auto swap = [&](const std::string &from, const std::string &to) {
+            const size_t at = ss_text.find(from);
+            if (at != std::string::npos)
+                ss_text.replace(at, from.size(), to);
+        };
+        swap("texture_depth_multisampled_2d", "texture_depth_2d");
+        swap("textureNumSamples(depth_ms)", "1u"); // the loop's one pass loads mip level 0
+        WGPUShaderSourceWGSL ss_src = WGPU_SHADER_SOURCE_WGSL_INIT;
+        ss_src.code = sv(ss_text);
+        WGPUShaderModuleDescriptor ssd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+        ssd.nextInChain = &ss_src.chain;
+        ssd.label = sv("adacpp.cull_shader_ss");
+        cull_shader_ss.reset(wgpuDeviceCreateShaderModule(device, &ssd));
+        {
+            WGPUBindGroupLayout l = hzb_init_ss_layout.get();
+            WGPUPipelineLayoutDescriptor pd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+            pd.bindGroupLayoutCount = 1;
+            pd.bindGroupLayouts = &l;
+            hzb_init_ss_pipeline_layout.reset(wgpuDeviceCreatePipelineLayout(device, &pd));
+            WGPUComputePipelineDescriptor d = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+            d.label = sv("hzb_init_ss");
+            d.layout = hzb_init_ss_pipeline_layout.get();
+            d.compute.module = cull_shader_ss.get();
+            d.compute.entryPoint = sv("hzb_init");
+            hzb_init_ss = ComputePipelineRef(wgpuDeviceCreateComputePipeline(device, &d));
+        }
     }
 };
 
@@ -1143,6 +1199,171 @@ struct Renderer::Impl {
     std::shared_ptr<DeviceCache> cache;
     std::shared_ptr<bool> alive = std::make_shared<bool>(true);
 
+    // GPU pass timing (Renderer::set_gpu_timing). Each timed frame writes a begin / end timestamp a pass into
+    // `gpu_queries`, resolves them, and copies them (and the cull counters) into a mappable buffer from a small
+    // pool that is read back whenever it lands. With every buffer still in flight, a frame goes untimed: the
+    // frame never waits for the GPU.
+    static constexpr uint32_t kGpuTimingInFlight = 6;
+    static constexpr size_t kGpuCountersAt = 256; // byte offset of the counters in a timing readback
+    int gpu_timing_mode = 0;
+    bool gpu_timing_supported = false;
+    WGPUQuerySet gpu_queries = nullptr;
+    BufferRef gpu_resolve;
+    std::vector<BufferRef> gpu_timing_pool;
+    uint32_t gpu_timing_in_flight = 0;
+    bool gpu_timing_active = false; // this frame is timed
+    uint32_t gpu_pass_n = 0;        // passes timed so far this frame
+    const char *gpu_pass_names[RenderStats::kMaxGpuPasses] = {};
+    WGPUPassTimestampWrites gpu_writes[RenderStats::kMaxGpuPasses] = {};
+    uint64_t frame_serial = 0;
+    RenderStats gpu_last; // the latest frame read back: only its gpu_* and drawn counts are used
+
+    // The timestamp writes for the next pass, `name` (a static string), or null when this frame is not timed.
+    const WGPUPassTimestampWrites *gpu_pass(const char *name) {
+        if (!gpu_timing_active || gpu_pass_n >= RenderStats::kMaxGpuPasses)
+            return nullptr;
+        const uint32_t i = gpu_pass_n++;
+        gpu_pass_names[i] = name;
+        WGPUPassTimestampWrites &w = gpu_writes[i];
+        w = WGPUPassTimestampWrites{};
+        w.querySet = gpu_queries;
+        w.beginningOfPassWriteIndex = i * 2;
+        w.endOfPassWriteIndex = i * 2 + 1;
+        return &w;
+    }
+
+    void gpu_timing_begin_frame() {
+        gpu_pass_n = 0;
+        gpu_timing_active = false;
+        if (gpu_timing_mode <= 0 || !gpu_timing_supported)
+            return;
+        if (gpu_timing_pool.empty() && gpu_timing_in_flight >= kGpuTimingInFlight)
+            return;
+        if (!gpu_queries) {
+            WGPUQuerySetDescriptor qd = WGPU_QUERY_SET_DESCRIPTOR_INIT;
+            qd.label = sv("adacpp.gpu_timing");
+            qd.type = WGPUQueryType_Timestamp;
+            qd.count = RenderStats::kMaxGpuPasses * 2;
+            gpu_queries = wgpuDeviceCreateQuerySet(device, &qd);
+            gpu_resolve =
+                make_buffer(RenderStats::kMaxGpuPasses * 16, WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc,
+                            "adacpp.gpu_timing_resolve");
+        }
+        gpu_timing_active = gpu_queries != nullptr;
+    }
+
+    struct PendingTiming {
+        Impl *impl = nullptr;
+        std::shared_ptr<bool> alive;
+        BufferRef readback;
+        uint64_t frame = 0;
+        uint32_t n = 0;
+        bool counters = false;
+        const char *names[RenderStats::kMaxGpuPasses] = {};
+    };
+
+    // Resolves this frame's timestamps (and the cull counters, `counters`) into a readback buffer: before submit.
+    PendingTiming *gpu_timing_encode(WGPUCommandEncoder enc, bool counters) {
+        if (!gpu_timing_active || gpu_pass_n == 0)
+            return nullptr;
+        auto *p = new PendingTiming();
+        p->impl = this;
+        p->alive = alive;
+        p->frame = frame_serial;
+        p->n = gpu_pass_n;
+        p->counters = counters && counters_buf;
+        std::copy(gpu_pass_names, gpu_pass_names + gpu_pass_n, p->names);
+        if (!gpu_timing_pool.empty()) {
+            p->readback = std::move(gpu_timing_pool.back());
+            gpu_timing_pool.pop_back();
+        } else {
+            p->readback = make_buffer(kGpuCountersAt + kCounters * 4, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead,
+                                      "adacpp.gpu_timing_readback");
+        }
+        wgpuCommandEncoderResolveQuerySet(enc, gpu_queries, 0, gpu_pass_n * 2, gpu_resolve.get(), 0);
+        wgpuCommandEncoderCopyBufferToBuffer(enc, gpu_resolve.get(), 0, p->readback.get(), 0,
+                                             uint64_t(gpu_pass_n) * 16);
+        if (p->counters)
+            wgpuCommandEncoderCopyBufferToBuffer(enc, counters_buf.get(), 0, p->readback.get(), kGpuCountersAt,
+                                                 kCounters * 4);
+        gpu_timing_in_flight++;
+        return p;
+    }
+
+    // After submit: map the readback; it lands in gpu_last whenever the GPU is done with that frame.
+    void gpu_timing_read(PendingTiming *pending) {
+        if (!pending)
+            return;
+        WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+#ifdef __EMSCRIPTEN__
+        cb.mode = WGPUCallbackMode_AllowSpontaneous;
+#else
+        cb.mode = WGPUCallbackMode_AllowProcessEvents;
+#endif
+        cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void *ud1, void *) {
+            std::unique_ptr<PendingTiming> p(static_cast<PendingTiming *>(ud1));
+            if (!*p->alive)
+                return;
+            Impl &r = *p->impl;
+            r.gpu_timing_in_flight--;
+            if (status != WGPUMapAsyncStatus_Success)
+                return;
+            const auto *bytes = static_cast<const uint8_t *>(
+                wgpuBufferGetConstMappedRange(p->readback.get(), 0, kGpuCountersAt + kCounters * 4));
+            uint64_t ts[RenderStats::kMaxGpuPasses * 2];
+            std::memcpy(ts, bytes, size_t(p->n) * 16);
+            uint32_t c[kCounters];
+            std::memcpy(c, bytes + kGpuCountersAt, sizeof(c));
+            wgpuBufferUnmap(p->readback.get());
+            if (p->frame > r.gpu_last.gpu_timing_frame) {
+                RenderStats &g = r.gpu_last;
+                g.gpu_timing_frame = p->frame;
+                g.gpu_pass_count = p->n;
+                uint64_t first = UINT64_MAX, last = 0;
+                for (uint32_t i = 0; i < p->n; ++i) {
+                    const uint64_t b = ts[i * 2], e = ts[i * 2 + 1];
+                    g.gpu_pass_names[i] = p->names[i];
+                    g.gpu_pass_ms[i] = e > b ? double(e - b) * 1e-6 : 0.0;
+                    first = std::min(first, b);
+                    last = std::max(last, e);
+                }
+                g.gpu_span_ms = last > first ? double(last - first) * 1e-6 : 0.0;
+                if (p->counters) {
+                    g.gpu_counts_frame = p->frame;
+                    g.clusters_drawn = uint64_t(c[0]) + c[2];
+                    g.triangles_drawn = uint64_t(c[1]) + c[3];
+                    g.clusters_occluded = c[4];
+                    g.line_chunks_drawn = c[5];
+                    g.line_chunks_far = c[6];
+                    g.line_vertices_drawn = c[7];
+                }
+            }
+            if (r.gpu_timing_pool.size() < kGpuTimingInFlight)
+                r.gpu_timing_pool.push_back(std::move(p->readback));
+        };
+        cb.userdata1 = pending;
+        wgpuBufferMapAsync(pending->readback.get(), WGPUMapMode_Read, 0, kGpuCountersAt + kCounters * 4, cb);
+    }
+
+    // The latest read-back timing (and, with GPU culling, drawn counts) into this frame's stats.
+    void gpu_timing_fill(RenderStats &st) const {
+        const RenderStats &g = gpu_last;
+        st.gpu_timing_frame = g.gpu_timing_frame;
+        st.gpu_pass_count = g.gpu_pass_count;
+        std::copy(g.gpu_pass_names, g.gpu_pass_names + RenderStats::kMaxGpuPasses, st.gpu_pass_names);
+        std::copy(g.gpu_pass_ms, g.gpu_pass_ms + RenderStats::kMaxGpuPasses, st.gpu_pass_ms);
+        st.gpu_span_ms = g.gpu_span_ms;
+        if (st.gpu_culled && g.gpu_counts_frame) {
+            st.gpu_counts_frame = g.gpu_counts_frame;
+            st.clusters_drawn = g.clusters_drawn;
+            st.triangles_drawn = g.triangles_drawn;
+            st.clusters_occluded = g.clusters_occluded;
+            st.line_chunks_drawn = g.line_chunks_drawn;
+            st.line_chunks_far = g.line_chunks_far;
+            st.line_vertices_drawn = g.line_vertices_drawn;
+        }
+    }
+
     WGPUTextureFormat depth_format = kDepthFormat;
     bool caps_enabled = false;
     float cap_color[4] = {0, 0, 0, 0};
@@ -1177,7 +1398,10 @@ struct Renderer::Impl {
     uint32_t item_count = 0;     // every cull item: the triangle clusters, then the line chunks
     uint32_t tri_item_count = 0; // the triangle clusters
     bool line_items_dirty = true;
-    float edge_far_px = 48.0f; // see Renderer::set_edge_lod
+    float edge_far_px = 48.0f;                 // see Renderer::set_edge_lod
+    float edge_min_px = 1.5f;                  // see Renderer::set_edge_min_face
+    uint32_t samples = Renderer::kSampleCount; // see Renderer::set_sample_count
+    uint32_t target_samples = 0;               // what the current targets were made with
     uint32_t tri_inst_count = 0;
     uint64_t scene_triangles = 0;
     BindGroupRef frame_bind_early, frame_bind_late, cull_bind_early, cull_bind_late, hzb_init_bind;
@@ -1287,11 +1511,15 @@ struct Renderer::Impl {
             make_buffer(kRampSlots * kRampBytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.ramps");
         dummy = make_buffer(16, WGPUBufferUsage_Storage, "adacpp.dummy");
         frame_buf = make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.frame");
+        gpu_timing_supported = wgpuDeviceHasFeature(device, WGPUFeatureName_TimestampQuery);
     }
     ~Impl() {
         *alive = false;
         pick_readback_pool.clear();
         stats_readback_pool.clear();
+        gpu_timing_pool.clear();
+        if (gpu_queries)
+            wgpuQuerySetRelease(gpu_queries);
         geometries.clear();
         instances.clear();
         textures.clear();
@@ -1507,8 +1735,8 @@ struct Renderer::Impl {
             hzb_mips.emplace_back(wgpuTextureCreateView(hzb_tex.get(), &vd));
         }
         hzb_init_bind =
-            make_bind(cache->hzb_init_layout, {view_entry(depth_only_view.get()), view_entry(hzb_mips[0].get())},
-                      "adacpp.hzb_init");
+            make_bind(target_samples > 1 ? cache->hzb_init_layout : cache->hzb_init_ss_layout,
+                      {view_entry(depth_only_view.get()), view_entry(hzb_mips[0].get())}, "adacpp.hzb_init");
         hzb_reduce_binds.clear();
         for (uint32_t l = 1; l < hzb_levels; ++l)
             hzb_reduce_binds.push_back(make_bind(cache->hzb_reduce_layout,
@@ -1566,6 +1794,10 @@ struct Renderer::Impl {
                     lo[k] = std::min(lo[k], desc.positions[size_t(v) * 3 + k]);
                     hi[k] = std::max(hi[k], desc.positions[size_t(v) * 3 + k]);
                 }
+                if (desc.edge_faces) {
+                    const float *d = desc.edge_faces + size_t(v) * 3;
+                    cl.edge_extent = std::max(cl.edge_extent, std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
+                }
                 const uint32_t seg = prim[g.list_count + i];
                 cl.seg_first = std::min(cl.seg_first, seg);
                 cl.seg_last = std::max(cl.seg_last, seg);
@@ -1583,7 +1815,9 @@ struct Renderer::Impl {
 
     // Vertices a segment of this line instance is drawn with: see Drawer::list.
     static uint32_t line_verts(const Instance &inst, const Geometry &g) {
-        return g.edge_faces ? 12u : inst.desc.line_width > 1.0f ? 6u : 2u;
+        if (g.edge_faces)
+            return inst.desc.line_width > 1.0f ? 12u : 2u; // vs_edge_culled / vs_edge_line_culled
+        return inst.desc.line_width > 1.0f ? 6u : 2u;
     }
 
     // Whether the GPU culling draws this line instance, chunk by chunk through the visible list: the opaque
@@ -1972,22 +2206,28 @@ struct Renderer::Impl {
     }
 
     void ensure_targets(uint32_t w, uint32_t h) {
-        if (w == target_w && h == target_h && msaa_tex)
+        if (w == target_w && h == target_h && depth_tex && target_samples == samples && (samples == 1 || msaa_tex))
             return;
         target_w = w;
         target_h = h;
+        target_samples = samples;
         auto make = [&](WGPUTextureFormat fmt, TextureRef &tex, TextureViewRef &view, const char *label) {
             WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
             d.label = sv(label);
             d.size = {w, h, 1};
             d.format = fmt;
-            d.sampleCount = kSampleCount;
+            d.sampleCount = samples;
             // Depth also feeds the occlusion pyramid when GPU culling is active.
             d.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
             tex.reset(wgpuDeviceCreateTexture(device, &d));
             view.reset(wgpuTextureCreateView(tex.get(), nullptr));
         };
-        make(scene_format(), msaa_tex, msaa_view, "adacpp.msaa");
+        if (samples > 1) {
+            make(scene_format(), msaa_tex, msaa_view, "adacpp.msaa");
+        } else {
+            msaa_view.reset(); // single-sampled: drawn straight into the frame's target
+            msaa_tex.reset();
+        }
         make(depth_format, depth_tex, depth_view, "adacpp.depth");
         WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
         vd.aspect = WGPUTextureAspect_DepthOnly;
@@ -2129,6 +2369,7 @@ struct Renderer::Impl {
             rec[12] = cl.seg_first;
             rec[13] = cl.seg_last;
             rec[14] = line;
+            std::memcpy(rec + 15, &cl.edge_extent, 4);
         };
         if (gpu_cull_dirty || lost) {
             std::vector<uint32_t> items(size_t(tri_item_count) * kItemWords, 0);
@@ -2533,6 +2774,7 @@ struct Renderer::Impl {
         frame[20] = fwd[0];
         frame[21] = fwd[1];
         frame[22] = fwd[2];
+        frame[23] = pick ? 0.0f : edge_min_px; // a pick's pixel is the whole of clip space: no telling sizes
         frame[24] = ambient;
         frame[25] = diffuse;
         frame[26] = pick ? 1.0f : float(std::max(target_w, 1u));
@@ -2842,10 +3084,15 @@ struct Renderer::Impl {
     WGPURenderPassEncoder begin_pass(WGPUCommandEncoder enc, WGPUTextureView target, bool clear_targets, bool resolve,
                                      const char *label) {
         WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-        ca.view = msaa_view.get();
-        ca.resolveTarget = resolve ? target : nullptr;
+        if (target_samples > 1) {
+            ca.view = msaa_view.get();
+            ca.resolveTarget = resolve ? target : nullptr;
+            ca.storeOp = resolve ? WGPUStoreOp_Discard : WGPUStoreOp_Store;
+        } else {
+            ca.view = target; // single-sampled: the target itself, kept from pass to pass
+            ca.storeOp = WGPUStoreOp_Store;
+        }
         ca.loadOp = clear_targets ? WGPULoadOp_Clear : WGPULoadOp_Load;
-        ca.storeOp = resolve ? WGPUStoreOp_Discard : WGPUStoreOp_Store;
         const auto cv = clear_value();
         ca.clearValue = {cv[0], cv[1], cv[2], cv[3]};
         WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
@@ -2864,6 +3111,7 @@ struct Renderer::Impl {
         rp.colorAttachmentCount = 1;
         rp.colorAttachments = &ca;
         rp.depthStencilAttachment = &da;
+        rp.timestampWrites = gpu_pass(label);
         WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
         wgpuRenderPassEncoderSetBindGroup(pass, 2, environment->bind(), 0, nullptr);
         return pass;
@@ -2879,7 +3127,8 @@ struct Renderer::Impl {
         WGPUBindGroup bound_geom = nullptr;
         WGPUBuffer line_args = nullptr; // set: the culled line instances are drawn from these indirect arguments
         void use(MainPipe kind) {
-            WGPURenderPipeline p = r.cache->get_main(kind, r.scene_format(), r.depth_format, r.fx_variant);
+            WGPURenderPipeline p =
+                r.cache->get_main(kind, r.scene_format(), r.depth_format, r.fx_variant, r.target_samples);
             if (bound != p) {
                 wgpuRenderPassEncoderSetPipeline(pass, p);
                 bound = p;
@@ -2955,7 +3204,7 @@ struct Renderer::Impl {
             use_geom(g);
             if (line_args && r.line_culled(*inst, g)) {
                 // The chunks the culling found visible, counted into the instance's indirect arguments.
-                use(g.edge_faces                   ? MainPipe::EdgeCulled
+                use(g.edge_faces ? (inst->desc.line_width > 1.0f ? MainPipe::EdgeCulled : MainPipe::EdgeLineCulled)
                     : inst->desc.line_width > 1.0f ? MainPipe::WideCulled
                                                    : MainPipe::LinesCulled);
                 wgpuRenderPassEncoderDrawIndirect(pass, line_args, uint64_t(inst->gpu_index) * 16);
@@ -3214,7 +3463,7 @@ struct Renderer::Impl {
             const SpritePipe kind = on_top                     ? SpritePipe::QuadUntested
                                     : (d.flags & kDepthOffset) ? SpritePipe::QuadFront
                                                                : SpritePipe::QuadTested;
-            WGPURenderPipeline p = cache->get_sprite(kind, cf, depth_format);
+            WGPURenderPipeline p = cache->get_sprite(kind, cf, depth_format, target_samples);
             if (p != bound) {
                 wgpuRenderPassEncoderSetPipeline(pass, p);
                 bound = p;
@@ -3280,8 +3529,9 @@ struct Renderer::Impl {
         const WGPUTextureFormat cf = scene_format();
         for (uint32_t i = 0; i < sprite_items_scratch.size(); ++i) {
             const SpriteDesc &d = *sprites[sprite_items_scratch[i].id];
-            WGPURenderPipeline p = cache->get_sprite(
-                (d.flags & kSpriteDepthTest) ? SpritePipe::SpriteTested : SpritePipe::SpriteUntested, cf, depth_format);
+            WGPURenderPipeline p =
+                cache->get_sprite((d.flags & kSpriteDepthTest) ? SpritePipe::SpriteTested : SpritePipe::SpriteUntested,
+                                  cf, depth_format, target_samples);
             if (p != bound) {
                 wgpuRenderPassEncoderSetPipeline(pass, p);
                 bound = p;
@@ -3367,13 +3617,19 @@ struct Renderer::Impl {
 
         WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
         WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, &ed);
+        ++frame_serial;
+        gpu_timing_begin_frame();
         if (cull_occlusion && item_count > 0 && scene_triangles >= kOcclusionMinTriangles)
             encode_gpu_culled(enc, scene_target, view_proj, cam, st);
         else
             encode_cpu_culled(enc, scene_target, view_proj, cam, st);
         if (hdr())
-            post_chain->encode(enc, target, post);
+            post_chain->encode(enc, target, post); // not timed
+        PendingTiming *timing = gpu_timing_encode(enc, st.gpu_culled);
+        gpu_timing_active = false;
         submit(enc);
+        gpu_timing_read(timing);
+        gpu_timing_fill(st);
     }
 
     bool particles_ready = false; // this frame has particles to draw (prepare_particles)
@@ -3395,7 +3651,7 @@ struct Renderer::Impl {
     bool draw_particles(WGPURenderPassEncoder pass, RenderStats &st) {
         if (!particles_ready)
             return false;
-        st.draw_calls += particles->draw(pass, scene_format(), depth_format, kSampleCount);
+        st.draw_calls += particles->draw(pass, scene_format(), depth_format, target_samples);
         return true;
     }
 
@@ -3471,6 +3727,22 @@ struct Renderer::Impl {
         frame[50] = item_count;
         frame[51] = uint32_t(order.size()); // where the far edge chunks' arguments start
         std::memcpy(frame + 46, &edge_far_px, 4);
+        std::memcpy(frame + 47, &edge_min_px, 4);
+        // Perspective: the projection's scales and where its centre lies in ndc, out of view_proj, for the
+        // cull's sphere rectangles (sphere_rect in kCullWGSL).
+        float proj[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+        const float wx = view_proj[3], wy = view_proj[7], wz = view_proj[11];
+        const float wl = std::sqrt(wx * wx + wy * wy + wz * wz);
+        if (!ortho && wl > 0.0f) {
+            for (int a = 0; a < 2; ++a) {
+                const float rx = view_proj[a], ry = view_proj[4 + a], rz = view_proj[8 + a];
+                const float along = (rx * wx + ry * wy + rz * wz) / wl; // the part along the view direction
+                const float px = rx - along * wx / wl, py = ry - along * wy / wl, pz = rz - along * wz / wl;
+                proj[a] = std::sqrt(px * px + py * py + pz * pz) / wl;
+                proj[2 + a] = along / wl;
+            }
+        }
+        std::memcpy(frame + 52, proj, 16);
         wgpuQueueWriteBuffer(queue, cull_frame_buf.get(), 0, frame, sizeof(frame));
         write_args_template();
         const uint32_t zeros[kCounters] = {};
@@ -3486,6 +3758,7 @@ struct Renderer::Impl {
         const uint32_t groups_x = std::min(groups, 65535u), groups_y = (groups + groups_x - 1) / groups_x;
         WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
         cd.label = sv("adacpp.cull_early");
+        cd.timestampWrites = gpu_pass("cull_early");
         WGPUComputePassEncoder cp = wgpuCommandEncoderBeginComputePass(enc, &cd);
         wgpuComputePassEncoderSetPipeline(cp, cache->cull_early.get());
         wgpuComputePassEncoderSetBindGroup(cp, 0, cull_bind_early.get(), 0, nullptr);
@@ -3493,16 +3766,18 @@ struct Renderer::Impl {
         wgpuComputePassEncoderEnd(cp);
         wgpuComputePassEncoderRelease(cp);
 
-        WGPURenderPassEncoder pass = begin_pass(enc, target, true, false, "adacpp.early");
+        WGPURenderPassEncoder pass = begin_pass(enc, target, true, false, "early");
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_early.get(), 0, nullptr);
         Drawer early{*this, pass, st};
         early.lists(false, true, &in_view_scratch);
         early.tris(false, args_early_buf.get(), &in_view_scratch);
         end_pass(pass);
 
+        const bool split = gpu_timing_active && gpu_timing_mode >= 2;
         cd.label = sv("adacpp.hzb_cull_late");
+        cd.timestampWrites = gpu_pass(split ? "hzb" : "hzb_cull_late");
         cp = wgpuCommandEncoderBeginComputePass(enc, &cd);
-        wgpuComputePassEncoderSetPipeline(cp, cache->hzb_init.get());
+        wgpuComputePassEncoderSetPipeline(cp, (target_samples > 1 ? cache->hzb_init : cache->hzb_init_ss).get());
         wgpuComputePassEncoderSetBindGroup(cp, 0, hzb_init_bind.get(), 0, nullptr);
         wgpuComputePassEncoderDispatchWorkgroups(cp, (target_w + 7) / 8, (target_h + 7) / 8, 1);
         wgpuComputePassEncoderSetPipeline(cp, cache->hzb_reduce.get());
@@ -3511,16 +3786,31 @@ struct Renderer::Impl {
             wgpuComputePassEncoderSetBindGroup(cp, 0, hzb_reduce_binds[l - 1].get(), 0, nullptr);
             wgpuComputePassEncoderDispatchWorkgroups(cp, (lw + 7) / 8, (lh + 7) / 8, 1);
         }
+        if (split) {
+            wgpuComputePassEncoderEnd(cp);
+            wgpuComputePassEncoderRelease(cp);
+            cd.timestampWrites = gpu_pass("cull_late");
+            cp = wgpuCommandEncoderBeginComputePass(enc, &cd);
+        }
         wgpuComputePassEncoderSetPipeline(cp, cache->cull_late.get());
         wgpuComputePassEncoderSetBindGroup(cp, 0, cull_bind_late.get(), 0, nullptr);
         wgpuComputePassEncoderDispatchWorkgroups(cp, groups_x, groups_y, 1);
         wgpuComputePassEncoderEnd(cp);
         wgpuComputePassEncoderRelease(cp);
 
-        pass = begin_pass(enc, target, false, true, "adacpp.late");
+        pass = begin_pass(enc, target, false, !split, split ? "late_tris" : "late");
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_late.get(), 0, nullptr);
         Drawer late{*this, pass, st};
         late.tris(false, args_late_buf.get(), &in_view_scratch);
+        if (split) {
+            // Diagnosis only: the rest (lines and feature edges first) in a pass of its own, timed apart.
+            end_pass(pass);
+            pass = begin_pass(enc, target, false, true, "late_lines");
+            wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_late.get(), 0, nullptr);
+            late.pass = pass;
+            late.bound = nullptr;
+            late.bound_geom = nullptr;
+        }
         late.line_args = args_late_buf.get();
         late.lists(false, false, &in_view_scratch);
         late.line_args = nullptr;
@@ -4038,8 +4328,24 @@ void Renderer::set_culling(bool frustum, bool cone, bool occlusion) {
     impl_->cull_occlusion = occlusion;
 }
 
+void Renderer::set_edge_min_face(float min_face_px) {
+    impl_->edge_min_px = min_face_px > 0.0f ? min_face_px : 0.0f; // NaN: off
+}
+
 void Renderer::set_edge_lod(float far_radius_px) {
     impl_->edge_far_px = std::max(far_radius_px, 0.0f);
+}
+
+void Renderer::set_sample_count(uint32_t samples) {
+    impl_->samples = samples <= 1 ? 1u : kSampleCount; // ensure_targets() remakes the targets on a change
+}
+
+uint32_t Renderer::sample_count() const {
+    return impl_->samples;
+}
+
+void Renderer::set_gpu_timing(int mode) {
+    impl_->gpu_timing_mode = std::clamp(mode, 0, 2);
 }
 
 void Renderer::read_cull_stats(std::function<void(const RenderStats &)> done) {

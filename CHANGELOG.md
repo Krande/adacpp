@@ -1,6 +1,21 @@
 # CHANGELOG
 
 
+## v0.61.0 (2026-12-18)
+
+### Chores
+
+- **tests**: Remove redundant Python tests and merge duplicates
+  ([#118](https://github.com/Krande/adacpp/pull/118),
+  [`110fe5a`](https://github.com/Krande/adacpp/commit/110fe5aa6d105e34f2d8497d65f8519d012ce819))
+
+### Features
+
+- **render**: Leave out feature edges whose faces are under a pixel wide
+  ([#117](https://github.com/Krande/adacpp/pull/117),
+  [`784d998`](https://github.com/Krande/adacpp/commit/784d998d1eeb80ad681b5f08b39e7b78a29fcdce))
+
+
 ## v0.60.1 (2026-12-18)
 
 ### Bug Fixes
