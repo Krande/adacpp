@@ -5,7 +5,7 @@ it is reported as the edges those outline edges became. That must be the same an
 (``reuse_outline_edges=False``, the reference), only without the fuse's most expensive case -- which
 is what the last test pins, as ratios of timings rather than as seconds.
 
-Results are compared without the kernel's numbering (tools/bench_imprint.py ``canonical``): vertex,
+Results are compared without the kernel's numbering (``canonical`` in imprint_grid.py): vertex,
 edge and face order is not part of any contract and does change with the arguments of the fuse.
 """
 
@@ -19,9 +19,9 @@ import pytest
 
 cad = pytest.importorskip("adacpp.cad")
 
-_spec = importlib.util.spec_from_file_location(
-    "bench_imprint", pathlib.Path(__file__).parent.parent.parent / "tools" / "bench_imprint.py"
-)
+# By path, like the other helper modules under tests/: the package test runs `pytest tests/py` on a
+# copy of tests/ alone, with no package around it to import from.
+_spec = importlib.util.spec_from_file_location("imprint_grid", pathlib.Path(__file__).parent / "imprint_grid.py")
 bench = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bench)
 

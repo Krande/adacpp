@@ -51,6 +51,13 @@ struct DiskBuf {
     void *m = nullptr;
     size_t size = 0;
     int fd = -1;
+    DiskBuf() = default;
+    // Owns the mapping and the descriptor: a copy would unmap and close them twice. Held only
+    // through a shared_ptr, so it is never moved either.
+    DiskBuf(const DiskBuf &) = delete;
+    DiskBuf &operator=(const DiskBuf &) = delete;
+    DiskBuf(DiskBuf &&) = delete;
+    DiskBuf &operator=(DiskBuf &&) = delete;
     ~DiskBuf() {
         if (m && m != MAP_FAILED)
             ::munmap(m, size);

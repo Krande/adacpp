@@ -1,6 +1,6 @@
 """Time adacpp.cad.imprint_planar_faces on a stiffened-deck grid, and fingerprint its output.
 
-The model is generated here (no data files): `levels` decks, each an nx x ny grid of 2 m square plate
+The model is generated (no data files; tests/py/imprint_grid.py, which the tests share): `levels` decks, each an nx x ny grid of 2 m square plate
 outlines, and two beam-axis segments per plate lying on its low-x and low-y edges -- the layout of a
 plated structure whose stiffeners follow the plate seams. Every axis therefore overlaps plate edges
 collinearly, which is the case that made the imprint scale badly.
@@ -18,59 +18,16 @@ fingerprint imprint the model identically.
 from __future__ import annotations
 
 import argparse
-import hashlib
+import importlib.util
+import pathlib
 import time
 
-PLATE = 2.0
-LEVEL_HEIGHT = 3.0
-
-
-def grid(nx: int, ny: int, levels: int = 4, axes: bool = True):
-    """(outlines, imprint_curves) of the benchmark model."""
-    outlines, curves = [], []
-    for k in range(levels):
-        z = k * LEVEL_HEIGHT
-        for i in range(nx):
-            for j in range(ny):
-                x0, y0, x1, y1 = i * PLATE, j * PLATE, (i + 1) * PLATE, (j + 1) * PLATE
-                outlines.append([(x0, y0, z), (x1, y0, z), (x1, y1, z), (x0, y1, z)])
-                if axes:
-                    curves.append([(x0, y0, z), (x1, y0, z)])
-                    curves.append([(x0, y0, z), (x0, y1, z)])
-    return outlines, curves
-
-
-def _key(p, digits=6):
-    return tuple(round(c, digits) + 0.0 for c in p)
-
-
-def canonical(res):
-    """The result without the kernel's numbering: see the module docstring."""
-    vertices = [_key(v) for v in res.vertices]
-    edges = [tuple(sorted((vertices[e.start], vertices[e.end]))) for e in res.edges]
-
-    def face_key(f):
-        loops = []
-        for loop in f.loops:
-            pts = [vertices[res.edges[i].start if fwd else res.edges[i].end] for i, fwd in loop]
-            at = pts.index(min(pts)) if pts else 0  # a loop is the same loop from any start
-            loops.append(tuple(pts[at:] + pts[:at]))
-        return (_key(f.normal), loops[0], tuple(sorted(loops[1:])))
-
-    faces = [face_key(f) for f in res.faces]
-    return {
-        "counts": (len(vertices), len(edges), len(faces)),
-        "vertices": sorted(vertices),
-        "edges": sorted(edges),
-        "faces": sorted(faces),
-        "free_edges": sorted(edges[i] for i in res.free_edges),
-        "sources": [sorted(faces[i] for i in s) for s in res.sources],
-        "curve_sources": [sorted(edges[i] for i in s) for s in res.curve_sources],
-    }
-
-
-def fingerprint(res) -> str:
-    return hashlib.sha256(repr(sorted(canonical(res).items())).encode()).hexdigest()[:16]
+_spec = importlib.util.spec_from_file_location(
+    "imprint_grid", pathlib.Path(__file__).resolve().parent.parent / "tests" / "py" / "imprint_grid.py"
+)
+_grid = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_grid)
+grid, canonical, fingerprint = _grid.grid, _grid.canonical, _grid.fingerprint
 
 
 def run(nx: int, ny: int, axes: bool = True, tolerance: float = 1e-6):
