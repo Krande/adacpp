@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.62.0 (2026-12-21)
+
+### Features
+
+- **cad**: Decompose_face returns any face's surface, ordered wires, 3D edge curves and pcurve
+  senses ([#120](https://github.com/Krande/adacpp/pull/120),
+  [`5031973`](https://github.com/Krande/adacpp/commit/503197328c303f379f2ce0a504f44b8179413832))
+
+
 ## v0.61.1 (2026-12-19)
 
 ### Bug Fixes
