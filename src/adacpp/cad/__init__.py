@@ -45,7 +45,10 @@ def _optional(name: str, reason: str):
 
 AdvancedFaceData = _cad.AdvancedFaceData
 Color = _cad.Color
+Curve3dData = _cad.Curve3dData
 CurvedImprint = _cad.CurvedImprint
+DecomposedEdge = _cad.DecomposedEdge
+DecomposedFace = _cad.DecomposedFace
 ExpandedSolids = _cad.ExpandedSolids
 ExtrudedSection = _cad.ExtrudedSection
 GroupReference = _cad.GroupReference
@@ -56,6 +59,7 @@ ImprintedEdge = _cad.ImprintedEdge
 ImprintedFace = _cad.ImprintedFace
 Mesh = _cad.Mesh
 MeshType = _cad.MeshType
+Pcurve2dData = _cad.Pcurve2dData
 PcurveData = _cad.PcurveData
 PlateSplit = _cad.PlateSplit
 PlateSplitOut = _cad.PlateSplitOut
@@ -65,6 +69,7 @@ SolidClassifier = _cad.SolidClassifier
 StepNgeomStream = _cad.StepNgeomStream
 StepRootMeta = _cad.StepRootMeta
 StepShapeData = _cad.StepShapeData
+SurfaceData = _cad.SurfaceData
 SweepCutResult = _cad.SweepCutResult
 ToleranceSnapshot = _cad.ToleranceSnapshot
 TopoIndex = _cad.TopoIndex
@@ -104,6 +109,7 @@ clip_face = _cad.clip_face
 copy_shapes = _cad.copy_shapes
 cut_cell_by_edge_extrusion = _cad.cut_cell_by_edge_extrusion
 cut_surfaces = _cad.cut_surfaces
+decompose_face = _cad.decompose_face
 distance = _cad.distance
 edge_parameter_range = _cad.edge_parameter_range
 edge_samples = _cad.edge_samples
@@ -236,7 +242,10 @@ glb_diff = _optional(
 __all__ = [
     "AdvancedFaceData",
     "Color",
+    "Curve3dData",
     "CurvedImprint",
+    "DecomposedEdge",
+    "DecomposedFace",
     "ExpandedSolids",
     "ExtrudedSection",
     "GroupReference",
@@ -247,6 +256,7 @@ __all__ = [
     "ImprintedFace",
     "Mesh",
     "MeshType",
+    "Pcurve2dData",
     "PcurveData",
     "PlateSplit",
     "PlateSplitOut",
@@ -256,6 +266,7 @@ __all__ = [
     "StepNgeomStream",
     "StepRootMeta",
     "StepShapeData",
+    "SurfaceData",
     "SweepCutResult",
     "ToleranceSnapshot",
     "TopoIndex",
@@ -295,6 +306,7 @@ __all__ = [
     "copy_shapes",
     "cut_cell_by_edge_extrusion",
     "cut_surfaces",
+    "decompose_face",
     "distance",
     "edge_parameter_range",
     "edge_samples",

@@ -25,6 +25,7 @@
 #include "step_emit.h"           // native AP242 STEP advanced-B-rep emitter (native STEP->STEP writer)
 #include "brep_file_convert.h"   // shared STEP<->IFC file writers (also compiled into the wasm writer)
 #include "ifc_reader.h"          // native IFC advanced-B-rep reader -> ng:: (native IFC->STEP path)
+#include "face_decompose.h"      // any face -> surface + ordered wires of 3D curves and pcurves
 
 #ifndef __EMSCRIPTEN__
 #include "../diff/glb_diff_native.h" // GLB model-diff core (summary match + removed overlay); file/mmap-based, native-only
@@ -7253,6 +7254,82 @@ void cad_module(nb::module_ &m) {
         .def_ro("v_closed", &AdvancedFaceData::v_closed)
         .def_ro("bounds", &AdvancedFaceData::bounds);
 
+    {
+        namespace fd = adacpp::face_decompose;
+        nb::class_<fd::Curve3dData>(m, "Curve3dData")
+            .def_ro("type", &fd::Curve3dData::type)
+            .def_ro("location", &fd::Curve3dData::location)
+            .def_ro("direction", &fd::Curve3dData::direction)
+            .def_ro("axis", &fd::Curve3dData::axis)
+            .def_ro("x_direction", &fd::Curve3dData::x_direction)
+            .def_ro("y_direction", &fd::Curve3dData::y_direction)
+            .def_ro("radius", &fd::Curve3dData::radius)
+            .def_ro("major_radius", &fd::Curve3dData::major_radius)
+            .def_ro("minor_radius", &fd::Curve3dData::minor_radius)
+            .def_ro("degree", &fd::Curve3dData::degree)
+            .def_ro("poles", &fd::Curve3dData::poles)
+            .def_ro("knots", &fd::Curve3dData::knots)
+            .def_ro("multiplicities", &fd::Curve3dData::multiplicities)
+            .def_ro("weights", &fd::Curve3dData::weights)
+            .def_ro("closed", &fd::Curve3dData::closed)
+            .def_ro("periodic", &fd::Curve3dData::periodic)
+            .def_ro("approximated", &fd::Curve3dData::approximated);
+
+        nb::class_<fd::Pcurve2dData>(m, "Pcurve2dData")
+            .def_ro("degree", &fd::Pcurve2dData::degree)
+            .def_ro("poles", &fd::Pcurve2dData::poles)
+            .def_ro("knots", &fd::Pcurve2dData::knots)
+            .def_ro("multiplicities", &fd::Pcurve2dData::multiplicities)
+            .def_ro("weights", &fd::Pcurve2dData::weights)
+            .def_ro("closed", &fd::Pcurve2dData::closed)
+            .def_ro("periodic", &fd::Pcurve2dData::periodic);
+
+        nb::class_<fd::DecomposedEdge>(m, "DecomposedEdge")
+            .def_ro("start", &fd::DecomposedEdge::start)
+            .def_ro("end", &fd::DecomposedEdge::end)
+            .def_ro("curve", &fd::DecomposedEdge::curve)
+            .def_ro("t_start", &fd::DecomposedEdge::t_start)
+            .def_ro("t_end", &fd::DecomposedEdge::t_end)
+            .def_ro("same_sense", &fd::DecomposedEdge::same_sense)
+            .def_ro("degenerated", &fd::DecomposedEdge::degenerated)
+            .def_ro("seam", &fd::DecomposedEdge::seam)
+            .def_ro("has_pcurve", &fd::DecomposedEdge::has_pcurve)
+            .def_ro("pcurve", &fd::DecomposedEdge::pcurve)
+            .def_ro("pcurve_t_start", &fd::DecomposedEdge::pcurve_t_start)
+            .def_ro("pcurve_t_end", &fd::DecomposedEdge::pcurve_t_end)
+            .def_ro("pcurve_same_sense", &fd::DecomposedEdge::pcurve_same_sense);
+
+        nb::class_<fd::SurfaceData>(m, "SurfaceData")
+            .def_ro("type", &fd::SurfaceData::type)
+            .def_ro("location", &fd::SurfaceData::location)
+            .def_ro("axis", &fd::SurfaceData::axis)
+            .def_ro("x_direction", &fd::SurfaceData::x_direction)
+            .def_ro("y_direction", &fd::SurfaceData::y_direction)
+            .def_ro("direct", &fd::SurfaceData::direct)
+            .def_ro("radius", &fd::SurfaceData::radius)
+            .def_ro("semi_angle", &fd::SurfaceData::semi_angle)
+            .def_ro("major_radius", &fd::SurfaceData::major_radius)
+            .def_ro("minor_radius", &fd::SurfaceData::minor_radius)
+            .def_ro("u_degree", &fd::SurfaceData::u_degree)
+            .def_ro("v_degree", &fd::SurfaceData::v_degree)
+            .def_ro("poles", &fd::SurfaceData::poles)
+            .def_ro("u_knots", &fd::SurfaceData::u_knots)
+            .def_ro("v_knots", &fd::SurfaceData::v_knots)
+            .def_ro("u_multiplicities", &fd::SurfaceData::u_multiplicities)
+            .def_ro("v_multiplicities", &fd::SurfaceData::v_multiplicities)
+            .def_ro("weights", &fd::SurfaceData::weights)
+            .def_ro("u_closed", &fd::SurfaceData::u_closed)
+            .def_ro("v_closed", &fd::SurfaceData::v_closed)
+            .def_ro("u_periodic", &fd::SurfaceData::u_periodic)
+            .def_ro("v_periodic", &fd::SurfaceData::v_periodic)
+            .def_ro("converted", &fd::SurfaceData::converted);
+
+        nb::class_<fd::DecomposedFace>(m, "DecomposedFace")
+            .def_ro("surface", &fd::DecomposedFace::surface)
+            .def_ro("same_sense", &fd::DecomposedFace::same_sense)
+            .def_ro("wires", &fd::DecomposedFace::wires);
+    }
+
     nb::class_<StepShapeData>(m, "StepShapeData")
         .def_ro("shape", &StepShapeData::shape)
         .def_ro("name", &StepShapeData::name)
@@ -8480,6 +8557,16 @@ void cad_module(nb::module_ &m) {
           "Decompose a B-spline face into AdvancedFaceData (surface poles/knots + per-wire "
           "ordered edge pcurves). Reverse of build_advanced_face_bspline; ports "
           "occ_face_to_ada_face so the SAT/STEP face round-trip runs on adacpp.");
+
+    m.def(
+        "decompose_face", [](const ShapeHandle &sh) { return adacpp::face_decompose::decompose_face(sh.topods()); },
+        "face"_a,
+        "Decompose any face (plane, cylinder, cone, sphere, torus, B-spline; other surfaces as a "
+        "converted B-spline) into DecomposedFace: the surface with its data, and each wire (outer "
+        "first) in traversal order, each edge with its 3D curve (line / circle / ellipse / bspline), "
+        "t_start/t_end on that curve in traversal order (t_start > t_end for an edge run against its "
+        "curve), and its pcurve with the pcurve's sense relative to the 3D curve. Raises ValueError "
+        "when the shape holds no face.");
 
     m.def("extrude_face_along_normal", &extrude_face_along_normal_impl, "face"_a, "thickness"_a,
           "Prism-extrude a face by `thickness` along its surface normal (PlateCurved "
