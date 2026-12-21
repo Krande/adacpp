@@ -63,6 +63,12 @@ jobs:
         run: |
           pixi run -e ${{ matrix.env }} bash tests/geom2d/run.sh
 
+      # Face decomposition (surface, ordered wires, 3D curves with their parameter ranges, pcurve
+      # senses) against OCCT, evaluated back from the returned data, under ASan + UBSan.
+      - name: face decomposition unit tests (C++, ASan + UBSan)
+        run: |
+          pixi run -e ${{ matrix.env }} bash tests/cad/run.sh -fsanitize=address,undefined
+
       # The GLB reader the diff and the clash check share, and the diff core: hand-built valid,
       # malformed, truncated and unsupported GLBs, under the address and undefined-behaviour sanitizers.
       - name: GLB reader + diff unit tests (C++, ASan + UBSan)

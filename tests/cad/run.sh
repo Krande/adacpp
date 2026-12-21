@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Build + run the standalone face-decomposition test (needs OCCT; run inside the test pixi env:
+# `pixi run -e test bash tests/cad/run.sh`). Pass extra compiler flags (e.g. -fsanitize=address) as args.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+P="${CONDA_PREFIX:?run inside a pixi env}"
+obj=$(mktemp -d)
+trap 'rm -rf "$obj"' EXIT
+LIBS=(TKernel TKMath TKG2d TKG3d TKGeomBase TKBRep TKGeomAlgo TKTopAlgo TKPrim TKShHealing TKBO)
+g++ -std=c++20 -O1 -g -Wall -Wno-deprecated-declarations "$@" -I "$P/include/opencascade" -I src/cad \
+    tests/cad/test_face_decompose.cpp -o "$obj/t" \
+    -L "$P/lib" -Wl,-rpath,"$P/lib" "${LIBS[@]/#/-l}"
+"$obj/t"
