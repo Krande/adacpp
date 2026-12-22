@@ -1,0 +1,1027 @@
+// The ocean (effects.h OceanDesc, Renderer::set_ocean) needs a GPU: the FFT simulation's compute pipelines
+// and the surface's render pipeline (ocean_shaders.h, ocean_gpu.h) are built and run for real, and the
+// drawn image is read back and checked. Skips itself (exit code 77) on a machine with no adapter, like
+// test_render_scene.cpp. Built and registered with ctest by src/render/CMakeLists.txt (pixi run -e render
+// test-render).
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <vector>
+
+#include "glb_effects.h"
+#include "native_device.h"
+#include "renderer.h"
+
+using namespace adacpp::render;
+
+namespace {
+
+int failures = 0, checks = 0;
+
+void check(bool ok, const char *what, int line) {
+    ++checks;
+    if (!ok) {
+        ++failures;
+        std::fprintf(stderr, "FAILED line %d: %s\n", line, what);
+    }
+}
+#define CHECK(cond) check((cond), #cond, __LINE__)
+
+using Mat4 = std::array<float, 16>;
+using Vec3 = std::array<float, 3>;
+
+// A right-handed look-at view matrix (column-major, the convention set_camera/write_frame use: row 0 =
+// world-space "right", row 1 = "up", row 2 = "-forward", translation = -R*eye). Lets the reflection test
+// below use a grazing, off-axis camera -- the Stage's own top-down orthographic one is exactly on the
+// mirror's axis, where a reflected point always lands on the SAME screen pixel as the real one (so a
+// reflection can never be told apart from direct occlusion there; see that test's own comment).
+Mat4 look_at(const Vec3 &eye, const Vec3 &target, const Vec3 &up) {
+    auto sub = [](const Vec3 &a, const Vec3 &b) { return Vec3{a[0] - b[0], a[1] - b[1], a[2] - b[2]}; };
+    auto norm = [](Vec3 v) {
+        const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        return Vec3{v[0] / l, v[1] / l, v[2] / l};
+    };
+    auto cross = [](const Vec3 &a, const Vec3 &b) {
+        return Vec3{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+    };
+    auto dot = [](const Vec3 &a, const Vec3 &b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    const Vec3 fwd = norm(sub(target, eye));
+    const Vec3 right = norm(cross(fwd, up));
+    const Vec3 up2 = cross(right, fwd);
+    Mat4 m{};
+    m[0] = right[0];
+    m[4] = right[1];
+    m[8] = right[2];
+    m[1] = up2[0];
+    m[5] = up2[1];
+    m[9] = up2[2];
+    m[2] = -fwd[0];
+    m[6] = -fwd[1];
+    m[10] = -fwd[2];
+    m[12] = -dot(right, eye);
+    m[13] = -dot(up2, eye);
+    m[14] = dot(fwd, eye);
+    m[15] = 1;
+    return m;
+}
+
+// An OpenGL-convention perspective projection (set_camera remaps it to WebGPU's reversed-Z), as
+// test_render_scene.cpp's own Stage::perspective derives it: square pixels (aspect baked in), vertical
+// `fov_deg`.
+Mat4 perspective_proj(float fov_deg, float aspect, float n, float f) {
+    const float focal = 1.0f / std::tan(fov_deg * 3.14159265f / 360.0f);
+    Mat4 proj{};
+    proj[0] = focal / aspect;
+    proj[5] = focal;
+    proj[10] = (f + n) / (n - f);
+    proj[11] = -1;
+    proj[14] = 2 * f * n / (n - f);
+    return proj;
+}
+
+// A top-down orthographic view of the water from z = 10, as test_render_scene.cpp's own Stage: simple
+// enough that "the ocean drew something" and "it keeps the model above the surface untouched" are a matter
+// of reading a handful of pixels.
+struct Stage {
+    static constexpr uint32_t kSize = 128;
+    Renderer r;
+    OffscreenTarget target;
+    float half;
+
+    Stage(NativeDevice &dev, float half_extent)
+        : r(dev.device(), OffscreenTarget::kFormat), target(dev, kSize, kSize), half(half_extent) {
+        const Mat4 view{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -10, 1};
+        Mat4 proj{};
+        proj[0] = 1.0f / half;
+        proj[5] = 1.0f / half;
+        proj[10] = -2.0f / 99.9f;
+        proj[14] = -100.1f / 99.9f;
+        proj[15] = 1;
+        r.set_camera(view.data(), proj.data(), true);
+        r.set_background(10 / 255.0f, 20 / 255.0f, 30 / 255.0f);
+    }
+    void draw() {
+        r.render(target.view(), kSize, kSize);
+    }
+    std::array<int, 4> at(uint32_t px, uint32_t py) {
+        const auto image = target.read_rgba();
+        const uint8_t *c = &image[(size_t(py) * kSize + px) * 4];
+        return {c[0], c[1], c[2], c[3]};
+    }
+    std::array<int, 4> center() {
+        return at(kSize / 2, kSize / 2);
+    }
+};
+
+void test_ocean_draws_and_animates(NativeDevice &dev) {
+    Stage s(dev, 50.0f);
+    s.draw();
+    const auto bg = s.center();
+    CHECK(bg[0] == 10 && bg[1] == 20 && bg[2] == 30); // nothing on: the plain background
+    CHECK(!s.r.animating());
+
+    EnvironmentDesc env;
+    env.enabled = true; // isolates the ocean's own shading from set_ocean's environment auto-wiring
+    s.r.set_environment(env);
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.level_z = 0.0f;
+    ocean.wind_speed = 10.0f;
+    ocean.water_color = {0.02f, 0.3f, 0.4f}; // a saturated, unmistakable teal: not the grey background
+    ocean.opacity = 1.0f;
+    ocean.quality = OceanQuality::Low;
+    s.r.set_ocean(ocean);
+    CHECK(s.r.animating()); // it keeps redrawing while it is on
+    s.r.set_time(0.0);
+    s.draw();
+    const auto on0 = s.center();
+    CHECK(!(on0[0] == 10 && on0[1] == 20 && on0[2] == 30)); // the ocean drew over the background
+    // Teal: green and blue well above red.
+    CHECK(on0[1] > on0[0] + 5);
+    CHECK(on0[2] > on0[0] + 5);
+
+    // It animates: a later time looks different somewhere on the (necessarily choppy) surface, even
+    // though the camera and the water colour did not change.
+    bool any_pixel_moved = false;
+    s.r.set_time(0.0);
+    s.draw();
+    const auto frame0 = s.target.read_rgba();
+    s.r.set_time(3.0);
+    s.draw();
+    const auto frame1 = s.target.read_rgba();
+    for (size_t i = 0; i < frame0.size() && !any_pixel_moved; ++i)
+        any_pixel_moved = frame0[i] != frame1[i];
+    CHECK(any_pixel_moved);
+
+    ocean.enabled = false;
+    s.r.set_ocean(ocean);
+    CHECK(!s.r.animating());
+    s.draw();
+    CHECK(s.center()[0] == 10 && s.center()[1] == 20 && s.center()[2] == 30); // back to the plain background
+}
+
+// Both quality tiers build and draw without error (the FFT resolution / cascade count is baked into the
+// WGSL per tier -- see ocean_gpu.cpp's expand()).
+void test_quality_tiers(NativeDevice &dev) {
+    for (OceanQuality q : {OceanQuality::Low, OceanQuality::High}) {
+        Stage s(dev, 50.0f);
+        OceanDesc ocean;
+        ocean.enabled = true;
+        ocean.quality = q;
+        s.r.set_ocean(ocean);
+        s.r.set_time(1.0);
+        s.draw();
+        const auto c = s.center();
+        CHECK(!(c[0] == 10 && c[1] == 20 && c[2] == 30));
+    }
+}
+
+// The largest increase in any one pixel's red channel from `before` to `after` (same camera, same scene,
+// nothing else changed between the two draws that produced them): whether reflections being on moved any
+// pixel's colour at all towards the plate's, wherever in the frame that turns out to land, with no need to
+// classify a pixel as "water" / "sky" / "the plate's own silhouette" first.
+int max_red_increase(const std::vector<uint8_t> &before, const std::vector<uint8_t> &after) {
+    int best = 0;
+    for (size_t i = 0; i < before.size(); i += 4) {
+        const int d = int(after[i]) - int(before[i]);
+        if (d > best)
+            best = d;
+    }
+    return best;
+}
+
+// The planar reflection (OceanDesc::reflections): in both quality tiers a bright red plate held above and
+// beyond the water's horizon moves some pixel's red channel up from where it was with reflections off. A grazing,
+// off-axis camera is used, not the Stage's own top-down orthographic one: looking straight down the mirror's axis, a
+// reflected point always lands on the exact same screen pixel as the real one (see look_at's own comment), so there
+// everything the reflection could possibly show is already covered by the plate's own direct silhouette and the two can
+// never be told apart. Also checks an EMPTY scene (no instances at all) with reflections on at High quality draws
+// without crashing: the reflection pass's own cull sees zero opaque instances and must do nothing, not
+// read past the end of an empty compacted-visible buffer.
+void test_reflections_on_off_and_empty_scene(NativeDevice &dev) {
+    Stage s(dev, 80.0f);
+    // A grazing view from behind and above the origin, toward it and a little beyond.
+    const Mat4 view = look_at({0, -25, 12}, {0, 0, 0}, {0, 0, 1});
+    const Mat4 proj = perspective_proj(70.0f, 1.0f, 0.1f, 300.0f);
+    s.r.set_camera(view.data(), proj.data(), false);
+
+    // An unlit, double-sided red wall, elevated well above the water and beyond the origin (+y): a plain
+    // vertical quad facing back toward the camera.
+    const float plate[] = {-10, 20, 6, 10, 20, 6, 10, 20, 20, -10, 20, 20};
+    const uint32_t plate_indices[] = {0, 1, 2, 0, 2, 3};
+    GeometryDesc gd;
+    gd.positions = plate;
+    gd.vertex_count = 4;
+    gd.indices = plate_indices;
+    gd.index_count = 6;
+    const uint32_t geometry = s.r.add_geometry(gd);
+    const uint32_t instance = s.r.add_instance(geometry);
+    InstanceDesc id;
+    id.color = {1, 0, 0, 1};
+    id.flags = kUnlit | kDoubleSided;
+    s.r.set_instance(instance, id);
+
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.level_z = 0.0f;
+    ocean.quality = OceanQuality::High;
+    ocean.reflections = false;
+    s.r.set_ocean(ocean);
+    s.r.set_time(0.0);
+    s.draw();
+    const auto off = s.target.read_rgba();
+
+    ocean.reflections = true;
+    s.r.set_ocean(ocean);
+    s.draw();
+    const auto on = s.target.read_rgba();
+    CHECK(max_red_increase(off, on) > 10); // a solid margin: on genuinely reflects the plate somewhere
+
+    // The wave simulation itself differs between quality tiers regardless of reflections, so this compares
+    // Low-on against Low-off, not against the High-quality "off" above.
+    ocean.quality = OceanQuality::Low;
+    ocean.reflections = false;
+    s.r.set_ocean(ocean);
+    s.draw();
+    const auto low_off = s.target.read_rgba();
+    ocean.reflections = true;
+    s.r.set_ocean(ocean);
+    s.draw();
+    const auto low_on = s.target.read_rgba();
+    CHECK(max_red_increase(low_off, low_on) > 10);
+
+    // An empty scene (the plate removed) with reflections on at High quality: the reflection pass's own
+    // cull must handle zero opaque instances without reading past an empty compacted-visible buffer.
+    s.r.remove_instance(instance);
+    s.r.remove_geometry(geometry);
+    ocean.quality = OceanQuality::High;
+    s.r.set_ocean(ocean);
+    s.draw(); // must not crash
+    CHECK(true);
+}
+
+// A second set_ocean call, while the ocean is already enabled, must move the water: level_z is read
+// fresh from OceanDesc every frame (Ocean::simulate -> write_ocean_uniform), with no "only on enable"
+// gate anywhere in the path. Proven here without reflections or a grazing camera at all, with the
+// Stage's own top-down orthographic view: a flat plate at z = 5 is occluded by the opaque pass when the
+// water is below it (level_z = 0 < 5, the plate nearer the camera wins the depth test) and must become
+// occluded BY the water once a later call raises the water above it (level_z = 7 > 5, the water surface
+// is now the nearer one) -- the two states can only differ if the second set_ocean call's level_z
+// actually reached this frame's draw.
+void test_level_update_while_enabled_moves_the_water(NativeDevice &dev) {
+    Stage s(dev, 50.0f);
+    const float plate[] = {-10, -10, 5, 10, -10, 5, 10, 10, 5, -10, 10, 5};
+    const uint32_t plate_indices[] = {0, 1, 2, 0, 2, 3};
+    GeometryDesc gd;
+    gd.positions = plate;
+    gd.vertex_count = 4;
+    gd.indices = plate_indices;
+    gd.index_count = 6;
+    const uint32_t geometry = s.r.add_geometry(gd);
+    const uint32_t instance = s.r.add_instance(geometry);
+    InstanceDesc id;
+    id.color = {1, 0, 0, 1};
+    id.flags = kUnlit | kDoubleSided;
+    s.r.set_instance(instance, id);
+
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.transparent = false; // hidden means hidden here: see-through water is tested below
+    ocean.level_z = 0.0f;      // below the plate (z = 5): the plate wins the depth test, drawn opaquely first
+    s.r.set_ocean(ocean);
+    s.r.set_time(0.0);
+    s.draw();
+    const auto below = s.center(); // the plate's own red, not the water
+
+    ocean.level_z = 7.0f; // above the plate (z = 5) but clear of the Stage's own camera (z = 10): an
+                          // ordinary second call, same as a live UI change -- NOT a fresh enable
+    s.r.set_ocean(ocean);
+    s.draw();
+    const auto above = s.center(); // the water, now nearer the camera than the plate, must occlude it
+
+    CHECK(below[0] > 150 && below[1] < 50); // sanity: the plate really was visible (red) first
+    CHECK(above[0] != below[0] || above[1] != below[1] || above[2] != below[2]); // the update moved it
+    CHECK(above[1] > above[0]); // the water, teal-ish (its default colour), not the plate's red
+}
+
+// Regression for a bug where turning the ocean on in a host that had already called set_background
+// (as every host does routinely, just to mirror its own scene's background colour, e.g. the viewer's
+// SceneSync on frame 1) never got its auto sky/environment wiring: set_background used to mark
+// env_touched_by_host, so set_ocean's guard treated that routine call as the host having deliberately
+// taken over the environment, and silently left it disabled -- the ocean still drew (with its own
+// water colour) but fully unlit, which is easy to miss visually against a dark background.
+void test_ocean_enables_environment_after_routine_set_background(NativeDevice &dev) {
+    Stage s(dev, 50.0f); // the constructor already calls set_background, like a real host does
+    CHECK(!s.r.environment().enabled);
+    OceanDesc ocean;
+    ocean.enabled = true;
+    s.r.set_ocean(ocean);
+    CHECK(s.r.environment().enabled); // set_ocean's own auto-wiring must still have kicked in
+    s.draw();                         // and must not crash with that environment now in play
+
+    ocean.enabled = false;
+    s.r.set_ocean(ocean);
+    CHECK(!s.r.environment().enabled); // turning it off restores the no-environment default
+}
+
+// An unlit, double-sided quad.
+uint32_t add_quad(Renderer &r, const std::array<float, 12> &corners, const std::array<float, 4> &color,
+                  uint32_t flags = 0) {
+    const uint32_t indices[] = {0, 1, 2, 0, 2, 3};
+    GeometryDesc g;
+    g.positions = corners.data();
+    g.vertex_count = 4;
+    g.indices = indices;
+    g.index_count = 6;
+    const uint32_t instance = r.add_instance(r.add_geometry(g));
+    InstanceDesc d;
+    d.color = color;
+    d.flags = kUnlit | kDoubleSided | flags;
+    r.set_instance(instance, d);
+    return instance;
+}
+
+// The mean colour of the middle of the image.
+std::array<double, 3> mean_center(const std::vector<uint8_t> &image, uint32_t size) {
+    std::array<double, 3> sum{};
+    int n = 0;
+    for (uint32_t y = size / 2 - 8; y < size / 2 + 8; ++y)
+        for (uint32_t x = size / 2 - 8; x < size / 2 + 8; ++x, ++n)
+            for (int k = 0; k < 3; ++k)
+                sum[k] += image[(size_t(y) * size + x) * 4 + k];
+    for (double &c : sum)
+        c /= n;
+    return sum;
+}
+
+// How far a yellow plate `depth` metres under the water moves each channel from the open water's own colour.
+std::array<double, 3> submerged_contrast(NativeDevice &dev, float depth, const OceanDesc &ocean) {
+    std::array<std::array<double, 3>, 2> seen{};
+    for (int with = 0; with < 2; ++with) {
+        Stage s(dev, 20.0f);
+        if (with)
+            add_quad(s.r, {-15, -15, -depth, 15, -15, -depth, 15, 15, -depth, -15, 15, -depth}, {1, 1, 0, 1});
+        s.r.set_ocean(ocean);
+        s.r.set_time(0.0);
+        s.draw();
+        seen[with] = mean_center(s.target.read_rgba(), Stage::kSize);
+    }
+    return {seen[1][0] - seen[0][0], seen[1][1] - seen[0][1], seen[1][2] - seen[0][2]};
+}
+
+// See-through water: a yellow part shows just under the surface and fades out with depth, red before green,
+// the sooner the lower the clarity; with `transparent` off nothing of it shows.
+void test_submerged_part_fades_with_depth(NativeDevice &dev) {
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.wind_speed = 5.0f;
+    const auto at2 = submerged_contrast(dev, 2.0f, ocean);
+    const auto at10 = submerged_contrast(dev, 10.0f, ocean);
+    const auto at30 = submerged_contrast(dev, 30.0f, ocean);
+    CHECK(at2[0] > 60 && at2[1] > 40);
+    CHECK(at10[1] > 15);         // a leg shows its first ten metres at the default clarity
+    CHECK(at10[1] > at10[0]);    // yellow has turned green on the way
+    CHECK(at10[0] < at2[0] / 2); // and faded
+    CHECK(std::fabs(at30[0]) < 4 && std::fabs(at30[1]) < 6);
+
+    ocean.clarity = 50.0f;
+    const auto clear = submerged_contrast(dev, 10.0f, ocean);
+    ocean.clarity = 8.0f;
+    const auto murky = submerged_contrast(dev, 10.0f, ocean);
+    CHECK(clear[1] > at10[1] + 10 && at10[1] > murky[1] + 10);
+
+    ocean.clarity = 25.0f;
+    ocean.transparent = false;
+    const auto opaque = submerged_contrast(dev, 2.0f, ocean);
+    CHECK(opaque[0] == 0 && opaque[1] == 0 && opaque[2] == 0);
+}
+
+// The water's refraction must not pull what stands in front of it into the water beside it: a red post
+// entirely above the surface leaves every pixel it does not cover as it was.
+void test_refraction_leaves_parts_above_the_water_alone(NativeDevice &dev) {
+    std::vector<uint8_t> image[2][2]; // [transparent][with the post]
+    for (int transparent = 0; transparent < 2; ++transparent)
+        for (int with = 0; with < 2; ++with) {
+            Stage s(dev, 20.0f);
+            const Mat4 view = look_at({0, -25, 12}, {0, 0, 0}, {0, 0, 1});
+            const Mat4 proj = perspective_proj(50.0f, 1.0f, 0.1f, 300.0f);
+            s.r.set_camera(view.data(), proj.data(), false);
+            if (with)
+                add_quad(s.r, {-1, 0, 2, 1, 0, 2, 1, 0, 20, -1, 0, 20}, {1, 0, 0, 1});
+            OceanDesc ocean;
+            ocean.enabled = true;
+            ocean.wind_speed = 12.0f; // steep enough waves to bend the view a good deal
+            ocean.reflections = false;
+            ocean.transparent = transparent != 0;
+            s.r.set_ocean(ocean);
+            s.r.set_time(0.0);
+            s.draw();
+            image[transparent][with] = s.target.read_rgba();
+        }
+    int covered = 0, stray = 0;
+    for (size_t i = 0; i < image[0][0].size(); i += 4) {
+        auto differs = [&](int t) {
+            for (int k = 0; k < 3; ++k)
+                if (std::abs(int(image[t][1][i + k]) - int(image[t][0][i + k])) > 1)
+                    return true;
+            return false;
+        };
+        covered += differs(0);
+        stray += differs(1) && !differs(0);
+    }
+    CHECK(covered > 50);
+    CHECK(stray == 0);
+}
+
+// The frame is split around the water only while there is water: with it off, before or after it was on, at
+// the first size or back from another, HDR or not, the image is the same to the byte. What is drawn after the
+// water (a see-through part) still blends over it.
+void test_ocean_off_leaves_the_frame_alone(NativeDevice &dev) {
+    for (bool hdr : {false, true}) {
+        Stage s(dev, 20.0f);
+        add_quad(s.r, {-15, -15, -3, 0, -15, -3, 0, 15, -3, -15, 15, -3}, {1, 0.8f, 0, 1});
+        add_quad(s.r, {-15, 5, 3, 15, 5, 3, 15, 15, 3, -15, 15, 3}, {1, 0, 0, 0.5f}, kTransparent);
+        PostSettings post;
+        post.hdr = hdr;
+        s.r.set_post(post);
+        s.draw();
+        const auto before = s.target.read_rgba();
+        OceanDesc ocean;
+        ocean.enabled = true;
+        s.r.set_ocean(ocean);
+        s.r.set_time(0.0);
+        s.draw();
+        const uint32_t mid = Stage::kSize / 2;
+        const auto pane = s.at(mid + 40, mid - 32), water = s.at(mid + 40, mid + 32);
+        CHECK(pane[0] > water[0] + 20);
+        // Another size and back, with the water on.
+        OffscreenTarget small(dev, 40, 40);
+        s.r.render(small.view(), 40, 40);
+        s.draw();
+        ocean.cutaway = ocean.cutaway_steel = true;
+        s.r.set_ocean(ocean);
+        s.draw();
+        ocean.enabled = false; // with everything else of it still on
+        s.r.set_ocean(ocean);
+        s.r.set_background(10 / 255.0f, 20 / 255.0f, 30 / 255.0f); // turning it off resets the background
+        s.draw();
+        CHECK(s.target.read_rgba() == before);
+    }
+}
+
+// The GPU-culled frame (2M+ triangles) goes through the same split: a finely meshed plate under the water
+// looks like the same plate made of two triangles.
+void test_gpu_culled_frame_sees_through_the_water(NativeDevice &dev) {
+    const int n = 1010; // 2 x 1010 x 1010 triangles, just over the GPU culling threshold
+    const std::array<float, 4> yellow{1, 1, 0, 1};
+    std::vector<uint8_t> image[2];
+    for (int fine = 0; fine < 2; ++fine) {
+        Stage s(dev, 20.0f);
+        if (fine) {
+            std::vector<float> positions;
+            std::vector<uint32_t> indices;
+            for (int j = 0; j <= n; ++j)
+                for (int i = 0; i <= n; ++i)
+                    positions.insert(positions.end(), {-10 + 20.0f * i / n, -10 + 20.0f * j / n, -3});
+            for (int j = 0; j < n; ++j)
+                for (int i = 0; i < n; ++i) {
+                    const uint32_t a = j * (n + 1) + i, b = a + 1, c = a + n + 1, d = c + 1;
+                    indices.insert(indices.end(), {a, b, d, a, d, c});
+                }
+            GeometryDesc g;
+            g.positions = positions.data();
+            g.vertex_count = positions.size() / 3;
+            g.indices = indices.data();
+            g.index_count = indices.size();
+            InstanceDesc d;
+            d.color = yellow;
+            d.flags = kUnlit | kDoubleSided;
+            s.r.set_instance(s.r.add_instance(s.r.add_geometry(g)), d);
+        } else {
+            add_quad(s.r, {-10, -10, -3, 10, -10, -3, 10, 10, -3, -10, 10, -3}, yellow);
+        }
+        OceanDesc ocean;
+        ocean.enabled = true;
+        s.r.set_ocean(ocean);
+        s.r.set_time(0.0);
+        s.draw();
+        s.draw(); // the second frame is the one that culls against the first
+        image[fine] = s.target.read_rgba();
+        if (!fine)
+            continue;
+        RenderStats stats;
+        bool done = false;
+        s.r.read_cull_stats([&](const RenderStats &st) {
+            stats = st;
+            done = true;
+        });
+        while (!done)
+            dev.process_events();
+        CHECK(stats.gpu_culled);
+    }
+    int wrong = 0;
+    for (size_t i = 0; i < image[0].size(); ++i)
+        wrong += std::abs(int(image[0][i]) - int(image[1][i])) > 6;
+    CHECK(wrong < 40); // a few samples on the plate's edge
+    const auto c = mean_center(image[1], Stage::kSize);
+    CHECK(c[0] > c[2] && c[1] > c[2]); // and yellow is what shows
+}
+
+// A look from the side at a dry and a submerged plate, 6 m before and behind the middle, x -6..6 and z -12..-2
+// both, the front one in the left half of the picture and the back one in the right.
+struct SideStage : Stage {
+    explicit SideStage(NativeDevice &dev, uint32_t front_flags = 0) : Stage(dev, 20.0f) {
+        look({0, -34, -7}, {0, 0, -7});
+        add_quad(r, {-9, -6, -12, -1, -6, -12, -1, -6, -2, -9, -6, -2}, {1, 0, 0, 1}, front_flags);
+        add_quad(r, {1, 6, -12, 9, 6, -12, 9, 6, -2, 1, 6, -2}, {1, 1, 0, 1});
+    }
+    void look(const Vec3 &eye, const Vec3 &target) {
+        const Mat4 view = look_at(eye, target, {0, 0, 1}), proj = perspective_proj(50.0f, 1.0f, 0.1f, 300.0f);
+        r.set_camera(view.data(), proj.data(), false);
+    }
+    // The pixel that shows the point (x, y, z), as look({0, -34, -7}, {0, 0, -7}) sees it.
+    std::array<int, 4> shown(float x, float y, float z) {
+        const float f = 1.0f / std::tan(25.0f * 3.14159265f / 180.0f) * 0.5f * kSize / (y + 34.0f);
+        return at(uint32_t(0.5f * kSize + x * f), uint32_t(0.5f * kSize - (z + 7.0f) * f));
+    }
+    void draw_ocean(const OceanDesc &ocean) {
+        r.set_ocean(ocean);
+        r.set_time(0.0);
+        draw();
+    }
+};
+
+// The cutaway: the water on the viewer's side is gone (the part that stood in it shows its own plain colour),
+// behind the plane it still is there and the submerged part shows through it, over an earthen edge of the
+// seabed. Moving the plane past a part takes the water from it too.
+void test_cutaway_takes_the_water_on_the_viewers_side(NativeDevice &dev) {
+    SideStage s(dev);
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.wind_speed = 3.0f;
+    ocean.water_depth = 16.0f;
+    s.draw_ocean(ocean);
+    const auto wet = s.shown(-5, -6, -7);
+    CHECK(wet[0] < 120); // through 28 m of water
+    ocean.cutaway = true;
+    s.draw_ocean(ocean);
+    const auto dry = s.shown(-5, -6, -7), behind = s.shown(5, 6, -7);
+    CHECK(dry[0] == 255 && dry[1] == 0 && dry[2] == 0);
+    CHECK(behind[1] > wet[1] + 30 && behind[0] < 200 && behind[2] > 20); // yellow, 6 m into the water
+    const auto high = s.shown(-11, 0, -2), low = s.shown(-11, 0, -13);
+    CHECK(high[2] > high[0] + 40);                                      // the face is water,
+    CHECK(high[0] + high[1] + high[2] > low[0] + low[1] + low[2] + 20); // darker further down,
+    CHECK(low[0] + low[1] + low[2] > 110);                              // but never black;
+    const auto sand = s.shown(-11, 2, -16);
+    CHECK(sand[0] > sand[2] - 25); // the seabed just behind the face still is sand;
+    const auto ground = s.shown(0, 0, -18), sky = s.shown(-11, 0, 6);
+    CHECK(ground[0] > ground[2] + 10);     // the ground is not blue,
+    CHECK(sky[0] + sky[1] + sky[2] > 380); // and over the water there is sky.
+    ocean.cutaway_position = 1.5f;         // behind both
+    s.draw_ocean(ocean);
+    const auto both = s.shown(5, 6, -7);
+    CHECK(both[0] == 255 && both[1] == 255 && both[2] == 0);
+    ocean.cutaway_position = 0.0f;
+    ocean.seabed = false;
+    s.draw_ocean(ocean);
+    const auto no_ground = s.shown(0, 0, -18);
+    CHECK(no_ground[2] > no_ground[0]);
+}
+
+// The structure stays whole unless `cutaway_steel` says so; then what may be cut (kClipped) goes with the
+// water, also for pick(), and comes back with the option off.
+void test_cutaway_cuts_the_steel_when_asked(NativeDevice &dev) {
+    SideStage s(dev, kClipped);
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.wind_speed = 3.0f;
+    ocean.cutaway = true;
+    auto picked = [&] {
+        PickResult out;
+        bool done = false;
+        s.r.pick(uint32_t(64 - 24), 64, Stage::kSize, Stage::kSize, [&](const PickResult &p) {
+            out = p;
+            done = true;
+        });
+        while (!done)
+            dev.process_events();
+        return out.hit;
+    };
+    s.draw_ocean(ocean);
+    CHECK(picked());
+    CHECK(s.shown(-5, -6, -7)[0] == 255);
+    ocean.cutaway_steel = true;
+    s.draw_ocean(ocean);
+    CHECK(s.shown(-5, -6, -7)[0] < 100);
+    CHECK(!picked());
+    ocean.cutaway = false; // the option alone does nothing
+    s.draw_ocean(ocean);
+    CHECK(picked());
+}
+
+// A camera under water without a cutaway: a part close by shows, one far off is lost in the water's own
+// colour, which is neither black nor the background; the surface from below is brighter than the deep.
+void test_camera_under_water(NativeDevice &dev) {
+    std::array<int, 4> centre[3]; // nothing, a plate 6 m off, a plate 90 m off
+    for (int i = 0; i < 3; ++i) {
+        Stage s(dev, 20.0f);
+        const Mat4 view = look_at({0, 0, -6}, {0, 10, -6}, {0, 0, 1});
+        const Mat4 proj = perspective_proj(60.0f, 1.0f, 0.1f, 300.0f);
+        s.r.set_camera(view.data(), proj.data(), false);
+        const float y = i == 1 ? 6.0f : 90.0f, half = 0.3f * y;
+        if (i > 0)
+            add_quad(s.r, {-half, y, -6 - half, half, y, -6 - half, half, y, -6 + half, -half, y, -6 + half},
+                     {1, 1, 0, 1});
+        OceanDesc ocean;
+        ocean.enabled = true;
+        ocean.wind_speed = 5.0f;
+        ocean.water_depth = 60.0f;
+        s.r.set_ocean(ocean);
+        s.r.set_time(0.0);
+        s.draw();
+        centre[i] = s.center();
+        if (i == 0) {
+            const auto up = s.at(64, 4), down = s.at(64, 124);
+            CHECK(centre[0][2] > 40 && centre[0][2] > centre[0][0] + 20);
+            CHECK(up[0] + up[1] + up[2] > down[0] + down[1] + down[2] + 20);
+        }
+    }
+    CHECK(centre[1][1] > centre[0][1] + 50);
+    for (int k = 0; k < 3; ++k)
+        CHECK(std::abs(centre[2][k] - centre[0][k]) <= 3);
+}
+
+// The sea and its seabed go on past the camera's far plane, which a viewer keeps close behind the model: the
+// picture is the same as with one kilometres away (it used to end there, with the bare sand behind it).
+void test_far_plane_does_not_end_the_sea(NativeDevice &dev) {
+    for (const bool cutaway : {false, true}) {
+        std::vector<uint8_t> image[2];
+        for (int i = 0; i < 2; ++i) {
+            Stage s(dev, 20.0f);
+            const Mat4 view = look_at({0, -34, 9}, {0, 0, 0}, {0, 0, 1});
+            const Mat4 proj = perspective_proj(50.0f, 1.0f, 0.1f, i ? 5000.0f : 60.0f);
+            s.r.set_camera(view.data(), proj.data(), false);
+            add_quad(s.r, {-3, 5, -12, 3, 5, -12, 3, 5, 6, -3, 5, 6}, {1, 0, 0, 1});
+            OceanDesc ocean;
+            ocean.enabled = true;
+            ocean.wind_speed = 5.0f;
+            ocean.cutaway = cutaway;
+            s.r.set_ocean(ocean);
+            s.r.set_time(0.0);
+            s.draw();
+            image[i] = s.target.read_rgba();
+        }
+        int off = 0;
+        for (size_t p = 0; p < image[0].size(); ++p)
+            off += std::abs(int(image[0][p]) - int(image[1][p])) > 6;
+        CHECK(off < int(image[0].size()) / 200);
+    }
+}
+
+// The seabed shows through shallow water and not through deep, and is gone with `seabed` off; what reaches
+// down to it darkens the sand around it.
+void test_seabed(NativeDevice &dev) {
+    // A thin upright wall, from `bottom` to over the water: seen from straight above it covers nothing. Another
+    // one, all over the water, puts it off the middle of the model.
+    auto image = [&](bool seabed, float depth, float bottom) {
+        Stage s(dev, 10.0f);
+        add_quad(s.r, {-4, 0, bottom, 4, 0, bottom, 4, 0, 3, -4, 0, 3}, {0.5f, 0.5f, 0.5f, 1});
+        add_quad(s.r, {-4, -6, 2, 4, -6, 2, 4, -6, 3, -4, -6, 3}, {0.5f, 0.5f, 0.5f, 1});
+        OceanDesc ocean;
+        ocean.enabled = true;
+        ocean.wind_speed = 3.0f;
+        ocean.seabed = seabed;
+        ocean.water_depth = depth;
+        s.r.set_ocean(ocean);
+        s.r.set_time(0.0);
+        s.draw();
+        return s.target.read_rgba();
+    };
+    auto mean = [](const std::vector<uint8_t> &image, uint32_t y0, uint32_t y1, int k) {
+        double sum = 0;
+        for (uint32_t y = y0; y < y1; ++y)
+            for (uint32_t x = 44; x < 84; ++x)
+                sum += image[(size_t(y) * Stage::kSize + x) * 4 + k];
+        return sum / ((y1 - y0) * 40);
+    };
+    const auto none = image(false, 4.0f, -1.0f), shallow = image(true, 4.0f, -1.0f), deep = image(true, 90.0f, -1.0f);
+    CHECK(mean(shallow, 20, 40, 0) > mean(none, 20, 40, 0) + 15); // sand, by its red
+    CHECK(std::fabs(mean(deep, 20, 40, 1) - mean(none, 20, 40, 1)) < 1);
+    const auto standing = image(true, 4.0f, -4.5f);
+    CHECK(mean(standing, 66, 70, 1) < mean(shallow, 66, 70, 1) - 4);              // half a metre from the wall
+    CHECK(std::fabs(mean(standing, 10, 24, 1) - mean(shallow, 10, 24, 1)) < 0.5); // and 7 m from it
+}
+
+// The renderer's own camera, well outside a small model: its near plane does not cut the water in front of the
+// model away. A clip range the caller has set stays as it is.
+void test_controlled_camera_keeps_the_near_water(NativeDevice &dev) {
+    Stage s(dev, 20.0f);
+    add_quad(s.r, {-1, 0, -2, 1, 0, -2, 1, 0, 2, -1, 0, 2}, {1, 0, 0, 1});
+    s.r.set_camera_controlled(true);
+    s.r.camera().set_up_axis(UpAxis::Z);
+    CameraPose pose;
+    pose.eye = {0, -60, 6};
+    pose.target = {0, 0, 0};
+    pose.up = {0, 0, 1};
+    s.r.camera().set_pose(pose);
+    s.draw();
+    CHECK(s.r.camera().clip_range()[0] > 50); // without the sea it wraps the model
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.seabed = false;
+    std::array<int, 4> bottom[2];
+    for (int set = 0; set < 2; ++set) {
+        s.r.set_ocean(ocean);
+        s.r.camera().set_clip_range(set ? 0.05 : 0.0, set ? 500.0 : 0.0);
+        s.draw();
+        bottom[set] = s.at(Stage::kSize / 2, Stage::kSize - 4);
+    }
+    CHECK((s.r.camera().clip_range() == std::array<double, 2>{0.05, 500.0}));
+    for (int c = 0; c < 3; ++c)
+        CHECK(std::abs(bottom[0][c] - bottom[1][c]) <= 2);
+}
+
+// What goes through the surface is mirrored from its own waterline down, not from some way below it, and the
+// water beside it reflects nothing of it. The plate under the water stands between the mirrored camera and that
+// reflection: it is not part of it, though no section plane may cut it.
+void test_reflection_starts_at_the_waterline(NativeDevice &dev) {
+    for (OceanQuality quality : {OceanQuality::Low, OceanQuality::High}) {
+        Stage s(dev, 20.0f);
+        const Mat4 view = look_at({0, -30, 4}, {0, 0, 0}, {0, 0, 1});
+        const Mat4 proj = perspective_proj(40.0f, 1.0f, 0.1f, 300.0f);
+        s.r.set_camera(view.data(), proj.data(), false);
+        add_quad(s.r, {-1, 0, -6, 1, 0, -6, 1, 0, 9, -1, 0, 9}, {1, 0, 0, 1});
+        add_quad(s.r, {-2, -15, -6, 2, -15, -6, 2, -15, -0.5f, -2, -15, -0.5f}, {0, 1, 1, 1});
+        OceanDesc ocean;
+        ocean.enabled = true;
+        ocean.wind_speed = 2.0f;
+        ocean.swell_hs = 0.0f;
+        ocean.transparent = false; // the part under the water does not show
+        ocean.quality = quality;
+        std::vector<uint8_t> image[2];
+        for (int on = 0; on < 2; ++on) {
+            ocean.reflections = on != 0;
+            s.r.set_ocean(ocean);
+            s.r.set_time(0.0);
+            s.draw();
+            image[on] = s.target.read_rgba();
+        }
+        auto red = [&](int on, uint32_t x, uint32_t y) {
+            const uint8_t *c = &image[on][(size_t(y) * Stage::kSize + x) * 4];
+            return int(c[0]) - int(c[2]);
+        };
+        const uint32_t mid = Stage::kSize / 2;
+        uint32_t foot = mid - 20;
+        while (foot < Stage::kSize && red(0, mid, foot) > 200)
+            ++foot;
+        CHECK(foot > mid - 20 && foot < mid + 12);
+        for (uint32_t y = foot + 1; y < foot + 8; ++y) {
+            CHECK(red(1, mid, y) > red(0, mid, y) + 40);
+            CHECK(std::abs(red(1, mid + 30, y) - red(0, mid + 30, y)) <= 2);
+        }
+    }
+}
+
+// The mean brightness (all three channels) of the middle of a top-down view of the water, 5 m across, under what
+// `add` puts in the scene.
+template <typename Add>
+double water_brightness(NativeDevice &dev, const OceanDesc &ocean, const AppearanceDesc &look, Add add) {
+    Stage s(dev, 20.0f);
+    s.r.set_appearance(look);
+    add(s.r);
+    s.r.set_ocean(ocean);
+    s.r.set_time(0.0);
+    s.draw();
+    const auto c = mean_center(s.target.read_rgba(), Stage::kSize);
+    return c[0] + c[1] + c[2];
+}
+
+// The model's shadow on the water: from a part outside the view (and over the camera), at a low sun too, less
+// of it under an overcast sky, gone with `shadows` off, and with the part when it is hidden or moved.
+void test_shadow_on_the_water(NativeDevice &dev) {
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.wind_speed = 3.0f;
+    ocean.seabed = false;
+    OceanDesc off = ocean;
+    off.shadows = false;
+    const AppearanceDesc sunny;
+    auto toward = [](const AppearanceDesc &look, float way) {
+        const auto sun = fx::ocean_sun_direction(look.sun_elevation, look.sun_azimuth);
+        return Vec3{sun[0] * way, sun[1] * way, sun[2] * way};
+    };
+    const Vec3 at = toward(sunny, 50.0f); // some 40 m to the side and 30 m up
+    auto roof = [&](Renderer &r) {
+        return add_quad(r,
+                        {at[0] - 6, at[1] - 6, at[2], at[0] + 6, at[1] - 6, at[2], at[0] + 6, at[1] + 6, at[2],
+                         at[0] - 6, at[1] + 6, at[2]},
+                        {1, 1, 1, 1});
+    };
+    const double lit = water_brightness(dev, off, sunny, roof), shaded = water_brightness(dev, ocean, sunny, roof);
+    CHECK(shaded < 0.75 * lit && shaded > 0.63 * lit); // the sky and the sunlit water around still light it
+    CHECK(std::fabs(water_brightness(dev, ocean, sunny, [](Renderer &) {}) - lit) < 1);
+    AppearanceDesc none = sunny;
+    none.shadows = false;
+    CHECK(std::fabs(water_brightness(dev, ocean, none, roof) - lit) < 1);
+
+    AppearanceDesc overcast = sunny;
+    overcast.overcast = true;
+    const double grey = water_brightness(dev, off, overcast, roof), dim = water_brightness(dev, ocean, overcast, roof);
+    CHECK(dim < grey - 5);
+    CHECK(dim / grey > shaded / lit + 0.05);
+
+    // Six degrees of sun: a wall 60 m away.
+    AppearanceDesc evening = sunny;
+    evening.sun_elevation = 0.1f;
+    const Vec3 far = toward(evening, 60.0f);
+    auto wall = [&](Renderer &r) {
+        const float x = 8 * std::sin(evening.sun_azimuth), y = -8 * std::cos(evening.sun_azimuth);
+        add_quad(r,
+                 {far[0] - x, far[1] - y, 2, far[0] + x, far[1] + y, 2, far[0] + x, far[1] + y, 10, far[0] - x,
+                  far[1] - y, 10},
+                 {1, 1, 1, 1});
+    };
+    CHECK(water_brightness(dev, ocean, evening, wall) < water_brightness(dev, off, evening, wall) - 5);
+
+    // The map is kept from frame to frame, but not when the model has changed.
+    Stage s(dev, 20.0f);
+    const uint32_t part = roof(s.r);
+    add_quad(s.r, {60, 60, 1, 61, 60, 1, 61, 61, 1, 60, 61, 1}, {1, 1, 1, 1}); // so there still is a model
+    s.r.set_ocean(ocean);
+    s.r.set_time(0.0);
+    auto brightness = [&] {
+        s.draw();
+        const auto c = mean_center(s.target.read_rgba(), Stage::kSize);
+        return c[0] + c[1] + c[2];
+    };
+    CHECK(brightness() < 0.75 * lit);
+    CHECK(brightness() < 0.75 * lit);
+    InstanceDesc d;
+    d.flags = kUnlit | kDoubleSided | kHidden;
+    s.r.set_instance(part, d);
+    CHECK(std::fabs(brightness() - lit) < 1);
+    d.flags = kUnlit | kDoubleSided;
+    s.r.set_instance(part, d);
+    CHECK(brightness() < 0.75 * lit);
+    d.model[12] = 30; // 30 m aside
+    s.r.set_instance(part, d);
+    CHECK(std::fabs(brightness() - lit) < 1);
+}
+
+// The shadow goes on under the surface: over the sand, and through the water behind the cutaway's face.
+void test_shadow_in_the_water(NativeDevice &dev) {
+    const auto sun = fx::ocean_sun_direction();
+    // A roof 12 m across, 20 m up the sun's way from (x, y, z).
+    auto roof = [&](Renderer &r, float x, float y, float z) {
+        const float way = (20 - z) / sun[2], cx = x + sun[0] * way, cy = y + sun[1] * way;
+        add_quad(r, {cx - 6, cy - 6, 20, cx + 6, cy - 6, 20, cx + 6, cy + 6, 20, cx - 6, cy + 6, 20}, {1, 1, 1, 1});
+    };
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.wind_speed = 3.0f;
+    ocean.water_depth = 4.0f;
+    ocean.clarity = 50.0f;
+    double red[2][2]; // [seabed][shadows], red: sand under 4 m of clear water, next to nothing in deep water
+    for (int bed = 0; bed < 2; ++bed)
+        for (int on = 0; on < 2; ++on) {
+            Stage s(dev, 20.0f);
+            roof(s.r, 0, 0, -2);
+            ocean.seabed = bed != 0;
+            ocean.shadows = on != 0;
+            s.r.set_ocean(ocean);
+            s.r.set_time(0.0);
+            s.draw();
+            red[bed][on] = mean_center(s.target.read_rgba(), Stage::kSize)[0];
+        }
+    CHECK(red[1][0] - red[1][1] > red[0][0] - red[0][1] + 10);
+
+    OceanDesc cut;
+    cut.enabled = cut.cutaway = true;
+    cut.wind_speed = 3.0f;
+    cut.water_depth = 16.0f;
+    int face[2], beside[2];
+    for (int on = 0; on < 2; ++on) {
+        SideStage s(dev);
+        roof(s.r, -12, 2, -7);
+        // So that the middle of the model, and with it the face, stays at y = 0.
+        add_quad(s.r, {0, 40, 20, 1, 40, 20, 1, 41, 20, 0, 41, 20}, {1, 1, 1, 1});
+        add_quad(s.r, {0, -41, 20, 1, -41, 20, 1, -40, 20, 0, -40, 20}, {1, 1, 1, 1});
+        cut.cutaway_position = 0.0f;
+        cut.cutaway_direction = OceanCut::Y;
+        cut.shadows = on != 0;
+        s.draw_ocean(cut);
+        auto sum = [&](float x) {
+            const auto c = s.shown(x, 0, -7);
+            return c[0] + c[1] + c[2];
+        };
+        face[on] = sum(-12);
+        beside[on] = sum(12);
+    }
+    CHECK(face[1] < face[0] - 15);
+    CHECK(std::abs(beside[1] - beside[0]) <= 6);
+
+    // From inside the water it dims what the water scatters at High only.
+    int dimmed[2];
+    for (const bool high : {false, true}) {
+        int open[2];
+        for (int on = 0; on < 2; ++on) {
+            Stage s(dev, 20.0f);
+            const Mat4 view = look_at({0, 0, -6}, {0, 10, -6}, {0, 0, 1});
+            const Mat4 proj = perspective_proj(60.0f, 1.0f, 0.1f, 300.0f);
+            s.r.set_camera(view.data(), proj.data(), false);
+            roof(s.r, 0, 6, -6);
+            OceanDesc in = ocean;
+            in.clarity = 25.0f;
+            in.seabed = false;
+            in.quality = high ? OceanQuality::High : OceanQuality::Low;
+            in.shadows = on != 0;
+            s.r.set_ocean(in);
+            s.r.set_time(0.0);
+            s.draw();
+            const auto c = mean_center(s.target.read_rgba(), Stage::kSize);
+            open[on] = int(c[0] + c[1] + c[2]);
+        }
+        dimmed[high] = open[0] - open[1];
+    }
+    CHECK(dimmed[0] == 0);
+    CHECK(dimmed[1] > 10);
+}
+
+// Renderer::set_ocean sanitizes bad input instead of crashing or hanging the simulation.
+void test_bad_input_does_not_crash(NativeDevice &dev) {
+    Stage s(dev, 50.0f);
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.wind_speed = -100.0f;
+    ocean.fetch = -1.0f;
+    ocean.swell_period = 0.0f;
+    ocean.patch_size = 0.0f;
+    s.r.set_ocean(ocean);
+    s.r.set_time(0.5);
+    s.draw(); // must not crash or hang
+    CHECK(true);
+}
+
+} // namespace
+
+// The settings as a host's JSON has them (what the browser's setOcean takes): every key reaches its field, and
+// what is left out, of the wrong type or out of range falls back.
+void test_settings_from_json() {
+    const OceanDesc none, d = ocean_from_json("{}");
+    CHECK(d.enabled && d.transparent && d.seabed && d.reflections && d.shadows && !d.cutaway && !d.cutaway_steel);
+    CHECK(d.clarity == none.clarity && d.water_depth == 0.0f && d.cutaway_direction == OceanCut::Camera);
+    const OceanDesc o = ocean_from_json(R"({"enabled":true,"transparent":false,"clarity":40,"seabed":false,
+        "waterDepth":85,"cutaway":true,"cutawayDirection":"y","cutawayPosition":-0.5,"cutawaySteel":true,
+        "quality":"high","reflections":false,"shadows":false})");
+    CHECK(!o.transparent && o.clarity == 40.0f && !o.seabed && o.water_depth == 85.0f);
+    CHECK(o.cutaway && o.cutaway_direction == OceanCut::Y && o.cutaway_position == -0.5f && o.cutaway_steel);
+    CHECK(o.quality == OceanQuality::High && !o.reflections && !o.shadows);
+    CHECK(ocean_from_json(R"({"cutawayDirection":"x"})").cutaway_direction == OceanCut::X);
+    const OceanDesc bad = ocean_from_json(R"({"cutaway":true,"cutawayDirection":7,"cutawayPosition":90})");
+    CHECK(bad.cutaway && bad.cutaway_direction == OceanCut::Camera && bad.cutaway_position == 4.0f);
+    // `absorption` alone, from before `clarity`: it decides.
+    CHECK(ocean_from_json(R"({"absorption":0.3})").clarity == 0.0f);
+    bool threw = false;
+    try {
+        ocean_from_json("{");
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
+int main() {
+    std::unique_ptr<NativeDevice> dev;
+    try {
+        dev = std::make_unique<NativeDevice>();
+    } catch (const std::exception &e) {
+        std::printf("SKIPPED: no adapter to draw with (%s)\n", e.what());
+        return 77;
+    }
+    std::printf("adapter: %s (%s)\n", dev->info().device.c_str(), dev->info().backend.c_str());
+    test_ocean_draws_and_animates(*dev);
+    test_quality_tiers(*dev);
+    test_reflections_on_off_and_empty_scene(*dev);
+    test_level_update_while_enabled_moves_the_water(*dev);
+    test_ocean_enables_environment_after_routine_set_background(*dev);
+    test_submerged_part_fades_with_depth(*dev);
+    test_refraction_leaves_parts_above_the_water_alone(*dev);
+    test_ocean_off_leaves_the_frame_alone(*dev);
+    test_gpu_culled_frame_sees_through_the_water(*dev);
+    test_cutaway_takes_the_water_on_the_viewers_side(*dev);
+    test_cutaway_cuts_the_steel_when_asked(*dev);
+    test_camera_under_water(*dev);
+    test_far_plane_does_not_end_the_sea(*dev);
+    test_seabed(*dev);
+    test_controlled_camera_keeps_the_near_water(*dev);
+    test_reflection_starts_at_the_waterline(*dev);
+    test_shadow_on_the_water(*dev);
+    test_shadow_in_the_water(*dev);
+    test_settings_from_json();
+    test_bad_input_does_not_crash(*dev);
+    std::printf("%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}

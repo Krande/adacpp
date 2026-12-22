@@ -192,6 +192,66 @@ void test_presets() {
     CHECK(smoke.blend == ParticleBlend::Alpha && smoke.origin[2] == 3.0f && smoke.size_end > smoke.size_start);
 }
 
+// Schlick Fresnel (fx::fresnel_schlick, shaders.h's own f0 + (1 - f0) * (1 - vdh)^5): at normal incidence
+// (vdh = 1) a surface reflects exactly its own f0; at a grazing half-vector (vdh = 0) every surface reflects
+// like a mirror (f90 = 1), and the reflectance rises smoothly and monotonically between the two -- the
+// "Fresnel rim" a real material's edge shows, checked here as plain numbers, not a rendered pixel.
+void test_fresnel() {
+    const std::array<float, 3> f0{0.04f, 0.04f, 0.04f}; // a typical dielectric (unpainted glass/plastic look)
+    CHECK(close(fx::fresnel_schlick(1.0f, f0)[0], f0[0], 1e-6f));
+    CHECK(close(fx::fresnel_schlick(0.0f, f0)[0], 1.0f, 1e-6f));
+    float prev = fx::fresnel_schlick(1.0f, f0)[0];
+    for (int i = 9; i >= 0; --i) {
+        const float f = fx::fresnel_schlick(0.1f * float(i), f0)[0];
+        CHECK(f >= prev); // strictly rises (or holds) as the half-vector angle widens
+        prev = f;
+    }
+    // Clamped, not undefined, outside [0, 1] -- a caller (shaders.h always clamps dot() itself too) need
+    // not guard this on its own.
+    CHECK(close(fx::fresnel_schlick(-0.5f, f0)[0], 1.0f, 1e-6f));
+    CHECK(close(fx::fresnel_schlick(1.5f, f0)[0], f0[0], 1e-6f));
+    // A metal's f0 is its own colour (effects.cpp/shaders.h: f0 = mix(0.04, albedo, metalness)); Fresnel
+    // still lands exactly on it at normal incidence and still rises toward white at grazing.
+    const std::array<float, 3> gold{1.0f, 0.78f, 0.34f};
+    CHECK(close(fx::fresnel_schlick(1.0f, gold)[1], gold[1], 1e-6f));
+    CHECK(fx::fresnel_schlick(0.05f, gold)[1] > gold[1]);
+}
+
+// GGX/Smith (fx::brdf_ggx, shaders.h's own copy): the distribution term peaks exactly at the mirror
+// direction (l, v and n all aligned, so the half-vector IS the normal) and falls off smoothly away from it
+// -- the renderer's own specular highlight, never negative and never NaN/Inf over a sweep of the roughness
+// and incidence angles a real scene can hand it (energy stays finite, not necessarily normalised to exactly
+// 1 -- this BRDF is multiplied by `irradiance` in fs_main, not asked to integrate to it on its own).
+void test_ggx_brdf() {
+    const std::array<float, 3> n{0, 0, 1};
+    const std::array<float, 3> mirror{0, 0, 1}; // l = v = n: the half-vector is the normal itself
+    const std::array<float, 3> f0{0.04f, 0.04f, 0.04f};
+    for (float rough : {0.05f, 0.3f, 0.8f}) {
+        const float peak = fx::brdf_ggx(mirror, mirror, n, f0, rough)[0];
+        CHECK(std::isfinite(peak) && peak > 0.0f);
+        // A few degrees off the mirror direction: the GGX lobe must have fallen from its own peak, and
+        // fall farther for a smoother (lower-roughness) surface -- a tighter, taller lobe, not a flatter one.
+        const std::array<float, 3> off{std::sin(0.1f), 0, std::cos(0.1f)};
+        const float near_peak = fx::brdf_ggx(off, mirror, n, f0, rough)[0];
+        CHECK(near_peak < peak);
+    }
+    const float smooth_peak = fx::brdf_ggx(mirror, mirror, n, f0, 0.05f)[0];
+    const float rough_peak = fx::brdf_ggx(mirror, mirror, n, f0, 0.8f)[0];
+    CHECK(smooth_peak > rough_peak); // a mirror-like surface concentrates energy into a taller, narrower peak
+
+    // A sweep across incidence/roughness never goes negative or non-finite (a sign or divide-by-zero slip
+    // would show up here long before it reached a rendered pixel).
+    for (float rough : {0.0525f, 0.2f, 0.5f, 0.8f, 1.0f})
+        for (int i = 0; i < 10; ++i) {
+            const float elev = 0.05f + 0.15f * float(i);
+            const std::array<float, 3> l{std::cos(elev), 0, std::sin(elev)};
+            const std::array<float, 3> v{std::cos(elev * 0.7f), 0.1f, std::sin(elev * 0.7f)};
+            const auto c = fx::brdf_ggx(l, v, n, f0, rough);
+            for (float ch : c)
+                CHECK(std::isfinite(ch) && ch >= 0.0f);
+        }
+}
+
 } // namespace
 
 int main() {
@@ -202,6 +262,8 @@ int main() {
     test_hdr_file();
     test_environment();
     test_presets();
+    test_fresnel();
+    test_ggx_brdf();
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -86,6 +86,16 @@ enum SegmentFlags : uint32_t {
     // The colour override is a matte surface (metalness 0, roughness 1: three.js' default
     // MeshStandardMaterial, e.g. the selection highlight), not the instance's own material.
     kSegmentMatte = 1u << 1,
+    // set_segment_finish() gave this segment its own roughness (bits 24..31, 0..255 -> 0..1), independent
+    // of any colour override above: a structure's own paint "finish" (semi-gloss/matte), not a selection
+    // highlight. Kept apart from kSegmentMatte (hard-coded fully matte, metalness 0 too) on purpose: a
+    // painted finish is a continuous roughness over the structure's OWN colour and metalness, not a flat
+    // stand-in material.
+    kSegmentFinish = 1u << 3,
+    // set_segment_material() gave this segment a SteelMaterial table index (bits 16..23 of the same word):
+    // its colour, roughness, orange peel and weathering/rust bias come from that material, over any colour
+    // override and kSegmentFinish above (a material index always wins when present).
+    kSegmentMaterial = 1u << 4,
 };
 
 // Sprite flags. Keep in step with the WGSL constants in shaders.h and with the TypeScript bridge.
@@ -376,12 +386,28 @@ public:
     // Image-based lighting.
     void set_environment(const EnvironmentDesc &env);
     const EnvironmentDesc &environment() const;
+    // "Realistic" shading mode (effects.h AppearanceDesc): a world-space sun instead of the camera
+    // headlight, per-instance jitter, and waterline/underside weathering. Sanitized first (fx::
+    // sanitize_appearance). Off by default; drawing is exactly as before until this is used.
+    void set_appearance(const AppearanceDesc &appearance);
+    const AppearanceDesc &appearance() const;
     // The environment image: `width` x `height` linear RGB floats (3 per texel), equirectangular, row 0 at the
     // zenith. Resampled to the renderer's own size. reset_environment_map() goes back to the procedural studio.
     void set_environment_map(const float *rgb, uint32_t width, uint32_t height);
     // The same from the bytes of a Radiance .hdr file; throws std::runtime_error when it cannot be read.
     void set_environment_hdr(const uint8_t *bytes, size_t size);
     void reset_environment_map();
+    // A wind-driven FFT ocean (effects.h OceanDesc), drawn after the opaque model and section caps, before
+    // the transparent instances, against the renderer's own depth buffer. Sanitized first (fx::sanitize_
+    // ocean): invalid fields fall back to a safe default rather than breaking the simulation. While it is
+    // enabled and no custom environment map is set (set_environment_map / set_environment_hdr), it also
+    // supplies the environment's image: a procedural sky (fx::ocean_sky_environment), replacing the
+    // procedural studio as the IBL source the ocean (and the model's own PBR surfaces) reflect, and sets
+    // set_background() to that sky's own horizon colour (a flat stand-in for a full per-pixel sky render,
+    // which needs a screen-space ray reconstruction). Switching the ocean off restores whatever the environment and
+    // background had before. animating() is true while it is on.
+    void set_ocean(const OceanDesc &desc);
+    const OceanDesc &ocean() const;
     // The clock every time-dependent effect reads (flicker, emissive ramps, particles), in seconds.
     void set_time(double seconds);
     double time() const;
@@ -398,6 +424,22 @@ public:
     // Segments `segments[0 .. count)` of an instance glow with `ramp` (kNoRamp: as the instance does), over
     // InstanceDesc::emissive: one object of a batched geometry. Kept apart from set_segment_states().
     void set_segment_emissive(uint32_t instance, const uint32_t *segments, size_t count, uint32_t ramp);
+    // Segments `segments[0 .. count)` of an instance get their OWN roughness (clamped 0..1), over
+    // InstanceDesc::roughness -- a structure's own paint "finish" (semi-gloss vs matte), one object of a
+    // batched geometry, kept apart from set_segment_states() the same way set_segment_emissive is.
+    // `roughness < 0` clears the override: the segment reads the instance's own roughness again.
+    void set_segment_finish(uint32_t instance, const uint32_t *segments, size_t count, float roughness);
+    // The SteelMaterial table (effects.h): at most kMaxSteelMaterials entries, shared by every instance and
+    // segment that points at one by index (set_segment_material) -- replaces this call's own previous
+    // contents, not merged with it. `count` past kMaxSteelMaterials is clamped (the extra materials are
+    // dropped, not an error).
+    void set_steel_materials(const SteelMaterial *materials, size_t count);
+    // Segments `segments[0 .. count)` of an instance take their colour, roughness, orange-peel strength and
+    // weathering/rust bias from `materials[material_index]` (set_steel_materials) instead of their own
+    // vertex/segment colour and InstanceDesc::roughness / set_segment_finish -- a material index always wins
+    // over either when both are set. `material_index < 0` (or >= the table's own size) clears the override:
+    // the segment is shaded exactly as it would be without this call.
+    void set_segment_material(uint32_t instance, const uint32_t *segments, size_t count, int32_t material_index);
     // Particle emitters (EmitterDesc); each draws at most kMaxParticlesPerEmitter at once.
     static constexpr uint32_t kMaxParticlesPerEmitter = 4096;
     uint32_t add_emitter();

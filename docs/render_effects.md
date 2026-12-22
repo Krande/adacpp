@@ -156,6 +156,28 @@ A path that is not a straight line can be followed in either of two ways:
 - one emitter per straight piece, each with its own `start` and `end`;
 - moving `origin` each frame. Particles still alive then move with it.
 
+## Ocean and painted steel
+
+These two are set by the host only. They are not part of `ada_effects`, and the Python bindings do not have them yet.
+
+![A synthetic structure in the sea: its shadow on the water (left) and the water cut open (right)](images/render_ocean.jpg)
+
+| C++ (`Renderer`) | Browser (`WebRenderer`) |
+| --- | --- |
+| `set_ocean(OceanDesc)` | `setOcean({...})` |
+| `set_appearance(AppearanceDesc)` | `setAppearance({...})` |
+| `set_steel_materials(materials, n)` | `setSteelMaterials([{...}])` |
+| `set_segment_material(instance, segments, n, index)` | `setSegmentMaterial(instance, ptr, n, index)` |
+| `set_segment_finish(instance, segments, n, roughness)` | `setSegmentFinish(instance, ptr, n, roughness)` |
+
+`effects.h` describes every setting; the browser takes the same names in camelCase.
+
+- **Ocean.** A wind sea and one swell train, simulated on the GPU with an FFT of a wave spectrum and drawn out to the horizon. The method is ported from [web-ocean](../src/render/THIRD_PARTY_LICENSES.txt) (MIT). The water is see-through, with a visibility in metres (`clarity`), and it can be cut open by a vertical plane (`cutaway`). It has a sand seabed, and the model's shadow and reflection. The world is z-up and in metres. The waves follow the renderer's clock, so the same time gives the same sea, and `animating()` is true while the ocean is on.
+- **Appearance.** A sun, its shadows, and a painted-steel look: slight colour variation, weathering and a fine orange-peel texture in the reflections.
+- **Steel materials.** A table of at most 64 paints or finishes. A segment points at one by index, so painting a structure uploads no colours.
+
+The renderer runs on a device with WebGPU's default limits, except for the two buffer sizes that large models need.
+
 ## Cost
 
 All figures were measured on an NVIDIA RTX A2000 (Vulkan) at 1920 x 1080, with the GPU waited for after every frame.

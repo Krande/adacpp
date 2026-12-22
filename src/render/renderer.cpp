@@ -14,6 +14,7 @@
 #include <meshoptimizer.h>
 
 #include "effects_gpu.h"
+#include "ocean_gpu.h"
 #include "shaders.h"
 
 namespace adacpp::render {
@@ -33,18 +34,20 @@ constexpr uint32_t kLineEdge = 1u << 22;    // internal: lines drawn by vs_edge 
 // Drawn whole, the edges of a 50M-triangle model (34M segments, 12 vertices each in vs_edge) cost far more than
 // its faces, which are culled.
 constexpr uint32_t kLineChunk = 64;
-constexpr uint32_t kNoItems = 0xffffffffu;      // Instance::items_base: its cull items are written nowhere
-constexpr size_t kInstanceBytes = 144;          // WGSL `Instance`
-constexpr size_t kFrameBytes = 832;             // WGSL `Frame`
-constexpr size_t kRampBytes = 48;               // WGSL `Ramp`
-constexpr size_t kRampSlots = 256;              // slot 0 = none, then Renderer::kMaxEmissiveRamps
-constexpr uint32_t kFxLinear = 1u, kFxIbl = 2u; // WGSL FX_* flags
-constexpr size_t kItemWords = 16;               // WGSL `Item` (cull shader)
-constexpr size_t kCullFrameBytes = 224;         // WGSL `CullFrame`
-constexpr size_t kSpriteBytes = 64;             // WGSL `Sprite`
-constexpr size_t kSpriteFrameBytes = 240;       // WGSL `SpriteFrame`
-constexpr size_t kQuadBytes = 96;               // WGSL `Quad`
-constexpr size_t kCounters = 8;                 // cull counters, see kCullWGSL
+constexpr uint32_t kNoItems = 0xffffffffu;            // Instance::items_base: its cull items are written nowhere
+constexpr size_t kInstanceBytes = 144;                // WGSL `Instance`
+constexpr size_t kFrameBytes = 880;                   // WGSL `Frame` (864 + `appearance2`)
+constexpr size_t kRampBytes = 48;                     // WGSL `Ramp`
+constexpr size_t kRampSlots = 256;                    // slot 0 = none, then Renderer::kMaxEmissiveRamps
+constexpr size_t kMaterialBytes = 32;                 // WGSL `SteelMaterial` (2 x vec4)
+constexpr size_t kMaterialSlots = kMaxSteelMaterials; // effects.h; no "slot 0 = none" here, see kSegmentMaterial
+constexpr uint32_t kFxLinear = 1u, kFxIbl = 2u;       // WGSL FX_* flags
+constexpr size_t kItemWords = 16;                     // WGSL `Item` (cull shader)
+constexpr size_t kCullFrameBytes = 224;               // WGSL `CullFrame`
+constexpr size_t kSpriteBytes = 64;                   // WGSL `Sprite`
+constexpr size_t kSpriteFrameBytes = 240;             // WGSL `SpriteFrame`
+constexpr size_t kQuadBytes = 96;                     // WGSL `Quad`
+constexpr size_t kCounters = 8;                       // cull counters, see kCullWGSL
 // Two-pass occlusion culling costs ~0.35 ms a frame where nothing is hidden (an extra render pass, the
 // multisampled targets stored and reloaded, the depth pyramid) and saves tens of ms where most of a big
 // model is (a 62M-triangle crane: 93 -> 17 ms). Below this many triangles the CPU culls instead.
@@ -462,6 +465,15 @@ struct DeviceCache {
     PipelineLayoutRef pipeline_layout;
     ShaderModuleRef shader;
 
+    // Sun shadows (effects.h AppearanceDesc::shadows, shaders.h's group 3 / vs_shadow): group 3 (shadowU
+    // uniform, 3 cascades' own depth textures, a comparison sampler) added to every MainPipe pipeline's own
+    // layout -- never read by vs_shadow itself, so the depth-only cast pipeline gets its own, smaller
+    // layout (shadow_cast_pipeline_layout, groups 0+1 only) instead of needing a dummy group 3 bound for a
+    // pass that samples none of it.
+    BindGroupLayoutRef shadow_layout;
+    PipelineLayoutRef shadow_cast_pipeline_layout;
+    RenderPipelineRef shadow_cast_pipe;
+
     BindGroupLayoutRef sprite_frame_layout, sprite_texture_layout;
     PipelineLayoutRef sprite_pipeline_layout;
     SamplerRef sprite_sampler, nearest_sampler;
@@ -503,18 +515,21 @@ struct DeviceCache {
     }
 
     explicit DeviceCache(WGPUDevice dev) : device(dev) {
-        // Group 0: frame, instances, segment states, visible clusters, emissive ramps.
-        WGPUBindGroupLayoutEntry fe[5] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+        // Group 0: frame, instances, segment states, visible clusters, emissive ramps, steel materials. The steel
+        // materials are a uniform: with group 1 the vertex stage already binds 8 storage buffers, the most a
+        // device with WebGPU's default limits allows.
+        WGPUBindGroupLayoutEntry fe[6] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
                                           WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
-                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
-        for (uint32_t i = 0; i < 5; ++i) {
+                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+        for (uint32_t i = 0; i < 6; ++i) {
             fe[i].binding = i;
             fe[i].visibility = i == 0 ? (WGPUShaderStage_Vertex | WGPUShaderStage_Fragment) : WGPUShaderStage_Vertex;
-            fe[i].buffer.type = i == 0 ? WGPUBufferBindingType_Uniform : WGPUBufferBindingType_ReadOnlyStorage;
+            fe[i].buffer.type =
+                (i == 0 || i == 5) ? WGPUBufferBindingType_Uniform : WGPUBufferBindingType_ReadOnlyStorage;
         }
         WGPUBindGroupLayoutDescriptor fd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
         fd.label = sv("adacpp.frame_layout");
-        fd.entryCount = 5;
+        fd.entryCount = 6;
         fd.entries = fe;
         frame_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &fd));
 
@@ -551,17 +566,53 @@ struct DeviceCache {
         ed.entries = ee;
         env_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &ed));
 
-        WGPUBindGroupLayout layouts[3] = {frame_layout.get(), geom_layout.get(), env_layout.get()};
+        // Group 3: sun shadows (shaders.h ShadowU + 3 cascades' own depth textures + a comparison sampler),
+        // every MainPipe pipeline's own layout (shaders.h's shadow_factor() is called from fs_main alone,
+        // but the layout is shared by every pipeline built from `pipeline_layout` below, so the group must
+        // satisfy all of them even where the shader itself never samples it, e.g. the line/point pipelines).
+        WGPUBindGroupLayoutEntry se[5] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+        se[0].binding = 0;
+        se[0].visibility = WGPUShaderStage_Fragment;
+        se[0].buffer.type = WGPUBufferBindingType_Uniform;
+        for (uint32_t i = 1; i <= 3; ++i) {
+            se[i].binding = i;
+            se[i].visibility = WGPUShaderStage_Fragment;
+            se[i].texture.sampleType = WGPUTextureSampleType_Depth;
+            se[i].texture.viewDimension = WGPUTextureViewDimension_2D;
+        }
+        se[4].binding = 4;
+        se[4].visibility = WGPUShaderStage_Fragment;
+        se[4].sampler.type = WGPUSamplerBindingType_Comparison;
+        WGPUBindGroupLayoutDescriptor shd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        shd.label = sv("adacpp.shadow_layout");
+        shd.entryCount = 5;
+        shd.entries = se;
+        shadow_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &shd));
+
+        WGPUBindGroupLayout layouts[4] = {frame_layout.get(), geom_layout.get(), env_layout.get(), shadow_layout.get()};
         WGPUPipelineLayoutDescriptor pd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
         pd.label = sv("adacpp.pipeline_layout");
-        pd.bindGroupLayoutCount = 3;
+        pd.bindGroupLayoutCount = 4;
         pd.bindGroupLayouts = layouts;
         pipeline_layout.reset(wgpuDeviceCreatePipelineLayout(device, &pd));
 
+        // The shadow cast pass's own, smaller layout (frame + geometry only: vs_shadow reads neither the
+        // environment nor its own output).
+        WGPUBindGroupLayout cast_layouts[2] = {frame_layout.get(), geom_layout.get()};
+        WGPUPipelineLayoutDescriptor cpd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+        cpd.label = sv("adacpp.shadow_cast_pipeline_layout");
+        cpd.bindGroupLayoutCount = 2;
+        cpd.bindGroupLayouts = cast_layouts;
+        shadow_cast_pipeline_layout.reset(wgpuDeviceCreatePipelineLayout(device, &cpd));
+
         std::string shader_source = kShaderWGSL;
-        const std::string token = "{{CLUSTER_VERTS}}";
-        shader_source.replace(shader_source.find(token), token.size(),
-                              std::to_string(Renderer::kClusterMaxTriangles * 3));
+        const auto fill = [&](const std::string &token, size_t value) {
+            shader_source.replace(shader_source.find(token), token.size(), std::to_string(value));
+        };
+        fill("{{CLUSTER_VERTS}}", Renderer::kClusterMaxTriangles * 3);
+        fill("{{MATERIAL_SLOTS}}", kMaterialSlots);
         WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
         src.code = sv(shader_source);
         WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
@@ -893,6 +944,37 @@ struct DeviceCache {
         return raw;
     }
 
+    // The sun shadow cast pass's one pipeline (vs_shadow, no fragment stage, depth only): every opaque
+    // caster drawn the same way regardless of its own main-pass pipeline (double/single-sided, its own
+    // depth-offset back/front bias, blended) -- a cast pass only ever needs where the geometry IS, not how
+    // the main pass shades it. No culling (WGPUCullMode_None): a thin tubular's own back face must still
+    // cast, the same reason the reflection pass draws every instance double-sided (see its own comment).
+    // Not reversed-Z (shaders.h's own note on why): `LessEqual` against a plain 0 = near, 1 = far depth.
+    WGPURenderPipeline get_shadow_cast() {
+        std::lock_guard<std::mutex> lock(mu);
+        if (shadow_cast_pipe)
+            return shadow_cast_pipe.get();
+        WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+        ds.format = kDepthFormat;
+        ds.depthWriteEnabled = WGPUOptionalBool_True;
+        ds.depthCompare = WGPUCompareFunction_LessEqual;
+
+        WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        d.label = sv("adacpp.shadow_cast");
+        d.layout = shadow_cast_pipeline_layout.get();
+        d.vertex.module = shader.get();
+        d.vertex.entryPoint = sv("vs_shadow");
+        d.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        d.primitive.frontFace = WGPUFrontFace_CCW;
+        d.primitive.cullMode = WGPUCullMode_None;
+        d.depthStencil = &ds;
+        d.multisample.count = 1;
+        d.multisample.mask = 0xFFFFFFFFu;
+        d.fragment = nullptr;
+        shadow_cast_pipe.reset(wgpuDeviceCreateRenderPipeline(device, &d));
+        return shadow_cast_pipe.get();
+    }
+
     WGPUSampler get_nearest_sampler() {
         std::lock_guard<std::mutex> lock(mu);
         if (!nearest_sampler) {
@@ -1174,6 +1256,9 @@ struct Renderer::Impl {
         InstanceDesc desc;
         std::vector<uint32_t> segstate; // 2 per segment
         std::vector<uint8_t> seg_ramp;  // per segment: its own emissive ramp slot (0 = none), see set_segment_emissive
+        std::vector<uint8_t> seg_rough; // per segment: its own roughness + 1 (0 = none), see set_segment_finish
+        std::vector<uint8_t> seg_material;   // per segment: its own SteelMaterial table slot + 1 (0 = none),
+                                             // see set_segment_material
         std::vector<uint8_t> cluster_hidden; // per cluster (only allocated when any_seg_hidden)
         bool any_seg_hidden = false;
         bool cluster_hidden_dirty = false;
@@ -1181,6 +1266,13 @@ struct Renderer::Impl {
         bool seg_dirty = true;
         bool has_emissive = false;
         uint32_t id = 0, gpu_index = 0, seg_base = 0, vis_base = 0, vis_draw_base = 0, vis_count = 0;
+        // The ocean's planar reflection pass's own compacted visible-cluster range (encode_reflection_pass):
+        // parallel to vis_draw_base/vis_count above, never touched by the main camera's own cull(), so the
+        // reflection's mirrored-camera cull never clobbers what the main pass is about to draw with.
+        uint32_t refl_vis_draw_base = 0, refl_vis_count = 0;
+        // The shadow pass's own compacted visible-cluster range (encode_shadow_pass): parallel to the two
+        // above, recomputed fresh for each cascade in turn (never touched by the main or reflection cull).
+        uint32_t shadow_vis_draw_base = 0, shadow_vis_count = 0;
         // Lines: where its chunks' cull items were last written (ensure_gpu_cull_data); kNoItems: nowhere.
         uint32_t items_base = kNoItems, items_index = 0, items_geometry = 0;
     };
@@ -1366,6 +1458,7 @@ struct Renderer::Impl {
 
     WGPUTextureFormat depth_format = kDepthFormat;
     bool caps_enabled = false;
+    bool caps_wanted = false; // by the host; the ocean's cutaway may switch them on by itself (update_caps)
     float cap_color[4] = {0, 0, 0, 0};
     BufferRef cap_frame_bufs[kMaxClipPlanes]; // lazily created on first cap draw
     BindGroupRef cap_binds[kMaxClipPlanes];
@@ -1423,8 +1516,67 @@ struct Renderer::Impl {
 
     TextureRef msaa_tex, depth_tex;
     TextureViewRef msaa_view, depth_view;
-    TextureViewRef depth_only_view; // the depth aspect alone, for the occlusion pyramid
+    TextureViewRef depth_only_view; // the depth aspect alone, for the occlusion pyramid and the ocean
     uint32_t target_w = 0, target_h = 0;
+
+    // The opaque model resolved to one sample, for the ocean to look through (ocean_gpu.h's OceanScene);
+    // built the first time a frame has an ocean. `ocean_views` counts the views the ocean's bind group holds.
+    TextureRef scene_copy_tex;
+    TextureViewRef scene_copy_view;
+    uint64_t ocean_views = 0;
+
+    // The ocean's planar reflection pass (encode_reflection_pass): its own MSAA colour+depth, resolved
+    // colour (what Ocean::draw samples), Frame uniform/bind group and compacted-visible-cluster buffer --
+    // all parallel to the main scene's own above, never shared, so the reflection's mirrored camera never
+    // disturbs what the main pass is about to draw with. Sized at target_w/h scaled down (reflection_scale,
+    // 0 = off), lazily (re)built in ensure_reflection_targets().
+    TextureRef reflect_msaa_tex, reflect_depth_tex, reflect_resolve_tex;
+    TextureViewRef reflect_msaa_view, reflect_depth_view, reflect_depth_only_view, reflect_resolve_view;
+    uint32_t reflect_w = 0, reflect_h = 0;
+    WGPUTextureFormat reflect_formats[2] = {}; // colour and depth: those of the main targets, which can change
+    BufferRef reflect_frame_buf, visible_buf_reflect;
+    size_t visible_cap_reflect = 0;
+    BindGroupRef frame_bind_reflect;
+    std::vector<uint32_t> visible_reflect;
+
+    // Sun shadows (effects.h AppearanceDesc::shadows, encode_shadow_pass): kShadowCascades depth-only maps,
+    // cast from the sun's own orthographic projection fitted to a slice of the main camera's view frustum,
+    // and the group-3 uniform/bind group every MainPipe pipeline samples them through (shaders.h's
+    // ShadowU/shadow_factor). Each cascade gets its OWN frame buffer, visible-list buffer and bind group
+    // (not one reused across all three): all three cascades' writeBuffer calls happen on the CPU before
+    // their shared command encoder is ever submitted, so a single reused buffer would hold only the LAST
+    // cascade's data by the time any of the three render passes actually execute on the GPU, and every
+    // cascade would silently draw nothing (reading cascade 2's own view_proj and visible list). The per-cap-pass
+    // buffers below (cap_frame_bufs) already use this same one-buffer-per-pass pattern for exactly this reason.
+    static constexpr uint32_t kShadowCascades = 3;
+    TextureRef shadow_tex[kShadowCascades];
+    TextureViewRef shadow_view[kShadowCascades];
+    uint32_t shadow_map_size = 0; // 0 = not yet built
+    BufferRef shadow_cast_frame_bufs[kShadowCascades];
+    BufferRef visible_shadow_bufs[kShadowCascades];
+    size_t visible_cap_shadow[kShadowCascades] = {};
+    BindGroupRef shadow_cast_frame_binds[kShadowCascades];
+    std::vector<uint32_t> visible_shadow;
+
+    // The model's slice at the seabed (encode_ocean_footprint).
+    static constexpr uint32_t kFootprintLeans = 4;
+    BufferRef foot_frame_bufs[kFootprintLeans], visible_foot_buf;
+    BindGroupRef foot_frame_binds[kFootprintLeans];
+    size_t visible_cap_foot = 0;
+    bool footprint_dirty = true;
+    float footprint_bed = 0.0f;
+    // The sun's view of the whole model, for its shadow on the water (encode_water_shadow), and the one it was
+    // last drawn with.
+    BufferRef water_shadow_frame_buf, visible_water_shadow_buf;
+    BindGroupRef water_shadow_frame_bind;
+    size_t visible_cap_water_shadow = 0;
+    bool water_shadow_dirty = true;
+    Mat4 water_shadow_vp{};
+
+    BufferRef shadow_sample_buf; // group 3's ShadowU uniform
+    SamplerRef shadow_sampler;
+    BindGroupRef shadow_bind; // group 3, rebuilt only when the shadow textures themselves are (re)built
+    bool shadow_bind_dirty = true;
 
     std::vector<std::unique_ptr<Geometry>> geometries;
     std::vector<std::unique_ptr<Instance>> instances;
@@ -1454,6 +1606,7 @@ struct Renderer::Impl {
     bool segstate_dirty = true, segstate_all_dirty = true;
     bool opaque_order_dirty = true;
     mutable std::array<float, 6> cached_bounds{0, 0, 0, 0, 0, 0};
+    mutable std::array<float, 6> cached_solid{0, 0, 0, 0, 0, 0}; // see solid_bounds()
     mutable bool bounds_dirty = true;
 
     Mat4 view{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -1469,15 +1622,26 @@ struct Renderer::Impl {
     // Realistic visuals (effects.h, effects_gpu.h).
     PostSettings post;
     EnvironmentDesc env;
+    AppearanceDesc appearance;
     double time = 0.0;
     std::vector<std::unique_ptr<PointLightDesc>> lights;
     std::vector<std::unique_ptr<EmissiveRampDesc>> ramps; // id = slot - 1
     std::vector<std::unique_ptr<EmitterDesc>> emitters;
     BufferRef ramps_buf;
     bool ramps_dirty = true;
+    // The SteelMaterial table (effects.h, Renderer::set_steel_materials): a flat slot array, unlike `ramps`
+    // there is no "slot 0 = none" -- kSegmentMaterial itself (segstate) says whether a segment's index is
+    // live at all, so every slot here is a real material.
+    std::vector<SteelMaterial> materials;
+    BufferRef materials_buf;
+    bool materials_dirty = true;
     std::unique_ptr<detail::Environment> environment;
     std::unique_ptr<detail::PostChain> post_chain; // made when HDR is first switched on
     std::unique_ptr<detail::Particles> particles;  // made when the first emitter is drawn
+    std::unique_ptr<detail::Ocean> ocean_sys;
+    // Once the host calls set_environment[_map|_hdr]/reset_environment_map/set_background itself, set_ocean
+    // stops touching the environment / background on its own: see Renderer::set_ocean's comment.
+    bool env_touched_by_host = false;
 
     bool hdr() const {
         return post.hdr;
@@ -1507,10 +1671,15 @@ struct Renderer::Impl {
         wgpuDeviceAddRef(device);
         cache = DeviceCache::acquire(device);
         environment = std::make_unique<detail::Environment>(device, queue, cache->env_layout.get());
+        ocean_sys = std::make_unique<detail::Ocean>(device, queue, cache->frame_layout.get(), environment->layout());
         ramps_buf =
             make_buffer(kRampSlots * kRampBytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.ramps");
+        materials_buf = make_buffer(kMaterialSlots * kMaterialBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst,
+                                    "adacpp.steel_materials");
         dummy = make_buffer(16, WGPUBufferUsage_Storage, "adacpp.dummy");
         frame_buf = make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.frame");
+        reflect_frame_buf =
+            make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.frame_reflect");
         gpu_timing_supported = wgpuDeviceHasFeature(device, WGPUFeatureName_TimestampQuery);
     }
     ~Impl() {
@@ -1654,6 +1823,15 @@ struct Renderer::Impl {
         }
     }
 
+    void update_caps() {
+        set_section_caps(caps_wanted || ocean_cuts_steel());
+    }
+
+    bool ocean_cuts_steel() const {
+        const OceanDesc &d = ocean_sys->desc();
+        return ocean_sys->enabled() && d.cutaway && d.cutaway_steel;
+    }
+
     bool has_stencil() const {
         return depth_format != kDepthFormat;
     }
@@ -1671,10 +1849,10 @@ struct Renderer::Impl {
     }
 
     BindGroupRef make_frame_bind(WGPUBuffer frame, WGPUBuffer vis, const char *label) {
-        WGPUBindGroupEntry e[5] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
-                                   WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
-        WGPUBuffer bufs[5] = {frame, instance_buf.get(), segstate_buf.get(), vis, ramps_buf.get()};
-        for (uint32_t i = 0; i < 5; ++i) {
+        WGPUBindGroupEntry e[6] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+                                   WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+        WGPUBuffer bufs[6] = {frame, instance_buf.get(), segstate_buf.get(), vis, ramps_buf.get(), materials_buf.get()};
+        for (uint32_t i = 0; i < 6; ++i) {
             e[i].binding = i;
             e[i].buffer = bufs[i];
             e[i].size = wgpuBufferGetSize(bufs[i]);
@@ -1682,7 +1860,7 @@ struct Renderer::Impl {
         WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
         d.label = sv(label);
         d.layout = cache->frame_layout.get();
-        d.entryCount = 5;
+        d.entryCount = 6;
         d.entries = e;
         return BindGroupRef(wgpuDeviceCreateBindGroup(device, &d));
     }
@@ -2206,23 +2384,25 @@ struct Renderer::Impl {
     }
 
     void ensure_targets(uint32_t w, uint32_t h) {
-        if (w == target_w && h == target_h && depth_tex && target_samples == samples && (samples == 1 || msaa_tex))
+        // The water samples the multisampled depth of the model below it: always multisampled with it on.
+        const uint32_t want = ocean_sys && ocean_sys->enabled() ? Renderer::kSampleCount : samples;
+        if (w == target_w && h == target_h && depth_tex && target_samples == want && (want == 1 || msaa_tex))
             return;
         target_w = w;
         target_h = h;
-        target_samples = samples;
+        target_samples = want;
         auto make = [&](WGPUTextureFormat fmt, TextureRef &tex, TextureViewRef &view, const char *label) {
             WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
             d.label = sv(label);
             d.size = {w, h, 1};
             d.format = fmt;
-            d.sampleCount = samples;
+            d.sampleCount = want;
             // Depth also feeds the occlusion pyramid when GPU culling is active.
             d.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
             tex.reset(wgpuDeviceCreateTexture(device, &d));
             view.reset(wgpuTextureCreateView(tex.get(), nullptr));
         };
-        if (samples > 1) {
+        if (want > 1) {
             make(scene_format(), msaa_tex, msaa_view, "adacpp.msaa");
         } else {
             msaa_view.reset(); // single-sampled: drawn straight into the frame's target
@@ -2232,6 +2412,8 @@ struct Renderer::Impl {
         WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
         vd.aspect = WGPUTextureAspect_DepthOnly;
         depth_only_view.reset(wgpuTextureCreateView(depth_tex.get(), &vd));
+        scene_copy_tex.reset();
+        scene_copy_view.reset();
         // HZB is lazily allocated in encode_gpu_culled() only when 2M+ triangles trigger GPU culling.
         hzb_tex.reset();
         hzb_view.reset();
@@ -2240,6 +2422,77 @@ struct Renderer::Impl {
         hzb_reduce_binds.clear();
         hzb_w = hzb_h = hzb_levels = 0;
         cull_binds_dirty = true;
+    }
+
+    void ensure_scene_copy() {
+        if (scene_copy_tex)
+            return;
+        WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        d.label = sv("adacpp.scene_copy");
+        d.size = {target_w, target_h, 1};
+        d.format = scene_format();
+        d.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+        scene_copy_tex.reset(wgpuDeviceCreateTexture(device, &d));
+        scene_copy_view.reset(wgpuTextureCreateView(scene_copy_tex.get(), nullptr));
+        ++ocean_views;
+    }
+
+    // The reflection pass's own targets, sized `w` x `h` (already scaled down from target_w/h by the
+    // caller -- see reflection_scale_for). A no-op when unchanged, the same debounce as ensure_targets().
+    void ensure_reflection_targets(uint32_t w, uint32_t h) {
+        if (w == reflect_w && h == reflect_h && reflect_formats[0] == scene_format() &&
+            reflect_formats[1] == depth_format)
+            return;
+        reflect_w = w;
+        reflect_h = h;
+        reflect_formats[0] = scene_format();
+        reflect_formats[1] = depth_format;
+        WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        d.size = {w, h, 1};
+        d.sampleCount = kSampleCount;
+        d.usage = WGPUTextureUsage_RenderAttachment;
+        d.label = sv("adacpp.reflect_msaa");
+        d.format = scene_format();
+        reflect_msaa_tex.reset(wgpuDeviceCreateTexture(device, &d));
+        reflect_msaa_view.reset(wgpuTextureCreateView(reflect_msaa_tex.get(), nullptr));
+        d.label = sv("adacpp.reflect_depth");
+        d.format = depth_format;
+        d.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+        reflect_depth_tex.reset(wgpuDeviceCreateTexture(device, &d));
+        reflect_depth_view.reset(wgpuTextureCreateView(reflect_depth_tex.get(), nullptr));
+        WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+        vd.aspect = WGPUTextureAspect_DepthOnly;
+        reflect_depth_only_view.reset(wgpuTextureCreateView(reflect_depth_tex.get(), &vd));
+        // The resolved (single-sample) colour: what Ocean::draw's fragment shader samples, with the depth. Its
+        // alpha is the reflection's own silhouette (see ocean_shaders.h's mirrored_model).
+        d.sampleCount = 1;
+        d.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+        d.label = sv("adacpp.reflect_resolve");
+        d.format = scene_format();
+        reflect_resolve_tex.reset(wgpuDeviceCreateTexture(device, &d));
+        reflect_resolve_view.reset(wgpuTextureCreateView(reflect_resolve_tex.get(), nullptr));
+        ++ocean_views;
+    }
+
+    // kShadowCascades square depth-only textures, `size` texels each (512 at the Low quality tier, 1024 at
+    // High -- effects.h AppearanceDesc::high_quality_shadows). A no-op once already built at this size;
+    // marks the group-3 sampling bind group for rebuild (it holds these texture VIEWS, which a resize
+    // replaces).
+    void ensure_shadow_targets(uint32_t size) {
+        if (size == shadow_map_size && shadow_tex[0])
+            return;
+        shadow_map_size = size;
+        WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        d.size = {size, size, 1};
+        d.sampleCount = 1;
+        d.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+        d.format = kDepthFormat;
+        for (uint32_t i = 0; i < kShadowCascades; ++i) {
+            d.label = sv("adacpp.shadow_cascade");
+            shadow_tex[i].reset(wgpuDeviceCreateTexture(device, &d));
+            shadow_view[i].reset(wgpuTextureCreateView(shadow_tex[i].get(), nullptr));
+        }
+        shadow_bind_dirty = true;
     }
 
     bool grow_buffer(BufferRef &buf, size_t &cap, size_t need, WGPUBufferUsage usage, const char *label) {
@@ -2251,6 +2504,7 @@ struct Renderer::Impl {
     }
 
     void rebuild_structure() {
+        footprint_dirty = water_shadow_dirty = true;
         order.clear();
         uint32_t seg_total = 0, vis_total = 0;
         uint64_t tris_total = 0;
@@ -2492,6 +2746,7 @@ struct Renderer::Impl {
     }
 
     void upload_instances() {
+        footprint_dirty = water_shadow_dirty = true;
         constexpr size_t words = kInstanceBytes / 4;
         if (instances_all_dirty) {
             upload_scratch.resize(order.size() * words);
@@ -2610,24 +2865,53 @@ struct Renderer::Impl {
         ramps_dirty = false;
     }
 
+    // Packs the SteelMaterial table (effects.h) into the WGSL `SteelMaterial` layout: x/y/z = colour (linear
+    // RGB), w = unpainted (0/1); then x = roughness, y = orange_peel, z = weathering_bias, w = rust_bias.
+    void upload_materials() {
+        std::vector<float> data(kMaterialSlots * kMaterialBytes / 4, 0.0f);
+        const size_t n = std::min(materials.size(), kMaterialSlots);
+        for (size_t i = 0; i < n; ++i) {
+            const SteelMaterial &m = materials[i];
+            float *o = data.data() + i * (kMaterialBytes / 4);
+            o[0] = m.color[0];
+            o[1] = m.color[1];
+            o[2] = m.color[2];
+            o[3] = m.unpainted ? 1.0f : 0.0f;
+            o[4] = m.roughness;
+            o[5] = m.orange_peel;
+            o[6] = m.weathering_bias;
+            o[7] = m.rust_bias;
+        }
+        wgpuQueueWriteBuffer(queue, materials_buf.get(), 0, data.data(), data.size() * 4);
+        materials_dirty = false;
+    }
+
     void append_segstate(Instance *inst, std::vector<uint32_t> &out) {
         const size_t at = out.size();
         out.insert(out.end(), inst->segstate.begin(), inst->segstate.end());
         const auto &open = geometry(inst->geometry).open_segments;
-        // A segment's own emissive ramp in bits 8..15 of its flags (the shader's segstate contract), and whether
-        // it is an open surface (SEGMENT_OPEN).
+        // A segment's own emissive ramp in bits 8..15 of its flags (the shader's segstate contract), its own
+        // roughness override (set_segment_finish) in bits 24..31 (kSegmentFinish set), and whether it is an
+        // open surface (SEGMENT_OPEN).
         for (size_t s = 0; 2 * s + 1 < inst->segstate.size(); ++s) {
             uint32_t &flags = out[at + 2 * s + 1];
-            flags &= ~(0xff00u | kSegmentOpen);
+            flags &= ~(0xff00u | kSegmentOpen | kSegmentFinish | kSegmentMaterial | 0x00ff0000u | 0xff000000u);
             if (s < open.size() && open[s])
                 flags |= kSegmentOpen;
             if (s < inst->seg_ramp.size() && inst->seg_ramp[s] && ramp_slot(inst->seg_ramp[s] - 1u))
                 flags |= uint32_t(inst->seg_ramp[s]) << 8;
+            if (s < inst->seg_rough.size() && inst->seg_rough[s])
+                flags |= kSegmentFinish | (uint32_t(inst->seg_rough[s] - 1) << 24);
+            // A SteelMaterial table slot (Renderer::set_segment_material), bits 16..23: always wins over the
+            // colour override and kSegmentFinish above when present (shaders.h's shade_vertex_at).
+            if (s < inst->seg_material.size() && inst->seg_material[s])
+                flags |= kSegmentMaterial | (uint32_t(inst->seg_material[s] - 1) << 16);
         }
         inst->seg_dirty = false;
     }
 
     void upload_segstate() {
+        footprint_dirty = water_shadow_dirty = true; // a segment may have been hidden or shown
         if (segstate_all_dirty) {
             upload_scratch.clear();
             for (Instance *inst : order)
@@ -2656,8 +2940,14 @@ struct Renderer::Impl {
         segstate_dirty = false;
     }
 
-    // Cull one triangle instance's clusters contiguously into `visible` starting at `vis_cursor`.
-    void cull(Instance &inst, const Mat4 &view_proj, const float cam_world[3], uint32_t &vis_cursor, RenderStats &st) {
+    // Cull one triangle instance's clusters contiguously into `visible_out` starting at `vis_cursor`, its
+    // compacted range left in `out_draw_base`/`out_count`. The main camera's own per-frame call passes
+    // `visible`/`inst.vis_draw_base`/`inst.vis_count` (its own storage, as before this took them as
+    // parameters); the reflection pass's mirrored-camera call (encode_reflection_pass) passes its own
+    // parallel storage (visible_reflect/inst.refl_vis_draw_base/inst.refl_vis_count) so the two never
+    // clobber each other even though they run in the same frame.
+    void cull(Instance &inst, const Mat4 &view_proj, const float cam_world[3], uint32_t &vis_cursor, RenderStats &st,
+              std::vector<uint32_t> &visible_out, uint32_t &out_draw_base, uint32_t &out_count) {
         const Geometry &g = geometry(inst.geometry);
         const Mat4 &model = inst.desc.model;
         const Mat4 mvp = mul(view_proj, model);
@@ -2672,7 +2962,7 @@ struct Renderer::Impl {
             for (const auto &p : planes) {
                 float d = p[0] * g.sphere[0] + p[1] * g.sphere[1] + p[2] * g.sphere[2] + p[3];
                 if (d < -r) {
-                    inst.vis_count = 0;
+                    out_count = 0;
                     return;
                 }
                 if (d < r)
@@ -2706,8 +2996,8 @@ struct Renderer::Impl {
             inst.cluster_hidden_dirty = false;
         }
         const uint8_t *cl_hidden = inst.any_seg_hidden ? inst.cluster_hidden.data() : nullptr;
-        inst.vis_draw_base = vis_cursor;
-        uint32_t *out = visible.data() + size_t(vis_cursor) * 2;
+        out_draw_base = vis_cursor;
+        uint32_t *out = visible_out.data() + size_t(vis_cursor) * 2;
         uint32_t n = 0;
         for (uint32_t c = 0; c < g.clusters.size(); ++c) {
             if (cl_hidden && cl_hidden[c])
@@ -2736,7 +3026,7 @@ struct Renderer::Impl {
             ++n;
             st.triangles_drawn += cl.triangles;
         }
-        inst.vis_count = n;
+        out_count = n;
         vis_cursor += n;
         st.clusters_drawn += n;
     }
@@ -2756,10 +3046,147 @@ struct Renderer::Impl {
         return mul(webgpu_proj(), view);
     }
 
+    // World bounds of everything drawn into cached_bounds, and of the opaque model alone into cached_solid.
+    void update_bounds() const {
+        std::array<float, 6> b{INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY}, s = b;
+        auto grow = [](std::array<float, 6> &box, int k, float w) {
+            box[k] = std::min(box[k], w);
+            box[3 + k] = std::max(box[3 + k], w);
+        };
+        for (auto &inst : instances) {
+            if (!inst || (inst->desc.flags & kHidden))
+                continue;
+            const auto &g = *geometries[inst->geometry];
+            const auto &m = inst->desc.model;
+            const bool solid = g.topology == Topology::Triangles && !(inst->desc.flags & (kTransparent | kOnTop));
+            for (int corner = 0; corner < 8; ++corner) {
+                float p[3] = {g.aabb[(corner & 1) ? 3 : 0], g.aabb[(corner & 2) ? 4 : 1], g.aabb[(corner & 4) ? 5 : 2]};
+                for (int k = 0; k < 3; ++k) {
+                    const float w = m[k] * p[0] + m[4 + k] * p[1] + m[8 + k] * p[2] + m[12 + k];
+                    grow(b, k, w);
+                    if (solid)
+                        grow(s, k, w);
+                }
+            }
+        }
+        for (auto &quad : quads) {
+            if (!quad || (quad->flags & kHidden))
+                continue;
+            const auto &m = quad->model;
+            for (int corner = 0; corner < 4; ++corner) {
+                const float x = (corner & 1) ? 0.5f : -0.5f, y = (corner & 2) ? 0.5f : -0.5f;
+                for (int k = 0; k < 3; ++k)
+                    grow(b, k, m[k] * x + m[4 + k] * y + m[12 + k]);
+            }
+        }
+        if (!(b[0] <= b[3]))
+            b.fill(0.0f);
+        cached_bounds = b;
+        cached_solid = s[0] <= s[3] ? s : b;
+        bounds_dirty = false;
+    }
+
+    // Of the opaque model: no grids, planes, labels or see-through volumes, which say nothing about where it
+    // stands (all of the scene when there is no such model).
+    const std::array<float, 6> &solid_bounds() const {
+        if (bounds_dirty)
+            update_bounds();
+        return cached_solid;
+    }
+
+    std::array<float, 4> ocean_cut() const {
+        std::array<float, 3> eye{};
+        for (int i = 0; i < 3; ++i)
+            eye[i] = -(view[i * 4 + 0] * view[12] + view[i * 4 + 1] * view[13] + view[i * 4 + 2] * view[14]);
+        return fx::ocean_cut_plane(ocean_sys->desc(), solid_bounds(), eye, {-view[2], -view[6], -view[10]},
+                                   {view[1], view[5], view[9]}, ortho);
+    }
+
+    // While it lives, the model is cut where the ocean's cutaway is (OceanDesc::cutaway_steel): one more
+    // section plane, unless the host already uses them all.
+    struct SteelCut {
+        std::vector<float> &planes;
+        const size_t before;
+        explicit SteelCut(Impl &r) : planes(r.clip_planes), before(planes.size()) {
+            if (!r.ocean_cuts_steel() || before / 4 >= kMaxClipPlanes)
+                return;
+            const auto c = r.ocean_cut();
+            planes.insert(planes.end(), {-c[0], -c[1], 0.0f, -c[3]});
+        }
+        ~SteelCut() {
+            planes.resize(before);
+        }
+        SteelCut(const SteelCut &) = delete;
+        SteelCut &operator=(const SteelCut &) = delete;
+    };
+
+    detail::OceanView ocean_view(const float cam[3]) const {
+        detail::OceanView v;
+        std::copy(cam, cam + 3, v.eye.begin());
+        v.forward = {-view[2], -view[6], -view[10]};
+        v.ortho = ortho;
+        // Without the camera's translation: a position relative to the camera keeps its precision however far
+        // from the origin the model stands.
+        Mat4 turn = view, inv{};
+        turn[12] = turn[13] = turn[14] = 0.0f;
+        if (invert(mul(webgpu_proj(), turn), inv))
+            v.clip_to_rel = inv;
+        v.half_width = proj[0] != 0.0f ? 1.0f / std::fabs(proj[0]) : 1.0f;
+        v.half_height = proj[5] != 0.0f ? 1.0f / std::fabs(proj[5]) : 1.0f;
+        v.pixels = float(target_h);
+        const auto &b = solid_bounds();
+        v.middle = {0.5f * (b[0] + b[3]), 0.5f * (b[1] + b[4])};
+        v.seabed_z = fx::ocean_seabed_z(ocean_sys->desc(), b);
+        v.cut = ocean_cut();
+        v.box = b;
+        if (tri_inst_count == 0)
+            v.box = {1, 1, 1, 0, 0, 0};
+        fit_water_shadow(v);
+        return v;
+    }
+
+    // The sun's orthographic view that just holds the whole model, wherever the camera is: what lies in the
+    // model's shadow projects into it at any height of the sun. Not reversed, like the cascades below.
+    void fit_water_shadow(detail::OceanView &v) const {
+        const auto sun = fx::ocean_sun_direction(appearance.sun_elevation, appearance.sun_azimuth);
+        v.shadow = ocean_sys->desc().shadows && appearance.shadows && tri_inst_count > 0 && sun[2] > 0.0f;
+        if (!v.shadow)
+            return;
+        const float flat = std::hypot(sun[0], sun[1]);
+        const std::array<float, 3> right =
+            flat > 1e-4f ? std::array<float, 3>{-sun[1] / flat, sun[0] / flat, 0.0f} : std::array<float, 3>{1, 0, 0};
+        const std::array<float, 3> up{sun[1] * right[2] - sun[2] * right[1], sun[2] * right[0] - sun[0] * right[2],
+                                      sun[0] * right[1] - sun[1] * right[0]};
+        const std::array<float, 3> axes[3] = {right, up, {-sun[0], -sun[1], -sun[2]}};
+        float lo[3], hi[3];
+        for (int k = 0; k < 3; ++k) {
+            lo[k] = hi[k] = 0.0f;
+            for (int i = 0; i < 3; ++i) {
+                const float a = axes[k][i] * v.box[i], b = axes[k][i] * v.box[3 + i];
+                lo[k] += std::min(a, b);
+                hi[k] += std::max(a, b);
+            }
+        }
+        const float size = 1.04f * std::max({hi[0] - lo[0], hi[1] - lo[1], 0.1f});
+        const float depth = 1.02f * std::max(hi[2] - lo[2], 0.1f);
+        v.shadow_vp.fill(0.0f);
+        for (int k = 0; k < 3; ++k) {
+            const float scale = k < 2 ? 2.0f / size : 1.0f / depth;
+            for (int i = 0; i < 3; ++i)
+                v.shadow_vp[i * 4 + k] = axes[k][i] * scale;
+            v.shadow_vp[12 + k] = -0.5f * (lo[k] + hi[k]) * scale + (k < 2 ? 0.0f : 0.5f);
+        }
+        v.shadow_vp[15] = 1.0f;
+        v.shadow_size = size;
+        v.shadow_depth = depth;
+        v.shadow_strength = appearance.overcast ? 0.45f : 1.0f;
+    }
+
     // The Frame uniform for `view_proj` into `buf`; returns the camera position in `cam`. `cap_plane`: the
     // section plane a cap pass works on, + 1. `pick`: for the pick pass, whose 1 x 1 target is one pixel of
     // the image, so a pixel is the whole of clip space there.
-    void write_frame(WGPUBuffer buf, const Mat4 &view_proj, float cam[3], uint32_t cap_plane = 0, bool pick = false) {
+    void write_frame(WGPUBuffer buf, const Mat4 &view_proj, float cam[3], uint32_t cap_plane = 0, bool pick = false,
+                     const float *floor_z = nullptr) {
         float fwd[3];
         for (int i = 0; i < 3; ++i) {
             cam[i] = -(view[i * 4 + 0] * view[12] + view[i * 4 + 1] * view[13] + view[i * 4 + 2] * view[14]);
@@ -2771,9 +3198,20 @@ struct Renderer::Impl {
         frame[17] = cam[1];
         frame[18] = cam[2];
         frame[19] = ortho ? 0.0f : 1.0f;
-        frame[20] = fwd[0];
-        frame[21] = fwd[1];
-        frame[22] = fwd[2];
+        // Realistic mode lights from a fixed world-space sun (the SAME direction the ocean's own sun-glitter
+        // term and sky environment use, fx::ocean_sun_direction(), so the model and the sea are lit as one
+        // scene) instead of the camera-tracking headlight every other mode uses. `l = -frame.light_dir.xyz`
+        // is the shader's "direction to the light", so this is the sun direction negated.
+        if (appearance.realistic) {
+            const auto sun = fx::ocean_sun_direction(appearance.sun_elevation, appearance.sun_azimuth);
+            frame[20] = -sun[0];
+            frame[21] = -sun[1];
+            frame[22] = -sun[2];
+        } else {
+            frame[20] = fwd[0];
+            frame[21] = fwd[1];
+            frame[22] = fwd[2];
+        }
         frame[23] = pick ? 0.0f : edge_min_px; // a pick's pixel is the whole of clip space: no telling sizes
         frame[24] = ambient;
         frame[25] = diffuse;
@@ -2787,6 +3225,27 @@ struct Renderer::Impl {
         std::copy(clip_planes.begin(), clip_planes.end(), frame + 32);
         std::copy(cap_color, cap_color + 4, frame + 56);
         write_effects(frame + 60);
+        // Appearance (effects.h AppearanceDesc), appended after `lights` -- see shaders.h's Frame struct
+        // comment for why this is safe for the other Frame struct copies (ocean_shaders.h) bound to the
+        // same buffer.
+        frame[208] = appearance.weathering_strength;
+        frame[209] = appearance.jitter_strength;
+        frame[210] = appearance.waterline_z;
+        frame[211] = appearance.realistic ? 1.0f : 0.0f;
+        // Lighting presets (effects.h AppearanceDesc): the sun's own linear-RGB tint (Evening's warm
+        // colour; {1,1,1} un-tinted otherwise), and whether the sky is overcast (softens the shadow term --
+        // shaders.h's shadow_factor -- for a weak, soft-edged shadow instead of removing it outright, since
+        // a real overcast sky still has a brighter side).
+        frame[212] = appearance.sun_color[0];
+        frame[213] = appearance.sun_color[1];
+        frame[214] = appearance.sun_color[2];
+        frame[215] = appearance.overcast ? 1.0f : 0.0f;
+        // `appearance2`, appended after `sun_color_overcast` for the same reason `appearance` itself is
+        // appended after `lights` -- see shaders.h's Frame struct comment.
+        frame[216] = appearance.orange_peel_strength;
+        // The reflection pass draws nothing below this height (shaders.h's cut()).
+        frame[217] = floor_z ? 1.0f : 0.0f;
+        frame[218] = floor_z ? *floor_z : 0.0f;
         wgpuQueueWriteBuffer(queue, buf, 0, frame, sizeof(frame));
     }
 
@@ -2841,6 +3300,8 @@ struct Renderer::Impl {
 
     // Whether anything drawn changes with time() now (see Renderer::animating).
     bool animating() const {
+        if (ocean_sys->enabled())
+            return true;
         for (const auto &p : lights)
             if (p && p->enabled && p->flicker > 0.0f && time >= p->start && time <= p->end)
                 return true;
@@ -2851,6 +3312,22 @@ struct Renderer::Impl {
             if (e && detail::Particles::alive(*e, time))
                 return true;
         return false;
+    }
+
+    // Regenerates the ocean's own procedural sky/background from the CURRENT appearance's sun/overcast
+    // (set_ocean's own first-enable call, and set_appearance below, whenever a lighting preset changes the
+    // sun while the ocean is already on) -- skipped once the host has taken the environment over itself
+    // (env_touched_by_host), same condition set_ocean's own call already honours.
+    void refresh_ocean_sky() {
+        if (env_touched_by_host || !ocean_sys->enabled())
+            return;
+        environment->set_image(
+            fx::ocean_sky_environment(appearance.sun_elevation, appearance.sun_azimuth, appearance.overcast));
+        const auto horizon = fx::ocean_horizon_color(appearance.overcast);
+        clear[0] = horizon[0];
+        clear[1] = horizon[1];
+        clear[2] = horizon[2];
+        clear[3] = 1.0f;
     }
 
     // The colour the target is cleared to: the background, or in the HDR target the linear light the tone
@@ -2897,6 +3374,11 @@ struct Renderer::Impl {
         if (segstate_dirty)
             upload_segstate();
         ensure_pick_targets(snap);
+        // The pick pipelines share `pipeline_layout` (group 3) with every MainPipe one; `pick()` is its own
+        // entry point, never going through render()'s own encode_shadow_pass, so group 3's bind group must
+        // be made valid here too -- a 1x1 dummy (shadows off) is enough when `render()` has never run yet.
+        if (!shadow_bind)
+            ensure_shadow_targets(1), ensure_shadow_sampling_objects();
 
         // Pick matrix: scale + shift clip space so the clicked pixel fills the 1x1 target.
         const float cx = 2.0f * (float(px) + 0.5f) / float(w) - 1.0f;
@@ -2907,6 +3389,7 @@ struct Renderer::Impl {
         pm[12] = -float(w) * cx;
         pm[13] = -float(h) * cy;
         const Mat4 view_proj = mul(pm, webgpu_view_proj());
+        const SteelCut steel_cut(*this);
         float cam[3];
         write_frame(pick_frame_buf.get(), view_proj, cam, 0, true);
 
@@ -2916,7 +3399,7 @@ struct Renderer::Impl {
             Instance *inst = order[i];
             inst->vis_count = 0;
             if (!(inst->desc.flags & (kHidden | kNoPick)))
-                cull(*inst, view_proj, cam, vis_cursor, scratch);
+                cull(*inst, view_proj, cam, vis_cursor, scratch, visible, inst->vis_draw_base, inst->vis_count);
         }
         // Upload only the clusters actually intersecting the 1x1 pick frustum.
         if (vis_cursor > 0)
@@ -2947,6 +3430,11 @@ struct Renderer::Impl {
             WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
             wgpuRenderPassEncoderSetBindGroup(pass, 0, pick_frame_bind.get(), 0, nullptr);
             wgpuRenderPassEncoderSetBindGroup(pass, 2, environment->bind(), 0, nullptr);
+            // The pick pipelines share `pipeline_layout` (now 4 groups) with every MainPipe one, even though
+            // their own shader (vs_tri_pick/fs_pick) never samples group 3: WebGPU still requires a
+            // layout-compatible bind group at every index the PIPELINE's layout declares, not only the ones
+            // the specific shader entry point reads.
+            wgpuRenderPassEncoderSetBindGroup(pass, 3, shadow_bind.get(), 0, nullptr);
             return pass;
         };
         // The pickable triangles, with `single` / `both` for one-sided / double-sided instances.
@@ -3035,6 +3523,7 @@ struct Renderer::Impl {
         wgpuCommandEncoderRelease(enc);
 
         const size_t map_bytes = pending->snap ? kPickReadback : 2 * 256;
+        // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): webgpu.h's own initializer
         WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
 #ifdef __EMSCRIPTEN__
         cb.mode = WGPUCallbackMode_AllowSpontaneous;
@@ -3080,13 +3569,14 @@ struct Renderer::Impl {
     }
 
     // One render pass. `clear` starts from the background (else loads what an earlier pass left), `resolve`
-    // ends the frame into `target`.
+    // ends the frame into `target`. A pass that does not end the frame may still leave a resolved copy of
+    // itself in `copy`.
     WGPURenderPassEncoder begin_pass(WGPUCommandEncoder enc, WGPUTextureView target, bool clear_targets, bool resolve,
-                                     const char *label) {
+                                     const char *label, WGPUTextureView copy = nullptr) {
         WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
         if (target_samples > 1) {
             ca.view = msaa_view.get();
-            ca.resolveTarget = resolve ? target : nullptr;
+            ca.resolveTarget = resolve ? target : copy;
             ca.storeOp = resolve ? WGPUStoreOp_Discard : WGPUStoreOp_Store;
         } else {
             ca.view = target; // single-sampled: the target itself, kept from pass to pass
@@ -3114,7 +3604,576 @@ struct Renderer::Impl {
         rp.timestampWrites = gpu_pass(label);
         WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
         wgpuRenderPassEncoderSetBindGroup(pass, 2, environment->bind(), 0, nullptr);
+        wgpuRenderPassEncoderSetBindGroup(pass, 3, shadow_bind.get(), 0, nullptr);
         return pass;
+    }
+
+    // The water, in a pass of its own between the opaque model and everything drawn after it: it samples that
+    // model's colour (scene_copy_view) and depth, so the depth is attached read-only. Leaves the frame as a
+    // pass that does not resolve: the caller goes on in a new one.
+    void encode_ocean(WGPUCommandEncoder enc, WGPUBindGroup frame, const detail::OceanReflection &reflection) {
+        WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        ca.view = msaa_view.get();
+        ca.loadOp = WGPULoadOp_Load;
+        ca.storeOp = WGPUStoreOp_Store;
+        WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        da.view = depth_view.get();
+        da.depthReadOnly = true;
+        da.depthClearValue = kDepthClear; // not used, but a browser refuses the initialiser's NaN
+        da.stencilReadOnly = has_stencil();
+        WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rp.label = sv("adacpp.ocean");
+        rp.colorAttachmentCount = 1;
+        rp.colorAttachments = &ca;
+        rp.depthStencilAttachment = &da;
+
+        detail::OceanScene scene;
+        scene.color = scene_copy_view.get();
+        scene.depth = depth_only_view.get();
+        scene.generation = ocean_views;
+
+        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
+        ocean_sys->draw(pass, frame, environment->bind(), scene_format(), depth_format, kSampleCount, scene,
+                        reflection);
+        end_pass(pass);
+    }
+
+    // The ocean's planar reflection pass's own render pass: always clears and resolves (it is drawn once,
+    // fresh, before the main pass each frame), into reflect_msaa_view/reflect_depth_view, resolving colour
+    // into reflect_resolve_view -- alpha 0, so wherever nothing is drawn, Ocean::draw's shader falls back
+    // to its sky/IBL reflection (see ocean_shaders.h's mirrored_model). The depth is kept, it reads that too. Group 2
+    // (environment) is set once here, same as begin_pass(), since the opaque pipelines this pass reuses read it too.
+    WGPURenderPassEncoder begin_reflection_pass(WGPUCommandEncoder enc) {
+        WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        ca.view = reflect_msaa_view.get();
+        ca.resolveTarget = reflect_resolve_view.get();
+        ca.loadOp = WGPULoadOp_Clear;
+        ca.storeOp = WGPUStoreOp_Discard;
+        ca.clearValue = {0.0, 0.0, 0.0, 0.0};
+        WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        da.view = reflect_depth_view.get();
+        da.depthLoadOp = WGPULoadOp_Clear;
+        da.depthStoreOp = WGPUStoreOp_Store;
+        da.depthClearValue = kDepthClear;
+        if (has_stencil()) {
+            da.stencilLoadOp = WGPULoadOp_Clear;
+            da.stencilStoreOp = WGPUStoreOp_Discard;
+            da.stencilClearValue = 0;
+        }
+        WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rp.label = sv("adacpp.ocean_reflection");
+        rp.colorAttachmentCount = 1;
+        rp.colorAttachments = &ca;
+        rp.depthStencilAttachment = &da;
+        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
+        wgpuRenderPassEncoderSetBindGroup(pass, 2, environment->bind(), 0, nullptr);
+        wgpuRenderPassEncoderSetBindGroup(pass, 3, shadow_bind.get(), 0, nullptr);
+        return pass;
+    }
+
+    // How much smaller than the main target the reflection is drawn at (0 = off): the waves break it up and
+    // blur it, so a quarter will do at Low.
+    static float reflection_scale_for(const OceanDesc &d) {
+        if (!d.reflections)
+            return 0.0f;
+        return d.quality == OceanQuality::High ? 0.5f : 0.25f;
+    }
+
+    // Renders the opaque scene mirrored about the still-water plane (z = level_z) into a reduced-
+    // resolution offscreen target, for Ocean::draw to sample as a planar reflection: the SAME opaque
+    // pipelines the main pass uses (MainPipe::TriDouble*, forced regardless of an instance's own cull
+    // flag -- see Drawer::opaque_tris_reflected's comment), a limit at the water level (write_frame's `floor_z`,
+    // for every instance, not only those the section planes cut; as low as the wave troughs go, or the
+    // reflection would end short of a member standing in one) so submerged geometry does not reflect, and this pass's
+    // OWN cull + compacted-visible-cluster pass (never the main camera's -- see Instance::refl_vis_draw_base's
+    // comment), so it works the same way whichever of encode_cpu_culled / encode_gpu_culled the main camera's own pass
+    // takes this frame. Returns `{}` (OceanReflection's own "off" value) when the ocean is off, OceanDesc::reflections
+    // is off, or there is nothing to reflect (no opaque triangle instances at all).
+    detail::OceanReflection encode_reflection_pass(WGPUCommandEncoder enc) {
+        if (!ocean_sys->enabled() || tri_inst_count == 0)
+            return {};
+        const float scale = reflection_scale_for(ocean_sys->desc());
+        if (!(scale > 0.0f))
+            return {};
+        const uint32_t rw = std::max(1u, uint32_t(float(target_w) * scale));
+        const uint32_t rh = std::max(1u, uint32_t(float(target_h) * scale));
+        ensure_reflection_targets(rw, rh);
+
+        const float level_z = ocean_sys->desc().level_z;
+        Mat4 mirror{}; // reflects a world point about the plane z = level_z (its own inverse).
+        mirror[0] = 1.0f;
+        mirror[5] = 1.0f;
+        mirror[10] = -1.0f;
+        mirror[14] = 2.0f * level_z;
+        mirror[15] = 1.0f;
+        const Mat4 reflect_view = mul(view, mirror);
+        const Mat4 reflect_vp = mul(webgpu_proj(), reflect_view);
+
+        // write_frame() reads `view` (for cam_pos / fwd) as a member, not a parameter: borrow it for one call,
+        // then put it straight back -- the main pass right after this must see the real camera.
+        const Mat4 saved_view = view;
+        view = reflect_view;
+        float reflect_cam[3];
+        const float floor_z = level_z - wave_reach(ocean_sys->desc());
+        write_frame(reflect_frame_buf.get(), reflect_vp, reflect_cam, 0, false, &floor_z);
+        view = saved_view;
+
+        // This pass's own cull, into its own parallel storage (never the main camera's -- see cull()'s own
+        // comment): opaque triangle instances only (no lines/points/transparent/onTop/caps -- see
+        // Drawer::opaque_tris_reflected).
+        if (visible_reflect.size() < visible.size())
+            visible_reflect.resize(visible.size());
+        const bool rebind = grow_buffer(visible_buf_reflect, visible_cap_reflect, visible_reflect.size() * 4,
+                                        WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.visible_reflect");
+        if (rebind || !frame_bind_reflect)
+            frame_bind_reflect =
+                make_frame_bind(reflect_frame_buf.get(), visible_buf_reflect.get(), "adacpp.frame_reflect");
+        RenderStats dummy_st{};
+        uint32_t vis_cursor = 0;
+        for (uint32_t i = 0; i < tri_inst_count; ++i) {
+            Instance *inst = order[i];
+            inst->refl_vis_count = 0;
+            if (inst->desc.flags & (kHidden | kTransparent | kOnTop))
+                continue;
+            cull(*inst, reflect_vp, reflect_cam, vis_cursor, dummy_st, visible_reflect, inst->refl_vis_draw_base,
+                 inst->refl_vis_count);
+        }
+        if (vis_cursor > 0)
+            wgpuQueueWriteBuffer(queue, visible_buf_reflect.get(), 0, visible_reflect.data(), size_t(vis_cursor) * 8);
+
+        WGPURenderPassEncoder pass = begin_reflection_pass(enc);
+        wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_reflect.get(), 0, nullptr);
+        Drawer d{*this, pass, dummy_st};
+        d.opaque_tris_reflected();
+        end_pass(pass);
+
+        return detail::OceanReflection{reflect_resolve_view.get(), reflect_depth_only_view.get()};
+    }
+
+    // About how far below the still level the wave troughs go (metres), from the significant heights of a fully
+    // developed wind sea and of the swell.
+    static float wave_reach(const OceanDesc &d) {
+        return std::clamp(0.7f * std::hypot(0.022f * d.wind_speed * d.wind_speed, d.swell_hs), 0.2f, 15.0f);
+    }
+
+    // Sun shadows (effects.h AppearanceDesc::shadows): kShadowCascades cascaded shadow maps, cast once per
+    // frame before the main (and reflection) colour pass(es) sample them through group 3 (shaders.h's
+    // shadow_factor). Casters: opaque triangle instances (order[0..tri_inst_count)), each cascade re-culled
+    // against its OWN orthographic frustum (never the main camera's own cull() output -- see
+    // Instance::shadow_vis_draw_base's comment). Always writes the group-3 sampling uniform, even when
+    // shadows are off: with `params.y` zeroed, shadow_factor() returns fully lit without ever reading the
+    // (then-1x1 dummy) textures -- the bind group itself must stay valid every frame regardless, since it
+    // is part of every MainPipe pipeline's own layout now.
+    void encode_shadow_pass(WGPUCommandEncoder enc, const Mat4 &main_view_proj) {
+        const bool on = appearance.realistic && appearance.shadows && tri_inst_count > 0;
+        ensure_shadow_targets(on ? (appearance.high_quality_shadows ? 1024u : 512u) : 1u);
+        ensure_shadow_sampling_objects();
+
+        constexpr size_t kShadowFloats = 3 * 16 + 4 + 4; // 3 cascade_vp mat4s + splits + params
+        float su[kShadowFloats] = {};                    // zeroed: params.y (index 3*16+4+1 = 53) stays 0 -- "off"
+        if (!on) {
+            wgpuQueueWriteBuffer(queue, shadow_sample_buf.get(), 0, su, sizeof(su));
+            return;
+        }
+
+        // Near/far of the main camera's own projection, algebraically, from this renderer's reversed-Z
+        // convention (set_camera_gl): a symmetric PERSPECTIVE projection makes proj[10] = n/(f-n),
+        // proj[14] = nf/(f-n) (solved from ndc_z(n) = 1, ndc_z(f) = 0, ndc_z(d) = -proj[10] + proj[14]/d for
+        // a view-space distance d); an ORTHOGRAPHIC one (no perspective divide: ndc_z(d) = -proj[10]*d +
+        // proj[14], LINEAR in d) makes proj[10] = 1/(f-n), proj[14] = f/(f-n) instead -- same two equations,
+        // solved the same way, just without the `/d`. Both cases fall back to a generous fixed range if the
+        // matrix looks degenerate (proj[10] too small to divide by safely).
+        float n, f;
+        if (std::fabs(proj[10]) > 1e-6f) {
+            if (ortho) {
+                f = proj[14] / proj[10];
+                n = (proj[14] - 1.0f) / proj[10];
+            } else {
+                f = proj[14] / proj[10];
+                n = proj[14] / (1.0f + proj[10]);
+            }
+        } else {
+            n = 0.1f;
+            f = 500.0f;
+        }
+        n = std::max(n, 0.05f);
+        f = std::max(f, n + 1.0f);
+
+        // Practical split scheme (log/uniform blend, lambda 0.6), capped to where shadows actually matter
+        // for a single structure's own scale -- little is gained casting a cascade out past ~150 m.
+        const float shadow_far = std::min(f, std::max(n * 4.0f, 150.0f));
+        float splits[kShadowCascades];
+        for (uint32_t i = 0; i < kShadowCascades; ++i) {
+            const float t = float(i + 1) / float(kShadowCascades);
+            const float log_split = n * std::pow(shadow_far / n, t);
+            const float uni_split = n + (shadow_far - n) * t;
+            splits[i] = 0.6f * log_split + 0.4f * uni_split;
+        }
+
+        Mat4 inv_vp{};
+        if (!invert(main_view_proj, inv_vp))
+            return; // a degenerate camera matrix: nothing sensible to fit cascades to this frame
+        auto unproject = [&](float ndc_x, float ndc_y, float ndc_z) {
+            float r[4] = {0, 0, 0, 0};
+            const float v[4] = {ndc_x, ndc_y, ndc_z, 1.0f};
+            for (int row = 0; row < 4; ++row)
+                for (int col = 0; col < 4; ++col)
+                    r[row] += inv_vp[col * 4 + row] * v[col];
+            const float w = r[3];
+            return std::array<float, 3>{r[0] / w, r[1] / w, r[2] / w};
+        };
+
+        const auto sun = fx::ocean_sun_direction(appearance.sun_elevation, appearance.sun_azimuth);
+        float light_fwd[3] = {-sun[0], -sun[1], -sun[2]}; // the direction the light travels
+        float up_ref[3] = {0, 0, 1};
+        if (std::fabs(light_fwd[0] * up_ref[0] + light_fwd[1] * up_ref[1] + light_fwd[2] * up_ref[2]) > 0.99f)
+            up_ref[0] = 0, up_ref[1] = 1, up_ref[2] = 0;
+        auto cross3 = [](const float a[3], const float b[3]) {
+            return std::array<float, 3>{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+                                        a[0] * b[1] - a[1] * b[0]};
+        };
+        auto norm3 = [](std::array<float, 3> v) {
+            const float len = std::max(std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), 1e-8f);
+            return std::array<float, 3>{v[0] / len, v[1] / len, v[2] / len};
+        };
+        const auto right = norm3(cross3(light_fwd, up_ref));
+        const auto up = norm3(cross3(right.data(), light_fwd));
+        auto dot3 = [](const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+
+        float prev_d = n;
+        float cascade0_texel = 0.0f; // the bias's own scale (shaders.h's normal-offset comment): cascade 0's
+                                     // own world-space texel size, widened geometrically per cascade there
+        for (uint32_t c = 0; c < kShadowCascades; ++c) {
+            const float near_d = prev_d, far_d = splits[c];
+            prev_d = far_d;
+            // ndc_z(d): linear for an orthographic main camera, the perspective-divide form otherwise (see
+            // the near/far derivation above for both).
+            const float ndc_near =
+                ortho ? -proj[10] * near_d + proj[14] : -proj[10] + proj[14] / std::max(near_d, 0.01f);
+            const float ndc_far = ortho ? -proj[10] * far_d + proj[14] : -proj[10] + proj[14] / std::max(far_d, 0.01f);
+            std::array<std::array<float, 3>, 8> corners{};
+            uint32_t k = 0;
+            for (float z : {ndc_near, ndc_far})
+                for (float x : {-1.0f, 1.0f})
+                    for (float y : {-1.0f, 1.0f})
+                        corners[k++] = unproject(x, y, z);
+            float center[3] = {0, 0, 0};
+            for (auto &cn : corners)
+                center[0] += cn[0] / 8.0f, center[1] += cn[1] / 8.0f, center[2] += cn[2] / 8.0f;
+            float radius = 1.0f;
+            for (auto &cn : corners) {
+                const float dx = cn[0] - center[0], dy = cn[1] - center[1], dz = cn[2] - center[2];
+                radius = std::max(radius, std::sqrt(dx * dx + dy * dy + dz * dz));
+            }
+            // Texel-snap `center`'s own position along the light's right/up axes (its depth along light_fwd
+            // needs no snapping): stabilises the cascade against shimmering as the camera moves, by keeping
+            // the shadow map's own texel grid fixed in light space rather than sliding continuously with it.
+            const float texel = (2.0f * radius) / float(shadow_map_size);
+            if (c == 0)
+                cascade0_texel = texel;
+            float lx = dot3(right.data(), center), ly = dot3(up.data(), center), lz = dot3(light_fwd, center);
+            lx = std::round(lx / texel) * texel;
+            ly = std::round(ly / texel) * texel;
+            const float center_s[3] = {
+                right[0] * lx + up[0] * ly + light_fwd[0] * lz,
+                right[1] * lx + up[1] * ly + light_fwd[1] * lz,
+                right[2] * lx + up[2] * ly + light_fwd[2] * lz,
+            };
+            const float eye[3] = {center_s[0] - light_fwd[0] * radius * 2.0f,
+                                  center_s[1] - light_fwd[1] * radius * 2.0f,
+                                  center_s[2] - light_fwd[2] * radius * 2.0f};
+
+            // A look-at view (right/up/light_fwd are already an orthonormal basis) and a symmetric
+            // orthographic projection covering +-radius, NOT reversed-Z (shaders.h's own note on why).
+            Mat4 light_view{};
+            light_view[0] = right[0];
+            light_view[4] = right[1];
+            light_view[8] = right[2];
+            light_view[1] = up[0];
+            light_view[5] = up[1];
+            light_view[9] = up[2];
+            light_view[2] = -light_fwd[0];
+            light_view[6] = -light_fwd[1];
+            light_view[10] = -light_fwd[2];
+            light_view[12] = -dot3(right.data(), eye);
+            light_view[13] = -dot3(up.data(), eye);
+            light_view[14] = dot3(light_fwd, eye);
+            light_view[15] = 1.0f;
+            // View-space z is NEGATIVE in front of the camera (light_view's own row 2 is -light_fwd, the
+            // standard look-down-$-Z$ convention), so z_ndc(-near_p) = 0 and z_ndc(-far_p) = 1 solve to
+            // light_proj[10] = -1/(far_p-near_p) -- the positive form would put every real point's NDC z
+            // outside 0..1, failing cull()'s own frustum test for literally everything.
+            const float near_p = 0.01f, far_p = radius * 4.0f;
+            Mat4 light_proj{};
+            light_proj[0] = 1.0f / radius;
+            light_proj[5] = 1.0f / radius;
+            light_proj[10] = -1.0f / (far_p - near_p);
+            light_proj[14] = -near_p / (far_p - near_p);
+            light_proj[15] = 1.0f;
+            const Mat4 light_vp = mul(light_proj, light_view);
+            std::memcpy(su + c * 16, light_vp.data(), 64);
+            su[48 + c] = far_d; // splits.x/y/z: camera-distance far edge of this cascade
+
+            float cast_frame[kFrameBytes / 4] = {};
+            std::memcpy(cast_frame, light_vp.data(), 64);
+            wgpuQueueWriteBuffer(queue, shadow_cast_frame_bufs[c].get(), 0, cast_frame, sizeof(cast_frame));
+
+            // Sized BEFORE cull() ever writes into it (the same order the reflection pass's own parallel
+            // cull uses): resizing AFTER the loop would let the very first cull() call of the
+            // session write past an empty vector's end.
+            if (visible_shadow.size() < visible.size())
+                visible_shadow.resize(visible.size());
+            const bool saved_ortho = ortho;
+            ortho = true; // the light is always orthographic: cull()'s own cone test assumes a perspective one
+            uint32_t vis_cursor = 0;
+            RenderStats dummy_st{};
+            float light_cam[3] = {eye[0], eye[1], eye[2]};
+            for (uint32_t i = 0; i < tri_inst_count; ++i) {
+                Instance *inst = order[i];
+                inst->shadow_vis_count = 0;
+                if (!(inst->desc.flags & kHidden))
+                    cull(*inst, light_vp, light_cam, vis_cursor, dummy_st, visible_shadow, inst->shadow_vis_draw_base,
+                         inst->shadow_vis_count);
+            }
+            ortho = saved_ortho;
+            const bool rebind = grow_buffer(visible_shadow_bufs[c], visible_cap_shadow[c], visible_shadow.size() * 4,
+                                            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.visible_shadow");
+            if (vis_cursor > 0)
+                wgpuQueueWriteBuffer(queue, visible_shadow_bufs[c].get(), 0, visible_shadow.data(),
+                                     size_t(vis_cursor) * 8);
+            if (rebind || !shadow_cast_frame_binds[c])
+                shadow_cast_frame_binds[c] = make_frame_bind(shadow_cast_frame_bufs[c].get(),
+                                                             visible_shadow_bufs[c].get(), "adacpp.shadow_cast_frame");
+
+            WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+            da.view = shadow_view[c].get();
+            da.depthLoadOp = WGPULoadOp_Clear;
+            da.depthStoreOp = WGPUStoreOp_Store;
+            da.depthClearValue = 1.0f; // the far plane: this pass is NOT reversed-Z
+            WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+            rp.label = sv("adacpp.shadow_cast");
+            rp.colorAttachmentCount = 0;
+            rp.depthStencilAttachment = &da;
+            WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
+            wgpuRenderPassEncoderSetPipeline(pass, cache->get_shadow_cast());
+            wgpuRenderPassEncoderSetBindGroup(pass, 0, shadow_cast_frame_binds[c].get(), 0, nullptr);
+            WGPUBindGroup bound_geom = nullptr;
+            for (uint32_t i = 0; i < tri_inst_count; ++i) {
+                Instance *inst = order[i];
+                if (inst->shadow_vis_count == 0)
+                    continue;
+                const Geometry &g = geometry(inst->geometry);
+                if (bound_geom != g.bind.get()) {
+                    wgpuRenderPassEncoderSetBindGroup(pass, 1, g.bind.get(), 0, nullptr);
+                    bound_geom = g.bind.get();
+                }
+                wgpuRenderPassEncoderDraw(pass, inst->shadow_vis_count * kClusterMaxTriangles * 3, 1,
+                                          inst->shadow_vis_draw_base * kClusterMaxTriangles * 3, 0);
+            }
+            end_pass(pass);
+        }
+
+        // params: x = cascade 0's own world-space texel size (the bias's own scale -- see shaders.h's
+        // normal-offset comment), y = enabled, z = the map's own size in texels, w unused.
+        su[52] = cascade0_texel;
+        su[53] = 1.0f;
+        su[54] = float(shadow_map_size);
+        su[55] = 0.0f;
+        wgpuQueueWriteBuffer(queue, shadow_sample_buf.get(), 0, su, sizeof(su));
+    }
+
+    // The model as the sun sees it, into the ocean's own shadow map (OceanView::shadow_vp). Every caster, in the
+    // main view or not; only when the model or the sun has moved.
+    void encode_water_shadow(WGPUCommandEncoder enc, const detail::OceanView &v) {
+        if (!v.shadow || (!water_shadow_dirty && v.shadow_vp == water_shadow_vp))
+            return;
+        water_shadow_dirty = false;
+        water_shadow_vp = v.shadow_vp;
+        if (!water_shadow_frame_buf)
+            water_shadow_frame_buf =
+                make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.ocean_shadow_u");
+        float frame[kFrameBytes / 4] = {};
+        std::memcpy(frame, v.shadow_vp.data(), 64);
+        wgpuQueueWriteBuffer(queue, water_shadow_frame_buf.get(), 0, frame, sizeof(frame));
+
+        // The shadow pass's own scratch: each is done with it once its draws are encoded.
+        if (visible_shadow.size() < visible.size())
+            visible_shadow.resize(visible.size());
+        const float unused[3] = {0, 0, 0}; // an orthographic view culls no back faces
+        const bool saved_ortho = ortho;
+        ortho = true;
+        uint32_t vis_cursor = 0;
+        RenderStats dummy_st{};
+        for (uint32_t i = 0; i < tri_inst_count; ++i) {
+            Instance *inst = order[i];
+            inst->shadow_vis_count = 0;
+            if (!(inst->desc.flags & (kHidden | kTransparent | kOnTop)))
+                cull(*inst, v.shadow_vp, unused, vis_cursor, dummy_st, visible_shadow, inst->shadow_vis_draw_base,
+                     inst->shadow_vis_count);
+        }
+        ortho = saved_ortho;
+        const bool rebind =
+            grow_buffer(visible_water_shadow_buf, visible_cap_water_shadow, visible_shadow.size() * 4,
+                        WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.visible_water_shadow");
+        if (vis_cursor > 0)
+            wgpuQueueWriteBuffer(queue, visible_water_shadow_buf.get(), 0, visible_shadow.data(),
+                                 size_t(vis_cursor) * 8);
+        if (rebind || !water_shadow_frame_bind)
+            water_shadow_frame_bind =
+                make_frame_bind(water_shadow_frame_buf.get(), visible_water_shadow_buf.get(), "adacpp.ocean_shadow");
+
+        WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        da.view = ocean_sys->shadow_target();
+        da.depthLoadOp = WGPULoadOp_Clear;
+        da.depthStoreOp = WGPUStoreOp_Store;
+        da.depthClearValue = 1.0f;
+        WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rp.label = sv("adacpp.ocean_shadow");
+        rp.colorAttachmentCount = 0;
+        rp.depthStencilAttachment = &da;
+        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
+        wgpuRenderPassEncoderSetPipeline(pass, cache->get_shadow_cast());
+        wgpuRenderPassEncoderSetBindGroup(pass, 0, water_shadow_frame_bind.get(), 0, nullptr);
+        draw_shadow_casters(pass);
+        end_pass(pass);
+    }
+
+    // What the last cull into shadow_vis_* left, with the pipeline and bind group 0 set.
+    void draw_shadow_casters(WGPURenderPassEncoder pass) {
+        for (uint32_t i = 0; i < tri_inst_count; ++i) {
+            Instance *inst = order[i];
+            if (inst->shadow_vis_count == 0)
+                continue;
+            wgpuRenderPassEncoderSetBindGroup(pass, 1, geometry(inst->geometry).bind.get(), 0, nullptr);
+            wgpuRenderPassEncoderDraw(pass, inst->shadow_vis_count * kClusterMaxTriangles * 3, 1,
+                                      inst->shadow_vis_draw_base * kClusterMaxTriangles * 3, 0);
+        }
+    }
+
+    // What stands on or goes through the seabed, for the hollows the ocean draws around it: the model's slice
+    // there, seen from straight above, into the ocean's own target. A wall that stands upright covers nothing
+    // from above, so it is drawn leaning a couple of texels to each of the four sides. Only when the model or
+    // the seabed has moved.
+    void encode_ocean_footprint(WGPUCommandEncoder enc, float bed) {
+        if (!ocean_sys->seabed_drawn() || (!footprint_dirty && bed == footprint_bed))
+            return;
+        footprint_dirty = false;
+        footprint_bed = bed;
+        constexpr float kAbove = 0.8f, kBelow = 1.0f; // metres of the slice over and under the seabed
+        const auto &b = solid_bounds();
+        if (tri_inst_count == 0 || b[2] > bed + kAbove || b[5] < bed - kBelow) {
+            ocean_sys->encode_footprint(enc, 0, 0, 0);
+            return;
+        }
+        const float size = std::max(b[3] - b[0], b[4] - b[1]) + 12.0f; // room for the hollows at the edges
+        const float cx = 0.5f * (b[0] + b[3]), cy = 0.5f * (b[1] + b[4]);
+        const float lean = std::max(2.5f * size / float(detail::Ocean::kFootprintSize), 0.15f) / kAbove;
+        // As the shadow maps: not reversed, the near side (the top of the slice) at 0.
+        auto slice = [&](float half, float lean_x, float lean_y) {
+            Mat4 m{};
+            m[0] = m[5] = 1.0f / half;
+            m[8] = lean_x / half;
+            m[9] = lean_y / half;
+            m[10] = -1.0f / (kAbove + kBelow);
+            m[12] = -(cx + lean_x * bed) / half;
+            m[13] = -(cy + lean_y * bed) / half;
+            m[14] = (bed + kAbove) / (kAbove + kBelow);
+            m[15] = 1.0f;
+            return m;
+        };
+        const float sides[kFootprintLeans][2] = {{lean, 0}, {-lean, 0}, {0, lean}, {0, -lean}};
+        for (uint32_t k = 0; k < kFootprintLeans; ++k) {
+            if (!foot_frame_bufs[k])
+                foot_frame_bufs[k] = make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst,
+                                                 "adacpp.ocean_foot_frame");
+            float frame[kFrameBytes / 4] = {};
+            const Mat4 vp = slice(0.5f * size, sides[k][0], sides[k][1]);
+            std::memcpy(frame, vp.data(), 64);
+            wgpuQueueWriteBuffer(queue, foot_frame_bufs[k].get(), 0, frame, sizeof(frame));
+        }
+
+        if (visible_shadow.size() < visible.size())
+            visible_shadow.resize(visible.size());
+        const Mat4 all = slice(0.5f * size + lean * (kAbove + kBelow), 0, 0);
+        const float above[3] = {cx, cy, bed + kAbove};
+        const bool saved_ortho = ortho;
+        ortho = true;
+        uint32_t vis_cursor = 0;
+        RenderStats dummy_st{};
+        for (uint32_t i = 0; i < tri_inst_count; ++i) {
+            Instance *inst = order[i];
+            inst->shadow_vis_count = 0;
+            if (!(inst->desc.flags & (kHidden | kTransparent | kOnTop)))
+                cull(*inst, all, above, vis_cursor, dummy_st, visible_shadow, inst->shadow_vis_draw_base,
+                     inst->shadow_vis_count);
+        }
+        ortho = saved_ortho;
+        const bool rebind = grow_buffer(visible_foot_buf, visible_cap_foot, visible_shadow.size() * 4,
+                                        WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.visible_foot");
+        if (vis_cursor > 0)
+            wgpuQueueWriteBuffer(queue, visible_foot_buf.get(), 0, visible_shadow.data(), size_t(vis_cursor) * 8);
+
+        WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        da.view = ocean_sys->footprint_target();
+        da.depthLoadOp = WGPULoadOp_Clear;
+        da.depthStoreOp = WGPUStoreOp_Store;
+        da.depthClearValue = 1.0f;
+        WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rp.label = sv("adacpp.ocean_foot");
+        rp.colorAttachmentCount = 0;
+        rp.depthStencilAttachment = &da;
+        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
+        wgpuRenderPassEncoderSetPipeline(pass, cache->get_shadow_cast());
+        for (uint32_t k = 0; k < kFootprintLeans; ++k) {
+            if (rebind || !foot_frame_binds[k])
+                foot_frame_binds[k] =
+                    make_frame_bind(foot_frame_bufs[k].get(), visible_foot_buf.get(), "adacpp.ocean_foot_frame");
+            wgpuRenderPassEncoderSetBindGroup(pass, 0, foot_frame_binds[k].get(), 0, nullptr);
+            draw_shadow_casters(pass);
+        }
+        end_pass(pass);
+        ocean_sys->encode_footprint(enc, cx - 0.5f * size, cy - 0.5f * size, size);
+    }
+
+    void ensure_shadow_sampling_objects() {
+        if (!shadow_sample_buf)
+            shadow_sample_buf = make_buffer(sizeof(float) * (3 * 16 + 4 + 4),
+                                            WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.shadow_sample");
+        for (uint32_t c = 0; c < kShadowCascades; ++c)
+            if (!shadow_cast_frame_bufs[c])
+                shadow_cast_frame_bufs[c] = make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst,
+                                                        "adacpp.shadow_cast_frame");
+        if (!shadow_sampler) {
+            WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+            sd.label = sv("adacpp.shadow_sampler");
+            sd.addressModeU = WGPUAddressMode_ClampToEdge;
+            sd.addressModeV = WGPUAddressMode_ClampToEdge;
+            sd.magFilter = WGPUFilterMode_Linear;
+            sd.minFilter = WGPUFilterMode_Linear;
+            sd.compare = WGPUCompareFunction_LessEqual;
+            shadow_sampler.reset(wgpuDeviceCreateSampler(device, &sd));
+        }
+        if (shadow_bind_dirty || !shadow_bind) {
+            WGPUBindGroupEntry e[5] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+                                       WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+                                       WGPU_BIND_GROUP_ENTRY_INIT};
+            e[0].binding = 0;
+            e[0].buffer = shadow_sample_buf.get();
+            e[0].size = wgpuBufferGetSize(shadow_sample_buf.get());
+            for (uint32_t i = 0; i < kShadowCascades; ++i) {
+                e[1 + i].binding = 1 + i;
+                e[1 + i].textureView = shadow_view[i].get();
+            }
+            e[4].binding = 4;
+            e[4].sampler = shadow_sampler.get();
+            WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+            d.label = sv("adacpp.shadow_bind");
+            d.layout = cache->shadow_layout.get();
+            d.entryCount = 5;
+            d.entries = e;
+            shadow_bind.reset(wgpuDeviceCreateBindGroup(device, &d));
+            shadow_bind_dirty = false;
+        }
     }
 
     // Draws triangle instances (opaque or transparent) and/or line / point instances into `pass`.
@@ -3195,6 +4254,31 @@ struct Renderer::Impl {
                 if (args ? !(*in_view)[inst->gpu_index] : inst->vis_count == 0)
                     continue;
                 tri(inst, g, args);
+            }
+        }
+        // The opaque triangles, mirrored into the ocean's planar reflection target (encode_reflection_pass):
+        // `r.opaque_tri_order` again, but this pass's OWN compacted visible range (refl_vis_draw_base/
+        // refl_vis_count, never the main camera's vis_draw_base/vis_count) and always the double-sided
+        // variant of an instance's pipe, whatever its own kDoubleSided flag -- the mirror flips winding, so
+        // single-sided back-face culling would cull the wrong side; double-sided is the cheap fix the work
+        // package asks for (reuse the existing pipeline, do not duplicate the shader for a flipped
+        // frontFace). A documented simplification, not a bug: a single-sided surface may show its (otherwise
+        // invisible) back face in the reflection, and a double-sided material's own front/back-tinted
+        // shading (if it has any) may come out flipped there too -- both lost in the wave distortion and the
+        // reduced resolution already.
+        void opaque_tris_reflected() {
+            for (Instance *inst : r.opaque_tri_order) {
+                if (inst->refl_vis_count == 0)
+                    continue;
+                const Geometry &g = r.geometry(inst->geometry);
+                use_geom(g);
+                const uint32_t flags = inst->desc.flags;
+                const bool front = flags & kDepthOffset;
+                const bool back = !front && (flags & kDepthBack);
+                use(front ? MainPipe::TriDoubleFront : back ? MainPipe::TriDoubleBack : MainPipe::TriDouble);
+                wgpuRenderPassEncoderDraw(pass, inst->refl_vis_count * kClusterMaxTriangles * 3, 1,
+                                          inst->refl_vis_draw_base * kClusterMaxTriangles * 3, 0);
+                st.draw_calls++;
             }
         }
         // One line / point instance.
@@ -3555,7 +4639,7 @@ struct Renderer::Impl {
             const Geometry &g = geometry(inst->geometry);
             const bool top = (inst->desc.flags & (kHidden | kOnTop)) == kOnTop;
             if (top || cap_source(*inst, g))
-                cull(*inst, view_proj, cam, vis_cursor, scratch);
+                cull(*inst, view_proj, cam, vis_cursor, scratch, visible, inst->vis_draw_base, inst->vis_count);
         }
         if (vis_cursor > 0)
             wgpuQueueWriteBuffer(queue, visible_buf.get(), 0, visible.data(), size_t(vis_cursor) * 8);
@@ -3588,6 +4672,8 @@ struct Renderer::Impl {
             upload_segstate();
         if (ramps_dirty)
             upload_ramps();
+        if (materials_dirty)
+            upload_materials();
         if (env.enabled)
             environment->ensure_built();
         fx_variant = effects_in_use();
@@ -3600,6 +4686,7 @@ struct Renderer::Impl {
         }
 
         sprite_frame_written = false;
+        const SteelCut steel_cut(*this);
         const Mat4 view_proj = webgpu_view_proj();
         float cam[3];
         write_frame(frame_buf.get(), view_proj, cam);
@@ -3619,10 +4706,18 @@ struct Renderer::Impl {
         WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, &ed);
         ++frame_serial;
         gpu_timing_begin_frame();
+        if (ocean_sys->enabled()) {
+            const detail::OceanView ov = ocean_view(cam);
+            ocean_sys->simulate(enc, time, ov, appearance.sun_elevation, appearance.sun_azimuth);
+            encode_ocean_footprint(enc, ov.seabed_z);
+            encode_water_shadow(enc, ov);
+        }
+        encode_shadow_pass(enc, view_proj);
+        const detail::OceanReflection reflection = encode_reflection_pass(enc);
         if (cull_occlusion && item_count > 0 && scene_triangles >= kOcclusionMinTriangles)
-            encode_gpu_culled(enc, scene_target, view_proj, cam, st);
+            encode_gpu_culled(enc, scene_target, view_proj, cam, st, reflection);
         else
-            encode_cpu_culled(enc, scene_target, view_proj, cam, st);
+            encode_cpu_culled(enc, scene_target, view_proj, cam, st, reflection);
         if (hdr())
             post_chain->encode(enc, target, post); // not timed
         PendingTiming *timing = gpu_timing_encode(enc, st.gpu_culled);
@@ -3656,14 +4751,14 @@ struct Renderer::Impl {
     }
 
     void encode_cpu_culled(WGPUCommandEncoder enc, WGPUTextureView target, const Mat4 &view_proj, const float cam[3],
-                           RenderStats &st) {
+                           RenderStats &st, const detail::OceanReflection &reflection) {
         auto t0 = std::chrono::steady_clock::now();
         uint32_t vis_cursor = 0;
         for (uint32_t i = 0; i < tri_inst_count; ++i) {
             Instance *inst = order[i];
             inst->vis_count = 0;
             if (!(inst->desc.flags & kHidden))
-                cull(*inst, view_proj, cam, vis_cursor, st);
+                cull(*inst, view_proj, cam, vis_cursor, st, visible, inst->vis_draw_base, inst->vis_count);
         }
         if (vis_cursor > 0)
             wgpuQueueWriteBuffer(queue, visible_buf.get(), 0, visible.data(), size_t(vis_cursor) * 8);
@@ -3682,7 +4777,14 @@ struct Renderer::Impl {
         }
         st.cull_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
-        WGPURenderPassEncoder pass = begin_pass(enc, target, true, true, "adacpp.main");
+        const bool ocean = ocean_sys->enabled();
+        if (ocean)
+            ensure_scene_copy();
+        WGPURenderPassEncoder pass =
+            begin_pass(enc, target, true, !ocean, "main", ocean ? scene_copy_view.get() : nullptr);
+        if (ocean)
+            ocean_sys->draw_sky(pass, frame_bind.get(), environment->bind(), scene_format(), depth_format, kSampleCount,
+                                view, proj, ortho);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind.get(), 0, nullptr);
         Drawer d{*this, pass, st};
         d.lists(false, true, list_in_view);
@@ -3690,6 +4792,17 @@ struct Renderer::Impl {
         d.lists(false, false, list_in_view);
         draw_caps(d, view_proj);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind.get(), 0, nullptr);
+        if (ocean) {
+            ocean_sys->draw_seabed(pass, frame_bind.get(), environment->bind(), scene_format(), depth_format,
+                                   kSampleCount);
+            end_pass(pass);
+            encode_ocean(enc, frame_bind.get(), reflection);
+            pass = begin_pass(enc, target, false, true, "after_ocean");
+            wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind.get(), 0, nullptr);
+            d.pass = pass; // a new pass has nothing bound yet
+            d.bound = nullptr;
+            d.bound_geom = nullptr;
+        }
         d.blended(nullptr, list_in_view);
         const bool drew_particles = draw_particles(pass, st);
         if (draw_quads(pass, st, false) || drew_particles) {
@@ -3706,7 +4819,7 @@ struct Renderer::Impl {
     // Two-pass occlusion culling, see kCullWGSL. All on the GPU; the CPU only drops whole instances outside
     // the frustum so their (empty) indirect draws are not encoded.
     void encode_gpu_culled(WGPUCommandEncoder enc, WGPUTextureView target, const Mat4 &view_proj, const float cam[3],
-                           RenderStats &st) {
+                           RenderStats &st, const detail::OceanReflection &reflection) {
         auto t0 = std::chrono::steady_clock::now();
         st.gpu_culled = true;
         ensure_gpu_cull_data();
@@ -3767,6 +4880,9 @@ struct Renderer::Impl {
         wgpuComputePassEncoderRelease(cp);
 
         WGPURenderPassEncoder pass = begin_pass(enc, target, true, false, "early");
+        if (ocean_sys->enabled())
+            ocean_sys->draw_sky(pass, frame_bind_early.get(), environment->bind(), scene_format(), depth_format,
+                                kSampleCount, view, this->proj, ortho);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_early.get(), 0, nullptr);
         Drawer early{*this, pass, st};
         early.lists(false, true, &in_view_scratch);
@@ -3798,14 +4914,19 @@ struct Renderer::Impl {
         wgpuComputePassEncoderEnd(cp);
         wgpuComputePassEncoderRelease(cp);
 
-        pass = begin_pass(enc, target, false, !split, split ? "late_tris" : "late");
+        const bool ocean = ocean_sys->enabled();
+        if (ocean)
+            ensure_scene_copy();
+        // The last pass before the water leaves it a resolved copy of the opaque model.
+        WGPUTextureView copy = ocean ? scene_copy_view.get() : nullptr;
+        pass = begin_pass(enc, target, false, !split && !ocean, split ? "late_tris" : "late", split ? nullptr : copy);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_late.get(), 0, nullptr);
         Drawer late{*this, pass, st};
         late.tris(false, args_late_buf.get(), &in_view_scratch);
         if (split) {
             // Diagnosis only: the rest (lines and feature edges first) in a pass of its own, timed apart.
             end_pass(pass);
-            pass = begin_pass(enc, target, false, true, "late_lines");
+            pass = begin_pass(enc, target, false, !ocean, "late_lines", copy);
             wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_late.get(), 0, nullptr);
             late.pass = pass;
             late.bound = nullptr;
@@ -3816,6 +4937,17 @@ struct Renderer::Impl {
         late.line_args = nullptr;
         draw_caps(late, view_proj);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_late.get(), 0, nullptr);
+        if (ocean) {
+            ocean_sys->draw_seabed(pass, frame_bind_late.get(), environment->bind(), scene_format(), depth_format,
+                                   kSampleCount);
+            end_pass(pass);
+            encode_ocean(enc, frame_bind_late.get(), reflection);
+            pass = begin_pass(enc, target, false, true, "after_ocean");
+            wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_late.get(), 0, nullptr);
+            late.pass = pass; // a new pass has nothing bound yet
+            late.bound = nullptr;
+            late.bound_geom = nullptr;
+        }
         late.blended(args_late_buf.get(), &in_view_scratch);
         if (draw_particles(pass, st)) {
             late.bound = nullptr;
@@ -4178,10 +5310,29 @@ const PostSettings &Renderer::post() const {
 
 void Renderer::set_environment(const EnvironmentDesc &env) {
     impl_->env = env;
+    impl_->env_touched_by_host = true;
 }
 
 const EnvironmentDesc &Renderer::environment() const {
     return impl_->env;
+}
+
+void Renderer::set_appearance(const AppearanceDesc &appearance) {
+    const AppearanceDesc sanitized = sanitize_appearance(appearance);
+    // A lighting preset changing the sun or overcast while the ocean is already on means its own sky/
+    // background needs regenerating too (set_ocean's own first-enable call does the same); cheap enough to
+    // just compare and skip when nothing relevant moved (sky generation is not free, and set_appearance can
+    // be called every time a UI slider fires).
+    const bool sky_changed = sanitized.sun_elevation != impl_->appearance.sun_elevation ||
+                             sanitized.sun_azimuth != impl_->appearance.sun_azimuth ||
+                             sanitized.overcast != impl_->appearance.overcast;
+    impl_->appearance = sanitized;
+    if (sky_changed)
+        impl_->refresh_ocean_sky();
+}
+
+const AppearanceDesc &Renderer::appearance() const {
+    return impl_->appearance;
 }
 
 void Renderer::set_environment_map(const float *rgb, uint32_t width, uint32_t height) {
@@ -4192,14 +5343,46 @@ void Renderer::set_environment_map(const float *rgb, uint32_t width, uint32_t he
     img.height = height;
     img.rgb.assign(rgb, rgb + size_t(width) * height * 3);
     impl_->environment->set_image(std::move(img));
+    impl_->env_touched_by_host = true;
 }
 
 void Renderer::set_environment_hdr(const uint8_t *bytes, size_t size) {
     impl_->environment->set_image(fx::decode_hdr(bytes, size));
+    impl_->env_touched_by_host = true;
 }
 
 void Renderer::reset_environment_map() {
     impl_->environment->set_image(fx::EnvImage{});
+    impl_->env_touched_by_host = true;
+}
+
+// While the ocean is on and the host has not touched the environment itself (see
+// env_touched_by_host), it supplies the environment's image (a procedural sky: fx::ocean_sky_environment)
+// and a representative background colour sampled from it, and switches the environment on so the ocean
+// (and the model's own surfaces) pick up its IBL; turning the ocean off, under the same condition, puts
+// the environment and background back to the renderer's own defaults. Once the host calls set_environment,
+// set_environment_map, set_environment_hdr or reset_environment_map, this stops: from then on the ocean
+// draws against whatever the host has set, untouched. set_background() alone does NOT count as touching
+// the environment -- hosts call it routinely just to mirror a scene's own background colour.
+void Renderer::set_ocean(const OceanDesc &desc) {
+    const OceanDesc sanitized = sanitize_ocean(desc);
+    const bool was_enabled = impl_->ocean_sys->enabled();
+    impl_->ocean_sys->set_desc(sanitized);
+    impl_->update_caps();
+    if (impl_->env_touched_by_host)
+        return;
+    if (sanitized.enabled && !was_enabled) {
+        impl_->env.enabled = true;
+        impl_->refresh_ocean_sky();
+    } else if (!sanitized.enabled && was_enabled) {
+        impl_->env.enabled = false;
+        impl_->environment->set_image(fx::EnvImage{});
+        set_background(0.2235f, 0.2235f, 0.2235f, 1.0f); // #393939, the viewer's own default
+    }
+}
+
+const OceanDesc &Renderer::ocean() const {
+    return impl_->ocean_sys->desc();
 }
 
 void Renderer::set_time(double seconds) {
@@ -4271,6 +5454,41 @@ void Renderer::set_segment_emissive(uint32_t instance, const uint32_t *segments,
     impl_->segstate_dirty = true;
 }
 
+void Renderer::set_segment_finish(uint32_t instance, const uint32_t *segments, size_t count, float roughness) {
+    auto &inst = impl_->instance(instance);
+    const size_t n = inst.segstate.size() / 2;
+    if (inst.seg_rough.size() != n)
+        inst.seg_rough.assign(n, 0);
+    const uint8_t s = roughness < 0.0f ? 0 : uint8_t(std::clamp(roughness, 0.0f, 1.0f) * 255.0f) + 1;
+    for (size_t i = 0; i < count; ++i)
+        if (segments[i] < n)
+            inst.seg_rough[segments[i]] = s;
+    inst.seg_dirty = true;
+    impl_->segstate_dirty = true;
+}
+
+void Renderer::set_steel_materials(const SteelMaterial *materials, size_t count) {
+    impl_->materials.clear();
+    impl_->materials.reserve(std::min(count, size_t(kMaxSteelMaterials)));
+    for (size_t i = 0; i < count && i < kMaxSteelMaterials; ++i)
+        impl_->materials.push_back(sanitize_steel_material(materials[i]));
+    impl_->materials_dirty = true;
+}
+
+void Renderer::set_segment_material(uint32_t instance, const uint32_t *segments, size_t count, int32_t material_index) {
+    auto &inst = impl_->instance(instance);
+    const size_t n = inst.segstate.size() / 2;
+    if (inst.seg_material.size() != n)
+        inst.seg_material.assign(n, 0);
+    const bool valid = material_index >= 0 && uint32_t(material_index) < kMaxSteelMaterials;
+    const uint8_t s = valid ? uint8_t(material_index) + 1 : 0;
+    for (size_t i = 0; i < count; ++i)
+        if (segments[i] < n)
+            inst.seg_material[segments[i]] = s;
+    inst.seg_dirty = true;
+    impl_->segstate_dirty = true;
+}
+
 uint32_t Renderer::add_emitter() {
     return add_slot(impl_->emitters, 1u << 16, "emitters");
 }
@@ -4299,6 +5517,11 @@ void Renderer::set_background(float r, float g, float b, float a) {
     impl_->clear[1] = g;
     impl_->clear[2] = b;
     impl_->clear[3] = a;
+    // Deliberately does NOT set env_touched_by_host: hosts (e.g. the hybrid viewport's SceneSync)
+    // call this routinely just to mirror a scene's own background colour, not to opt out of
+    // set_ocean()'s auto-sky/auto-environment wiring. Only set_environment/set_environment_map/
+    // set_environment_hdr/reset_environment_map count as the host deliberately taking over the
+    // environment.
 }
 
 void Renderer::set_clip_planes(const float *planes, size_t count) {
@@ -4307,7 +5530,8 @@ void Renderer::set_clip_planes(const float *planes, size_t count) {
 }
 
 void Renderer::set_section_caps(bool enabled) {
-    impl_->set_section_caps(enabled);
+    impl_->caps_wanted = enabled;
+    impl_->update_caps();
 }
 
 void Renderer::set_section_cap_color(float r, float g, float b, float a) {
@@ -4357,6 +5581,7 @@ void Renderer::apply_controlled_camera(uint32_t width, uint32_t height) {
     camera_.set_viewport(width, height);
     // Near and far follow what is in the scene now, helpers and all: nothing drawn falls outside them.
     camera_.set_scene_bounds(bounds());
+    camera_.set_open_foreground(impl_->ocean_sys->enabled());
     impl_->view = camera_.view();
     impl_->proj = camera_.projection_reversed_z(camera_.aspect());
     impl_->ortho = camera_.orthographic();
@@ -4376,44 +5601,9 @@ void Renderer::pick(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
 }
 
 std::array<float, 6> Renderer::bounds() const {
-    if (!impl_->bounds_dirty)
-        return impl_->cached_bounds;
-    std::array<float, 6> b{INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY};
-    bool any = false;
-    for (auto &inst : impl_->instances) {
-        if (!inst || (inst->desc.flags & kHidden))
-            continue;
-        const auto &g = *impl_->geometries[inst->geometry];
-        const auto &m = inst->desc.model;
-        for (int corner = 0; corner < 8; ++corner) {
-            float p[3] = {g.aabb[(corner & 1) ? 3 : 0], g.aabb[(corner & 2) ? 4 : 1], g.aabb[(corner & 4) ? 5 : 2]};
-            for (int k = 0; k < 3; ++k) {
-                float w = m[k] * p[0] + m[4 + k] * p[1] + m[8 + k] * p[2] + m[12 + k];
-                b[k] = std::min(b[k], w);
-                b[3 + k] = std::max(b[3 + k], w);
-            }
-        }
-        any = true;
-    }
-    for (auto &quad : impl_->quads) {
-        if (!quad || (quad->flags & kHidden))
-            continue;
-        const auto &m = quad->model;
-        for (int corner = 0; corner < 4; ++corner) {
-            const float x = (corner & 1) ? 0.5f : -0.5f, y = (corner & 2) ? 0.5f : -0.5f;
-            for (int k = 0; k < 3; ++k) {
-                const float w = m[k] * x + m[4 + k] * y + m[12 + k];
-                b[k] = std::min(b[k], w);
-                b[3 + k] = std::max(b[3 + k], w);
-            }
-        }
-        any = true;
-    }
-    if (!any)
-        b.fill(0.0f);
-    impl_->cached_bounds = b;
-    impl_->bounds_dirty = false;
-    return b;
+    if (impl_->bounds_dirty)
+        impl_->update_bounds();
+    return impl_->cached_bounds;
 }
 
 } // namespace adacpp::render

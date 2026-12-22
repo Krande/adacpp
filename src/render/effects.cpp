@@ -36,6 +36,71 @@ EmitterDesc smoke_emitter(const std::array<float, 3> &origin) {
     return e;
 }
 
+AppearanceDesc sanitize_appearance(const AppearanceDesc &desc) {
+    AppearanceDesc out = desc;
+    out.jitter_strength = std::clamp(out.jitter_strength, 0.0f, 1.0f);
+    out.weathering_strength = std::clamp(out.weathering_strength, 0.0f, 1.0f);
+    if (!std::isfinite(out.waterline_z))
+        out.waterline_z = 0.0f;
+    if (!std::isfinite(out.sun_elevation))
+        out.sun_elevation = 0.6458f;
+    out.sun_elevation = std::clamp(out.sun_elevation, -1.5f, 1.5f); // never quite the pole either way
+    if (!std::isfinite(out.sun_azimuth))
+        out.sun_azimuth = 0.9f;
+    for (float &c : out.sun_color)
+        c = std::isfinite(c) ? std::clamp(c, 0.0f, 4.0f) : 1.0f; // > 1 lets Evening's warm tone stay bright
+    out.orange_peel_strength =
+        std::isfinite(out.orange_peel_strength) ? std::clamp(out.orange_peel_strength, 0.0f, 1.0f) : 0.4f;
+    return out;
+}
+
+SteelMaterial sanitize_steel_material(const SteelMaterial &m) {
+    SteelMaterial out = m;
+    for (float &c : out.color)
+        c = std::isfinite(c) ? std::max(c, 0.0f) : 0.6f;
+    out.roughness = std::isfinite(out.roughness) ? std::clamp(out.roughness, 0.0f, 1.0f) : 0.5f;
+    out.orange_peel = std::isfinite(out.orange_peel) ? std::max(out.orange_peel, 0.0f) : 1.0f;
+    out.weathering_bias = std::isfinite(out.weathering_bias) ? std::max(out.weathering_bias, 0.0f) : 1.0f;
+    out.rust_bias = std::isfinite(out.rust_bias) ? std::max(out.rust_bias, 0.0f) : 1.0f;
+    return out;
+}
+
+std::vector<SteelMaterial> default_steel_materials() {
+    std::vector<SteelMaterial> out(static_cast<size_t>(SteelPreset::Count));
+    auto &painted = out[static_cast<size_t>(SteelPreset::Painted)];
+    painted.color = {0.25f, 0.28f, 0.09f}; // a generic mid-value paint, linear RGB
+    painted.roughness = 0.45f;
+    painted.orange_peel = 1.0f;
+    painted.weathering_bias = 1.0f;
+    painted.rust_bias = 1.0f;
+
+    auto &glossy = out[static_cast<size_t>(SteelPreset::Glossy)];
+    glossy.color = {0.6f, 0.03f, 0.03f};
+    glossy.roughness = 0.2f;
+    glossy.orange_peel = 0.15f;
+    glossy.weathering_bias = 0.4f;
+    glossy.rust_bias = 0.4f;
+
+    auto &weathered = out[static_cast<size_t>(SteelPreset::Weathered)];
+    weathered.color = {0.22f, 0.24f, 0.26f};
+    weathered.roughness = 0.65f;
+    weathered.orange_peel = 1.6f;
+    weathered.weathering_bias = 1.6f;
+    weathered.rust_bias = 1.4f;
+
+    auto &unpainted = out[static_cast<size_t>(SteelPreset::Unpainted)];
+    unpainted.color = {0.03f, 0.032f, 0.03f}; // dark mill-scale steel, linear
+    unpainted.roughness = 0.6f;
+    unpainted.orange_peel = 0.3f;
+    unpainted.weathering_bias = 1.0f;
+    unpainted.rust_bias = 1.0f;
+    unpainted.unpainted = true;
+
+    for (SteelMaterial &m : out)
+        m = sanitize_steel_material(m);
+    return out;
+}
+
 namespace fx {
 
 namespace {
@@ -90,6 +155,20 @@ constexpr float kAcesIn[9] = {0.59719f, 0.07600f, 0.02840f, 0.35458f, 0.90834f, 
 constexpr float kAcesOut[9] = {1.60475f,  -0.10208f, -0.00327f, -0.53108f, 1.10813f,
                                -0.07276f, -0.07367f, -0.00605f, 1.07602f};
 
+// Plain vec3 helpers for brdf_ggx below -- this file otherwise has no vector math of its own (ramp_value,
+// tone_map etc. work componentwise), so these are kept local and minimal rather than pulled from a shared
+// header the GPU side does not use either (shaders.h writes the same few operations out by hand in WGSL).
+float dot3(const V3 &a, const V3 &b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+V3 add3(const V3 &a, const V3 &b) {
+    return {a[0] + b[0], a[1] + b[1], a[2] + b[2]};
+}
+V3 normalize3(const V3 &v) {
+    const float len = std::sqrt(std::max(dot3(v, v), 1e-20f));
+    return {v[0] / len, v[1] / len, v[2] / len};
+}
+
 } // namespace
 
 float flicker_value(uint32_t seed, double t, float rate, float amount) {
@@ -111,6 +190,31 @@ std::array<float, 3> ramp_value(const EmissiveRampDesc &ramp, double t) {
     for (int k = 0; k < 3; ++k)
         out[k] = (ramp.hot_color[k] + (ramp.cool_color[k] - ramp.hot_color[k]) * w) * i;
     return out;
+}
+
+std::array<float, 3> fresnel_schlick(float vdh, const std::array<float, 3> &f0) {
+    vdh = clamp01(vdh);
+    const float p = std::pow(1.0f - vdh, 5.0f);
+    return {f0[0] + (1.0f - f0[0]) * p, f0[1] + (1.0f - f0[1]) * p, f0[2] + (1.0f - f0[2]) * p};
+}
+
+std::array<float, 3> brdf_ggx(const std::array<float, 3> &l, const std::array<float, 3> &v,
+                              const std::array<float, 3> &n, const std::array<float, 3> &f0, float roughness) {
+    const float alpha = roughness * roughness;
+    const V3 h = normalize3(add3(l, v));
+    const float ndl = clamp01(dot3(n, l));
+    const float ndv = clamp01(dot3(n, v));
+    const float ndh = clamp01(dot3(n, h));
+    const float vdh = clamp01(dot3(v, h));
+    const auto f = fresnel_schlick(vdh, f0);
+    const float a2 = alpha * alpha;
+    const float gv = ndl * std::sqrt(a2 + (1.0f - a2) * ndv * ndv);
+    const float gl = ndv * std::sqrt(a2 + (1.0f - a2) * ndl * ndl);
+    const float vis = 0.5f / std::max(gv + gl, 1e-6f);
+    const float denom = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    const float d = a2 / (3.14159265358979f * denom * denom);
+    const float vd = vis * d;
+    return {f[0] * vd, f[1] * vd, f[2] * vd};
 }
 
 std::array<float, 3> tone_map(ToneMapping op, std::array<float, 3> c, float exposure) {

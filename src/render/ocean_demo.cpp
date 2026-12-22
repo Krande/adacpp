@@ -1,0 +1,335 @@
+// adacpp_render_ocean_demo: the ocean environment (effects.h OceanDesc) on a synthetic jacket (four legs and
+// their bracing standing on the seabed 32 m down, a deck above the sea), rendered headless to PNG stills and
+// timed. Not real model data -- a stand-in with the properties the ocean needs to show off: steel above, in
+// and below the water.
+//
+//   adacpp_render_ocean_demo <out_dir> [--size WxH] [--bench N] [--backend B] [--only NAME[,NAME...]]
+//
+// Writes <out_dir>/<name>.png for every view in main() and, with --bench, prints each one's mean frame time
+// (ms). --only keeps the views whose name starts with one of the given ones.
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <vector>
+
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include <stb_image_write.h>
+
+#include "glb_scene.h"
+#include "native_device.h"
+#include "renderer.h"
+
+using namespace adacpp::render;
+
+namespace {
+
+using Vec = std::array<float, 3>;
+
+struct Mesh {
+    std::vector<float> positions, normals;
+    std::vector<uint32_t> indices;
+};
+
+Mesh box(float x0, float y0, float z0, float x1, float y1, float z1) {
+    Mesh m;
+    auto quad = [&](Vec o, Vec u, Vec v, Vec n) {
+        const uint32_t b = uint32_t(m.positions.size() / 3);
+        for (int c = 0; c < 4; ++c) {
+            const float a = (c == 1 || c == 2) ? 1.0f : 0.0f, d = c >= 2 ? 1.0f : 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                m.positions.push_back(o[k] + a * u[k] + d * v[k]);
+                m.normals.push_back(n[k]);
+            }
+        }
+        m.indices.insert(m.indices.end(), {b, b + 1, b + 2, b, b + 2, b + 3});
+    };
+    const float dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
+    quad({x0, y0, z1}, {dx, 0, 0}, {0, dy, 0}, {0, 0, 1});
+    quad({x0, y1, z0}, {dx, 0, 0}, {0, -dy, 0}, {0, 0, -1});
+    quad({x0, y0, z0}, {dx, 0, 0}, {0, 0, dz}, {0, -1, 0});
+    quad({x1, y1, z0}, {-dx, 0, 0}, {0, 0, dz}, {0, 1, 0});
+    quad({x1, y0, z0}, {0, dy, 0}, {0, 0, dz}, {1, 0, 0});
+    quad({x0, y1, z0}, {0, -dy, 0}, {0, 0, dz}, {-1, 0, 0});
+    return m;
+}
+
+Vec cross(const Vec &a, const Vec &b) {
+    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+
+Vec unit(Vec v) {
+    const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    return {v[0] / l, v[1] / l, v[2] / l};
+}
+
+// A tube from `p` to `q`, radius r, capped (a leg or a brace).
+Mesh tube(Vec p, Vec q, float r, uint32_t n = 24) {
+    const Vec d = unit({q[0] - p[0], q[1] - p[1], q[2] - p[2]});
+    const Vec u = unit(cross(std::fabs(d[2]) < 0.9f ? Vec{0, 0, 1} : Vec{1, 0, 0}, d));
+    const Vec v = cross(d, u);
+    Mesh m;
+    // cap: 0 = the wall, else the sign of the cap's normal along d.
+    auto rim = [&](const Vec &c, uint32_t i, float cap) {
+        const float a = 2.0f * 3.14159265f * float(i) / float(n);
+        for (int k = 0; k < 3; ++k) {
+            const float out = std::cos(a) * u[k] + std::sin(a) * v[k];
+            m.positions.push_back(c[k] + r * out);
+            m.normals.push_back(cap != 0.0f ? cap * d[k] : out);
+        }
+    };
+    for (uint32_t i = 0; i <= n; ++i) {
+        rim(p, i, 0);
+        rim(q, i, 0);
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t a = i * 2;
+        m.indices.insert(m.indices.end(), {a, a + 2, a + 3, a, a + 3, a + 1});
+    }
+    for (float side : {-1.0f, 1.0f}) {
+        const Vec &c = side > 0 ? q : p;
+        const uint32_t o = uint32_t(m.positions.size() / 3);
+        for (int k = 0; k < 3; ++k) {
+            m.positions.push_back(c[k]);
+            m.normals.push_back(side * d[k]);
+        }
+        for (uint32_t i = 0; i <= n; ++i)
+            rim(c, i, side);
+        for (uint32_t i = 0; i < n; ++i)
+            if (side > 0)
+                m.indices.insert(m.indices.end(), {o, o + 1 + i, o + 2 + i});
+            else
+                m.indices.insert(m.indices.end(), {o, o + 2 + i, o + 1 + i});
+    }
+    return m;
+}
+
+void add(Renderer &r, const Mesh &m, std::array<float, 4> color, float metal, float rough) {
+    GeometryDesc g;
+    g.positions = m.positions.data();
+    g.vertex_count = m.positions.size() / 3;
+    g.normals = m.normals.data();
+    g.indices = m.indices.data();
+    g.index_count = m.indices.size();
+    const uint32_t inst = r.add_instance(r.add_geometry(g));
+    InstanceDesc d;
+    d.color = color;
+    d.metalness = metal;
+    d.roughness = rough;
+    d.flags |= kClipped | kCapped; // for the cutaway that cuts the steel too
+    r.set_instance(inst, d);
+}
+
+// Four legs from the seabed (z = -32) to the deck (z = +12), X bracing in three bays on every face with a
+// horizontal frame between the bays, two conductors, and a deck with a module and a crane: a small,
+// unmistakably offshore silhouette that straddles z = 0.
+void build_jacket(Renderer &r) {
+    const std::array<float, 4> yellow{0.75f, 0.6f, 0.08f, 1}, grey{0.55f, 0.55f, 0.58f, 1};
+    const std::array<float, 4> white{0.72f, 0.73f, 0.74f, 1}, red{0.6f, 0.08f, 0.05f, 1};
+    const float half = 9.0f, bays[] = {-32.0f, -18.0f, -4.0f, 10.0f};
+    const float corner[4][2] = {{-half, -half}, {half, -half}, {half, half}, {-half, half}};
+    auto at = [&](int i, float z) { return Vec{corner[i % 4][0], corner[i % 4][1], z}; };
+    for (int i = 0; i < 4; ++i) {
+        add(r, tube(at(i, -32.0f), at(i, 12.0f), 0.7f, 32), yellow, 0.2f, 0.45f);
+        for (int b = 0; b < 3; ++b) {
+            add(r, tube(at(i, bays[b]), at(i + 1, bays[b + 1]), 0.32f), yellow, 0.2f, 0.45f);
+            add(r, tube(at(i + 1, bays[b]), at(i, bays[b + 1]), 0.32f), yellow, 0.2f, 0.45f);
+            add(r, tube(at(i, bays[b + 1]), at(i + 1, bays[b + 1]), 0.3f), yellow, 0.2f, 0.45f);
+        }
+    }
+    for (float x : {-1.5f, 1.5f})
+        add(r, tube({x, 0, -32.0f}, {x, 0, 12.0f}, 0.4f), red, 0.1f, 0.5f);
+    add(r, box(-11.0f, -11.0f, 12.0f, 11.0f, 11.0f, 13.0f), grey, 0.1f, 0.6f);
+    add(r, box(-8.0f, -4.0f, 13.0f, 2.0f, 8.0f, 18.0f), white, 0.0f, 0.8f);
+    add(r, tube({7.0f, -7.0f, 13.0f}, {7.0f, -7.0f, 20.0f}, 0.6f), yellow, 0.2f, 0.45f);
+    add(r, tube({7.0f, -7.0f, 19.5f}, {16.0f, -14.0f, 26.0f}, 0.35f), yellow, 0.2f, 0.45f);
+}
+
+bool save(const std::filesystem::path &path, std::vector<uint8_t> rgba, uint32_t w, uint32_t h) {
+    if (!stbi_write_png(path.string().c_str(), int(w), int(h), 4, rgba.data(), int(w * 4))) {
+        std::fprintf(stderr, "failed to write %s\n", path.string().c_str());
+        return false;
+    }
+    return true;
+}
+
+double time_frames(Renderer &r, NativeDevice &dev, OffscreenTarget &t, uint32_t w, uint32_t h, int n,
+                   double t0 = 10.0) {
+    r.render(t.view(), w, h);
+    dev.wait_idle();
+    const auto start = std::chrono::steady_clock::now();
+    for (int f = 0; f < n; ++f) {
+        r.set_time(t0 + f / 60.0);
+        r.render(t.view(), w, h);
+        dev.wait_idle();
+    }
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / n;
+}
+
+// A picture: a camera, and what differs from the common sea state.
+struct View {
+    const char *name;
+    Vec eye, target;
+    float fov;
+    std::function<void(OceanDesc &)> ocean;
+};
+
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        std::fprintf(stderr, "usage: %s <out_dir> [--size WxH] [--bench N] [--backend B] [--only NAME[,NAME...]]\n",
+                     argv[0]);
+        return 2;
+    }
+    const std::filesystem::path out = argv[1];
+    uint32_t w = 1280, h = 720;
+    int bench = 0;
+    std::string backend = "auto", only;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--size" && i + 1 < argc) {
+            char *rest = nullptr;
+            w = uint32_t(std::strtoul(argv[++i], &rest, 10));
+            h = *rest == 'x' ? uint32_t(std::strtoul(rest + 1, nullptr, 10)) : 0;
+            if (w == 0 || h == 0) {
+                std::fprintf(stderr, "--size takes WxH, not '%s'\n", argv[i]);
+                return 2;
+            }
+        } else if (a == "--bench" && i + 1 < argc)
+            bench = int(std::strtol(argv[++i], nullptr, 10));
+        else if (a == "--backend" && i + 1 < argc)
+            backend = argv[++i];
+        else if (a == "--only" && i + 1 < argc)
+            only = argv[++i];
+    }
+    auto wanted = [&](const std::string &name) {
+        if (only.empty())
+            return true;
+        for (size_t at = 0; at < only.size();) {
+            const size_t end = std::min(only.find(',', at), only.size());
+            if (end > at && name.compare(0, end - at, only, at, end - at) == 0)
+                return true;
+            at = end + 1;
+        }
+        return false;
+    };
+    // From a boat off the platform's corner, close to one leg, and from a helicopter.
+    const Vec boat{24.0f, -30.0f, 9.0f}, boat_at{0.0f, 0.0f, -3.0f};
+    const Vec leg{17.0f, -21.0f, 11.0f}, leg_at{8.0f, -8.0f, -3.0f};
+    const Vec above{60.0f, -60.0f, 55.0f}, above_at{0.0f, 0.0f, 0.0f};
+    // Looking level into the cutaway, down on it, and from a diver under the surface.
+    const Vec side{6.0f, -52.0f, -9.0f}, side_at{0.0f, 0.0f, -13.0f};
+    const Vec top{28.0f, -42.0f, 30.0f}, top_at{0.0f, 0.0f, -11.0f};
+    const Vec diver{17.0f, -24.0f, -7.0f}, diver_at{0.0f, 0.0f, -13.0f};
+    // Onto the platform's shadow on the water, and level at it for its reflection.
+    const Vec lee{10.0f, -62.0f, 36.0f}, lee_at{-9.0f, -9.0f, 0.0f};
+    const Vec level{26.0f, -62.0f, 6.0f}, level_at{0.0f, 0.0f, 3.0f};
+    auto calm = [](OceanDesc &o) {
+        o.wind_speed = 3.0f;
+        o.swell_hs = 0.2f;
+    };
+    auto cut = [](OceanDesc &o) { o.cutaway = true; };
+    const View views[] = {
+        {"off-boat", boat, boat_at, 50, [](OceanDesc &o) { o.enabled = false; }},
+        {"boat", boat, boat_at, 50, {}},
+        {"boat-opaque", boat, boat_at, 50, [](OceanDesc &o) { o.transparent = false; }},
+        {"boat-high", boat, boat_at, 50, [](OceanDesc &o) { o.quality = OceanQuality::High; }},
+        {"boat-green", boat, boat_at, 50, [](OceanDesc &o) { o.water_color = {0.045f, 0.085f, 0.07f}; }},
+        {"leg", leg, leg_at, 50, {}},
+        {"leg-clear", leg, leg_at, 50, [](OceanDesc &o) { o.clarity = 50.0f; }},
+        {"leg-murky", leg, leg_at, 50, [](OceanDesc &o) { o.clarity = 8.0f; }},
+        {"above", above, above_at, 45, {}},
+        {"above-high", above, above_at, 45, [](OceanDesc &o) { o.quality = OceanQuality::High; }},
+        {"cut-side", side, side_at, 50, cut},
+        {"cut-top", top, top_at, 50, cut},
+        {"cut-high", top, top_at, 50,
+         [](OceanDesc &o) {
+             o.cutaway = true;
+             o.quality = OceanQuality::High;
+         }},
+        {"cut-steel", side, side_at, 50,
+         [](OceanDesc &o) {
+             o.cutaway = o.cutaway_steel = true;
+             o.cutaway_position = 0.45f;
+         }},
+        {"cut-x", top, top_at, 50,
+         [](OceanDesc &o) {
+             o.cutaway = true;
+             o.cutaway_direction = OceanCut::X;
+         }},
+        {"diver", diver, diver_at, 60, {}},
+        {"diver-up", diver, {6.0f, -6.0f, 1.0f}, 60, {}},
+        {"diver-nobed", diver, diver_at, 60, [](OceanDesc &o) { o.seabed = false; }},
+        {"shadow", lee, lee_at, 50, {}},
+        {"shadow-off", lee, lee_at, 50, [](OceanDesc &o) { o.shadows = false; }},
+        {"mirror-calm", level, level_at, 50, calm},
+        {"mirror", level, level_at, 50, {}},
+        {"mirror-high", level, level_at, 50, [](OceanDesc &o) { o.quality = OceanQuality::High; }},
+        {"mirror-off", level, level_at, 50, [](OceanDesc &o) { o.reflections = false; }},
+        // Out to the horizon: from a ship's bridge, from a helicopter, and from far too high up.
+        {"far-bridge", {0.0f, -400.0f, 40.0f}, {0.0f, 0.0f, 20.0f}, 50, {}},
+        {"far-helicopter", {0.0f, -2500.0f, 600.0f}, {0.0f, 0.0f, 0.0f}, 50, {}},
+        {"far-plane", {0.0f, -20000.0f, 10000.0f}, {0.0f, 30000.0f, 0.0f}, 50, {}},
+        {"far-orbit", {0.0f, -300000.0f, 300000.0f}, {0.0f, 900000.0f, 0.0f}, 50, {}},
+        {"storm",
+         {60.0f, -160.0f, 30.0f},
+         {0.0f, 0.0f, 5.0f},
+         50,
+         [](OceanDesc &o) {
+             o.wind_speed = 28.0f;
+             o.swell_hs = 9.0f;
+             o.swell_period = 14.0f;
+             o.patch_size = 760.0f;
+         }},
+        {"boat-nobed", boat, boat_at, 50, [](OceanDesc &o) { o.seabed = false; }},
+    };
+    try {
+        std::filesystem::create_directories(out);
+        NativeDevice dev(backend);
+        std::fprintf(stderr, "adapter: %s (%s)\n", dev.info().device.c_str(), dev.info().backend.c_str());
+        Renderer r(dev.device(), OffscreenTarget::kFormat);
+        build_jacket(r);
+        r.set_lighting(1.2f, 1.0f);
+        PostSettings post;
+        post.hdr = true;
+        r.set_post(post);
+        AppearanceDesc look;
+        look.realistic = true;
+        r.set_appearance(look);
+        OffscreenTarget t(dev, w, h);
+        const Camera fit = frame_bounds(r.bounds(), {1, -1, 0.3f}, {0, 0, 1}, 50.0f, float(w) / float(h));
+
+        for (const View &v : views) {
+            if (!wanted(v.name))
+                continue;
+            const Camera cam = look_at(v.eye.data(), v.target.data(), {0, 0, 1}, v.fov, float(w) / float(h), fit.proj);
+            r.set_camera(cam.view.data(), cam.proj.data(), false);
+            OceanDesc ocean;
+            ocean.enabled = true;
+            ocean.wind_speed = 9.0f;
+            ocean.swell_hs = 1.2f;
+            ocean.swell_period = 8.0f;
+            if (v.ocean)
+                v.ocean(ocean);
+            r.set_ocean(ocean);
+            r.set_time(10.0);
+            r.render(t.view(), w, h);
+            if (!save(out / (std::string(v.name) + ".png"), t.read_rgba(), w, h))
+                return 1;
+            if (bench > 0)
+                std::fprintf(stderr, "%s: %.2f ms/frame over %d frames\n", v.name, time_frames(r, dev, t, w, h, bench),
+                             bench);
+        }
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 1;
+    }
+    return 0;
+}
