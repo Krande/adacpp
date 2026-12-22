@@ -607,7 +607,7 @@ struct DeviceCache {
         cpd.bindGroupLayouts = cast_layouts;
         shadow_cast_pipeline_layout.reset(wgpuDeviceCreatePipelineLayout(device, &cpd));
 
-        std::string shader_source = kShaderWGSL;
+        std::string shader_source = std::string(kShaderWGSL) + kShaderFragmentWGSL;
         const auto fill = [&](const std::string &token, size_t value) {
             shader_source.replace(shader_source.find(token), token.size(), std::to_string(value));
         };

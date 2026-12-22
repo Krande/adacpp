@@ -231,6 +231,9 @@ fn ramp_at(slot: u32) -> vec3<f32> {
     return mix(r.hot.rgb, r.cool.rgb, w) * mix(r.hot.w, r.cool.w, w);
 }
 
+)WGSL"
+    // (One raw string is limited to 16 KiB by some compilers: the rest of it follows.)
+    R"WGSL(
 // Vertex `vi` in the world, morphed.
 fn vertex_world(inst: Instance, vi: u32) -> vec4<f32> {
     var p = vec3<f32>(vtx[vi * 6u], vtx[vi * 6u + 1u], vtx[vi * 6u + 2u]);
@@ -1056,8 +1059,11 @@ fn vs_reset(@builtin(vertex_index) vid: u32) -> VOut {
     return out;
 }
 
-)WGSL"
-    // (One raw string is limited to 16 KiB by some compilers: the rest of it follows.)
+)WGSL";
+
+// The rest of the same shader, from the fragment stage on. A constant of its own because some compilers also limit
+// a string to 64 KiB once its pieces are joined: renderer.cpp puts the two together.
+inline constexpr const char *kShaderFragmentWGSL =
     R"WGSL(
 const PI: f32 = 3.141592653589793;
 
@@ -1305,6 +1311,9 @@ fn ibl(n: vec3<f32>, n_spec: vec3<f32>, v: vec3<f32>, diffuse: vec3<f32>, f0: ve
     return c * frame.fx.y;
 }
 
+)WGSL"
+    // (One raw string is limited to 16 KiB by some compilers: the rest of it follows.)
+    R"WGSL(
 // A cheap deterministic hash in 0..1, pure in `p`: the realistic-mode jitter and streak terms below are
 // functions of world/instance position alone (never time or frame count), so a re-rendered frame is
 // bit-for-bit the same.
@@ -1397,6 +1406,9 @@ fn orange_peel_normal(world: vec3<f32>, n: vec3<f32>, strength: f32) -> vec3<f32
     return normalize(n - (t * slope_t + b * slope_b) * amount);
 }
 
+)WGSL"
+    // (One raw string is limited to 16 KiB by some compilers: the rest of it follows.)
+    R"WGSL(
 // Realistic mode's "not perfect" terms (effects.h AppearanceDesc), applied to a surface's base colour and
 // roughness before lighting: `seed` (the instance's own stable bounding-sphere centre) gives every
 // instance its own small, fixed colour-value/roughness jitter, so a run of identical parts does not read
