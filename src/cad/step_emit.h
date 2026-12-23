@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../geom/neutral/ngeom_bspline.h"
@@ -16,6 +17,7 @@
 #include "../geom/neutral/ngeom_surfaces.h"
 #include "../geom/neutral/ngeom_topology.h"
 #include "ifc_emit.h" // ifc_real, ifc_bool, compact_knots, EmitStats
+#include "sweep_brep.h"
 #include "vertex_key.h"
 
 namespace adacpp::step_emit {
@@ -39,6 +41,11 @@ public:
     }
     const EmitStats &stats() const {
         return stats_;
+    }
+    // A solid came out empty: count `why`, unless its emitter already counted a reason.
+    void solid_skipped(const std::string &why) {
+        if (stats_.drop_reasons.empty())
+            stats_.skip(why);
     }
     long emit_entity(std::string &out, const std::string &body) {
         return emit(out, body);
@@ -172,6 +179,28 @@ public:
         return emit(out, "SWEPT_DISK_SOLID('" + name + "',#" + std::to_string(directrix) + "," + ifc_real(radius) +
                              "," + inner_s + ",$,$)");
     }
+    // A profile swept along a path: a disk or annulus as SWEPT_DISK_SOLID, any other section as a
+    // MANIFOLD_SOLID_BREP (sweep_brep.h) whose faces share their edges and vertices. 0, with the reason
+    // counted, when the sweep bounds no solid. `brep_out` tells the two forms apart.
+    long emit_sweep(std::string &out, const SweepN &sw, const std::string &name = "", bool *brep_out = nullptr) {
+        if (long disk = emit_swept_disk(out, sw, name))
+            return disk;
+        std::vector<std::vector<Vec3>> loops;
+        if (sw.profile)
+            for (const FaceBoundN &b : sw.profile->bounds)
+                if (b.loop)
+                    loops.push_back(b.loop->discretize(deflection_, angular_));
+        const brep_emit::SweepBrep s = brep_emit::sweep_brep(sw, tf_, std::move(loops));
+        if (s.faces.empty()) {
+            stats_.skip(s.reason ? s.reason : "sweep:no-faces");
+            return 0;
+        }
+        stats_.sweeps_faceted += s.by_chords;
+        if (brep_out)
+            *brep_out = true;
+        return emit_sweep_brep(out, s, name);
+    }
+
     // A sphere -> CSG_SOLID over a SPHERE primitive (centre baked to world).
     long emit_sphere(std::string &out, const SphereN &sp, const std::string &name = "") {
         long ctr = pt_raw(out, tp(sp.frame.o));
@@ -186,7 +215,7 @@ public:
         if (it.revolve)
             return emit_revolve(out, *it.revolve);
         if (it.sweep)
-            return emit_swept_disk(out, *it.sweep);
+            return emit_sweep(out, *it.sweep);
         if (it.boolean)
             return emit_boolean(out, *it.boolean);
         return 0; // brep-faces operands not emitted here (rare in CSG) -> caller drops to OCC
@@ -299,6 +328,90 @@ private:
                m[8] * v.x + m[9] * v.y + m[10] * v.z};
         double n = r.norm();
         return n ? Vec3{r.x / n, r.y / n, r.z / n} : v;
+    }
+    // The placement is already in the points of `s`, so nothing here goes through tf_.
+    long emit_sweep_brep(std::string &out, const brep_emit::SweepBrep &s, const std::string &name) {
+        using brep_emit::SweepBrep;
+        auto ref = [](long id) { return "#" + std::to_string(id); };
+        auto axis2_raw = [&](const Frame &f) {
+            const long o = pt_raw(out, f.o), z = dir_raw(out, f.z), x = dir_raw(out, f.x);
+            return emit(out, "AXIS2_PLACEMENT_3D(''," + ref(o) + "," + ref(z) + "," + ref(x) + ")");
+        };
+        std::vector<long> points, vertices, edges, faces;
+        for (const Vec3 &p : s.vertices) {
+            points.push_back(pt_raw(out, p));
+            vertices.push_back(emit(out, "VERTEX_POINT(''," + ref(points.back()) + ")"));
+        }
+        // One list of control points for each spline: its edge and the faces on both sides refer to it.
+        std::vector<std::string> nets;
+        for (const SweepBrep::Row &r : s.rows) {
+            std::vector<long> ids{points[r.v0]};
+            for (size_t i = 1; i + 1 < r.ctrl.size(); ++i)
+                ids.push_back(pt_raw(out, r.ctrl[i]));
+            ids.push_back(points[r.v1]);
+            nets.push_back(refs(ids));
+        }
+        std::vector<std::pair<std::string, std::string>> knots; // multiplicities, values
+        for (const SweepBrep::Basis &b : s.bases) {
+            std::vector<double> values;
+            std::vector<int> mults;
+            compact_knots(b.knots, values, mults);
+            knots.emplace_back(ilist(mults), rlist(values));
+        }
+        for (const SweepBrep::Edge &e : s.edges) {
+            long curve = 0;
+            if (e.kind == SweepBrep::EdgeKind::Circle) {
+                curve = emit(out, "CIRCLE(''," + ref(axis2_raw(e.f)) + "," + ifc_real(e.r) + ")");
+            } else if (e.kind == SweepBrep::EdgeKind::Spline) {
+                const int basis = s.rows[e.row].basis;
+                curve = emit(out, "B_SPLINE_CURVE_WITH_KNOTS(''," + std::to_string(s.bases[basis].degree) + "," +
+                                      nets[e.row] + ",.UNSPECIFIED.,.F.,.F.," + knots[basis].first + "," +
+                                      knots[basis].second + ",.UNSPECIFIED.)");
+            } else {
+                const long d = dir_raw(out, (s.vertices[e.v1] - s.vertices[e.v0]).normalized());
+                const long v = emit(out, "VECTOR(''," + ref(d) + ",1.)");
+                curve = emit(out, "LINE(''," + ref(points[e.v0]) + "," + ref(v) + ")");
+            }
+            edges.push_back(emit(out, "EDGE_CURVE(''," + ref(vertices[e.v0]) + "," + ref(vertices[e.v1]) + "," +
+                                          ref(curve) + ",.T.)"));
+            ++stats_.edges_analytic;
+        }
+        for (const SweepBrep::Face &f : s.faces) {
+            ++stats_.faces_in;
+            long surface = 0;
+            if (f.kind == SweepBrep::FaceKind::Ruled) {
+                const SweepBrep::Row &a = s.rows[f.row_a];
+                surface =
+                    emit(out, "B_SPLINE_SURFACE_WITH_KNOTS('',1," + std::to_string(s.bases[a.basis].degree) + ",(" +
+                                  nets[f.row_a] + "," + nets[f.row_b] + "),.UNSPECIFIED.,.F.,.F.,.F.,(2,2)," +
+                                  knots[a.basis].first + ",(0.,1.)," + knots[a.basis].second + ",.UNSPECIFIED.)");
+            } else {
+                const std::string at = "(''," + ref(axis2_raw(f.f));
+                if (f.kind == SweepBrep::FaceKind::Plane)
+                    surface = emit(out, "PLANE" + at + ")");
+                else if (f.kind == SweepBrep::FaceKind::Cylinder)
+                    surface = emit(out, "CYLINDRICAL_SURFACE" + at + "," + ifc_real(f.r) + ")");
+                else
+                    surface =
+                        emit(out, "CONICAL_SURFACE" + at + "," + ifc_real(f.r) + "," + ifc_real(f.semi_angle) + ")");
+            }
+            std::vector<long> bounds;
+            for (const auto &loop : f.loops) {
+                std::vector<long> oriented;
+                oriented.reserve(loop.size());
+                for (const auto &[edge, forward] : loop)
+                    oriented.push_back(
+                        emit(out, "ORIENTED_EDGE('',*,*," + ref(edges[edge]) + "," + ifc_bool(forward) + ")"));
+                const long id = emit(out, "EDGE_LOOP(''," + refs(oriented) + ")");
+                bounds.push_back(
+                    emit(out, (bounds.empty() ? "FACE_OUTER_BOUND(''," : "FACE_BOUND('',") + ref(id) + ",.T.)"));
+            }
+            faces.push_back(emit(out, "ADVANCED_FACE(''," + refs(bounds) + "," + ref(surface) + "," +
+                                          ifc_bool(f.same_sense) + ")"));
+            ++stats_.faces_out;
+        }
+        const long shell = emit(out, "CLOSED_SHELL(''," + refs(faces) + ")");
+        return emit(out, "MANIFOLD_SOLID_BREP('" + name + "'," + ref(shell) + ")");
     }
     static std::string p3(const Vec3 &p) {
         return "(" + ifc_real(p.x) + "," + ifc_real(p.y) + "," + ifc_real(p.z) + ")";

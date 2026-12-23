@@ -5795,11 +5795,9 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_step_impl(nb::iterable record
         }
     };
     const bool bake_forced = step_bake_instances_forced();
-    std::vector<long> leaf_pds;       // baked leaves (mapped leaves hang under ROOT_PD instead)
-    std::vector<long> leaf_reps;      // parallel: each leaf's SHAPE_REPRESENTATION (CDSR child rep)
-    std::vector<IfcPath2> leaf_paths; // parallel: each baked leaf's assembly path
-    std::vector<long> styled;         // STYLED_ITEM ids for the presentation trailer
-    std::vector<long> world_axes;     // mapped-instance AXIS2 ids -> the world rep's items
+    StepAssemblyLeaves leaves;    // baked leaves (mapped leaves hang under ROOT_PD instead)
+    std::vector<long> styled;     // STYLED_ITEM ids for the presentation trailer
+    std::vector<long> world_axes; // mapped-instance AXIS2 ids -> the world rep's items
     long sid = 0;
     for (nb::handle item : records) {
         NgeomEmitRecord rec = parse_ngeom_record(item);
@@ -5823,10 +5821,11 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_step_impl(nb::iterable record
                     nid = em.current_id();
                     any = true;
                     fs.instances_out += (long) root.transforms.size();
-                    accum_geom(fs.geom, em.stats());
                 }
+                accum_geom(fs.geom, em.stats()); // also of a solid that isn't written: it has the reason
             } else {
                 size_t ninst = root.transforms.empty() ? 1 : root.transforms.size();
+                bool skipped = false;
                 for (size_t k = 0; k < ninst; ++k) {
                     double tf[16];
                     const double *tfp = nullptr;
@@ -5856,9 +5855,10 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_step_impl(nb::iterable record
                         nid = em.current_id();
                         any = true;
                         ++fs.instances_out;
-                        leaf_pds.push_back(pd);
-                        leaf_reps.push_back(rep_id);
-                        leaf_paths.push_back(k < root.instance_paths.size() ? root.instance_paths[k] : IfcPath2{});
+                        leaves.add(pd, rep_id, k < root.instance_paths.size() ? &root.instance_paths[k] : nullptr);
+                        accum_geom(fs.geom, em.stats());
+                    } else if (!skipped) { // the reason once, however many placements the solid has
+                        skipped = true;
                         accum_geom(fs.geom, em.stats());
                     }
                 }
@@ -5872,7 +5872,7 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_step_impl(nb::iterable record
     }
     fs.products_total = fs.solids_in;
     StepBrepEmitter emtail(nid, nullptr, deflection, angular_deg);
-    emit_step_assembly_tree(emtail, buf, leaf_pds, leaf_reps, leaf_paths);
+    emit_step_assembly_tree(emtail, buf, leaves, [&] { flush(false); });
     if (!world_axes.empty()) {
         buf += "#14=PRODUCT('model','model','',(#3));\n";
         buf += "#15=PRODUCT_DEFINITION_FORMATION('','',#14);\n";
