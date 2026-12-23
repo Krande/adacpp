@@ -315,13 +315,13 @@ private:
     }
 
     void drop_repeated_stations() {
-        double far = 0;
+        double reach = 0; // the largest coordinate: `far` is a macro in the Windows headers
         for (const Station &s : st_) {
-            far = std::max(far, s.o.norm());
+            reach = std::max(reach, s.o.norm());
             for (const Vec3 &q : corner_)
                 extent_ = std::max(extent_, (s.x * (q.x - corner_[0].x) + s.y * (q.y - corner_[0].y)).norm());
         }
-        tol_ = std::max(1e-6 * extent_, 1e-12 * far);
+        tol_ = std::max(1e-6 * extent_, 1e-12 * reach);
         std::vector<Station> kept;
         for (const Station &s : st_)
             if (kept.empty() || (s.o - kept.back().o).norm() > tol_)
@@ -683,12 +683,12 @@ private:
                 f.r = 0.5 * (p.r[i] + p.r[i2]);
                 return f;
             }
-            const int small = p.r[i] < p.r[i2] ? i : i2, big = small == i ? i2 : i;
-            const double up = p.h[big] - p.h[small]; // a STEP cone widens along its axis
+            const int narrow = p.r[i] < p.r[i2] ? i : i2, wide = narrow == i ? i2 : i;
+            const double up = p.h[wide] - p.h[narrow]; // a STEP cone widens along its axis
             f.kind = SweepBrep::FaceKind::Cone;
-            f.f = Frame::from_axis_ref(p.centre + p.axis * p.h[small], p.axis * (up > 0 ? 1.0 : -1.0), ref);
-            f.r = p.r[small];
-            f.semi_angle = std::atan2(p.r[big] - p.r[small], std::abs(up));
+            f.f = Frame::from_axis_ref(p.centre + p.axis * p.h[narrow], p.axis * (up > 0 ? 1.0 : -1.0), ref);
+            f.r = p.r[narrow];
+            f.semi_angle = std::atan2(p.r[wide] - p.r[narrow], std::abs(up));
             return f;
         }
         // the boundary, or the net of a spline face: flat when all of it is in one plane

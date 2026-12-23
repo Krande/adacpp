@@ -1,8 +1,10 @@
 // The B-rep of a swept profile (src/cad/sweep_brep.h): closed, every edge on both its surfaces, and the form
 // each path gets. No OCCT; the solids themselves are read back in tests/py/test_step_sweep_emit.py.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include "sweep_brep.h"
@@ -179,8 +181,8 @@ int main() {
         check_closed(s, "straight");
         check(s.faces.size() == 6, "straight", "a box however many stations");
         for (const double sag : {1e-7, 1e-4}) {
-            const auto near = sample(25, [=](double t) { return Vec3{4 * t, 4 * sag * t * (1 - t), 0}; });
-            const SweepBrep c = sweep_brep(sweep_along(near, Z), nullptr, {BAR});
+            const auto bowed = sample(25, [=](double t) { return Vec3{4 * t, 4 * sag * t * (1 - t), 0}; });
+            const SweepBrep c = sweep_brep(sweep_along(bowed, Z), nullptr, {BAR});
             check_closed(c, "nearly straight");
             check(c.faces.size() == 6, "nearly straight", "one face per profile edge");
         }
