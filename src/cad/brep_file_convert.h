@@ -313,6 +313,23 @@ inline std::string step_header_block(double unit_scale) {
     return b;
 }
 
+// Why emit_solid_step has nothing for `root`, where its emitter gave no reason of its own.
+inline const char *step_skip_reason(const adacpp::ngeom::NgeomRoot &root) {
+    if (root.extrusion)
+        return "extrusion:degenerate-profile";
+    if (root.revolve)
+        return "revolve:degenerate-profile";
+    if (root.boolean)
+        return "boolean:operand-not-written";
+    if (!root.faces.empty())
+        return "brep:no-faces-written";
+    if (root.trimesh)
+        return "trimesh:no-step-form";
+    if (!root.polylines.empty())
+        return "curves:not-a-solid";
+    return "root:no-geometry";
+}
+
 // Emit one solid instance (geometry baked by `em`'s transform) as a self-contained AP242 part:
 // MANIFOLD_SOLID_BREP / EXTRUDED_AREA_SOLID -> (ADVANCED_BREP_)SHAPE_REPRESENTATION (placement #13,
 // context #9) -> PRODUCT chain -> SHAPE_DEFINITION_REPRESENTATION. Returns true if a solid was emitted.
@@ -325,6 +342,7 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
                             const adacpp::ngeom::NgeomRoot &root, long sid, long *rep_out = nullptr,
                             long *solid_out = nullptr) {
     std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : adacpp::ifc_emit::ifc_str(root.id);
+    const size_t before = buf.size();
     long solid = 0;
     const char *rep_kw = "ADVANCED_BREP_SHAPE_REPRESENTATION";
     if (root.extrusion) {
@@ -338,9 +356,11 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
     } else if (root.revolve) { // non-rigid revolves are dropped to OCC by the reader -> rigid here
         solid = em.emit_revolve(buf, *root.revolve, nm);
         rep_kw = "SHAPE_REPRESENTATION";
-    } else if (root.sweep) { // disk/annulus swept along a directrix -> SWEPT_DISK_SOLID
-        solid = em.emit_swept_disk(buf, *root.sweep, nm);
-        rep_kw = "SHAPE_REPRESENTATION";
+    } else if (root.sweep) { // disk/annulus -> SWEPT_DISK_SOLID, any other section -> a B-rep
+        bool brep = false;
+        solid = em.emit_sweep(buf, *root.sweep, nm, &brep);
+        if (!brep)
+            rep_kw = "SHAPE_REPRESENTATION";
     } else if (root.sphere) { // CSG sphere primitive
         solid = em.emit_sphere(buf, *root.sphere, nm);
         rep_kw = "SHAPE_REPRESENTATION";
@@ -350,8 +370,14 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
     } else {
         solid = em.emit_manifold_brep(buf, root, nm);
     }
-    if (!solid)
+    if (!solid) {
+        // Take back what was written before it failed (a boolean's first operand, a B-rep's surfaces): the
+        // caller goes on numbering from where this solid began, so those records would share their ids with
+        // the next solid's.
+        buf.resize(before);
+        em.solid_skipped(step_skip_reason(root));
         return 0;
+    }
     if (solid_out)
         *solid_out = solid;
     long rep = em.emit_entity(buf, std::string(rep_kw) + "('" + nm + "',(#13,#" + std::to_string(solid) + "),#9)");
@@ -505,22 +531,60 @@ inline void emit_step_mapped_instances(adacpp::step_emit::StepBrepEmitter &em, s
 // readers ALSO recover the assembly paths. Placements stay baked into the leaf geometry
 // (identity occurrence transforms). `identity_axis_id` is the shared header AXIS2 (#13).
 using IfcPath2 = std::vector<std::pair<int, std::string>>;
-inline void emit_step_assembly_tree(adacpp::step_emit::StepBrepEmitter &em, std::string &buf,
-                                    const std::vector<long> &leaf_pds, const std::vector<long> &leaf_reps,
-                                    const std::vector<IfcPath2> &paths, long identity_axis_id = 13) {
+
+// The leaves (written solids) and their paths, kept until the tree is written at the end of the file. The
+// levels above a leaf are stored once for all the leaves that share them: whole paths, each with its own
+// copy of every level's name, came to more than the rest of what the writer keeps per solid.
+class StepAssemblyLeaves {
+public:
+    struct Level {
+        int parent; // index in levels(), -1 at the top
+        int id;     // the path's own number for it
+        std::string name;
+    };
+    struct Leaf {
+        long pd, rep; // PRODUCT_DEFINITION, and SHAPE_REPRESENTATION (the CDSR child rep)
+        int parent;   // index in levels(), -1 for a leaf in no assembly
+        std::string name;
+    };
+
+    void add(long pd, long rep, const IfcPath2 *path) {
+        int parent = -1;
+        for (size_t d = 0; path && d + 1 < path->size(); ++d) {
+            const auto &[id, name] = (*path)[d];
+            const auto [it, is_new] = index_.try_emplace({parent, id}, static_cast<int>(levels_.size()));
+            if (is_new)
+                levels_.push_back({parent, id, name});
+            parent = it->second;
+        }
+        // the name is only written on the link to a parent
+        leaves_.push_back({pd, rep, parent, parent < 0 ? std::string() : path->back().second});
+    }
+    const std::vector<Level> &levels() const {
+        return levels_;
+    }
+    const std::vector<Leaf> &leaves() const {
+        return leaves_;
+    }
+
+private:
+    std::vector<Level> levels_;
+    std::vector<Leaf> leaves_;
+    std::map<std::pair<int, int>, int> index_; // (parent, id) -> level
+};
+
+// `flush` is called after every leaf, so that the tree's text needn't be in memory at once.
+template <class Flush>
+void emit_step_assembly_tree(adacpp::step_emit::StepBrepEmitter &em, std::string &buf, const StepAssemblyLeaves &tree,
+                             Flush &&flush, long identity_axis_id = 13) {
     using adacpp::ifc_emit::ifc_str;
     auto ref = [](long id) { return "#" + std::to_string(id); };
     struct AsmNode {
         long pd = 0, rep = 0;
     };
-    std::map<std::vector<int>, AsmNode> asm_nodes; // rep-id prefix -> assembly node
-    bool asm_created = false;                      // set by asm_node when the last call minted a new node
-    auto asm_node = [&](const std::vector<int> &prefix, const std::string &name) -> AsmNode {
-        auto it = asm_nodes.find(prefix);
-        asm_created = it == asm_nodes.end();
-        if (!asm_created)
-            return it->second;
-        std::string nm = name.empty() ? ("asm_" + std::to_string(prefix.back())) : ifc_str(name);
+    std::vector<AsmNode> nodes(tree.levels().size()); // written when the first leaf below needs them
+    auto write_node = [&](const StepAssemblyLeaves::Level &level) -> AsmNode {
+        std::string nm = level.name.empty() ? ("asm_" + std::to_string(level.id)) : ifc_str(level.name);
         AsmNode n;
         n.rep = em.emit_entity(buf, "SHAPE_REPRESENTATION('" + nm + "',(" + ref(identity_axis_id) + "),#9)");
         long product = em.emit_entity(buf, "PRODUCT('" + nm + "','" + nm + "','',(#3))");
@@ -529,7 +593,6 @@ inline void emit_step_assembly_tree(adacpp::step_emit::StepBrepEmitter &em, std:
         long pds = em.emit_entity(buf, "PRODUCT_DEFINITION_SHAPE('','',#" + std::to_string(n.pd) + ")");
         em.emit_entity(buf,
                        "SHAPE_DEFINITION_REPRESENTATION(#" + std::to_string(pds) + ",#" + std::to_string(n.rep) + ")");
-        asm_nodes[prefix] = n;
         return n;
     };
     // Full occurrence link (identity placement): NAUO + PDS + IDT + complex-RR + CDSR. A child
@@ -547,23 +610,24 @@ inline void emit_step_assembly_tree(adacpp::step_emit::StepBrepEmitter &em, std:
                                           ")SHAPE_REPRESENTATION_RELATIONSHIP())");
         em.emit_entity(buf, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(" + ref(rr) + "," + ref(pds) + ")");
     };
-    for (size_t i = 0; i < leaf_pds.size(); ++i) {
-        if (!leaf_pds[i])
+    std::vector<int> above; // the leaf's levels, deepest first
+    for (const StepAssemblyLeaves::Leaf &leaf : tree.leaves()) {
+        if (!leaf.pd || leaf.parent < 0) // a leaf in no assembly stays a root
             continue;
-        const IfcPath2 &path = (i < paths.size()) ? paths[i] : IfcPath2{};
-        AsmNode parent{};
-        std::vector<int> prefix;
-        for (size_t d = 0; d + 1 < path.size(); ++d) {
-            prefix.push_back(path[d].first);
-            AsmNode node = asm_node(prefix, path[d].second);
-            // Link an assembly to its parent ONCE (on creation) — per-leaf linking duplicated the
-            // assembly-assembly NAUO for every additional leaf sharing the branch.
-            if (parent.pd && asm_created)
-                nauo(parent, node.pd, node.rep, path[d].second);
-            parent = node;
+        above.clear();
+        for (int l = leaf.parent; l >= 0; l = tree.levels()[l].parent)
+            above.push_back(l);
+        for (auto l = above.rbegin(); l != above.rend(); ++l) {
+            if (nodes[*l].pd)
+                continue;
+            // Link an assembly to its parent ONCE (on creation), not again for every leaf in it.
+            const StepAssemblyLeaves::Level &level = tree.levels()[*l];
+            nodes[*l] = write_node(level);
+            if (level.parent >= 0)
+                nauo(nodes[level.parent], nodes[*l].pd, nodes[*l].rep, level.name);
         }
-        if (parent.pd) // hang the leaf solid under its deepest assembly (top-level leaves stay roots)
-            nauo(parent, leaf_pds[i], i < leaf_reps.size() ? leaf_reps[i] : 0, path.empty() ? "" : path.back().second);
+        nauo(nodes[leaf.parent], leaf.pd, leaf.rep, leaf.name);
+        flush();
     }
 }
 
@@ -602,9 +666,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_
             buf.clear();
         }
     };
-    std::vector<long> leaf_pds;       // per emitted solid: its PRODUCT_DEFINITION id (for the NAUO tree)
-    std::vector<long> leaf_reps;      // parallel: its SHAPE_REPRESENTATION id (the CDSR child rep)
-    std::vector<IfcPath2> leaf_paths; // parallel: the solid's assembly path
+    StepAssemblyLeaves leaves; // per emitted solid
     for (long pid : roots) {
         NgeomRoot root = r.resolve_product(pid);
         if (root.faces.empty() && !root.extrusion && !root.revolve && !root.boolean && !root.sweep && !root.sphere) {
@@ -640,9 +702,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_
             if (pd) {
                 nid = em.current_id();
                 any = true;
-                leaf_pds.push_back(pd);
-                leaf_reps.push_back(rep_id);
-                leaf_paths.push_back(k < root.instance_paths.size() ? root.instance_paths[k] : IfcPath2{});
+                leaves.add(pd, rep_id, k < root.instance_paths.size() ? &root.instance_paths[k] : nullptr);
                 const auto &s = em.stats();
                 fs.geom.faces_in += s.faces_in;
                 fs.geom.faces_out += s.faces_out;
@@ -662,7 +722,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_
     prof.phase("resolve+emit");
     // NAUO assembly tree over all emitted leaves (STEP counterpart of the IFC spatial tree).
     StepBrepEmitter emtree(nid, nullptr, deflection, angular_deg);
-    emit_step_assembly_tree(emtree, buf, leaf_pds, leaf_reps, leaf_paths);
+    emit_step_assembly_tree(emtree, buf, leaves, [&] { flush(false); });
     const char *foot = "ENDSEC;\nEND-ISO-10303-21;\n";
     buf += foot;
     flush(true);

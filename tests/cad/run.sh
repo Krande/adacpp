@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build + run the standalone face-decomposition test (needs OCCT; run inside the test pixi env:
+# Build + run the standalone C++ tests of src/cad (the face decomposition needs OCCT; run inside the test pixi env:
 # `pixi run -e test bash tests/cad/run.sh`). Pass extra compiler flags (e.g. -fsanitize=address) as args.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -11,3 +11,7 @@ g++ -std=c++20 -O1 -g -Wall -Wno-deprecated-declarations "$@" -I "$P/include/ope
     tests/cad/test_face_decompose.cpp -o "$obj/t" \
     -L "$P/lib" -Wl,-rpath,"$P/lib" "${LIBS[@]/#/-l}"
 "$obj/t"
+
+# the B-rep of a swept profile: plain geometry, no OCCT
+g++ -std=c++20 -O1 -g -Wall "$@" -I src/cad tests/cad/test_sweep_brep.cpp -o "$obj/sweep"
+"$obj/sweep"
