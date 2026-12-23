@@ -13,10 +13,11 @@
 //                             they spread and what the slow ones did
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2020,7 +2021,11 @@ void test_cost(NativeDevice &dev) {
         const double without = frame_ms();
         hidden.flags &= ~uint32_t(kHidden);
         s.r.set_instance(edges->instance, hidden);
-        const bool software = adapter_type(dev) == WGPUAdapterType_CPU;
+        std::string name = dev.info().device + " " + dev.info().description;
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        bool software = false;
+        for (const char *word : {"llvmpipe", "lavapipe", "swiftshader", "softpipe", "warp", "basic render"})
+            software |= name.find(word) != std::string::npos;
         std::printf("cost: a frame takes %.2f ms with the edges, %.2f ms without (x%.2f)%s\n", with, without,
                     with / without, software ? ", on a software adapter: not checked" : "");
         if (!software)
