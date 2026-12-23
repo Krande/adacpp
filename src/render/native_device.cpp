@@ -83,6 +83,7 @@ NativeDevice::NativeDevice(const std::string &backend, bool float_depth_stencil)
     info_.device = to_string(ainfo.device);
     info_.description = to_string(ainfo.description);
     info_.backend = backend_name(ainfo.backendType);
+    info_.type = ainfo.adapterType;
     wgpuAdapterInfoFreeMembers(ainfo);
 
     // Large models put more than the default 128 MiB in one storage binding; ask for what the adapter has.
