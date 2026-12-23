@@ -43,5 +43,17 @@ EnvironmentDesc environment_from_json(const std::string &json);
 PointLightDesc point_light_from_json(const std::string &json);
 EmitterDesc emitter_from_json(const std::string &json);
 EmissiveRampDesc emissive_ramp_from_json(const std::string &json);
+// effects.h's OceanDesc; not part of the "ada_effects" GLB schema (the ocean is a viewer-level setting,
+// not authored per model) -- only a host's own JSON, as Renderer::set_ocean's embind binding takes.
+OceanDesc ocean_from_json(const std::string &json);
+// effects.h's AppearanceDesc; a viewer-level setting, same as the ocean above -- only a host's
+// own JSON, as Renderer::set_appearance's embind binding takes.
+AppearanceDesc appearance_from_json(const std::string &json);
+// effects.h's SteelMaterial table (Renderer::set_steel_materials): a JSON ARRAY (not an object, unlike every
+// other `*_from_json` above), one object per material, same keys as SteelMaterial's own fields (`color`: 3
+// linear RGB numbers; `roughness`, `orangePeel`, `weatheringBias`, `rustBias`, `unpainted`); a missing key
+// keeps that field's own default. Throws std::invalid_argument on anything that does not parse as an array
+// of objects.
+std::vector<SteelMaterial> steel_materials_from_json(const std::string &json);
 
 } // namespace adacpp::render

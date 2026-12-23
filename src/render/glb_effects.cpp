@@ -366,6 +366,83 @@ EmitterDesc emitter_from_json(const std::string &text) {
 EmissiveRampDesc emissive_ramp_from_json(const std::string &text) {
     return from_json(text, [](const json &o) { return read_ramp(o); });
 }
+OceanDesc ocean_from_json(const std::string &text) {
+    return from_json(text, [](const json &o) {
+        OceanDesc d;
+        d.enabled = flag(o, "enabled", true);
+        d.level_z = num(o, "levelZ", d.level_z);
+        d.wind_speed = num(o, "windSpeed", d.wind_speed);
+        d.wind_direction = num(o, "windDirection", d.wind_direction);
+        d.fetch = num(o, "fetch", d.fetch);
+        d.swell_hs = num(o, "swellHs", d.swell_hs);
+        d.swell_direction = num(o, "swellDirection", d.swell_direction);
+        d.swell_period = num(o, "swellPeriod", d.swell_period);
+        d.water_color = vec3(o, "waterColor", d.water_color);
+        d.absorption = num(o, "absorption", d.absorption);
+        d.opacity = num(o, "opacity", d.opacity);
+        d.transparent = flag(o, "transparent", d.transparent);
+        // An older caller that only knows `absorption` keeps the visibility it asked for.
+        d.clarity = num(o, "clarity", o.contains("absorption") ? 0.0f : d.clarity);
+        d.patch_size = num(o, "patchSize", d.patch_size);
+        if (o.contains("quality") && o["quality"].is_string())
+            d.quality = o["quality"].get<std::string>() == "high" ? OceanQuality::High : OceanQuality::Low;
+        d.reflections = flag(o, "reflections", d.reflections);
+        d.shadows = flag(o, "shadows", d.shadows);
+        d.seabed = flag(o, "seabed", d.seabed);
+        d.water_depth = num(o, "waterDepth", d.water_depth);
+        d.cutaway = flag(o, "cutaway", d.cutaway);
+        if (o.contains("cutawayDirection") && o["cutawayDirection"].is_string()) {
+            const std::string dir = o["cutawayDirection"].get<std::string>();
+            d.cutaway_direction = dir == "x" ? OceanCut::X : dir == "y" ? OceanCut::Y : OceanCut::Camera;
+        }
+        d.cutaway_position = num(o, "cutawayPosition", d.cutaway_position);
+        d.cutaway_steel = flag(o, "cutawaySteel", d.cutaway_steel);
+        return sanitize_ocean(d);
+    });
+}
+
+AppearanceDesc appearance_from_json(const std::string &text) {
+    return from_json(text, [](const json &o) {
+        AppearanceDesc d;
+        d.realistic = flag(o, "realistic", true); // alone, nothing is switched on unless asked for
+        d.jitter_strength = num(o, "jitterStrength", d.jitter_strength);
+        d.weathering_strength = num(o, "weatheringStrength", d.weathering_strength);
+        d.waterline_z = num(o, "waterlineZ", d.waterline_z);
+        d.shadows = flag(o, "shadows", d.shadows);
+        d.high_quality_shadows = flag(o, "highQualityShadows", d.high_quality_shadows);
+        d.sun_elevation = num(o, "sunElevation", d.sun_elevation);
+        d.sun_azimuth = num(o, "sunAzimuth", d.sun_azimuth);
+        d.sun_color = vec3(o, "sunColor", d.sun_color);
+        d.overcast = flag(o, "overcast", d.overcast);
+        d.orange_peel_strength = num(o, "orangePeelStrength", d.orange_peel_strength);
+        return sanitize_appearance(d);
+    });
+}
+
+std::vector<SteelMaterial> steel_materials_from_json(const std::string &text) {
+    try {
+        const json arr = json::parse(text);
+        if (!arr.is_array())
+            throw std::invalid_argument("adacpp.render effects: steel materials must be a JSON array");
+        std::vector<SteelMaterial> out;
+        out.reserve(arr.size());
+        for (const json &o : arr) {
+            if (!o.is_object())
+                throw std::invalid_argument("adacpp.render effects: each steel material must be an object");
+            SteelMaterial m;
+            m.color = vec3(o, "color", m.color);
+            m.roughness = num(o, "roughness", m.roughness);
+            m.orange_peel = num(o, "orangePeel", m.orange_peel);
+            m.weathering_bias = num(o, "weatheringBias", m.weathering_bias);
+            m.rust_bias = num(o, "rustBias", m.rust_bias);
+            m.unpainted = flag(o, "unpainted", m.unpainted);
+            out.push_back(sanitize_steel_material(m));
+        }
+        return out;
+    } catch (const json::exception &e) {
+        throw std::invalid_argument(std::string("adacpp.render effects: ") + e.what());
+    }
+}
 
 void remove_effects(Renderer &renderer, const EffectHandles &h) {
     auto quietly = [](auto &&f) {
