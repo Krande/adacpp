@@ -68,10 +68,15 @@ inline void compact_knots(const std::vector<double> &U, std::vector<double> &kno
 struct EmitStats {
     long faces_in = 0, faces_out = 0, faces_dropped = 0;
     long edges_analytic = 0, edges_polyline_approx = 0, edges_degenerate = 0;
-    long sweeps_faceted = 0;                            // sweeps with no fixed reference, written as an IfcFacetedBrep
+    // sweeps written from station to station: IFC, one with no fixed reference (an IfcFacetedBrep); STEP,
+    // one with a stretch that is no line, arc or spline (sweep_brep.h)
+    long sweeps_faceted = 0;
     std::unordered_map<std::string, long> drop_reasons; // e.g. "surface:unknown", "loop:empty"
     void drop(const std::string &why) {
         ++faces_dropped;
+        ++drop_reasons[why];
+    }
+    void skip(const std::string &why) { // a whole solid that isn't written
         ++drop_reasons[why];
     }
 };
