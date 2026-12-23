@@ -325,11 +325,25 @@ fn shadow_factor(world: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
 )WGSL"
     // (One raw string is limited to 16 KiB by some compilers: the rest of it follows.)
     R"WGSL(
-// A cheap deterministic hash in 0..1, pure in `p`: the realistic-mode jitter and streak terms below are
-// functions of world/instance position alone (never time or frame count), so a re-rendered frame is
-// bit-for-bit the same.
-fn hash3(p: vec3<f32>) -> f32 {
-    return fract(sin(dot(p, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453123);
+// A hash in 0..1 of a cell of space, by integer arithmetic alone, so it is the same on every adapter. One of floats,
+// fract(sin(dot(p, ...)) * 43758.5), is not: a rounding step of the dot product, or another adapter's sin, moves it
+// by whole periods. `salt` sets apart what is hashed for different things. The terms below are functions of world and
+// instance position alone (never time or frame count), so a re-rendered frame is bit-for-bit the same.
+fn cell_bits(c: vec3<i32>, salt: u32) -> u32 {
+    var h = bitcast<u32>(c.x) * 0x8da6b343u + bitcast<u32>(c.y) * 0xd8163841u + bitcast<u32>(c.z) * 0xcb1ab31fu + salt;
+    h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+    h = (h ^ (h >> 12u)) * 0x297a2d39u;
+    return h ^ (h >> 15u);
+}
+fn cell_hash(c: vec3<i32>, salt: u32) -> f32 {
+    return f32(cell_bits(c, salt) >> 8u) / 16777216.0; // exact: 24 bits, a power of two
+}
+
+// The cell `p` is in, `per_metre` cells a metre. Moved by 5/16 of a cell: with borders at whole numbers, a plate at a
+// round height would lie on one, and rounding would pick the cell on this side or that, from pixel to pixel and from
+// adapter to adapter. With the scales used here no border is at a whole millimetre.
+fn cell_at(p: vec3<f32>, per_metre: f32) -> vec3<i32> {
+    return vec3<i32>(floor(p * per_metre + 0.3125));
 }
 
 // A thin, dark line wherever a world-space axis-aligned grid of period `spacing` is crossed, in whichever
@@ -338,7 +352,8 @@ fn hash3(p: vec3<f32>) -> f32 {
 // world-space half-width. Also returns, in .y, this cluster's own distance to the NEAREST seam (world
 // units), for chips() below to cluster near them.
 fn panel_seam(world: vec3<f32>, n: vec3<f32>, spacing: f32, width: f32) -> vec2<f32> {
-    let an = abs(n);
+    // A face at 45 degrees is as near to one plane as to the other: the weights settle it, not the rounding of `n`.
+    let an = abs(n) * vec3<f32>(1.01, 1.0, 1.02);
     var uv: vec2<f32>;
     if (an.z >= an.x && an.z >= an.y) {
         uv = world.xy;
@@ -364,17 +379,17 @@ fn detail_fade_at(world: vec3<f32>) -> f32 {
 // A cheap, smooth value-noise lattice (trilinear-interpolated hash corners): orange_peel_normal's own
 // height field, continuous enough that its finite-difference slope below does not look like static.
 fn value_noise3(p: vec3<f32>) -> f32 {
-    let i = floor(p);
+    let i = vec3<i32>(floor(p)); // on a border both cells give the same value: there is nothing to move away from
     let f = fract(p);
     let u = f * f * (3.0 - 2.0 * f);
-    let c000 = hash3(i);
-    let c100 = hash3(i + vec3<f32>(1.0, 0.0, 0.0));
-    let c010 = hash3(i + vec3<f32>(0.0, 1.0, 0.0));
-    let c110 = hash3(i + vec3<f32>(1.0, 1.0, 0.0));
-    let c001 = hash3(i + vec3<f32>(0.0, 0.0, 1.0));
-    let c101 = hash3(i + vec3<f32>(1.0, 0.0, 1.0));
-    let c011 = hash3(i + vec3<f32>(0.0, 1.0, 1.0));
-    let c111 = hash3(i + vec3<f32>(1.0, 1.0, 1.0));
+    let c000 = cell_hash(i, 0u);
+    let c100 = cell_hash(i + vec3<i32>(1, 0, 0), 0u);
+    let c010 = cell_hash(i + vec3<i32>(0, 1, 0), 0u);
+    let c110 = cell_hash(i + vec3<i32>(1, 1, 0), 0u);
+    let c001 = cell_hash(i + vec3<i32>(0, 0, 1), 0u);
+    let c101 = cell_hash(i + vec3<i32>(1, 0, 1), 0u);
+    let c011 = cell_hash(i + vec3<i32>(0, 1, 1), 0u);
+    let c111 = cell_hash(i + vec3<i32>(1, 1, 1), 0u);
     let x00 = mix(c000, c100, u.x);
     let x10 = mix(c010, c110, u.x);
     let x01 = mix(c001, c101, u.x);
@@ -445,8 +460,10 @@ fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: ve
         return vec4<f32>(rgb_in, rough_in);
     }
     let jitter_strength = frame.appearance.y;
-    let h1 = hash3(seed);
-    let h2 = hash3(seed + vec3<f32>(7.0, 0.0, 0.0));
+    // The instance's own number, from the 1/64 m cell its centre is in.
+    let part = cell_bits(cell_at(seed, 64.0), 0u);
+    let h1 = cell_hash(vec3<i32>(0), part + 1u);
+    let h2 = cell_hash(vec3<i32>(0), part + 2u);
     let value_jitter = 1.0 + (h1 - 0.5) * 0.3 * jitter_strength;
     let rough_jitter = (h2 - 0.5) * 0.2 * jitter_strength;
     var rgb = rgb_in * value_jitter;
@@ -494,7 +511,7 @@ fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: ve
         let darkish = 1.0 - smoothstep(0.20, 0.28, value);
         let guessed_bare_steel = greyish * darkish;
         let bare_steel_like = select(guessed_bare_steel, clamp(steel.w, 0.0, 1.0), steel.w >= 0.0);
-        let rust_patch = hash3(floor(world * 1.0) + seed + vec3<f32>(77.0, 0.0, 0.0));
+        let rust_patch = cell_hash(cell_at(world, 1.0), part + 3u);
         let mottle = 0.75 + 0.25 * rust_patch;
         // weathering_strength itself is boosted here (never past 1): bare steel has no coating holding it
         // back, so even a moderate strength reads substantially rusted, not just a shade warmer than its
@@ -515,13 +532,14 @@ fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: ve
 
             // Touch-up patches: coarse (~7 m) blocky brightness AND colour variation -- a patch is a
             // discrete repainted rectangle (not quite the same colour), not a smooth gradient, so a
-            // quantized cell (not interpolated noise) is the more faithful shape here. Grain: a finer,
-            // per-fragment version of the same idea. Both are strong enough that
+            // quantized cell (not interpolated noise) is the more faithful shape here. Grain: a finer
+            // version of the same idea, in cells of 1/32 m. Both are strong enough that
             // a high weathering_strength clearly reads as patchy, not just a flat tint shift, a lower one is
             // milder and one near 0 shows nothing.
-            let patch_noise = hash3(floor(world * 0.14) + seed + vec3<f32>(50.0, 0.0, 0.0));
-            let patch_tint_noise = hash3(floor(world * 0.14) + seed + vec3<f32>(61.0, 0.0, 0.0));
-            let grain = hash3(world * 2.0 + seed);
+            let patch_cell = cell_at(world, 0.14);
+            let patch_noise = cell_hash(patch_cell, part + 4u);
+            let patch_tint_noise = cell_hash(patch_cell, part + 5u);
+            let grain = cell_hash(cell_at(world, 32.0), part + 6u);
             let uneven = ((patch_noise - 0.5) * 0.4 + (grain - 0.5) * 0.14) * weathering_strength * detail_fade;
             rgb = rgb * (1.0 + uneven);
             // A fraction of those same patches read as an actual touch-up: tinted slightly toward rust/
@@ -547,7 +565,7 @@ fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: ve
             // A paint chip at a seam/corner (bare steel showing through): how common one is scales with
             // weathering_strength itself (near 0: almost never; near 1: clearly present at close range),
             // and only within a few centimetres of a seam line (edges/corners wear first).
-            let chip_noise = hash3(floor(world * 3.0) + seed + vec3<f32>(99.0, 0.0, 0.0));
+            let chip_noise = cell_hash(cell_at(world, 3.0), part + 7u);
             let chip_threshold = 1.0 - 0.09 * weathering_strength;
             let chip = step(chip_threshold, chip_noise) * (1.0 - smoothstep(0.0, 0.3, seam.y));
             let bare_steel = vec3<f32>(0.5, 0.5, 0.47);

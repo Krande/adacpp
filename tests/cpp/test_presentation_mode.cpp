@@ -119,6 +119,35 @@ struct Stage {
     }
 };
 
+// Enough triangles behind the boxes for the frame to be culled on the GPU: other passes, dispatches and indirect draws.
+void add_sheets(Renderer &r) {
+    constexpr uint32_t n = 224, sheets = 20; // squares a side, 100 352 triangles a sheet: just over two million
+    std::vector<float> p;
+    std::vector<uint32_t> ix;
+    for (uint32_t j = 0; j <= n; ++j)
+        for (uint32_t i = 0; i <= n; ++i)
+            for (float v : {-8.0f + 16.0f * float(i) / n, 6.0f, -8.0f + 16.0f * float(j) / n})
+                p.push_back(v);
+    for (uint32_t j = 0; j < n; ++j)
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t a = j * (n + 1) + i, b = a + n + 1;
+            for (uint32_t v : {a, a + 1, b + 1, a, b + 1, b})
+                ix.push_back(v);
+        }
+    GeometryDesc g;
+    g.positions = p.data();
+    g.vertex_count = uint32_t(p.size() / 3);
+    g.indices = ix.data();
+    g.index_count = uint32_t(ix.size());
+    const uint32_t geometry = r.add_geometry(g);
+    for (uint32_t i = 0; i < sheets; ++i) {
+        InstanceDesc d;
+        d.color = {0.3f, 0.5f, 0.6f, 1};
+        d.model[12] = 100.0f * float(i); // all but the first out of view: they count, and cost little to draw
+        r.set_instance(r.add_instance(geometry), d);
+    }
+}
+
 // Everything the mode draws, as wild as it gets.
 void set_all(Stage &s) {
     OceanDesc ocean;
@@ -167,7 +196,7 @@ void draw_all(Stage &s, std::vector<Image> &images) {
 
 // Off by default, and nothing but its own call turns it on. With it off, a renderer that is given all of the mode's
 // settings makes the very calls of one that is not, from its construction on, and draws the same images.
-void test_off_is_the_normal_view() {
+void test_off_is_the_normal_view(bool culled_on_gpu) {
     std::vector<Image> images[2];
     Trace traces[2];
     wgpu_calls::Counts counts[2];
@@ -177,6 +206,8 @@ void test_off_is_the_normal_view() {
         traces[with] = calls_of([&] {
             Stage s(dev);
             CHECK(!s.r.presentation_mode());
+            if (culled_on_gpu)
+                add_sheets(s.r);
             if (with)
                 set_all(s);
             draw_all(s, images[with]);
@@ -202,6 +233,7 @@ void test_off_is_the_normal_view() {
     CHECK(images[0] == images[1]);
     CHECK(!mentions(traces[0], "ocean") && !mentions(traces[0], "shadow") && !mentions(traces[0], "presentation") &&
           !mentions(traces[0], "steel"));
+    CHECK(mentions(traces[0], "compute pass adacpp.cull_early") == culled_on_gpu);
     // What the normal view's scene is drawn with.
     CHECK(mentions(traces[0], "bind group layout adacpp.frame_layout 5 entries"));
     CHECK(mentions(traces[0], "pipeline layout adacpp.pipeline_layout 3 groups"));
@@ -228,9 +260,11 @@ void test_the_normal_shader_is_its_own() {
 
 // On and off again: the calls and the images of a frame are those from before, and nothing the mode held is left.
 // On again, it draws what it drew the first time, with as much as it held then.
-void test_on_off_and_on_again(bool capped) {
+void test_on_off_and_on_again(bool capped, bool culled_on_gpu) {
     NativeDevice dev;
     Stage s(dev);
+    if (culled_on_gpu)
+        add_sheets(s.r);
     if (capped) { // the host has caps of its own
         const float plane[4] = {0, 1, 0, 0.2f};
         s.r.set_clip_planes(plane, 1);
@@ -370,10 +404,12 @@ int main() {
         std::printf("SKIPPED: no adapter to draw with (%s)\n", e.what());
         return 77;
     }
-    test_off_is_the_normal_view();
+    test_off_is_the_normal_view(false);
+    test_off_is_the_normal_view(true);
     test_the_normal_shader_is_its_own();
-    test_on_off_and_on_again(false);
-    test_on_off_and_on_again(true);
+    test_on_off_and_on_again(false, false);
+    test_on_off_and_on_again(true, false);
+    test_on_off_and_on_again(false, true);
     test_two_renderers_on_a_device();
     test_settings_are_kept_for_the_mode();
     test_the_hosts_own_settings_stay();

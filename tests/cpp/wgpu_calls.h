@@ -1,6 +1,7 @@
-// Counts and records the WebGPU calls the renderer makes, for tests of what it does rather than of what it draws. The
-// calls are wrapped at link time (the linker's --wrap, see ADACPP_RENDER_WRAPPED_CALLS in src/render/CMakeLists.txt),
-// so the renderer itself is the one that ships: nothing in it knows of this. Include it in one source file only.
+// Counts and records the WebGPU calls the renderer makes: everything it makes, writes, copies, dispatches and draws,
+// for tests of what it does rather than of what it draws. The calls are wrapped at link time (the linker's --wrap, see
+// ADACPP_RENDER_WRAPPED_CALLS in src/render/CMakeLists.txt), so the renderer itself is the one that ships: nothing in
+// it knows of this. Include it in one source file only.
 #pragma once
 
 #include <cstdint>
@@ -60,7 +61,7 @@ inline uint64_t hash(const void *data, size_t n) {
 }
 
 template <typename... T> void note(const char *format, T... values) {
-    char line[400];
+    char line[800];
     std::snprintf(line, sizeof(line), format, values...);
     trace.emplace_back(line);
 }
@@ -80,6 +81,68 @@ inline void released(const void *handle) {
     now.live[it->second.kind]--;
     now.live_bytes -= it->second.bytes;
     objects.erase(it);
+}
+
+// A number for what a descriptor says, taken field by field (a struct's padding is not part of it).
+struct Digest {
+    uint64_t h = 1469598103934665603ull;
+    template <typename... T> Digest &add(T... values) {
+        ((h = (h ^ hash(&values, sizeof(values))) * 1099511628211ull), ...);
+        return *this;
+    }
+    Digest &add_text(WGPUStringView s) {
+        const std::string t = text(s);
+        return add(hash(t.data(), t.size()));
+    }
+};
+
+inline uint64_t digest(const WGPURenderPipelineDescriptor &d) {
+    Digest out;
+    const auto &p = d.primitive;
+    out.add(p.topology, p.stripIndexFormat, p.frontFace, p.cullMode, p.unclippedDepth);
+    out.add(d.multisample.count, d.multisample.mask, d.multisample.alphaToCoverageEnabled);
+    out.add(d.vertex.constantCount, d.vertex.bufferCount);
+    for (size_t i = 0; i < d.vertex.bufferCount; ++i) {
+        const WGPUVertexBufferLayout &b = d.vertex.buffers[i];
+        out.add(b.stepMode, b.arrayStride, b.attributeCount);
+        for (size_t k = 0; k < b.attributeCount; ++k)
+            out.add(b.attributes[k].format, b.attributes[k].offset, b.attributes[k].shaderLocation);
+    }
+    if (const WGPUDepthStencilState *z = d.depthStencil) {
+        out.add(z->format, z->depthWriteEnabled, z->depthCompare, z->stencilReadMask, z->stencilWriteMask, z->depthBias,
+                z->depthBiasSlopeScale, z->depthBiasClamp);
+        for (const WGPUStencilFaceState &f : {z->stencilFront, z->stencilBack})
+            out.add(f.compare, f.failOp, f.depthFailOp, f.passOp);
+    }
+    if (d.fragment) {
+        out.add(d.fragment->constantCount, d.fragment->targetCount);
+        for (size_t i = 0; i < d.fragment->targetCount; ++i) {
+            const WGPUColorTargetState &c = d.fragment->targets[i];
+            out.add(c.format, c.writeMask, c.blend != nullptr);
+            if (c.blend)
+                for (const WGPUBlendComponent &b : {c.blend->color, c.blend->alpha})
+                    out.add(b.operation, b.srcFactor, b.dstFactor);
+        }
+    }
+    return out.h;
+}
+
+inline uint64_t digest(const WGPUBindGroupLayoutDescriptor &d) {
+    Digest out;
+    for (size_t i = 0; i < d.entryCount; ++i) {
+        const WGPUBindGroupLayoutEntry &e = d.entries[i];
+        out.add(e.binding, e.visibility, e.buffer.type, e.buffer.hasDynamicOffset, e.buffer.minBindingSize,
+                e.sampler.type, e.texture.sampleType, e.texture.viewDimension, e.texture.multisampled,
+                e.storageTexture.access, e.storageTexture.format, e.storageTexture.viewDimension);
+    }
+    return out.h;
+}
+
+inline uint64_t digest(const WGPUSamplerDescriptor &d) {
+    return Digest()
+        .add(d.addressModeU, d.addressModeV, d.addressModeW, d.magFilter, d.minFilter, d.mipmapFilter, d.lodMinClamp,
+             d.lodMaxClamp, d.compare, d.maxAnisotropy)
+        .h;
 }
 
 inline std::string name(const void *handle) {
@@ -161,7 +224,7 @@ WGPUTextureView __wrap_wgpuTextureCreateView(WGPUTexture texture, const WGPUText
 WGPUSampler __real_wgpuDeviceCreateSampler(WGPUDevice device, const WGPUSamplerDescriptor *d);
 WGPUSampler __wrap_wgpuDeviceCreateSampler(WGPUDevice device, const WGPUSamplerDescriptor *d) {
     const std::string label = d ? text(d->label) : std::string();
-    note("sampler %s", label.c_str());
+    note("sampler %s %016llx", label.c_str(), (unsigned long long) (d ? digest(*d) : 0));
     return made(__real_wgpuDeviceCreateSampler(device, d), Samplers, label);
 }
 
@@ -170,7 +233,10 @@ WGPUBindGroup __wrap_wgpuDeviceCreateBindGroup(WGPUDevice device, const WGPUBind
     std::string held;
     for (size_t i = 0; i < d->entryCount; ++i) {
         const WGPUBindGroupEntry &e = d->entries[i];
-        held += " " + (e.buffer ? name(e.buffer) : e.textureView ? name(e.textureView) : name(e.sampler));
+        held += " " + std::to_string(e.binding) + "=" +
+                (e.buffer        ? name(e.buffer) + "+" + std::to_string(e.offset) + ":" + std::to_string(e.size)
+                 : e.textureView ? name(e.textureView)
+                                 : name(e.sampler));
     }
     note("bind group %s:%s", text(d->label).c_str(), held.c_str());
     return made(__real_wgpuDeviceCreateBindGroup(device, d), BindGroups, text(d->label));
@@ -178,7 +244,8 @@ WGPUBindGroup __wrap_wgpuDeviceCreateBindGroup(WGPUDevice device, const WGPUBind
 
 WGPUBindGroupLayout __real_wgpuDeviceCreateBindGroupLayout(WGPUDevice device, const WGPUBindGroupLayoutDescriptor *d);
 WGPUBindGroupLayout __wrap_wgpuDeviceCreateBindGroupLayout(WGPUDevice device, const WGPUBindGroupLayoutDescriptor *d) {
-    note("bind group layout %s %zu entries", text(d->label).c_str(), d->entryCount);
+    note("bind group layout %s %zu entries %016llx", text(d->label).c_str(), d->entryCount,
+         (unsigned long long) digest(*d));
     return made(__real_wgpuDeviceCreateBindGroupLayout(device, d), Layouts, text(d->label));
 }
 
@@ -206,15 +273,17 @@ WGPUShaderModule __wrap_wgpuDeviceCreateShaderModule(WGPUDevice device, const WG
 
 WGPURenderPipeline __real_wgpuDeviceCreateRenderPipeline(WGPUDevice device, const WGPURenderPipelineDescriptor *d);
 WGPURenderPipeline __wrap_wgpuDeviceCreateRenderPipeline(WGPUDevice device, const WGPURenderPipelineDescriptor *d) {
-    note("render pipeline %s: %s of %s, %s, layout %s", text(d->label).c_str(), text(d->vertex.entryPoint).c_str(),
-         name(d->vertex.module).c_str(), d->fragment ? text(d->fragment->entryPoint).c_str() : "-",
-         name(d->layout).c_str());
+    note("render pipeline %s: %s of %s, %s, layout %s, %016llx", text(d->label).c_str(),
+         text(d->vertex.entryPoint).c_str(), name(d->vertex.module).c_str(),
+         d->fragment ? text(d->fragment->entryPoint).c_str() : "-", name(d->layout).c_str(),
+         (unsigned long long) digest(*d));
     return made(__real_wgpuDeviceCreateRenderPipeline(device, d), RenderPipelines, text(d->label));
 }
 
 WGPUComputePipeline __real_wgpuDeviceCreateComputePipeline(WGPUDevice device, const WGPUComputePipelineDescriptor *d);
 WGPUComputePipeline __wrap_wgpuDeviceCreateComputePipeline(WGPUDevice device, const WGPUComputePipelineDescriptor *d) {
-    note("compute pipeline %s: %s", text(d->label).c_str(), text(d->compute.entryPoint).c_str());
+    note("compute pipeline %s: %s of %s, layout %s", text(d->label).c_str(), text(d->compute.entryPoint).c_str(),
+         name(d->compute.module).c_str(), name(d->layout).c_str());
     return made(__real_wgpuDeviceCreateComputePipeline(device, d), ComputePipelines, text(d->label));
 }
 
@@ -255,8 +324,13 @@ WGPURenderPassEncoder __wrap_wgpuCommandEncoderBeginRenderPass(WGPUCommandEncode
                       c.resolveTarget ? " resolved" : "");
         to += " " + name(c.view) + ops;
     }
-    note("render pass %s:%s depth %s", text(d->label).c_str(), to.c_str(),
-         d->depthStencilAttachment ? name(d->depthStencilAttachment->view).c_str() : "-");
+    Digest depth;
+    if (const WGPURenderPassDepthStencilAttachment *z = d->depthStencilAttachment)
+        depth.add(z->depthLoadOp, z->depthStoreOp, z->depthClearValue, z->depthReadOnly, z->stencilLoadOp,
+                  z->stencilStoreOp, z->stencilClearValue, z->stencilReadOnly);
+    note("render pass %s:%s depth %s %016llx%s", text(d->label).c_str(), to.c_str(),
+         d->depthStencilAttachment ? name(d->depthStencilAttachment->view).c_str() : "-", (unsigned long long) depth.h,
+         d->timestampWrites ? " timed" : "");
     return __real_wgpuCommandEncoderBeginRenderPass(enc, d);
 }
 
@@ -272,7 +346,8 @@ void __real_wgpuRenderPassEncoderSetBindGroup(WGPURenderPassEncoder pass, uint32
                                               size_t count, const uint32_t *offsets);
 void __wrap_wgpuRenderPassEncoderSetBindGroup(WGPURenderPassEncoder pass, uint32_t index, WGPUBindGroup group,
                                               size_t count, const uint32_t *offsets) {
-    note("  group %u %s", index, name(group).c_str());
+    note("  group %u %s offsets %016llx", index, name(group).c_str(),
+         (unsigned long long) hash(offsets, count * sizeof(*offsets)));
     __real_wgpuRenderPassEncoderSetBindGroup(pass, index, group, count, offsets);
 }
 
@@ -294,6 +369,110 @@ void __real_wgpuRenderPassEncoderDrawIndirect(WGPURenderPassEncoder pass, WGPUBu
 void __wrap_wgpuRenderPassEncoderDrawIndirect(WGPURenderPassEncoder pass, WGPUBuffer args, uint64_t at) {
     note("  draw from %s at %llu", name(args).c_str(), (unsigned long long) at);
     __real_wgpuRenderPassEncoderDrawIndirect(pass, args, at);
+}
+
+void __real_wgpuRenderPassEncoderDrawIndexed(WGPURenderPassEncoder pass, uint32_t indices, uint32_t instances,
+                                             uint32_t first, int32_t base, uint32_t first_instance);
+void __wrap_wgpuRenderPassEncoderDrawIndexed(WGPURenderPassEncoder pass, uint32_t indices, uint32_t instances,
+                                             uint32_t first, int32_t base, uint32_t first_instance) {
+    note("  draw indexed %u x %u from %u, %d, %u", indices, instances, first, base, first_instance);
+    __real_wgpuRenderPassEncoderDrawIndexed(pass, indices, instances, first, base, first_instance);
+}
+
+void __real_wgpuRenderPassEncoderSetVertexBuffer(WGPURenderPassEncoder pass, uint32_t slot, WGPUBuffer buffer,
+                                                 uint64_t at, uint64_t size);
+void __wrap_wgpuRenderPassEncoderSetVertexBuffer(WGPURenderPassEncoder pass, uint32_t slot, WGPUBuffer buffer,
+                                                 uint64_t at, uint64_t size) {
+    note("  vertices %u %s at %llu, %llu", slot, name(buffer).c_str(), (unsigned long long) at,
+         (unsigned long long) size);
+    __real_wgpuRenderPassEncoderSetVertexBuffer(pass, slot, buffer, at, size);
+}
+
+void __real_wgpuRenderPassEncoderSetIndexBuffer(WGPURenderPassEncoder pass, WGPUBuffer buffer, WGPUIndexFormat format,
+                                                uint64_t at, uint64_t size);
+void __wrap_wgpuRenderPassEncoderSetIndexBuffer(WGPURenderPassEncoder pass, WGPUBuffer buffer, WGPUIndexFormat format,
+                                                uint64_t at, uint64_t size) {
+    note("  indices %s format %d at %llu, %llu", name(buffer).c_str(), int(format), (unsigned long long) at,
+         (unsigned long long) size);
+    __real_wgpuRenderPassEncoderSetIndexBuffer(pass, buffer, format, at, size);
+}
+
+void __real_wgpuComputePassEncoderSetPipeline(WGPUComputePassEncoder pass, WGPUComputePipeline pipe);
+void __wrap_wgpuComputePassEncoderSetPipeline(WGPUComputePassEncoder pass, WGPUComputePipeline pipe) {
+    note("  pipeline %s", name(pipe).c_str());
+    __real_wgpuComputePassEncoderSetPipeline(pass, pipe);
+}
+
+void __real_wgpuComputePassEncoderSetBindGroup(WGPUComputePassEncoder pass, uint32_t index, WGPUBindGroup group,
+                                               size_t count, const uint32_t *offsets);
+void __wrap_wgpuComputePassEncoderSetBindGroup(WGPUComputePassEncoder pass, uint32_t index, WGPUBindGroup group,
+                                               size_t count, const uint32_t *offsets) {
+    note("  group %u %s offsets %016llx", index, name(group).c_str(),
+         (unsigned long long) hash(offsets, count * sizeof(*offsets)));
+    __real_wgpuComputePassEncoderSetBindGroup(pass, index, group, count, offsets);
+}
+
+void __real_wgpuComputePassEncoderDispatchWorkgroups(WGPUComputePassEncoder pass, uint32_t x, uint32_t y, uint32_t z);
+void __wrap_wgpuComputePassEncoderDispatchWorkgroups(WGPUComputePassEncoder pass, uint32_t x, uint32_t y, uint32_t z) {
+    note("  dispatch %u x %u x %u", x, y, z);
+    __real_wgpuComputePassEncoderDispatchWorkgroups(pass, x, y, z);
+}
+
+void __real_wgpuCommandEncoderCopyBufferToBuffer(WGPUCommandEncoder enc, WGPUBuffer from, uint64_t from_at,
+                                                 WGPUBuffer to, uint64_t to_at, uint64_t size);
+void __wrap_wgpuCommandEncoderCopyBufferToBuffer(WGPUCommandEncoder enc, WGPUBuffer from, uint64_t from_at,
+                                                 WGPUBuffer to, uint64_t to_at, uint64_t size) {
+    note("copy %s at %llu to %s at %llu, %llu bytes", name(from).c_str(), (unsigned long long) from_at,
+         name(to).c_str(), (unsigned long long) to_at, (unsigned long long) size);
+    __real_wgpuCommandEncoderCopyBufferToBuffer(enc, from, from_at, to, to_at, size);
+}
+
+void __real_wgpuCommandEncoderCopyTextureToBuffer(WGPUCommandEncoder enc, const WGPUTexelCopyTextureInfo *from,
+                                                  const WGPUTexelCopyBufferInfo *to, const WGPUExtent3D *extent);
+void __wrap_wgpuCommandEncoderCopyTextureToBuffer(WGPUCommandEncoder enc, const WGPUTexelCopyTextureInfo *from,
+                                                  const WGPUTexelCopyBufferInfo *to, const WGPUExtent3D *extent) {
+    note("copy %s mip %u to %s, %u x %u", name(from->texture).c_str(), from->mipLevel, name(to->buffer).c_str(),
+         extent->width, extent->height);
+    __real_wgpuCommandEncoderCopyTextureToBuffer(enc, from, to, extent);
+}
+
+void __real_wgpuCommandEncoderResolveQuerySet(WGPUCommandEncoder enc, WGPUQuerySet set, uint32_t first, uint32_t count,
+                                              WGPUBuffer to, uint64_t at);
+void __wrap_wgpuCommandEncoderResolveQuerySet(WGPUCommandEncoder enc, WGPUQuerySet set, uint32_t first, uint32_t count,
+                                              WGPUBuffer to, uint64_t at) {
+    note("resolve %u queries from %u to %s at %llu", count, first, name(to).c_str(), (unsigned long long) at);
+    __real_wgpuCommandEncoderResolveQuerySet(enc, set, first, count, to, at);
+}
+
+WGPUQuerySet __real_wgpuDeviceCreateQuerySet(WGPUDevice device, const WGPUQuerySetDescriptor *d);
+WGPUQuerySet __wrap_wgpuDeviceCreateQuerySet(WGPUDevice device, const WGPUQuerySetDescriptor *d) {
+    note("query set %s type %d, %u", text(d->label).c_str(), int(d->type), d->count);
+    return __real_wgpuDeviceCreateQuerySet(device, d);
+}
+
+WGPUFuture __real_wgpuBufferMapAsync(WGPUBuffer buffer, WGPUMapMode mode, size_t at, size_t size,
+                                     WGPUBufferMapCallbackInfo callback);
+WGPUFuture __wrap_wgpuBufferMapAsync(WGPUBuffer buffer, WGPUMapMode mode, size_t at, size_t size,
+                                     WGPUBufferMapCallbackInfo callback) {
+    note("map %s mode %llx at %zu, %zu", name(buffer).c_str(), (unsigned long long) mode, at, size);
+    return __real_wgpuBufferMapAsync(buffer, mode, at, size, callback);
+}
+
+WGPUFuture __real_wgpuAdapterRequestDevice(WGPUAdapter adapter, const WGPUDeviceDescriptor *d,
+                                           WGPURequestDeviceCallbackInfo callback);
+WGPUFuture __wrap_wgpuAdapterRequestDevice(WGPUAdapter adapter, const WGPUDeviceDescriptor *d,
+                                           WGPURequestDeviceCallbackInfo callback) {
+    std::string features;
+    for (size_t i = 0; i < d->requiredFeatureCount; ++i)
+        features += " " + std::to_string(int(d->requiredFeatures[i]));
+    Digest limits;
+    if (const WGPULimits *l = d->requiredLimits)
+        limits.add(l->maxStorageBufferBindingSize, l->maxBufferSize, l->maxUniformBufferBindingSize, l->maxBindGroups,
+                   l->maxStorageBuffersPerShaderStage, l->maxTextureDimension2D, l->maxColorAttachments,
+                   l->maxComputeWorkgroupStorageSize, l->maxComputeInvocationsPerWorkgroup, l->maxVertexAttributes);
+    note("device %s: features%s, limits %016llx", text(d->label).c_str(), features.c_str(),
+         (unsigned long long) limits.h);
+    return __real_wgpuAdapterRequestDevice(adapter, d, callback);
 }
 
 } // extern "C"

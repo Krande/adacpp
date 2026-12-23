@@ -4,13 +4,21 @@
 // caps. Every GLB is built here, in memory, and every image is drawn into an offscreen target and read back. Built
 // and registered with ctest by src/render/CMakeLists.txt (pixi run -e render test-render); skipped where there is no
 // adapter to draw with.
+//
+// Environment variables:
+//   ADACPP_TEST_BACKEND       vulkan, dx12, gl or metal: the backend every device here is asked for (default: auto)
+//   ADACPP_TEST_REQUIRE_GPU   1: fail, rather than skip or go on, without an adapter, on a software one, or on another
+//                             backend than the one asked for
+//   ADACPP_TEST_COST_FRAMES   a number, 2000 say: test_cost also times that many frames in each state, and prints how
+//                             they spread and what the slow ones did
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -23,6 +31,10 @@
 #include "glb_scene.h"
 #include "native_device.h"
 #include "renderer.h"
+
+#ifdef __linux__
+#include <dlfcn.h> // the calls counted by the long measurement of a frame
+#endif
 
 #ifdef ADACPP_RENDER_DRACO
 #include <draco/compression/encode.h>
@@ -43,6 +55,19 @@ void check(bool ok, const char *what, int line) {
     }
 }
 #define CHECK(cond) check((cond), #cond, __LINE__)
+
+std::string env_text(const char *name, const char *otherwise) {
+    const char *value = std::getenv(name); // NOLINT(concurrency-mt-unsafe): nothing here changes the environment
+    return value && *value ? value : otherwise;
+}
+
+int env_int(const char *name) {
+    return int(std::strtol(env_text(name, "0").c_str(), nullptr, 10));
+}
+
+WGPUAdapterType adapter_type(const NativeDevice &dev) {
+    return dev.info().type;
+}
 
 using Mat4 = std::array<float, 16>;
 using Bytes = std::vector<unsigned char>;
@@ -151,6 +176,7 @@ struct Stage {
     // z = plane_z.
     bool persp = false;
     float eye_z = 0, focal = 1, plane_z = 0;
+    Mat4 persp_view{}, persp_proj{};
     void perspective(float eye, float fov_deg, float n, float f) {
         persp = true;
         eye_z = eye;
@@ -162,6 +188,8 @@ struct Stage {
         proj[10] = (f + n) / (n - f);
         proj[11] = -1;
         proj[14] = 2 * f * n / (n - f);
+        persp_view = view;
+        persp_proj = proj;
         r.set_camera(view.data(), proj.data(), false);
     }
     void draw() {
@@ -1498,15 +1526,387 @@ Bytes lattice_glb(int nx, int ny, int nz) {
                     std::to_string(pos) + R"(},"indices":)" + std::to_string(idx) + "}]}]");
 }
 
+// ---- The long measurement of a frame's time, on request: ADACPP_TEST_COST_FRAMES, the frames to time in each state.
+
+// What the renderer made and wrote through WebGPU, and the time it spent submitting. On Linux alone: there the calls
+// below take the place of the shared library's own, and pass on to them.
+struct Made {
+    uint32_t buffers = 0, textures = 0, pipelines = 0, bind_groups = 0;
+    uint64_t written = 0; // bytes
+    double submit_ms = 0;
+};
+Made made;
+#ifdef __linux__
+constexpr bool kCountsMade = true;
+#else
+constexpr bool kCountsMade = false;
+#endif
+
+double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+#ifdef __linux__
+// The call of the shared library that the one of the same name below stands before.
+#define ADACPP_NEXT(name) static const auto next = reinterpret_cast<decltype(&(name))>(dlsym(RTLD_NEXT, #name))
+extern "C" {
+WGPUBuffer wgpuDeviceCreateBuffer(WGPUDevice device, const WGPUBufferDescriptor *d) {
+    ADACPP_NEXT(wgpuDeviceCreateBuffer);
+    ++made.buffers;
+    return next(device, d);
+}
+WGPUTexture wgpuDeviceCreateTexture(WGPUDevice device, const WGPUTextureDescriptor *d) {
+    ADACPP_NEXT(wgpuDeviceCreateTexture);
+    ++made.textures;
+    return next(device, d);
+}
+WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice device, const WGPURenderPipelineDescriptor *d) {
+    ADACPP_NEXT(wgpuDeviceCreateRenderPipeline);
+    ++made.pipelines;
+    return next(device, d);
+}
+WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice device, const WGPUComputePipelineDescriptor *d) {
+    ADACPP_NEXT(wgpuDeviceCreateComputePipeline);
+    ++made.pipelines;
+    return next(device, d);
+}
+WGPUBindGroup wgpuDeviceCreateBindGroup(WGPUDevice device, const WGPUBindGroupDescriptor *d) {
+    ADACPP_NEXT(wgpuDeviceCreateBindGroup);
+    ++made.bind_groups;
+    return next(device, d);
+}
+void wgpuQueueWriteBuffer(WGPUQueue queue, WGPUBuffer buffer, uint64_t at, const void *data, size_t size) {
+    ADACPP_NEXT(wgpuQueueWriteBuffer);
+    made.written += size;
+    next(queue, buffer, at, data, size);
+}
+void wgpuQueueWriteTexture(WGPUQueue queue, const WGPUTexelCopyTextureInfo *to, const void *data, size_t size,
+                           const WGPUTexelCopyBufferLayout *layout, const WGPUExtent3D *extent) {
+    ADACPP_NEXT(wgpuQueueWriteTexture);
+    made.written += size;
+    next(queue, to, data, size, layout, extent);
+}
+void wgpuQueueSubmit(WGPUQueue queue, size_t count, const WGPUCommandBuffer *commands) {
+    ADACPP_NEXT(wgpuQueueSubmit);
+    const auto t0 = std::chrono::steady_clock::now();
+    next(queue, count, commands);
+    made.submit_ms += ms_since(t0);
+}
+}
+#undef ADACPP_NEXT
+#endif
+
+struct FrameCost {
+    double ms = 0, encode_ms = 0, submit_ms = 0, wait_ms = 0;
+    Made made;
+    uint32_t draws = 0;
+    bool counted = false; // the counts below were read back
+    uint64_t triangles = 0, line_chunks = 0;
+    double gpu_span_ms = 0;
+    std::vector<std::pair<std::string, double>> passes;
+};
+
+// The value `part` (0..1) of the way up, of `of(frame)` over the frames `take` picks.
+template <typename Of, typename Take>
+double quantile(const std::vector<FrameCost> &frames, double part, Of &&of, Take &&take) {
+    std::vector<double> v;
+    for (const FrameCost &f : frames)
+        if (take(f))
+            v.push_back(of(f));
+    if (v.empty())
+        return 0;
+    std::sort(v.begin(), v.end());
+    return v[std::min(v.size() - 1, size_t(part * double(v.size())))];
+}
+
+// One line on the frames `take` picks: the middle of each number.
+template <typename Take> void print_kind(const char *kind, const std::vector<FrameCost> &frames, Take &&take) {
+    const auto n = std::count_if(frames.begin(), frames.end(), take);
+    if (n == 0)
+        return;
+    auto mid = [&](auto &&of) { return quantile(frames, 0.5, of, take); };
+    std::printf("cost:   %s (%d): encode %.3f, submit %.3f, wait %.3f ms", kind, int(n),
+                mid([](const FrameCost &f) { return f.encode_ms; }),
+                mid([](const FrameCost &f) { return f.submit_ms; }), mid([](const FrameCost &f) { return f.wait_ms; }));
+    if (kCountsMade)
+        std::printf("; made %.0f buffers, %.0f textures, %.0f pipelines, %.0f bind groups, %.0f bytes written",
+                    mid([](const FrameCost &f) { return double(f.made.buffers); }),
+                    mid([](const FrameCost &f) { return double(f.made.textures); }),
+                    mid([](const FrameCost &f) { return double(f.made.pipelines); }),
+                    mid([](const FrameCost &f) { return double(f.made.bind_groups); }),
+                    mid([](const FrameCost &f) { return double(f.made.written); }));
+    std::printf("; %.0f draws", mid([](const FrameCost &f) { return double(f.draws); }));
+    auto counted = [&](const FrameCost &f) { return f.counted && take(f); };
+    if (std::any_of(frames.begin(), frames.end(), counted))
+        std::printf(", %.0f triangles, %.0f edge chunks",
+                    quantile(
+                        frames, 0.5, [](const FrameCost &f) { return double(f.triangles); }, counted),
+                    quantile(frames, 0.5, [](const FrameCost &f) { return double(f.line_chunks); }, counted));
+    std::printf("\n");
+    // The passes, where they were timed: by name, in the order they run.
+    auto timed = [&](const FrameCost &f) { return !f.passes.empty() && take(f); };
+    const auto first = std::find_if(frames.begin(), frames.end(), timed);
+    if (first == frames.end())
+        return;
+    std::printf("cost:     on the GPU %.3f ms:",
+                quantile(frames, 0.5, [](const FrameCost &f) { return f.gpu_span_ms; }, timed));
+    for (size_t i = 0; i < first->passes.size(); ++i)
+        std::printf(" %s %.3f", first->passes[i].first.c_str(),
+                    quantile(
+                        frames, 0.5, [&](const FrameCost &f) { return i < f.passes.size() ? f.passes[i].second : 0.0; },
+                        timed));
+    std::printf("\n");
+}
+
+void print_frames(const char *state, const char *how, const std::vector<FrameCost> &frames) {
+    auto ms = [](const FrameCost &f) { return f.ms; };
+    auto any = [](const FrameCost &) { return true; };
+    const double median = quantile(frames, 0.5, ms, any);
+    auto slow = [&](const FrameCost &f) { return f.ms > 1.5 * median; };
+    int count = 0, runs = 0, longest = 0, run = 0;
+    for (const FrameCost &f : frames) {
+        run = slow(f) ? run + 1 : 0;
+        count += run > 0;
+        runs += run == 1;
+        longest = std::max(longest, run);
+    }
+    std::printf("cost: %s, %s: %d frames, median %.3f, p95 %.3f, p99 %.3f, max %.3f ms; over 1.5 x the median: %d "
+                "(%.2f %%) in %d runs, the longest %d\n",
+                state, how, int(frames.size()), median, quantile(frames, 0.95, ms, any),
+                quantile(frames, 0.99, ms, any), quantile(frames, 1, ms, any), count,
+                100.0 * count / double(frames.size()), runs, longest);
+    // A slow state that lasts shows here, not above: it moves the median itself.
+    std::printf("cost:   the median of each tenth:");
+    for (size_t t = 0; t < 10 && frames.size() >= 10; ++t)
+        std::printf(" %.3f",
+                    quantile(std::vector<FrameCost>(frames.begin() + std::ptrdiff_t(frames.size() * t / 10),
+                                                    frames.begin() + std::ptrdiff_t(frames.size() * (t + 1) / 10)),
+                             0.5, ms, any));
+    std::printf("\n");
+    print_kind("typical", frames, [&](const FrameCost &f) { return !slow(f); });
+    print_kind("slow", frames, slow);
+}
+
+// A device of the same adapter that can time its passes, which NativeDevice's does not ask for; null without one.
+struct TimedDevice {
+    WGPUInstance instance = nullptr;
+    WGPUAdapter adapter = nullptr;
+    WGPUDevice device = nullptr;
+
+    explicit TimedDevice(WGPUBackendType backend) {
+        WGPUInstanceDescriptor id = WGPU_INSTANCE_DESCRIPTOR_INIT;
+        instance = wgpuCreateInstance(&id);
+        WGPURequestAdapterOptions options = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+        options.powerPreference = WGPUPowerPreference_HighPerformance;
+        options.backendType = backend;
+        // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): the mode is set below
+        WGPURequestAdapterCallbackInfo on_adapter = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+        on_adapter.mode = WGPUCallbackMode_AllowProcessEvents;
+        on_adapter.callback = [](WGPURequestAdapterStatus, WGPUAdapter a, WGPUStringView, void *self, void *done) {
+            static_cast<TimedDevice *>(self)->adapter = a;
+            *static_cast<bool *>(done) = true;
+        };
+        bool done = false;
+        on_adapter.userdata1 = this;
+        on_adapter.userdata2 = &done;
+        wgpuInstanceRequestAdapter(instance, &options, on_adapter);
+        while (!done)
+            wgpuInstanceProcessEvents(instance);
+        if (!adapter || !wgpuAdapterHasFeature(adapter, WGPUFeatureName_TimestampQuery))
+            return;
+        WGPULimits limits = WGPU_LIMITS_INIT, required = WGPU_LIMITS_INIT;
+        wgpuAdapterGetLimits(adapter, &limits);
+        required.maxStorageBufferBindingSize = limits.maxStorageBufferBindingSize;
+        required.maxBufferSize = limits.maxBufferSize;
+        std::vector<WGPUFeatureName> features{WGPUFeatureName_TimestampQuery};
+        if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_Depth32FloatStencil8))
+            features.push_back(WGPUFeatureName_Depth32FloatStencil8);
+        WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
+        dd.requiredLimits = &required;
+        dd.requiredFeatures = features.data();
+        dd.requiredFeatureCount = features.size();
+        WGPURequestDeviceCallbackInfo on_device = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
+        on_device.mode = WGPUCallbackMode_AllowProcessEvents;
+        on_device.callback = [](WGPURequestDeviceStatus, WGPUDevice d, WGPUStringView, void *self, void *done_) {
+            static_cast<TimedDevice *>(self)->device = d;
+            *static_cast<bool *>(done_) = true;
+        };
+        done = false;
+        on_device.userdata1 = this;
+        on_device.userdata2 = &done;
+        wgpuAdapterRequestDevice(adapter, &dd, on_device);
+        while (!done)
+            wgpuInstanceProcessEvents(instance);
+    }
+    ~TimedDevice() {
+        if (device)
+            wgpuDeviceRelease(device);
+        if (adapter)
+            wgpuAdapterRelease(adapter);
+        wgpuInstanceRelease(instance);
+    }
+    TimedDevice(const TimedDevice &) = delete;
+    TimedDevice &operator=(const TimedDevice &) = delete;
+};
+
+// What the frames of one renderer are drawn with: its device's wait and callbacks, and the target.
+struct CostScene {
+    WGPUDevice device = nullptr;
+    WGPUInstance instance = nullptr; // null: `dev` runs the callbacks
+    NativeDevice *dev = nullptr;
+    WGPUTextureView target = nullptr;
+    uint64_t drawn = 0; // frames, as the renderer's timings count them
+
+    void wait() const {
+        wgpuDevicePoll(device, true, nullptr);
+    }
+    void events() const {
+        if (instance)
+            wgpuInstanceProcessEvents(instance);
+        else
+            dev->process_events();
+    }
+};
+
+FrameCost one_frame(Renderer &r, CostScene &scene, int batch) {
+    using Clock = std::chrono::steady_clock;
+    FrameCost cost;
+    made = Made{};
+    const auto t0 = Clock::now();
+    for (int i = 0; i < batch; ++i)
+        r.render(scene.target, Stage::kSize, Stage::kSize);
+    const double rendered = ms_since(t0);
+    scene.wait();
+    cost.ms = ms_since(t0);
+    cost.made = made;
+    cost.submit_ms = made.submit_ms;
+    cost.encode_ms = rendered - made.submit_ms;
+    cost.wait_ms = cost.ms - rendered;
+    for (double *part : {&cost.ms, &cost.submit_ms, &cost.encode_ms, &cost.wait_ms})
+        *part /= batch;
+    cost.draws = r.stats().draw_calls;
+    scene.drawn += uint64_t(batch);
+    return cost;
+}
+
+// `frames` frames after a warm-up. `batch` 1: each is waited for before the next. More: so many are submitted before
+// waiting, which leaves the GPU little time to idle in; the times are then a frame's share of its batch.
+std::vector<FrameCost> time_frames(Renderer &r, CostScene &scene, int frames, int batch, bool timed) {
+    r.set_gpu_timing(timed ? 1 : 0);
+    std::vector<FrameCost> costs;
+    std::vector<double> warm;
+    for (int i = 0; i < std::max(20, frames / 10); i += batch)
+        warm.push_back(one_frame(r, scene, batch).ms);
+    std::sort(warm.begin(), warm.end());
+    const double usual = warm[warm.size() / 2];
+    const uint64_t first = scene.drawn + 1;
+    int slow_read = 0, typical_read = 0;
+    for (int i = 0; i < frames; i += batch) {
+        costs.push_back(one_frame(r, scene, batch));
+        FrameCost &cost = costs.back();
+        if (timed) {
+            scene.events();
+            const RenderStats st = r.stats(); // the timings of a frame come with a later one's
+            if (st.gpu_timing_frame >= first && st.gpu_timing_frame - first < costs.size()) {
+                FrameCost &then = costs[size_t(st.gpu_timing_frame - first)];
+                then.gpu_span_ms = st.gpu_span_ms;
+                then.passes.clear();
+                for (uint32_t p = 0; p < st.gpu_pass_count; ++p)
+                    then.passes.emplace_back(st.gpu_pass_names[p], st.gpu_pass_ms[p]);
+                then.counted = true;
+                then.triangles = st.triangles_drawn;
+                then.line_chunks = st.line_chunks_drawn;
+            }
+        } else if (int &read = cost.ms > 1.5 * usual ? slow_read : typical_read; read < 20) {
+            // What it drew, after the clock has stopped; of a few frames only, as reading it back is work too.
+            ++read;
+            bool done = false;
+            r.read_cull_stats([&](const RenderStats &st) {
+                cost.counted = true;
+                cost.triangles = st.triangles_drawn;
+                cost.line_chunks = st.line_chunks_drawn;
+                done = true;
+            });
+            while (!done)
+                scene.events();
+        }
+    }
+    r.set_gpu_timing(0);
+    return costs;
+}
+
+// Each state after the other. The presentation mode's are there only where the renderer has the mode, so the same
+// text measures a build without it.
+template <typename R> void measure_states(R &r, CostScene &scene, int frames, bool timed) {
+    auto measure = [&](const char *state) {
+        if (timed) {
+            print_frames(state, "waited for one by one, passes timed", time_frames(r, scene, frames, 1, true));
+            return;
+        }
+        print_frames(state, "waited for one by one", time_frames(r, scene, frames, 1, false));
+        print_frames(state, "8 submitted before each wait", time_frames(r, scene, frames, 8, false));
+    };
+    measure("mode never on");
+    if constexpr (requires { r.set_presentation_mode(true); }) {
+        const auto ocean_before = r.ocean();
+        const auto look_before = r.appearance();
+        auto ocean = ocean_before;
+        auto look = look_before;
+        ocean.enabled = true;
+        look.realistic = look.shadows = true;
+        r.set_ocean(ocean);
+        r.set_appearance(look);
+        r.set_presentation_mode(true);
+        measure("mode on");
+        r.set_presentation_mode(false);
+        measure("mode on, then off");
+        r.set_ocean(ocean_before);
+        r.set_appearance(look_before);
+    }
+}
+
+void measure_cost(NativeDevice &dev, Stage &s, const Bytes &glb, const GlbOptions &options, int frames) {
+    CostScene scene{dev.device(), nullptr, &dev, s.target.view()};
+    s.draw();
+    measure_states(s.r, scene, frames, false);
+
+    // Once more with the passes timed, which costs time itself: on a device of its own, as `dev` has no timestamps.
+    WGPUBackendType backend = WGPUBackendType_Undefined;
+    const std::string &name = dev.info().backend;
+    for (const auto &[text, type] :
+         {std::pair{"vulkan", WGPUBackendType_Vulkan}, std::pair{"dx12", WGPUBackendType_D3D12},
+          std::pair{"metal", WGPUBackendType_Metal}, std::pair{"gl", WGPUBackendType_OpenGL},
+          std::pair{"gles", WGPUBackendType_OpenGLES}})
+        if (name == text)
+            backend = type;
+    const TimedDevice timed(backend);
+    if (!timed.device) {
+        std::printf("cost: this adapter does not time passes\n");
+        return;
+    }
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.size = {Stage::kSize, Stage::kSize, 1};
+    td.format = OffscreenTarget::kFormat;
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
+    const TextureRef target(wgpuDeviceCreateTexture(timed.device, &td));
+    const TextureViewRef view(wgpuTextureCreateView(target.get(), nullptr));
+    {
+        Renderer r(timed.device, OffscreenTarget::kFormat);
+        load_glb_bytes(r, glb, options);
+        r.set_background(10 / 255.0f, 20 / 255.0f, 30 / 255.0f);
+        r.set_camera(s.persp_view.data(), s.persp_proj.data(), false);
+        CostScene own{timed.device, timed.instance, nullptr, view.get()};
+        measure_states(r, own, frames, true);
+    }
+    wgpuDevicePoll(timed.device, true, nullptr);
+}
+
 // What a frame and a load cost, so that neither grows unnoticed: a model of 180 224 parts with its feature edges,
 // seen whole, is drawn with the triangles and the edges in view only, the edges as plain lines; and loading four
 // times the parts takes about four times as long. Counted where it can be (RenderStats), so it holds on any
 // adapter; the times are compared with each other, never with a number of milliseconds.
 void test_cost(NativeDevice &dev) {
     using Clock = std::chrono::steady_clock;
-    auto ms_since = [](Clock::time_point t0) {
-        return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-    };
     GlbOptions options;
     options.feature_edge_angle_deg = 30.0f;
     options.section_caps = true;
@@ -1620,11 +2020,7 @@ void test_cost(NativeDevice &dev) {
         const double without = frame_ms();
         hidden.flags &= ~uint32_t(kHidden);
         s.r.set_instance(edges->instance, hidden);
-        std::string name = dev.info().device + " " + dev.info().description;
-        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-        bool software = false;
-        for (const char *word : {"llvmpipe", "lavapipe", "swiftshader", "softpipe", "warp", "basic render"})
-            software |= name.find(word) != std::string::npos;
+        const bool software = adapter_type(dev) == WGPUAdapterType_CPU;
         std::printf("cost: a frame takes %.2f ms with the edges, %.2f ms without (x%.2f)%s\n", with, without,
                     with / without, software ? ", on a software adapter: not checked" : "");
         if (!software)
@@ -1634,6 +2030,8 @@ void test_cost(NativeDevice &dev) {
         std::printf("cost: and %.2f ms with no far edge chunks\n", frame_ms());
         s.r.set_edge_lod(48);
     }
+    if (const int frames = env_int("ADACPP_TEST_COST_FRAMES"); frames > 0)
+        measure_cost(dev, s, glb, options, frames);
 
     // Close on a corner of it: what is out of view is not drawn, edges included, though they are strips here.
     s.perspective(2000, 3, kViewNear, kViewFar);
@@ -2771,54 +3169,136 @@ void test_orange_peel(NativeDevice &dev) {
     CHECK(sum_abs_diff(far_on, far_off) <= 2);
 }
 
-// Unpainted/bare steel (shaders.h's realistic_surface, its `bare_steel_like` term): a base colour close to
-// grey AND dark, a mill-scale tone, reads a clear rust cast even with no waterline or underside nearby at all
-// (both plates here are far from the camera too, isolating this from the close-range seam/chip/unevenness
-// terms). An ordinary bright, saturated paint colour at the very same position is not mistaken for it. The steel
-// colour below is linear, as every colour without kVertexColorsSrgb is: sRGB #767a78 is (0.181, 0.195, 0.188) there,
-// not the (0.463, 0.478, 0.471) its hex digits read as, which would be far too light for the term.
+// Unpainted/bare steel (presentation_shaders.h's realistic_surface, its `bare_steel_like` term): a base colour close
+// to grey AND dark, a mill-scale tone, reads a clear rust cast even with no waterline or underside nearby at all (the
+// plates here are ~200 m from the camera too, isolating this from the close-range seam/chip/unevenness terms). An
+// ordinary bright, saturated paint at the same height is not mistaken for it. The steel colour below is linear, as
+// every colour without kVertexColorsSrgb is: sRGB #767a78 is (0.181, 0.195, 0.188) there, not the (0.463, 0.478,
+// 0.471) its hex digits read as, which would be far too light for the term.
+//
+// What the paint does show is the streaks: `weather` is at most 0.15 here and darkens the colour by half of itself. How
+// much of that a point gets hangs on the plate's own phase, a hash of where the plate is, so the test must hold for
+// every value of it: the paint may darken by anything between nothing and that bound, all channels alike. A change of
+// hue is what the rust would bring. The plates stand at several places, for as many phases.
 void test_weathering_unpainted_steel(NativeDevice &dev) {
+    constexpr float kStreak = 0.15f, kDarkening = 0.5f; // realistic_surface: streak * 0.15, 1 - weather * 0.5
+    constexpr float kDarkest = 1.0f - kStreak * kDarkening;
+    auto linear = [](int v) {
+        const float c = float(v) / 255.0f;
+        return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    };
+    auto srgb = [](float c) {
+        return 255.0f * (c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+    };
     Stage s(dev, -4, 4, -4, 4);
     s.r.set_presentation_mode(true);
-    // A real (not clipped-away) ~200 m view: the default orthographic Stage's own far plane (100) would
-    // clip geometry this far out, so this test uses a perspective one instead, wide enough that
-    // kViewFar (50 km) leaves it comfortably visible.
-    s.perspective(10, 30, kViewNear, kViewFar);
-    s.plane_z = -190.0f;
-    const uint32_t steel = add_rect(s.r, -3.9f, -3.9f, -0.1f, 3.9f, -190.0f, {0.1812f, 0.1946f, 0.1878f, 1}, 0);
-    const uint32_t paint = add_rect(s.r, 0.1f, -3.9f, 3.9f, 3.9f, -190.0f, {0.95f, 0.75f, 0.05f, 1}, 0);
-    for (uint32_t id : {steel, paint}) {
-        InstanceDesc d = s.r.instance_desc(id);
-        d.metalness = 0.0f;
-        d.roughness = 0.5f;
-        s.r.set_instance(id, d);
-    }
     s.r.set_lighting(0.6f, 1.0f);
     AppearanceDesc ap;
     ap.realistic = true;
     ap.jitter_strength = 0.0f;
     ap.orange_peel_strength = 0.0f; // a separate fine normal perturbation (see test_orange_peel); isolated here
     ap.waterline_z = -1000.0f;
+    int least = 255, most = 0; // how much darker the paint's red got, over the places
+    for (const float z : {-190.0f, -190.5f, -191.0f, -192.25f, -195.0f, -200.0f, -203.7f, -210.0f}) {
+        // A real (not clipped-away) ~200 m view: the default orthographic Stage's own far plane (100) would
+        // clip geometry this far out, so this test uses a perspective one instead, wide enough that
+        // kViewFar (50 km) leaves it comfortably visible.
+        s.perspective(10, 30, kViewNear, kViewFar);
+        s.plane_z = z;
+        const uint32_t steel = add_rect(s.r, -3.9f, -3.9f, -0.1f, 3.9f, z, {0.1812f, 0.1946f, 0.1878f, 1}, 0);
+        const uint32_t paint = add_rect(s.r, 0.1f, -3.9f, 3.9f, 3.9f, z, {0.95f, 0.75f, 0.05f, 1}, 0);
+        for (uint32_t id : {steel, paint}) {
+            InstanceDesc d = s.r.instance_desc(id);
+            d.metalness = 0.0f;
+            d.roughness = 0.5f;
+            s.r.set_instance(id, d);
+        }
+        ap.weathering_strength = 0.0f;
+        s.r.set_appearance(ap);
+        s.draw();
+        const auto steel_off = s.at(-2.0f, 0.0f);
+        const auto paint_off = s.at(2.0f, 0.0f);
 
+        ap.weathering_strength = 1.0f;
+        s.r.set_appearance(ap);
+        s.draw();
+        const auto steel_on = s.at(-2.0f, 0.0f);
+        const auto paint_on = s.at(2.0f, 0.0f);
+        s.r.remove_instance(steel);
+        s.r.remove_instance(paint);
+
+        // Rust (0.35, 0.19, 0.09) is a touch darker than this near-grey steel in red, clearly darker in green
+        // and darkest of all in blue -- so mixing toward it widens red-over-blue into a clear warm cast, even
+        // though every channel itself drops a little (this is a stain, not a brightening).
+        CHECK(steel_on[0] - steel_on[2] > steel_off[0] - steel_off[2] + 15);
+        CHECK(steel_on[0] > steel_on[2] + 10); // red over blue: a warm cast, not just a darkening
+
+        // The paint: darker by no more than the streaks can make it, and never lighter. One level for the rounding
+        // to 8 bits of each of the two colours, one for the highlight, which the streaks make a little rougher.
+        for (int k = 0; k < 3; ++k) {
+            CHECK(float(paint_on[k]) >= srgb(linear(paint_off[k]) * kDarkest) - 3.0f);
+            CHECK(paint_on[k] <= paint_off[k] + 2);
+        }
+        // Its hue: what red became, green and blue became too.
+        const float kept = linear(paint_on[0]) / linear(paint_off[0]);
+        CHECK(std::abs(float(paint_on[1]) - srgb(linear(paint_off[1]) * kept)) <= 2.0f);
+        CHECK(std::abs(float(paint_on[2]) - srgb(linear(paint_off[2]) * kept)) <= 2.0f);
+        least = std::min(least, paint_off[0] - paint_on[0]);
+        most = std::max(most, paint_off[0] - paint_on[0]);
+    }
+    CHECK(most > least); // the places do have phases of their own
+}
+
+// The pattern on a surface hangs on where it is, not on how its position was rounded: plates at whole-metre heights,
+// near enough to show patches, grain, chips and seams, look the same when they are one float step higher or lower. (A
+// height like that is where a cell border would be, were the cells not moved off it.)
+void test_weathering_ignores_rounding(NativeDevice &dev) {
+    Stage s(dev, -4, 4, -4, 4);
+    s.r.set_presentation_mode(true);
+    s.r.set_lighting(0.6f, 1.0f);
+    AppearanceDesc ap;
+    ap.realistic = true;
+    ap.jitter_strength = 1.0f;
+    ap.weathering_strength = 1.0f;
+    ap.orange_peel_strength = 0.0f;
+    ap.shadows = false;
+    ap.waterline_z = -1000.0f;
+    s.r.set_appearance(ap);
+    for (const float z : {7.0f, 2.0f, -3.0f}) {
+        std::vector<uint8_t> images[3];
+        for (int step : {0, 1, 2}) {
+            const float at = step == 0 ? z : std::nextafter(z, step == 1 ? 1e6f : -1e6f);
+            const uint32_t steel = add_rect(s.r, -3.9f, -3.9f, -0.1f, 3.9f, at, {0.1812f, 0.1946f, 0.1878f, 1}, 0);
+            const uint32_t paint = add_rect(s.r, 0.1f, -3.9f, 3.9f, 3.9f, at, {0.95f, 0.75f, 0.05f, 1}, 0);
+            s.draw();
+            images[step] = s.image;
+            s.r.remove_instance(steel);
+            s.r.remove_instance(paint);
+        }
+        for (int step : {1, 2}) {
+            size_t other = 0; // pixels that look different: one on a cell's edge within the plate may go either way
+            for (size_t p = 0; p < images[0].size(); p += 4) {
+                int apart = 0;
+                for (size_t k = 0; k < 3; ++k)
+                    apart = std::max(apart, std::abs(int(images[0][p + k]) - int(images[step][p + k])));
+                other += apart > 2;
+            }
+            CHECK(other < size_t(Stage::kSize) * Stage::kSize / 200);
+        }
+    }
+    // Plates a fraction of a metre apart, in the same cell of any coarser grid, still have looks of their own.
+    std::vector<int> reds;
     ap.weathering_strength = 0.0f;
     s.r.set_appearance(ap);
-    s.draw();
-    const auto steel_off = s.at(-2.0f, 0.0f);
-    const auto paint_off = s.at(2.0f, 0.0f);
-
-    ap.weathering_strength = 1.0f;
-    s.r.set_appearance(ap);
-    s.draw();
-    const auto steel_on = s.at(-2.0f, 0.0f);
-    const auto paint_on = s.at(2.0f, 0.0f);
-
-    // Rust (0.35, 0.19, 0.09) is a touch darker than this near-grey steel in red, clearly darker in green
-    // and darkest of all in blue -- so mixing toward it widens red-over-blue into a clear warm cast, even
-    // though every channel itself drops a little (this is a stain, not a brightening).
-    CHECK(steel_on[0] - steel_on[2] > steel_off[0] - steel_off[2] + 15);
-    CHECK(steel_on[0] > steel_on[2] + 10);            // red over blue: a warm cast, not just a darkening
-    CHECK(std::abs(paint_on[0] - paint_off[0]) <= 4); // the bright paint is not pulled toward rust the same way
-    CHECK(std::abs(paint_on[2] - paint_off[2]) <= 4);
+    for (int k = 0; k < 12; ++k) {
+        const float x = 0.05f * float(k);
+        const uint32_t id = add_rect(s.r, x - 2, -2, x + 2, 2, 1.0f, {0.5f, 0.5f, 0.5f, 1}, 0);
+        s.draw();
+        reds.push_back(s.at(0, 0)[0]);
+        s.r.remove_instance(id);
+    }
+    std::sort(reds.begin(), reds.end());
+    CHECK(std::unique(reds.begin(), reds.end()) - reds.begin() >= 5);
 }
 
 // Sun shadows (effects.h AppearanceDesc::shadows / renderer.cpp's cascaded shadow maps): a raised plate
@@ -3376,75 +3856,141 @@ void test_shared_device_and_opt(NativeDevice &dev) {
     }
 }
 
+const char *type_name(WGPUAdapterType type) {
+    switch (type) {
+    case WGPUAdapterType_DiscreteGPU:
+        return "discrete GPU";
+    case WGPUAdapterType_IntegratedGPU:
+        return "integrated GPU";
+    case WGPUAdapterType_CPU:
+        return "CPU";
+    default:
+        return "unknown";
+    }
+}
+
+void print_adapter(const NativeDevice &dev) {
+    const AdapterInfo &info = dev.info();
+    std::printf("adapter: %s (%s)\n", info.device.c_str(), info.backend.c_str());
+    std::printf("vendor: %s, type: %s, driver: %s\n", info.vendor.c_str(), type_name(adapter_type(dev)),
+                info.description.c_str());
+}
+
+// With ADACPP_TEST_REQUIRE_GPU: whether `dev` is a graphics card's, on the backend asked for. Says so if not.
+bool is_wanted_gpu(const NativeDevice &dev, const std::string &backend) {
+    const std::string &got = dev.info().backend;
+    if (adapter_type(dev) == WGPUAdapterType_CPU) {
+        std::printf("FAILED: a GPU is required, and %s is a software adapter\n", dev.info().device.c_str());
+        return false;
+    }
+    if (backend != "auto" && got != backend && !(backend == "gl" && got == "gles")) {
+        std::printf("FAILED: the backend asked for is %s, this one is %s\n", backend.c_str(), got.c_str());
+        return false;
+    }
+    return true;
+}
+
+// Runs one test and prints a line on how it went.
+template <typename Test> void run(const char *name, Test &&test) {
+    const int checks_before = checks, failures_before = failures;
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+        test();
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "FAILED: %s threw: %s\n", name, e.what());
+        ++checks;
+        ++failures;
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const int failed = failures - failures_before;
+    std::printf("%s: %s, %d checks, %d failed, %.2f s\n", name, failed ? "failed" : "passed", checks - checks_before,
+                failed, seconds);
+}
+
 } // namespace
 
 int main() {
+    // Each line is written at once: what was printed is there when the program is killed on a time-out.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const std::string backend = env_text("ADACPP_TEST_BACKEND", "auto");
+    const std::string require = env_text("ADACPP_TEST_REQUIRE_GPU", "0");
+    const bool require_gpu = require != "0";
+    if (backend != "auto" && backend != "vulkan" && backend != "dx12" && backend != "gl" && backend != "metal") {
+        std::printf("FAILED: ADACPP_TEST_BACKEND is \"%s\", not auto, vulkan, dx12, gl or metal\n", backend.c_str());
+        return 1;
+    }
     std::unique_ptr<NativeDevice> dev;
     try {
-        dev = std::make_unique<NativeDevice>();
+        dev = std::make_unique<NativeDevice>(backend);
     } catch (const std::exception &e) {
-        std::printf("SKIPPED: no adapter to draw with (%s)\n", e.what());
-        return 77;
+        std::printf("%s: no adapter to draw with (%s)\n", require_gpu ? "FAILED" : "SKIPPED", e.what());
+        return require_gpu ? 1 : 77;
     }
-    std::printf("adapter: %s (%s)\n", dev->info().device.c_str(), dev->info().backend.c_str());
-    test_animation(*dev);
-    test_feature_edge_objects(*dev);
-    test_offset(*dev);
+    print_adapter(*dev);
+    if (require_gpu && !is_wanted_gpu(*dev, backend))
+        return 1;
+    run("test_animation", [&] { test_animation(*dev); });
+    run("test_feature_edge_objects", [&] { test_feature_edge_objects(*dev); });
+    run("test_offset", [&] { test_offset(*dev); });
 #ifdef ADACPP_RENDER_DRACO
-    test_draco(*dev);
+    run("test_draco", [&] { test_draco(*dev); });
 #else
     std::printf("built without Draco: its test is skipped\n");
 #endif
-    test_quads(*dev);
-    test_depth_far(*dev);
-    test_edges_on_faces(*dev);
-    test_edges_under_plate(*dev);
-    test_edges_stay_put(*dev);
-    test_overlay_under_plate(*dev);
-    test_occlusion(*dev);
-    test_line_culling(*dev);
-    test_cost(*dev);
-    test_prepared(*dev);
-    test_section_caps(*dev);
-    test_glb_caps(*dev);
-    test_underlay(*dev, false);
-    test_transparency(*dev);
-    test_lit_overlay(*dev);
-    test_srgb_vertex_colors(*dev);
-    test_pick_snap(*dev);
-    test_hdr_target(*dev);
-    test_emissive(*dev);
-    test_point_lights(*dev);
-    test_segment_finish(*dev);
-    test_steel_material(*dev);
-    test_steel_material_unpainted_overrides_heuristic(*dev);
-    test_environment(*dev);
-    test_appearance(*dev);
-    test_weathering_detail(*dev);
-    test_orange_peel(*dev);
-    test_weathering_unpainted_steel(*dev);
-    test_shadows(*dev);
-    test_shadows_empty_scene(*dev);
-    test_shadows_after_the_instance_buffer_grows(*dev);
-    test_shadow_casters_are_opaque(*dev);
-    test_highlight_wins_over_steel_material(*dev);
-    test_steel_material_index_past_the_table(*dev);
-    test_cut_parts_cast_no_shadow(*dev);
-    test_lighting_presets(*dev);
-    test_bloom(*dev);
-    test_particles(*dev);
-    test_glb_effects(*dev);
-    test_shared_device_and_opt(*dev);
+    run("test_quads", [&] { test_quads(*dev); });
+    run("test_depth_far", [&] { test_depth_far(*dev); });
+    run("test_edges_on_faces", [&] { test_edges_on_faces(*dev); });
+    run("test_edges_under_plate", [&] { test_edges_under_plate(*dev); });
+    run("test_edges_stay_put", [&] { test_edges_stay_put(*dev); });
+    run("test_overlay_under_plate", [&] { test_overlay_under_plate(*dev); });
+    run("test_occlusion", [&] { test_occlusion(*dev); });
+    run("test_line_culling", [&] { test_line_culling(*dev); });
+    run("test_cost", [&] { test_cost(*dev); });
+    run("test_prepared", [&] { test_prepared(*dev); });
+    run("test_section_caps", [&] { test_section_caps(*dev); });
+    run("test_glb_caps", [&] { test_glb_caps(*dev); });
+    run("test_underlay", [&] { test_underlay(*dev, false); });
+    run("test_transparency", [&] { test_transparency(*dev); });
+    run("test_lit_overlay", [&] { test_lit_overlay(*dev); });
+    run("test_srgb_vertex_colors", [&] { test_srgb_vertex_colors(*dev); });
+    run("test_pick_snap", [&] { test_pick_snap(*dev); });
+    run("test_hdr_target", [&] { test_hdr_target(*dev); });
+    run("test_emissive", [&] { test_emissive(*dev); });
+    run("test_point_lights", [&] { test_point_lights(*dev); });
+    run("test_segment_finish", [&] { test_segment_finish(*dev); });
+    run("test_steel_material", [&] { test_steel_material(*dev); });
+    run("test_steel_material_unpainted_overrides_heuristic",
+        [&] { test_steel_material_unpainted_overrides_heuristic(*dev); });
+    run("test_environment", [&] { test_environment(*dev); });
+    run("test_appearance", [&] { test_appearance(*dev); });
+    run("test_weathering_detail", [&] { test_weathering_detail(*dev); });
+    run("test_orange_peel", [&] { test_orange_peel(*dev); });
+    run("test_weathering_unpainted_steel", [&] { test_weathering_unpainted_steel(*dev); });
+    run("test_weathering_ignores_rounding", [&] { test_weathering_ignores_rounding(*dev); });
+    run("test_shadows", [&] { test_shadows(*dev); });
+    run("test_shadows_empty_scene", [&] { test_shadows_empty_scene(*dev); });
+    run("test_shadows_after_the_instance_buffer_grows", [&] { test_shadows_after_the_instance_buffer_grows(*dev); });
+    run("test_shadow_casters_are_opaque", [&] { test_shadow_casters_are_opaque(*dev); });
+    run("test_highlight_wins_over_steel_material", [&] { test_highlight_wins_over_steel_material(*dev); });
+    run("test_steel_material_index_past_the_table", [&] { test_steel_material_index_past_the_table(*dev); });
+    run("test_cut_parts_cast_no_shadow", [&] { test_cut_parts_cast_no_shadow(*dev); });
+    run("test_lighting_presets", [&] { test_lighting_presets(*dev); });
+    run("test_bloom", [&] { test_bloom(*dev); });
+    run("test_particles", [&] { test_particles(*dev); });
+    run("test_glb_effects", [&] { test_glb_effects(*dev); });
+    run("test_shared_device_and_opt", [&] { test_shared_device_and_opt(*dev); });
     {
         // A device without depth32float-stencil8 (a browser's, unless asked for): caps on 24-bit depth + stencil.
-        NativeDevice plain("auto", false);
+        NativeDevice plain(backend, false);
+        if (require_gpu && !is_wanted_gpu(plain, backend))
+            return 1;
         std::printf("depth32float-stencil8: %s, without asking: %s\n",
                     wgpuDeviceHasFeature(dev->device(), WGPUFeatureName_Depth32FloatStencil8) ? "yes" : "no",
                     wgpuDeviceHasFeature(plain.device(), WGPUFeatureName_Depth32FloatStencil8) ? "yes" : "no");
-        test_section_caps(plain);
-        test_glb_caps(plain);
-        test_edges_under_plate(plain);
-        test_underlay(plain, true);
+        run("test_section_caps (plain device)", [&] { test_section_caps(plain); });
+        run("test_glb_caps (plain device)", [&] { test_glb_caps(plain); });
+        run("test_edges_under_plate (plain device)", [&] { test_edges_under_plate(plain); });
+        run("test_underlay (plain device)", [&] { test_underlay(plain, true); });
     }
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

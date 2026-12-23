@@ -377,12 +377,20 @@ else()
     )
         enable_testing()
         set(ADACPP_RENDER_WRAPPED_CALLS
+            wgpuAdapterRequestDevice
             wgpuBindGroupLayoutAddRef
             wgpuBindGroupLayoutRelease
             wgpuBindGroupRelease
+            wgpuBufferMapAsync
             wgpuBufferRelease
             wgpuCommandEncoderBeginComputePass
             wgpuCommandEncoderBeginRenderPass
+            wgpuCommandEncoderCopyBufferToBuffer
+            wgpuCommandEncoderCopyTextureToBuffer
+            wgpuCommandEncoderResolveQuerySet
+            wgpuComputePassEncoderDispatchWorkgroups
+            wgpuComputePassEncoderSetBindGroup
+            wgpuComputePassEncoderSetPipeline
             wgpuComputePipelineGetBindGroupLayout
             wgpuComputePipelineRelease
             wgpuDeviceCreateBindGroup
@@ -390,6 +398,7 @@ else()
             wgpuDeviceCreateBuffer
             wgpuDeviceCreateComputePipeline
             wgpuDeviceCreatePipelineLayout
+            wgpuDeviceCreateQuerySet
             wgpuDeviceCreateRenderPipeline
             wgpuDeviceCreateSampler
             wgpuDeviceCreateShaderModule
@@ -399,9 +408,12 @@ else()
             wgpuQueueWriteBuffer
             wgpuQueueWriteTexture
             wgpuRenderPassEncoderDraw
+            wgpuRenderPassEncoderDrawIndexed
             wgpuRenderPassEncoderDrawIndirect
             wgpuRenderPassEncoderSetBindGroup
+            wgpuRenderPassEncoderSetIndexBuffer
             wgpuRenderPassEncoderSetPipeline
+            wgpuRenderPassEncoderSetVertexBuffer
             wgpuRenderPipelineRelease
             wgpuSamplerRelease
             wgpuShaderModuleRelease

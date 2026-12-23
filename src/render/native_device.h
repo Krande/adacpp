@@ -13,6 +13,7 @@ namespace adacpp::render {
 
 struct AdapterInfo {
     std::string vendor, architecture, device, description, backend;
+    WGPUAdapterType type = WGPUAdapterType_Unknown; // WGPUAdapterType_CPU: a software adapter
 };
 
 class NativeDevice {
