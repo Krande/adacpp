@@ -5,6 +5,7 @@
 // for the sibling pattern.
 //
 // Contents (moved verbatim; `static` → `inline` for the header):
+//   shared:    *_header_last_id (the ids a header reserves; the unit it declares: length_unit.h)
 //   STEP→IFC:  IfcPath, emit_solid_ifc, emit_spatial_tree, ifc_length_unit_line, ifc_header_block,
 //              write_ifc_file_impl
 //   IFC→STEP:  step_header_block, emit_solid_step, IfcPath2, emit_step_assembly_tree,
@@ -27,6 +28,7 @@
 #include "../cadit/step/step_reader.h"
 #include "../geom/neutral/ngeom_decode.h"
 #include "../geom/neutral/ngeom_profile.h"
+#include "length_unit.h"
 #include "mem_tune.h"
 #include "scope_guards.h"
 #include "ifc_emit.h"
@@ -180,31 +182,39 @@ inline void emit_spatial_tree(std::string &out, const std::function<long()> &nex
     }
 }
 
-// Shared IFC header + spatial block (ids #1..#13). schema = "IFC4X3_ADD2" | "IFC4".
-// The #7 length-unit line for the header. ng:: geometry is kept in the file's NATIVE units (the
-// mesh/glb path scales by unit_scale at bake time; the IFC writer emits native coords), so declare
-// the matching unit. unit_scale = metres per file-unit. SI prefixes cover m/mm/cm/dm/km/µm (≈ every
-// real STEP file); a non-SI scale (e.g. inch 0.0254) keeps METRE (no regression — was always METRE)
-// and is logged by the caller. Stays a SINGLE entity at #7 so the fixed #1..#13 header id layout holds.
-inline std::string ifc_length_unit_line(double unit_scale) {
-    auto close = [](double a, double b) { return std::abs(a - b) <= 1e-9 * std::max(1.0, std::abs(b)); };
-    const char *prefix = nullptr; // null => plain METRE
-    if (close(unit_scale, 1e-3))
-        prefix = ".MILLI.";
-    else if (close(unit_scale, 1e-2))
-        prefix = ".CENTI.";
-    else if (close(unit_scale, 1e-1))
-        prefix = ".DECI.";
-    else if (close(unit_scale, 1e3))
-        prefix = ".KILO.";
-    else if (close(unit_scale, 1e-6))
-        prefix = ".MICRO.";
-    std::string pf = prefix ? prefix : "$";
-    // #5 is the plane angle unit (radians; ifc_header_block): without one a reader may take
-    // IfcRevolvedAreaSolid.Angle in degrees, and a pipe elbow then sweeps the wrong way.
-    return "#7=IFCSIUNIT(*,.LENGTHUNIT.," + pf + ",.METRE.);\n#8=IFCUNITASSIGNMENT((#7,#5));\n";
+using adacpp::units::exact_real;
+using adacpp::units::length_unit;
+using adacpp::units::LengthUnit;
+
+// The last id a header reserves: a writer's own ids start above it, and the parallel writers leave
+// references up to it alone when they renumber (their K). #1..#13 are the header block; a
+// conversion-based length unit takes three more, so an SI file's ids don't depend on it.
+//   IFC:  #14..#16 the conversion-based unit's records.
+//   STEP: #14..#18 the assembly root of shared prototypes (`shared_root`: the writer may write one),
+//         #19..#21 the conversion-based unit's records, whether or not there is such a root.
+inline long ifc_header_last_id(double unit_scale) {
+    return length_unit(unit_scale).conversion ? 16 : 13;
+}
+inline long step_header_last_id(double unit_scale, bool shared_root) {
+    return length_unit(unit_scale).conversion ? 21 : shared_root ? 18 : 13;
 }
 
+// The #7 length unit and the #8 unit assignment of the IFC header (+ #14..#16, see ifc_header_last_id).
+inline std::string ifc_length_unit_line(double unit_scale) {
+    const LengthUnit u = length_unit(unit_scale);
+    std::string b;
+    if (u.conversion)
+        b += "#14=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);\n#15=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+             "#16=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(" +
+             exact_real(u.factor) + "),#15);\n#7=IFCCONVERSIONBASEDUNIT(#14,.LENGTHUNIT.,'" + u.ifc_name + "',#16);\n";
+    else
+        b += std::string("#7=IFCSIUNIT(*,.LENGTHUNIT.,") + u.si_prefix + ",.METRE.);\n";
+    // #5 is the plane angle unit (radians; ifc_header_block): without one a reader may take
+    // IfcRevolvedAreaSolid.Angle in degrees, and a pipe elbow then sweeps the wrong way.
+    return b + "#8=IFCUNITASSIGNMENT((#7,#5));\n";
+}
+
+// Shared IFC header + spatial block (ids #1..ifc_header_last_id). schema = "IFC4X3_ADD2" | "IFC4".
 inline std::string ifc_header_block(const std::string &schema, double unit_scale) {
     using adacpp::ifc_emit::ifc_guid;
     std::string b;
@@ -213,7 +223,7 @@ inline std::string ifc_header_block(const std::string &schema, double unit_scale
     // Generic, domain-neutral spatial hierarchy: IfcProject -> a root IfcSpatialZone (#12), aggregated
     // by IfcRelAggregates (#13). Assembly-path levels become nested IfcSpatialZones under #12 and the
     // leaf elements are contained in their deepest zone (emit_spatial_tree). No building semantics.
-    // Reserved header ids #1..#13 (K) — keep in sync with the parallel writer's K + renumber threshold.
+    // Reserved header ids: keep in sync with ifc_header_last_id.
     b += "#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCDIRECTION((0.,0.,1.));\n#3=IFCDIRECTION((1.,0.,0.));\n"
          "#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);\n#5=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);\n"
          "#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n";
@@ -281,21 +291,11 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
     return fs;
 }
 
-// AP242 STEP header + shared context block (ids #1..#13). unit_scale -> SI length prefix (matches the
-// IFC writer's mapping). K=13 reserved.
+// AP242 STEP header + shared context block (ids #1..#13, and #19..#21 for a conversion-based length
+// unit: see step_header_last_id). The #8 uncertainty is a length in unit #5, so it is 1e-6 of the unit
+// the coordinates are in, whichever that is.
 inline std::string step_header_block(double unit_scale) {
-    auto close = [](double a, double b) { return std::abs(a - b) <= 1e-9 * std::max(1.0, std::abs(b)); };
-    const char *prefix = "$"; // plain METRE
-    if (close(unit_scale, 1e-3))
-        prefix = ".MILLI.";
-    else if (close(unit_scale, 1e-2))
-        prefix = ".CENTI.";
-    else if (close(unit_scale, 1e-1))
-        prefix = ".DECI.";
-    else if (close(unit_scale, 1e3))
-        prefix = ".KILO.";
-    else if (close(unit_scale, 1e-6))
-        prefix = ".MICRO.";
+    const LengthUnit u = length_unit(unit_scale);
     std::string b;
     b += "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('adacpp native STEP->STEP'),'2;1');\n";
     b += "FILE_NAME('','',(''),(''),'adacpp','','');\n";
@@ -305,7 +305,13 @@ inline std::string step_header_block(double unit_scale) {
     b += "#2=APPLICATION_PROTOCOL_DEFINITION('international standard',"
          "'ap242_managed_model_based_3d_engineering_mim_lf',2014,#1);\n";
     b += "#3=PRODUCT_CONTEXT('',#1,'mechanical');\n#4=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n";
-    b += "#5=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(" + std::string(prefix) + ",.METRE.));\n";
+    if (u.conversion)
+        b += "#19=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n#20=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));\n"
+             "#21=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(" +
+             exact_real(u.factor) + "),#20);\n#5=(CONVERSION_BASED_UNIT('" + u.step_name +
+             "',#21)LENGTH_UNIT()NAMED_UNIT(#19));\n";
+    else
+        b += std::string("#5=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(") + u.si_prefix + ",.METRE.));\n";
     b += "#6=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n";
     b += "#7=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n";
     b += "#8=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#5,'distance_accuracy_value','edge/vertex');\n";
@@ -663,7 +669,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_
     buf.reserve(1 << 22);
     std::string hdr = step_header_block(fs.unit_scale);
     std::fwrite(hdr.data(), 1, hdr.size(), fp);
-    long nid = 13; // continue after the shared header block
+    long nid = step_header_last_id(fs.unit_scale, false); // continue after the shared header block
     auto flush = [&](bool force) {
         if (buf.size() >= (4u << 20) || force) {
             std::fwrite(buf.data(), 1, buf.size(), fp);
