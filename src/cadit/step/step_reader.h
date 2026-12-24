@@ -274,7 +274,12 @@ public:
             return si;
         }
         ::madvise(m, si.fsize_, MADV_SEQUENTIAL);
-        si.scan(std::string_view((const char *) m, si.fsize_), m); // free-behind during the scan
+        try {
+            si.scan(std::string_view((const char *) m, si.fsize_), m); // free-behind during the scan
+        } catch (...) {
+            ::munmap(m, si.fsize_);
+            throw;
+        }
         ::munmap(m, si.fsize_);
         return si;
     }
@@ -1206,11 +1211,15 @@ private:
                 return nullptr;
             Parsed &slot = parse_cache_[id]; // stable node: bytes + inst stay put
             slot.bytes.assign(stmt.data(), stmt.size());
-            if (!parse_statement(slot.bytes, slot.inst)) {
+            try {
+                if (parse_statement(slot.bytes, slot.inst))
+                    return &slot.inst; // inst's string_views point into the owned slot.bytes
+            } catch (...) {            // the next lookup must fail too, not find half a record
                 parse_cache_.erase(id);
-                return nullptr;
+                throw;
             }
-            return &slot.inst; // inst's string_views point into the owned slot.bytes
+            parse_cache_.erase(id);
+            return nullptr;
         }
         auto it = m_->find(id);
         return it == m_->end() ? nullptr : it->second;

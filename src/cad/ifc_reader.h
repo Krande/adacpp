@@ -1693,9 +1693,14 @@ private:
             return nullptr;
         auto &slot = cache_[id];
         slot.first.assign(stmt.data(), stmt.size());
-        if (!adacpp::step::parse_statement(slot.first, slot.second)) {
+        try {
+            if (!adacpp::step::parse_statement(slot.first, slot.second)) {
+                cache_.erase(id);
+                return nullptr;
+            }
+        } catch (...) { // the next lookup must fail too, not find half a record
             cache_.erase(id);
-            return nullptr;
+            throw;
         }
         if (bound_cache_)
             recent_.push_back(id); // evictable by an enclosing iter_faces_bounded
