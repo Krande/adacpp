@@ -4428,7 +4428,8 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
             roots[i] = cost[i].second;
     }
     prof.phase("lpt_order");
-    const long K = 13; // ids #1..#13 are the shared header block (Project + root IfcSpatialZone + rel)
+    // ids #1..#K are the shared header block (units, Project + root IfcSpatialZone + rel)
+    const long K = ifc_header_last_id(fs.unit_scale);
     // Robust global id allocation: each solid is emitted with LOCAL ids (1..n), then a contiguous
     // block of n ids is reserved atomically and the solid's text is renumbered by the block base.
     // No STRIDE guessing, no overflow, compact ids — correct regardless of per-face entity counts.
@@ -4624,9 +4625,10 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
     // the world SHAPE_REPRESENTATION (its item list is only known after all lanes ran, so the
     // record itself is written at assemble time — forward references are legal SPF). Ids <= K are
     // protected from renumbering, so reserve them only when instancing can actually occur; a flat
-    // source keeps the old K=13 layout byte-for-byte.
+    // source keeps the old K=13 layout byte-for-byte. A conversion-based length unit has ids of its own
+    // above that block (step_header_last_id).
     const bool mapped_on = !step_bake_instances_forced() && master.any_multi_instance();
-    const long K = mapped_on ? 18 : 13;
+    const long K = step_header_last_id(fs.unit_scale, mapped_on);
     const long ROOT_PD = 16, WORLD_REP = 18, IDENTITY_AXIS = 13;
     std::atomic<long> id_counter{K + 1};
     int nth = num_threads > 0 ? num_threads : (int) adacpp::effective_concurrency();
@@ -5783,7 +5785,7 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_step_impl(nb::iterable record
     // Reserve the mapped-instance shared-root ids up front (#14..#17 root PRODUCT chain, #18 world
     // rep — written at the end, only if some solid actually took the mapped path; unused reserved
     // ids are legal SPF gaps and keep this writer renumber-free).
-    const long K = 18;
+    const long K = step_header_last_id(unit_scale, true);
     const long ROOT_PD = 16, WORLD_REP = 18, IDENTITY_AXIS = 13;
     long nid = K;
     std::string buf;
@@ -7470,7 +7472,7 @@ void cad_module(nb::module_ &m) {
         "prototype + per-placement NAUO/CDSR references (ADACPP_STEP_BAKE_INSTANCES=1 forces the "
         "all-baked form); everything else is baked per instance. Records may come from a generator — "
         "they are pulled lazily, so a 100k-solid model streams at bounded memory. unit_scale = metres "
-        "per model unit (sets the header SI length unit). Returns the losslessness audit dict "
+        "per model unit (sets the header length unit). Returns the losslessness audit dict "
         "(solids_in/out, instances_out, solids_skipped, faces_in/out/dropped, drop_reasons).");
 
     m.def(
