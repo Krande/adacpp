@@ -7,6 +7,7 @@
 // (stdlib + ng:: headers); reuses the dialect-neutral ifc_real / compact_knots from ifc_emit.h.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <utility>
@@ -34,7 +35,8 @@ public:
     // identity. STEP v1 bakes per-instance geometry (vs IFC's MAPPED_ITEM) — simplest lossless form.
     explicit StepBrepEmitter(long start_id, const double *tf = nullptr, double deflection = 2.0,
                              double angular_deg = 20.0)
-        : nid_(start_id), tf_(tf), deflection_(deflection), angular_(angular_deg * PI / 180.0) {}
+        : nid_(start_id), tf_(tf), deflection_(deflection), angular_(angular_deg * PI / 180.0),
+          placement_(placement_of(tf)) {}
 
     long current_id() const {
         return nid_;
@@ -58,6 +60,12 @@ public:
     // emittable face). `name` is the SPF name of the brep.
     long emit_manifold_brep(std::string &out, const NgeomRoot &root, const std::string &name) {
         vcache_.clear();
+        if (!placement_.similar)
+            for (const auto &fc : root.faces)
+                if (fc->surface && !surface_keeps_kind(fc->surface.get())) {
+                    stats_.skip("brep:non-uniform-placement");
+                    return 0;
+                }
         std::vector<long> face_ids;
         face_ids.reserve(root.faces.size());
         for (const auto &fc : root.faces) {
@@ -73,54 +81,36 @@ public:
 
     // Emit an extruded-area solid -> EXTRUDED_AREA_SOLID id (0 on failure). The instance transform is
     // baked into the Position (world frame = tf_ o ex.frame); the 2D profile points + the local extrude
-    // direction are emitted raw (relative to Position), matching the ng:: extrusion tessellation.
+    // direction are emitted relative to Position, matching the ng:: extrusion tessellation. A mirror or a
+    // scale, which no Position carries, goes into the definition; any other placement gives a B-rep.
     long emit_extrusion(std::string &out, const ExtrusionN &ex, const std::string &name = "") {
-        if (!ex.profile || ex.profile->bounds.empty() || !ex.profile->bounds[0].loop)
+        if (!placement_.similar)
+            return emit_extrusion_swept(out, ex, name);
+        const long prof = area_profile(out, ex.profile.get());
+        if (!prof)
             return 0;
-        const LoopN &lp = *ex.profile->bounds[0].loop;
-        std::vector<Vec3> ring = lp.is_poly ? lp.polygon : lp.discretize(deflection_, angular_);
-        if (ring.size() > 1 && (ring.front() - ring.back()).norm() < 1e-12)
-            ring.pop_back();
-        if (ring.size() < 3)
-            return 0;
-        std::vector<long> pids;
-        pids.reserve(ring.size() + 1);
-        for (const Vec3 &p : ring)
-            pids.push_back(pt2d_raw(out, p.x, p.y));
-        pids.push_back(pids.front()); // close the profile polyline
-        long poly = emit(out, "POLYLINE(''," + refs(pids) + ")");
-        long prof = emit(out, "ARBITRARY_CLOSED_PROFILE_DEF(.AREA.,'',#" + std::to_string(poly) + ")");
-        Vec3 wo = tp(ex.frame.o), wz = td(ex.frame.z), wx = td(ex.frame.x); // world placement of the solid
-        long pos = emit(out, "AXIS2_PLACEMENT_3D('',#" + std::to_string(pt_raw(out, wo)) + ",#" +
-                                 std::to_string(dir_raw(out, wz)) + ",#" + std::to_string(dir_raw(out, wx)) + ")");
-        long ed = dir_raw(out, ex.direction); // local to Position
+        const long pos = position(out, ex.frame);
+        long ed = dir_raw(out, local_dir(ex.direction)); // local to Position
         return emit(out, "EXTRUDED_AREA_SOLID('" + name + "',#" + std::to_string(prof) + ",#" + std::to_string(pos) +
-                             ",#" + std::to_string(ed) + "," + ifc_real(ex.depth) + ")");
+                             ",#" + std::to_string(ed) + "," + ifc_real(ex.depth * placement_.scale) + ")");
     }
 
     // Emit a revolved-area solid -> REVOLVED_AREA_SOLID id (0 on failure). Instance transform baked into
-    // Position (caller ensures it's rigid); the 2D profile + the local revolution Axis emitted raw.
+    // Position, a mirror or a scale into the 2D profile + the revolution Axis, which are local to it. Under
+    // any other placement the solid is no solid of revolution: skipped, with the reason counted.
     long emit_revolve(std::string &out, const RevolveN &rv, const std::string &name = "") {
-        if (!rv.profile || rv.profile->bounds.empty() || !rv.profile->bounds[0].loop)
+        if (!placement_.similar) {
+            stats_.skip("revolve:non-uniform-placement");
             return 0;
-        const LoopN &lp = *rv.profile->bounds[0].loop;
-        std::vector<Vec3> ring = lp.is_poly ? lp.polygon : lp.discretize(deflection_, angular_);
-        if (ring.size() > 1 && (ring.front() - ring.back()).norm() < 1e-12)
-            ring.pop_back();
-        if (ring.size() < 3)
+        }
+        const long prof = area_profile(out, rv.profile.get());
+        if (!prof)
             return 0;
-        std::vector<long> pids;
-        pids.reserve(ring.size() + 1);
-        for (const Vec3 &p : ring)
-            pids.push_back(pt2d_raw(out, p.x, p.y));
-        pids.push_back(pids.front());
-        long poly = emit(out, "POLYLINE(''," + refs(pids) + ")");
-        long prof = emit(out, "ARBITRARY_CLOSED_PROFILE_DEF(.AREA.,'',#" + std::to_string(poly) + ")");
-        Vec3 wo = tp(rv.frame.o), wz = td(rv.frame.z), wx = td(rv.frame.x);
-        long pos = emit(out, "AXIS2_PLACEMENT_3D('',#" + std::to_string(pt_raw(out, wo)) + ",#" +
-                                 std::to_string(dir_raw(out, wz)) + ",#" + std::to_string(dir_raw(out, wx)) + ")");
-        long ax = emit(out, "AXIS1_PLACEMENT('',#" + std::to_string(pt_raw(out, rv.axis_origin)) + ",#" +
-                                std::to_string(dir_raw(out, rv.axis_dir)) + ")"); // local to Position
+        const long pos = position(out, rv.frame);
+        // A mirror turns the sense of a rotation, which an axis pointing the other way turns back.
+        const Vec3 axis = placement_.mirrored ? opposite(local_dir(rv.axis_dir)) : rv.axis_dir;
+        long ax = emit(out, "AXIS1_PLACEMENT('',#" + std::to_string(pt_raw(out, local_pt(rv.axis_origin))) + ",#" +
+                                std::to_string(dir_raw(out, axis)) + ")"); // local to Position
         return emit(out, "REVOLVED_AREA_SOLID('" + name + "',#" + std::to_string(prof) + ",#" + std::to_string(pos) +
                              ",#" + std::to_string(ax) + "," + ifc_real(rv.angle) + ")");
     }
@@ -129,6 +119,8 @@ public:
     // profile; directrix = origin[] baked to world via frame o tf). Matches the ng:: swept-disk.
     long emit_swept_disk(std::string &out, const SweepN &sw, const std::string &name = "") {
         if (sw.origin.size() < 2 || !sw.profile || sw.profile->bounds.empty() || !sw.profile->bounds[0].loop)
+            return 0;
+        if (!placement_.similar) // a disk no more: the caller's B-rep takes any placement
             return 0;
         const LoopN &lp = *sw.profile->bounds[0].loop;
         std::vector<Vec3> ring = lp.is_poly ? lp.polygon : lp.discretize(deflection_, angular_);
@@ -175,9 +167,9 @@ public:
         for (const Vec3 &o : sw.origin)
             dids.push_back(pt_raw(out, tp(sw.frame.to_world(o.x, o.y, o.z))));
         long directrix = emit(out, "POLYLINE(''," + refs(dids) + ")");
-        std::string inner_s = inner > 1e-9 ? ifc_real(inner) : "$";
-        return emit(out, "SWEPT_DISK_SOLID('" + name + "',#" + std::to_string(directrix) + "," + ifc_real(radius) +
-                             "," + inner_s + ",$,$)");
+        std::string inner_s = inner > 1e-9 ? ifc_real(inner * placement_.scale) : "$";
+        return emit(out, "SWEPT_DISK_SOLID('" + name + "',#" + std::to_string(directrix) + "," +
+                             ifc_real(radius * placement_.scale) + "," + inner_s + ",$,$)");
     }
     // A profile swept along a path: a disk or annulus as SWEPT_DISK_SOLID, any other section as a
     // MANIFOLD_SOLID_BREP (sweep_brep.h) whose faces share their edges and vertices. 0, with the reason
@@ -203,8 +195,12 @@ public:
 
     // A sphere -> CSG_SOLID over a SPHERE primitive (centre baked to world).
     long emit_sphere(std::string &out, const SphereN &sp, const std::string &name = "") {
+        if (!placement_.similar) { // an ellipsoid
+            stats_.skip("sphere:non-uniform-placement");
+            return 0;
+        }
         long ctr = pt_raw(out, tp(sp.frame.o));
-        long sph = emit(out, "SPHERE(''," + ifc_real(sp.radius) + ",#" + std::to_string(ctr) + ")");
+        long sph = emit(out, "SPHERE(''," + ifc_real(sp.radius * placement_.scale) + ",#" + std::to_string(ctr) + ")");
         return emit(out, "CSG_SOLID('" + name + "',#" + std::to_string(sph) + ")");
     }
 
@@ -232,36 +228,27 @@ public:
                              std::to_string(b) + ")");
     }
 
-    // True if the baked transform is rigid (orthonormal 3x3) — a scale/shear can't be carried by an
-    // EXTRUDED_AREA_SOLID's Position (rotation-only), so such instances are baked to B-rep instead.
+    // True if the baked transform is a rotation and a move (orthonormal axes, right-handed), which is all an
+    // AXIS2_PLACEMENT_3D carries. The same test as instance_tf_rigid (brep_file_convert.h).
     bool tf_rigid() const {
-        if (!tf_)
-            return true;
-        const double *m = tf_;
-        double c0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
-        double c1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-        double c2 = std::sqrt(m[2] * m[2] + m[6] * m[6] + m[10] * m[10]);
-        return std::abs(c0 - 1) < 1e-4 && std::abs(c1 - 1) < 1e-4 && std::abs(c2 - 1) < 1e-4;
+        return placement_.similar && !placement_.mirrored && placement_.scale == 1.0;
     }
 
     // Bake an extrusion to a MANIFOLD_SOLID_BREP of planar faces (two end caps + a side quad per profile
-    // edge), in the solid's frame-local world; pt() then bakes the full instance affine. Handles any
-    // instance transform (scale/shear) AND hollow profiles (the outer loop + inner void loops -> annular
-    // caps + side bands per loop). Returns the brep id (0 on failure).
+    // edge), in the solid's frame-local world; pt() then bakes the full instance affine. Handles hollow
+    // profiles (the outer loop + inner void loops -> annular caps + side bands per loop). A placement that
+    // mirrors the faces, or tilts them away from their normals, goes through emit_extrusion_swept instead.
+    // Returns the brep id (0 on failure).
     long emit_extrusion_baked(std::string &out, const ExtrusionN &ex, const std::string &name) {
-        if (!ex.profile || ex.profile->bounds.empty())
+        const std::vector<std::vector<Vec3>> rings = profile_rings(ex.profile.get());
+        if (rings.empty())
             return 0;
         const Frame &F = ex.frame;
         Vec3 d = ex.direction * ex.depth;
+        if (placement_.mirrored || !normals_follow(F, d, rings))
+            return emit_extrusion_swept(out, ex, name);
         std::vector<std::vector<Vec3>> bot_rings, top_rings; // [0] outer, rest voids
-        for (const auto &b : ex.profile->bounds) {
-            if (!b.loop)
-                continue;
-            std::vector<Vec3> ring = b.loop->is_poly ? b.loop->polygon : b.loop->discretize(deflection_, angular_);
-            if (ring.size() > 1 && (ring.front() - ring.back()).norm() < 1e-12)
-                ring.pop_back();
-            if (ring.size() < 3)
-                continue;
+        for (const std::vector<Vec3> &ring : rings) {
             std::vector<Vec3> bot, top;
             for (const Vec3 &p : ring) {
                 bot.push_back(F.to_world(p.x, p.y, 0));
@@ -270,8 +257,6 @@ public:
             bot_rings.push_back(std::move(bot));
             top_rings.push_back(std::move(top));
         }
-        if (bot_rings.empty())
-            return 0;
         vcache_.clear();
         std::vector<long> fids;
         std::vector<std::vector<Vec3>> botr; // bottom cap: reverse the outer for outward normal
@@ -298,9 +283,18 @@ public:
     }
 
 private:
+    // What the instance transform does to a definition written in a placement of its own. The placement
+    // records of the format hold a right-handed rotation and a move, nothing more.
+    struct Placement {
+        bool similar = true;   // square axes of one length: angles and proportions stay
+        bool mirrored = false; // left-handed axes
+        double scale = 1.0;    // the axes' length if similar, exactly 1 within the tolerance
+    };
+
     long nid_;
     const double *tf_;
     double deflection_, angular_;
+    Placement placement_;
     EmitStats stats_;
     brep_emit::VertexIds vcache_;
 
@@ -320,14 +314,199 @@ private:
         return Vec3{m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3], m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],
                     m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]};
     }
-    Vec3 td(const Vec3 &v) const {
+    Vec3 linear(const Vec3 &v) const { // the instance transform without its move
         if (!tf_)
             return v;
         const double *m = tf_;
-        Vec3 r{m[0] * v.x + m[1] * v.y + m[2] * v.z, m[4] * v.x + m[5] * v.y + m[6] * v.z,
-               m[8] * v.x + m[9] * v.y + m[10] * v.z};
+        return Vec3{m[0] * v.x + m[1] * v.y + m[2] * v.z, m[4] * v.x + m[5] * v.y + m[6] * v.z,
+                    m[8] * v.x + m[9] * v.y + m[10] * v.z};
+    }
+    Vec3 td(const Vec3 &v) const {
+        if (!tf_)
+            return v;
+        const Vec3 r = linear(v);
         double n = r.norm();
         return n ? Vec3{r.x / n, r.y / n, r.z / n} : v;
+    }
+    static Placement placement_of(const double *m) {
+        Placement p;
+        if (!m)
+            return p;
+        const Vec3 x{m[0], m[4], m[8]}, y{m[1], m[5], m[9]}, z{m[2], m[6], m[10]};
+        const double lx = x.norm(), ly = y.norm(), lz = z.norm(), tol = 1e-4;
+        p.mirrored = x.cross(y).dot(z) < 0.0;
+        const bool square = std::abs(x.dot(y)) <= tol * lx * ly && std::abs(y.dot(z)) <= tol * ly * lz &&
+                            std::abs(x.dot(z)) <= tol * lx * lz;
+        if (std::abs(lx - 1) < tol && std::abs(ly - 1) < tol && std::abs(lz - 1) < tol) {
+            p.similar = square;
+            return p;
+        }
+        p.scale = (lx + ly + lz) / 3.0;
+        p.similar = square && p.scale > 0.0 && std::abs(lx - p.scale) < tol * p.scale &&
+                    std::abs(ly - p.scale) < tol * p.scale && std::abs(lz - p.scale) < tol * p.scale;
+        return p;
+    }
+
+    // -- definitions in a placement of their own ----------------------------------------------------------
+    // The AXIS2_PLACEMENT_3D takes the images of the frame's origin, z and x; its y is z cross x, opposite
+    // to the image of the frame's y under a mirror. So the definition's own y turns round instead.
+    static Vec3 opposite(const Vec3 &v) { // without a minus on a zero
+        return {0.0 - v.x, 0.0 - v.y, 0.0 - v.z};
+    }
+    Vec3 local_dir(const Vec3 &v) const {
+        return placement_.mirrored ? Vec3{v.x, 0.0 - v.y, v.z} : v;
+    }
+    Vec3 local_pt(const Vec3 &p) const {
+        return local_dir(p) * placement_.scale;
+    }
+    long position(std::string &out, const Frame &f) {
+        const Vec3 wo = tp(f.o), wz = td(f.z), wx = td(f.x);
+        return emit(out, "AXIS2_PLACEMENT_3D('',#" + std::to_string(pt_raw(out, wo)) + ",#" +
+                             std::to_string(dir_raw(out, wz)) + ",#" + std::to_string(dir_raw(out, wx)) + ")");
+    }
+    // A profile's outlines as polygons, the outer one first. Empty if the outer one has no area to bound, or
+    // if a void has no polygon: the solid would come out without that hole, so that is a reason to skip it.
+    std::vector<std::vector<Vec3>> profile_rings(const FaceSurfaceN *profile) {
+        std::vector<std::vector<Vec3>> rings;
+        for (size_t i = 0; profile && i < profile->bounds.size(); ++i) {
+            const LoopN *lp = profile->bounds[i].loop.get();
+            std::vector<Vec3> ring;
+            if (lp)
+                ring = lp->is_poly ? lp->polygon : lp->discretize(deflection_, angular_);
+            if (ring.size() > 1 && (ring.front() - ring.back()).norm() < 1e-12)
+                ring.pop_back();
+            if (ring.size() < 3) {
+                if (i > 0)
+                    stats_.skip("profile:void-not-written");
+                return {};
+            }
+            rings.push_back(std::move(ring));
+        }
+        return rings;
+    }
+    // ARBITRARY_CLOSED_PROFILE_DEF, or ARBITRARY_PROFILE_DEF_WITH_VOIDS for a hollow profile; 0 if there is none.
+    long area_profile(std::string &out, const FaceSurfaceN *profile) {
+        std::vector<std::vector<Vec3>> rings = profile_rings(profile);
+        std::vector<long> curves;
+        for (std::vector<Vec3> &ring : rings) {
+            if (placement_.mirrored) // keep the outline's sense
+                std::reverse(ring.begin(), ring.end());
+            std::vector<long> pids;
+            pids.reserve(ring.size() + 1);
+            for (const Vec3 &p : ring) {
+                const Vec3 q = local_pt(p);
+                pids.push_back(pt2d_raw(out, q.x, q.y));
+            }
+            pids.push_back(pids.front()); // close the profile polyline
+            curves.push_back(emit(out, "POLYLINE(''," + refs(pids) + ")"));
+        }
+        if (curves.empty())
+            return 0;
+        const std::string outer = "(.AREA.,'',#" + std::to_string(curves[0]);
+        if (curves.size() == 1)
+            return emit(out, "ARBITRARY_CLOSED_PROFILE_DEF" + outer + ")");
+        curves.erase(curves.begin());
+        return emit(out, "ARBITRARY_PROFILE_DEF_WITH_VOIDS" + outer + "," + refs(curves) + ")");
+    }
+    // An extrusion under any placement, as the B-rep of a sweep along its one straight step: the faces come
+    // from the placed points, and face outwards whatever the placement's hand (sweep_brep.h).
+    long emit_extrusion_swept(std::string &out, const ExtrusionN &ex, const std::string &name) {
+        std::vector<std::vector<Vec3>> rings = profile_rings(ex.profile.get());
+        if (rings.empty())
+            return 0;
+        SweepN sw;
+        sw.frame = ex.frame;
+        sw.origin = {Vec3{0, 0, 0}, ex.direction * ex.depth};
+        sw.dir_x.assign(2, Vec3{1, 0, 0});
+        sw.dir_y.assign(2, Vec3{0, 1, 0});
+        const brep_emit::SweepBrep s = brep_emit::sweep_brep(sw, tf_, std::move(rings));
+        if (s.faces.empty()) {
+            const std::string why = s.reason ? s.reason : "sweep:no-faces";
+            stats_.skip("extrusion" + why.substr(why.find(':')));
+            return 0;
+        }
+        return emit_sweep_brep(out, s, name);
+    }
+    // Whether the normals of an extrusion's faces, sent through the placement as directions, are still square
+    // to the faces: always for a similar placement, else it depends on how the solid lies in it.
+    bool normals_follow(const Frame &f, const Vec3 &d, const std::vector<std::vector<Vec3>> &rings) const {
+        if (placement_.similar)
+            return true;
+        auto follows = [&](const Vec3 &n, const Vec3 &a, const Vec3 &b) {
+            return std::abs(td(n).dot(td(a))) < 1e-6 && std::abs(td(n).dot(td(b))) < 1e-6;
+        };
+        if (!follows(f.z, f.x, f.y))
+            return false;
+        const Vec3 along = f.x * d.x + f.y * d.y + f.z * d.z;
+        for (const std::vector<Vec3> &ring : rings)
+            for (size_t i = 0; i < ring.size(); ++i) {
+                const Vec3 e = ring[(i + 1) % ring.size()] - ring[i], side = f.x * e.x + f.y * e.y;
+                const Vec3 n = side.cross(along);
+                if (n.norm() > 0.0 && !follows(n, side, along))
+                    return false;
+            }
+        return true;
+    }
+
+    // -- analytic surfaces and curves under the placement -------------------------------------------------
+    // The factor on lengths across a frame's z, if the placement keeps circles about z round and z square
+    // to them; else 0.
+    double radial_scale(const Frame &f) const {
+        if (placement_.similar)
+            return placement_.scale;
+        const Vec3 x = linear(f.x), y = linear(f.y), z = linear(f.z);
+        const double lx = x.norm(), ly = y.norm(), lz = z.norm(), tol = 1e-4;
+        const bool round = std::abs(lx - ly) <= tol * lx && std::abs(x.dot(y)) <= tol * lx * ly &&
+                           std::abs(x.dot(z)) <= tol * lx * lz && std::abs(y.dot(z)) <= tol * ly * lz;
+        return round ? 0.5 * (lx + ly) : 0.0;
+    }
+    // Whether surface() can write `s` under a placement that isn't similar.
+    bool surface_keeps_kind(const Surface *s) const {
+        const Vec3 x = linear({1, 0, 0}), y = linear({0, 1, 0}), z = linear({0, 0, 1});
+        if (std::abs(x.cross(y).dot(z)) <= 1e-9 * x.norm() * y.norm() * z.norm())
+            return false; // flattened: no solid is left
+        if (const auto *cy = dynamic_cast<const CylinderSurface *>(s))
+            return radial_scale(cy->f) > 0.0;
+        if (const auto *co = dynamic_cast<const ConeSurface *>(s))
+            return radial_scale(co->f) > 0.0;
+        if (const auto *rv = dynamic_cast<const RevolutionSurface *>(s))
+            return radial_scale(Frame::from_axis_ref(rv->axis_loc, rv->axis_dir, {1, 0, 0})) > 0.0;
+        return !dynamic_cast<const SphereSurface *>(s) && !dynamic_cast<const TorusSurface *>(s);
+    }
+    // Whether a mirror turns the surface's own normal to the other side of the material. The quadrics' and a
+    // surface of revolution's normals are mirrored with them; one that is the cross product of the two
+    // parameter directions is not.
+    static bool mirror_turns_normal(const Surface *s) {
+        return dynamic_cast<const BSplineSurface *>(s) || dynamic_cast<const LinearExtrusionSurface *>(s);
+    }
+    // A plane's placement: its normal stays square to it.
+    long plane_axis2(std::string &out, const Frame &f) {
+        if (placement_.similar)
+            return axis2(out, f);
+        const Vec3 n = linear(f.x).cross(linear(f.y)).normalized();
+        const long loc = pt(out, f.o), ax = dir_raw(out, placement_.mirrored ? opposite(n) : n), rf = dir(out, f.x);
+        return emit(out, "AXIS2_PLACEMENT_3D('',#" + std::to_string(loc) + ",#" + std::to_string(ax) + ",#" +
+                             std::to_string(rf) + ")");
+    }
+    // A circle or an ellipse, run through in the same sense. Under a mirror that takes the opposite axis;
+    // under a placement that isn't similar the two semi-axes become conjugate, and the image's own are found.
+    long conic(std::string &out, const Frame &f, double rx, double ry, bool circle) {
+        if (placement_.similar) {
+            Frame g = f;
+            if (placement_.mirrored)
+                g.z = opposite(f.z);
+            const std::string at = "('',#" + std::to_string(axis2(out, g)) + "," + ifc_real(rx * placement_.scale);
+            return emit(out,
+                        circle ? "CIRCLE" + at + ")" : "ELLIPSE" + at + "," + ifc_real(ry * placement_.scale) + ")");
+        }
+        const Vec3 p = linear(f.x) * rx, q = linear(f.y) * ry;
+        const double t = 0.5 * std::atan2(2.0 * p.dot(q), p.dot(p) - q.dot(q));
+        const Vec3 a = p * std::cos(t) + q * std::sin(t), b = q * std::cos(t) - p * std::sin(t);
+        const long loc = pt(out, f.o), ax = dir_raw(out, a.cross(b).normalized()), rf = dir_raw(out, a.normalized());
+        const long at = emit(out, "AXIS2_PLACEMENT_3D('',#" + std::to_string(loc) + ",#" + std::to_string(ax) + ",#" +
+                                      std::to_string(rf) + ")");
+        return emit(out,
+                    "ELLIPSE('',#" + std::to_string(at) + "," + ifc_real(a.norm()) + "," + ifc_real(b.norm()) + ")");
     }
     // The placement is already in the points of `s`, so nothing here goes through tf_.
     long emit_sweep_brep(std::string &out, const brep_emit::SweepBrep &s, const std::string &name) {
@@ -578,10 +757,9 @@ private:
             return emit(out, "LINE('',#" + std::to_string(pt(out, l->pnt)) + ",#" + std::to_string(v) + ")");
         }
         if (const auto *c = dynamic_cast<const CircleCurve *>(g))
-            return emit(out, "CIRCLE('',#" + std::to_string(axis2(out, c->f)) + "," + ifc_real(c->r) + ")");
+            return conic(out, c->f, c->r, c->r, true);
         if (const auto *e = dynamic_cast<const EllipseCurve *>(g))
-            return emit(out, "ELLIPSE('',#" + std::to_string(axis2(out, e->f)) + "," + ifc_real(e->a1) + "," +
-                                 ifc_real(e->a2) + ")");
+            return conic(out, e->f, e->a1, e->a2, false);
         if (const auto *b = dynamic_cast<const BSplineCurve *>(g))
             return bspline_curve(out, *b);
         if (const auto *p = dynamic_cast<const PolylineCurve *>(g))
@@ -711,25 +889,33 @@ private:
         if (const auto *bs = dynamic_cast<const BSplineSurface *>(s))
             return bspline_surface(out, *bs);
         if (const auto *pl = dynamic_cast<const PlaneSurface *>(s))
-            return emit(out, "PLANE('',#" + std::to_string(axis2(out, pl->f)) + ")");
+            return emit(out, "PLANE('',#" + std::to_string(plane_axis2(out, pl->f)) + ")");
         if (const auto *cy = dynamic_cast<const CylinderSurface *>(s))
-            return emit(out,
-                        "CYLINDRICAL_SURFACE('',#" + std::to_string(axis2(out, cy->f)) + "," + ifc_real(cy->r) + ")");
-        if (const auto *co = dynamic_cast<const ConeSurface *>(s)) // STEP has a native conical surface
-            return emit(out, "CONICAL_SURFACE('',#" + std::to_string(axis2(out, co->f)) + "," + ifc_real(co->r0) + "," +
-                                 ifc_real(co->semi_angle) + ")");
+            return emit(out, "CYLINDRICAL_SURFACE('',#" + std::to_string(axis2(out, cy->f)) + "," +
+                                 ifc_real(cy->r * radial_scale(cy->f)) + ")");
+        if (const auto *co = dynamic_cast<const ConeSurface *>(s)) { // STEP has a native conical surface
+            const double k = radial_scale(co->f);
+            const double semi_angle =
+                placement_.similar ? co->semi_angle : std::atan(std::tan(co->semi_angle) * k / linear(co->f.z).norm());
+            return emit(out, "CONICAL_SURFACE('',#" + std::to_string(axis2(out, co->f)) + "," + ifc_real(co->r0 * k) +
+                                 "," + ifc_real(semi_angle) + ")");
+        }
         if (const auto *sp = dynamic_cast<const SphereSurface *>(s))
-            return emit(out,
-                        "SPHERICAL_SURFACE('',#" + std::to_string(axis2(out, sp->f)) + "," + ifc_real(sp->r) + ")");
+            return emit(out, "SPHERICAL_SURFACE('',#" + std::to_string(axis2(out, sp->f)) + "," +
+                                 ifc_real(sp->r * placement_.scale) + ")");
         if (const auto *to = dynamic_cast<const TorusSurface *>(s))
-            return emit(out, "TOROIDAL_SURFACE('',#" + std::to_string(axis2(out, to->f)) + "," + ifc_real(to->R) + "," +
-                                 ifc_real(to->r) + ")");
+            return emit(out, "TOROIDAL_SURFACE('',#" + std::to_string(axis2(out, to->f)) + "," +
+                                 ifc_real(to->R * placement_.scale) + "," + ifc_real(to->r * placement_.scale) + ")");
         if (const auto *ex = dynamic_cast<const LinearExtrusionSurface *>(s)) {
             long crv = curve_or_polyline(out, ex->profile.get());
             if (!crv)
                 return 0;
-            return emit(out, "SURFACE_OF_LINEAR_EXTRUSION('',#" + std::to_string(crv) + ",#" +
-                                 std::to_string(dir(out, ex->dir)) + ")");
+            // the extrusion axis is a VECTOR; its magnitude only scales the parameter
+            const double length = ex->depth != 0.0 ? std::abs(ex->depth) : 1.0;
+            const double k = placement_.similar ? placement_.scale : linear(ex->dir).norm();
+            const long axis = dir(out, ex->dir);
+            const long v = emit(out, "VECTOR('',#" + std::to_string(axis) + "," + ifc_real(length * k) + ")");
+            return emit(out, "SURFACE_OF_LINEAR_EXTRUSION('',#" + std::to_string(crv) + ",#" + std::to_string(v) + ")");
         }
         if (const auto *rv = dynamic_cast<const RevolutionSurface *>(s)) {
             long crv = curve_or_polyline(out, rv->profile.get());
@@ -767,17 +953,19 @@ private:
                 }
                 continue;
             }
+            // a mirror turns every loop the other way about its face's normal
             const char *kw = (i == 0) ? "FACE_OUTER_BOUND" : "FACE_BOUND";
             bounds.push_back(emit(out, std::string(kw) + "('',#" + std::to_string(lp) + "," +
-                                           ifc_bool(fc.bounds[i].orientation) + ")"));
+                                           ifc_bool(fc.bounds[i].orientation != placement_.mirrored) + ")"));
         }
         if (bounds.empty()) {
             stats_.drop("face:no-bounds");
             return 0;
         }
         ++stats_.faces_out;
+        const bool turned = placement_.mirrored && mirror_turns_normal(fc.surface.get());
         return emit(out, "ADVANCED_FACE(''," + refs(bounds) + ",#" + std::to_string(surf) + "," +
-                             ifc_bool(fc.same_sense) + ")");
+                             ifc_bool(fc.same_sense != turned) + ")");
     }
 };
 
