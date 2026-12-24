@@ -353,13 +353,13 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
     const char *rep_kw = "ADVANCED_BREP_SHAPE_REPRESENTATION";
     if (root.extrusion) {
         bool hollow = root.extrusion->profile && root.extrusion->profile->bounds.size() > 1;
-        if (em.tf_rigid() && !hollow) { // rigid, solid profile -> native EXTRUDED_AREA_SOLID
+        if (em.tf_rigid() && !hollow) { // a rotation and a move, solid profile -> native EXTRUDED_AREA_SOLID
             solid = em.emit_extrusion(buf, *root.extrusion, nm);
             rep_kw = "SHAPE_REPRESENTATION";
-        } else { // scale/shear or hollow profile -> bake to a B-rep (annular caps for voids)
+        } else { // scale/shear/mirror or hollow profile -> bake to a B-rep (annular caps for voids)
             solid = em.emit_extrusion_baked(buf, *root.extrusion, nm);
         }
-    } else if (root.revolve) { // non-rigid revolves are dropped to OCC by the reader -> rigid here
+    } else if (root.revolve) { // a mirror or a scale goes into the definition, a shear is skipped
         solid = em.emit_revolve(buf, *root.revolve, nm);
         rep_kw = "SHAPE_REPRESENTATION";
     } else if (root.sweep) { // disk/annulus -> SWEPT_DISK_SOLID, any other section -> a B-rep
@@ -682,7 +682,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_
         ++fs.solids_in;
         prof.solid(root.faces.size());
         size_t ninst = root.transforms.empty() ? 1 : root.transforms.size();
-        bool any = false;
+        bool any = false, skipped = false;
         for (size_t k = 0; k < ninst; ++k) {
             double tf[16];
             const double *tfp = nullptr;
@@ -709,6 +709,9 @@ inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_
                 nid = em.current_id();
                 any = true;
                 leaves.add(pd, rep_id, k < root.instance_paths.size() ? &root.instance_paths[k] : nullptr);
+            }
+            if (pd || !skipped) { // a skipped solid's reason once, however many placements it has
+                skipped = skipped || !pd;
                 const auto &s = em.stats();
                 fs.geom.faces_in += s.faces_in;
                 fs.geom.faces_out += s.faces_out;
