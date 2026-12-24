@@ -73,6 +73,44 @@ jobs:
           pixi run -e tidy clang-tidy --verify-config
           pixi run -e tidy tidy-diff --base "$BASE"
 
+  # The renderer with its tests on Windows, where the package job builds the Python module alone. Runs the tests that need
+  # no GPU, and times starts of the renderer: on the software adapter if there is one, and without any, only the part that
+  # starts, reads and ends processes is checked.
+  render_win:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          persist-credentials: false
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: latest
+          environments: render
+          cache: true
+
+      - name: build the renderer and its tests
+        run: pixi run -e render build-render
+
+      - name: camera and effects tests
+        run: pixi run -e render ctest --test-dir build-render --output-on-failure --no-tests=error -E render_scene
+
+      - name: start measurement
+        timeout-minutes: 15
+        env:
+          ADACPP_TEST_ONLY_STARTS: 1
+        run: pixi run -e render build-render/adacpp_render_scene_test.exe
+
+      - name: no process of it is left
+        if: always()
+        run: |
+          $left = Get-Process -Name adacpp_render_scene_test -ErrorAction SilentlyContinue
+          if ($left) { $left | Format-Table Id, StartTime, Path; exit 1 }
+
   build_test:
     name: ada-cpp-${{ matrix.platform.name }}-test
     runs-on: ${{ matrix.platform.distver }}
