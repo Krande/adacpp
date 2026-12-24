@@ -3,11 +3,13 @@
 // drawn image is read back and checked. Skips itself (exit code 77) on a machine with no adapter, like
 // test_render_scene.cpp. Built and registered with ctest by src/render/CMakeLists.txt (pixi run -e render
 // test-render).
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <memory>
 #include <vector>
 
@@ -400,40 +402,78 @@ void test_submerged_part_fades_with_depth(NativeDevice &dev) {
 }
 
 // The water's refraction must not pull what stands in front of it into the water beside it: a red post
-// entirely above the surface leaves every pixel it does not cover as it was.
+// entirely above the surface leaves every pixel it does not cover as it was. The water's shadows are off: the
+// post's own falls on the water too, and its soft edge has pixels that the opaque water shows one level darker,
+// which is within the tolerance, and the see-through one two levels, on some adapters and not on others. The view
+// and the waves of the last three cases put refracted lookups next to the post: they fail when see_through()
+// takes in texels the post covers in part.
 void test_refraction_leaves_parts_above_the_water_alone(NativeDevice &dev) {
-    std::vector<uint8_t> image[2][2]; // [transparent][with the post]
-    for (int transparent = 0; transparent < 2; ++transparent)
-        for (int with = 0; with < 2; ++with) {
-            Stage s(dev, 20.0f);
-            const Mat4 view = look_at({0, -25, 12}, {0, 0, 0}, {0, 0, 1});
-            const Mat4 proj = perspective_proj(50.0f, 1.0f, 0.1f, 300.0f);
+    struct Case {
+        double time = 0.0;
+        Vec3 eye{};
+        float x0 = 0.0f, x1 = 0.0f, z0 = 0.0f; // the post, up to z = 20
+    };
+    const Case cases[] = {{0.0, {0, -25, 12}, -1.0f, 1.0f, 2.0f},
+                          {7.0, {-8, -18, 20}, -4.5f, -3.5f, 4.0f},
+                          {3.0, {-8, -18, 25}, -5.0f, -3.0f, 3.0f},
+                          {7.0, {0, -18, 20}, -0.5f, 0.5f, 3.0f}};
+    constexpr size_t kCases = std::size(cases);
+    std::array<std::vector<uint8_t>, kCases> image[2][2]; // [transparent][with the post]
+    for (int transparent = 0; transparent < 2; ++transparent) {
+        Stage s(dev, 20.0f);
+        OceanDesc ocean;
+        ocean.enabled = true;
+        ocean.wind_speed = 12.0f; // steep enough waves to bend the view a good deal
+        ocean.reflections = false;
+        ocean.shadows = false;
+        ocean.transparent = transparent != 0;
+        s.r.set_ocean(ocean);
+        const Mat4 proj = perspective_proj(50.0f, 1.0f, 0.1f, 300.0f);
+        for (size_t c = 0; c < kCases; ++c) {
+            const Case &at = cases[c];
+            const Mat4 view = look_at(at.eye, {0, 0, 0}, {0, 0, 1});
             s.r.set_camera(view.data(), proj.data(), false);
-            if (with)
-                add_quad(s.r, {-1, 0, 2, 1, 0, 2, 1, 0, 20, -1, 0, 20}, {1, 0, 0, 1});
-            OceanDesc ocean;
-            ocean.enabled = true;
-            ocean.wind_speed = 12.0f; // steep enough waves to bend the view a good deal
-            ocean.reflections = false;
-            ocean.transparent = transparent != 0;
-            s.r.set_ocean(ocean);
-            s.r.set_time(0.0);
+            s.r.set_time(at.time);
             s.draw();
-            image[transparent][with] = s.target.read_rgba();
+            image[transparent][0][c] = s.target.read_rgba();
+            const uint32_t post =
+                add_quad(s.r, {at.x0, 0, at.z0, at.x1, 0, at.z0, at.x1, 0, 20, at.x0, 0, 20}, {1, 0, 0, 1});
+            s.draw();
+            image[transparent][1][c] = s.target.read_rgba();
+            s.r.remove_instance(post);
         }
-    int covered = 0, stray = 0;
-    for (size_t i = 0; i < image[0][0].size(); i += 4) {
-        auto differs = [&](int t) {
-            for (int k = 0; k < 3; ++k)
-                if (std::abs(int(image[t][1][i + k]) - int(image[t][0][i + k])) > 1)
-                    return true;
-            return false;
-        };
-        covered += differs(0);
-        stray += differs(1) && !differs(0);
     }
-    CHECK(covered > 50);
-    CHECK(stray == 0);
+    for (size_t c = 0; c < kCases; ++c) {
+        auto difference = [&](int t, size_t i) {
+            int most = 0;
+            for (size_t k = 0; k < 3; ++k)
+                most = std::max(most, std::abs(int(image[t][1][c][i + k]) - int(image[t][0][c][i + k])));
+            return most;
+        };
+        int covered = 0, stray = 0, largest = 0;
+        size_t where = 0;
+        for (size_t i = 0; i < image[0][0][c].size(); i += 4) {
+            if (difference(0, i) > 1) {
+                ++covered;
+            } else if (const int d = difference(1, i); d > 1) {
+                ++stray;
+                if (d > largest) {
+                    largest = d;
+                    where = i;
+                }
+            }
+        }
+        CHECK(covered > 50);
+        CHECK(stray == 0);
+        if (stray) {
+            const uint8_t *before = &image[1][0][c][where], *after = &image[1][1][c][where];
+            std::fprintf(stderr,
+                         "  case %d: %d pixels beside the post changed, by %d levels at most, at (%d, %d): "
+                         "%d %d %d without the post, %d %d %d with it; %d with opaque water\n",
+                         int(c), stray, largest, int(where / 4 % Stage::kSize), int(where / 4 / Stage::kSize),
+                         before[0], before[1], before[2], after[0], after[1], after[2], difference(0, where));
+        }
+    }
 }
 
 // The frame is split around the water only while there is water: with it off, before or after it was on, at

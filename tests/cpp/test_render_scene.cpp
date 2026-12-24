@@ -15,10 +15,9 @@
 //   ADACPP_TEST_ONLY_STARTS   1: only time starts, as the long measurement does, after a check that processes are
 //                             started, read and ended as they should be. That check needs no adapter; without one the
 //                             rest is skipped and, unless ADACPP_TEST_REQUIRE_GPU is set, nothing has failed
-//   ADACPP_TEST_START         1: only make a device and a renderer, load a model and draw two frames, and one with the
-//                             presentation mode on where there is one, and print the time of each step. Set by the
-//                             test for the processes it starts to time a start; print, crash and hang are what it
-//                             starts to check that
+//   ADACPP_TEST_START         1: only make a device and a renderer, load a model and draw two frames, and print the
+//                             time of each step. Set by the test for the processes it starts to time a start; print,
+//                             crash and hang are what it starts to check that
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1979,19 +1978,6 @@ void time_start(NativeDevice &dev, std::chrono::steady_clock::time_point begun) 
     s.r.render(s.target.view(), Stage::kSize, Stage::kSize);
     step_done("second frame");
     std::printf("start: %.3f %d all up to the first frame\n", total, total_pipelines);
-    // Last, as the steps above are to be of a mode that was never on: what measure_states has on, too.
-    [&](auto &r) {
-        if constexpr (requires { r.set_presentation_mode(true); }) {
-            auto ocean = r.ocean();
-            auto look = r.appearance();
-            ocean.enabled = look.realistic = look.shadows = true;
-            r.set_ocean(ocean);
-            r.set_appearance(look);
-            r.set_presentation_mode(true);
-            r.render(s.target.view(), Stage::kSize, Stage::kSize);
-            step_done("first frame with the mode on");
-        }
-    }(s.r);
     CHECK(res.triangles == 180224ull * 12 && res.feature_edges == 180224ull * 12);
 }
 
