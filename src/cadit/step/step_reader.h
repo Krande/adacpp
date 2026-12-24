@@ -1101,6 +1101,7 @@ public:
     void clear_geom_cache() {
         parse_cache_.clear();
         surf_cache_.clear();
+        undirected_surfaces_.clear();
         curve_cache_.clear();
         face_cache_.clear();
     }
@@ -1170,6 +1171,7 @@ private:
     double unit_scale_ = 1.0;
     double angle_scale_ = 1.0; // radians per the file's plane-angle unit (1.0 = radians; ~0.01745 = degrees)
     std::unordered_map<long, std::shared_ptr<ng::Surface>> surf_cache_;
+    std::unordered_set<long> undirected_surfaces_; // SURFACE_OF_LINEAR_EXTRUSION without a readable direction
     std::unordered_map<long, std::shared_ptr<ng::Curve>> curve_cache_;
     std::unordered_map<long, std::shared_ptr<ng::FaceSurfaceN>> face_cache_;
 
@@ -1271,13 +1273,9 @@ private:
         return ng::Frame::from_axis_ref(loc, axis, ref);
     }
 
-    // ARBITRARY_CLOSED_PROFILE_DEF(.AREA.,'',#POLYLINE) -> planar profile FaceSurfaceN (z=0 poly loop).
-    // First cut: polygonal (POLYLINE) outer curves; other profile curves yield null (-> not extrudable).
-    std::shared_ptr<ng::FaceSurfaceN> profile_from_step(long pid) {
-        const Instance *in = inst(pid);
-        if (!in || in->type != "ARBITRARY_CLOSED_PROFILE_DEF" || in->args.size() < 3 || !in->args[2].is_ref())
-            return nullptr;
-        const Instance *cv = inst(in->args[2].i);
+    // A closed POLYLINE as a loop in the profile's plane (z=0); null for any other curve.
+    std::shared_ptr<ng::LoopN> profile_loop(long cid) {
+        const Instance *cv = inst(cid);
         if (!cv || cv->type != "POLYLINE" || cv->args.size() < 2 || cv->args[1].kind != Kind::List)
             return nullptr;
         std::vector<ng::Vec3> poly;
@@ -1290,16 +1288,46 @@ private:
             poly.pop_back();
         if (poly.size() < 3)
             return nullptr;
-        auto prof = std::make_shared<ng::FaceSurfaceN>();
-        prof->surface = std::make_shared<ng::PlaneSurface>(ng::Frame{});
-        prof->same_sense = true;
         auto lp = std::make_shared<ng::LoopN>();
         lp->is_poly = true;
         lp->polygon = std::move(poly);
-        ng::FaceBoundN fb;
-        fb.loop = lp;
-        fb.orientation = true;
-        prof->bounds.push_back(fb);
+        return lp;
+    }
+
+    // ARBITRARY_CLOSED_PROFILE_DEF(.AREA.,'',#outer), or ARBITRARY_PROFILE_DEF_WITH_VOIDS(.AREA.,'',#outer,
+    // (#inner,...)) -> planar profile FaceSurfaceN, the outer loop first. First cut: polygonal (POLYLINE)
+    // curves; any other curve, a void's too, yields null (-> not extrudable) rather than a solid without it.
+    // The format leaves a void's sense open, and the consumers want it opposite to the outer loop's.
+    std::shared_ptr<ng::FaceSurfaceN> profile_from_step(long pid) {
+        const Instance *in = inst(pid);
+        const bool hollow = in && in->type == "ARBITRARY_PROFILE_DEF_WITH_VOIDS";
+        if (!in || (!hollow && in->type != "ARBITRARY_CLOSED_PROFILE_DEF") || in->args.size() < (hollow ? 4u : 3u) ||
+            !in->args[2].is_ref() || (hollow && in->args[3].kind != Kind::List))
+            return nullptr;
+        std::vector<long> curves{in->args[2].i};
+        if (hollow)
+            for (const Value &v : in->args[3].items)
+                curves.push_back(v.is_ref() ? v.i : 0);
+        auto area2 = [](const std::vector<ng::Vec3> &p) { // twice the signed area
+            double a = 0;
+            for (size_t i = 0; i < p.size(); ++i)
+                a += (p[i] - p[0]).cross(p[(i + 1) % p.size()] - p[0]).z;
+            return a;
+        };
+        auto prof = std::make_shared<ng::FaceSurfaceN>();
+        prof->surface = std::make_shared<ng::PlaneSurface>(ng::Frame{});
+        prof->same_sense = true;
+        for (long cid : curves) {
+            ng::FaceBoundN fb;
+            const auto lp = profile_loop(cid);
+            if (!lp)
+                return nullptr;
+            if (!prof->bounds.empty() && (area2(lp->polygon) > 0) == (area2(prof->bounds[0].loop->polygon) > 0))
+                std::reverse(lp->polygon.begin(), lp->polygon.end());
+            fb.loop = lp;
+            fb.orientation = true;
+            prof->bounds.push_back(fb);
+        }
         return prof;
     }
 
@@ -1541,15 +1569,20 @@ private:
             else if (t == "SURFACE_OF_LINEAR_EXTRUSION" && in->args.size() >= 3 && in->args[1].is_ref() &&
                      in->args[2].is_ref()) {
                 // SURFACE_OF_LINEAR_EXTRUSION('',#swept_curve,#VECTOR('',#dir,depth))
+                // or, as files written without the VECTOR have it, ('',#swept_curve,#DIRECTION).
                 auto prof = swept_profile(in->args[1].i);
                 const Instance *vec = inst(in->args[2].i);
-                ng::Vec3 dir{0, 0, 1};
+                ng::Vec3 dir{0, 0, 0};
                 double depth = 1.0;
                 if (vec && vec->args.size() >= 3 && vec->args[1].is_ref()) {
                     dir = point(vec->args[1].i);
                     depth = vec->args[2].as_double();
+                } else if (vec && vec->type == "DIRECTION") {
+                    dir = point(in->args[2].i);
                 }
-                if (prof)
+                if (!(dir.norm() > 0.0))
+                    undirected_surfaces_.insert(id); // no surface, and no guess at one (see face())
+                else if (prof)
                     s = std::make_shared<ng::LinearExtrusionSurface>(prof, dir, depth);
             } else if (t == "SURFACE_OF_REVOLUTION" && in->args.size() >= 3 && in->args[1].is_ref() &&
                        in->args[2].is_ref()) {
@@ -1737,7 +1770,10 @@ private:
             if (in->args[2].is_ref())
                 f->surface = surface(in->args[2].i);
             f->same_sense = enum_true(in->args[3]);
-            if (!f->surface && !f->bounds.empty() && f->bounds[0].loop) {
+            // An extruded surface whose direction can't be read stays null, which the consumers count as a
+            // dropped face: neither +Z nor the plane through its outline is that surface.
+            const bool undirected = in->args[2].is_ref() && undirected_surfaces_.count(in->args[2].i) > 0;
+            if (!f->surface && !undirected && !f->bounds.empty() && f->bounds[0].loop) {
                 f->surface = plane_from_loop(*f->bounds[0].loop);
                 if (!f->surface) {
                     ++degenerate_faces_skipped_;
