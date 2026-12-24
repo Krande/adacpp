@@ -105,8 +105,12 @@ Used for containers, products, ports, openings, groups and types.
 | `types` | list of `Obj` + `objects` (GUIDs) -> the type (its `psets` as `HasPropertySets`) + `IfcRelDefinesByType` |
 | `relations` | list of `{"ifc_class", "guid", "name", "description", "attributes"}`: any relationship; reference attributes take GUIDs (a list for a set) |
 
-Units: SI length (prefix from `unit_scale`), area, volume, plane angle (radian). Contexts: `Model`
-with `Body`, `Axis` and `Box` subcontexts.
+Units: length, area, volume, plane angle (radian). `unit_scale` is metres per model unit: m, dm, cm,
+mm, km and um are SI units with that prefix; any other scale (inch, foot, ...) is an
+`IfcConversionBasedUnit` over the metre with that factor, and the area and volume units are its square
+and cube over the square and cubic metre. Nothing is rescaled: coordinates and `qsets` values are
+written as given, so lengths, areas and volumes are in the model's unit, its square and its cube.
+Contexts: `Model` with `Body`, `Axis` and `Box` subcontexts.
 
 Products without a `parent` (and without a record path) go to the first root container; with no
 containers at all, into one `IfcSpatialZone` `Model`.
