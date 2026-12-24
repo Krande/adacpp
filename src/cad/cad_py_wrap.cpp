@@ -4707,20 +4707,22 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
                         L.world_axes.push_back(a + offset);
                     any = true;
                     L.instances_out += (long) root.transforms.size();
-                    const auto &s = em.stats();
-                    L.stats.faces_in += s.faces_in;
-                    L.stats.faces_out += s.faces_out;
-                    L.stats.faces_dropped += s.faces_dropped;
-                    L.stats.edges_analytic += s.edges_analytic;
-                    L.stats.edges_polyline_approx += s.edges_polyline_approx;
-                    L.stats.sweeps_faceted += s.sweeps_faceted;
-                    L.stats.edges_degenerate += s.edges_degenerate;
-                    for (const auto &[rk, rv] : s.drop_reasons)
-                        L.stats.drop_reasons[rk] += rv;
                 }
+                // also of a solid that isn't written: they have the reason
+                const auto &s = em.stats();
+                L.stats.faces_in += s.faces_in;
+                L.stats.faces_out += s.faces_out;
+                L.stats.faces_dropped += s.faces_dropped;
+                L.stats.edges_analytic += s.edges_analytic;
+                L.stats.edges_polyline_approx += s.edges_polyline_approx;
+                L.stats.sweeps_faceted += s.sweeps_faceted;
+                L.stats.edges_degenerate += s.edges_degenerate;
+                for (const auto &[rk, rv] : s.drop_reasons)
+                    L.stats.drop_reasons[rk] += rv;
             } else {
                 // One baked part per instance (or one identity part when flat).
                 size_t ninst = root.transforms.empty() ? 1 : root.transforms.size();
+                bool skipped = false;
                 for (size_t k = 0; k < ninst; ++k) {
                     double tf[16];
                     const double *tfp = nullptr;
@@ -4750,6 +4752,9 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
                         renumber_into(L.buf, sb, gbase - (K + 1), K);
                         any = true;
                         ++L.instances_out;
+                    }
+                    if (ok || !skipped) { // a skipped solid's reason once, however many placements it has
+                        skipped = skipped || !ok;
                         const auto &s = em.stats();
                         L.stats.faces_in += s.faces_in;
                         L.stats.faces_out += s.faces_out;
@@ -4948,10 +4953,11 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
                 if (emit_solid_step(ems, sb, root, roots[i])) {
                     any = true;
                     LS.instances += (long) root.transforms.size();
-                    accum_geom(LS.geom, ems.stats());
                 }
+                accum_geom(LS.geom, ems.stats());
             } else {
                 size_t ninst = root.transforms.empty() ? 1 : root.transforms.size();
+                bool skipped = false;
                 for (size_t k = 0; k < ninst; ++k) {
                     double tf[16];
                     const double *tfp = nullptr;
@@ -4976,6 +4982,9 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
                     if (emit_solid_step(ems, sb, root, roots[i])) {
                         any = true;
                         ++LS.instances;
+                        accum_geom(LS.geom, ems.stats());
+                    } else if (!skipped) { // the reason once, however many placements the solid has
+                        skipped = true;
                         accum_geom(LS.geom, ems.stats());
                     }
                 }
