@@ -10,20 +10,34 @@
 //   ADACPP_TEST_REQUIRE_GPU   1: fail, rather than skip or go on, without an adapter, on a software one, or on another
 //                             backend than the one asked for
 //   ADACPP_TEST_COST_FRAMES   a number, 2000 say: test_cost also times that many frames in each state, and prints how
-//                             they spread and what the slow ones did
+//                             they spread and what the slow ones did; and how long a start takes
+//                             (Linux and Windows)
+//   ADACPP_TEST_ONLY_STARTS   1: only time starts, as the long measurement does, after a check that processes are
+//                             started, read and ended as they should be. That check needs no adapter; without one the
+//                             rest is skipped and, unless ADACPP_TEST_REQUIRE_GPU is set, nothing has failed
+//   ADACPP_TEST_START         1: only make a device and a renderer, load a model and draw two frames, and print the
+//                             time of each step. Set by the test for the processes it starts to time a start; print,
+//                             crash and hang are what it starts to check that
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -35,6 +49,22 @@
 
 #ifdef __linux__
 #include <dlfcn.h> // the calls counted by the long measurement of a frame
+// The processes started to time a start.
+#include <cerrno>
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef near
+#undef far
 #endif
 
 #ifdef ADACPP_RENDER_DRACO
@@ -1836,16 +1866,18 @@ std::vector<FrameCost> time_frames(Renderer &r, CostScene &scene, int frames, in
     return costs;
 }
 
-// The states to time: the renderer as it is. Its name is part of each line printed, so that the outputs of two
-// builds compare line by line.
+// The states to time: the renderer as it is, twice. A GPU that warms up or changes its clock draws the same frame in
+// another time later on: the second state shows by how much, and is what a state measured after it compares with. A
+// state's name is part of each line printed, so that the outputs of two builds compare line by line.
 void measure_states(Renderer &r, CostScene &scene, int frames, bool timed) {
-    const char *state = "mode never on";
-    if (timed) {
-        print_frames(state, "waited for one by one, passes timed", time_frames(r, scene, frames, 1, true));
-        return;
+    for (const char *state : {"mode never on", "mode never on, later"}) {
+        if (timed) {
+            print_frames(state, "waited for one by one, passes timed", time_frames(r, scene, frames, 1, true));
+            continue;
+        }
+        print_frames(state, "waited for one by one", time_frames(r, scene, frames, 1, false));
+        print_frames(state, "8 submitted before each wait", time_frames(r, scene, frames, 8, false));
     }
-    print_frames(state, "waited for one by one", time_frames(r, scene, frames, 1, false));
-    print_frames(state, "8 submitted before each wait", time_frames(r, scene, frames, 8, false));
 }
 
 void measure_cost(NativeDevice &dev, Stage &s, const Bytes &glb, const GlbOptions &options, int frames) {
@@ -1884,16 +1916,570 @@ void measure_cost(NativeDevice &dev, Stage &s, const Bytes &glb, const GlbOption
     wgpuDevicePoll(timed.device, true, nullptr);
 }
 
+// ---- How long a start takes, with the long measurement: from nothing to a frame drawn, in a process of its own, as
+// pipelines compiled earlier in this one would hide most of it.
+
+constexpr const char *kStartVariable = "ADACPP_TEST_START";
+
+GlbOptions cost_options() {
+    GlbOptions options;
+    options.feature_edge_angle_deg = 30.0f;
+    options.section_caps = true;
+    options.line_color = {0, 0, 0, 1};
+    return options;
+}
+
+// The process that is timed, on `dev`, which it has just made; `begun` is when its main began. Prints a line for each
+// step: its time in ms, the pipelines made in it (-1: not counted here), its name. The GPU has finished a step's work
+// before the next. The model is the one whose frames test_cost times, all of it: a quarter has too few triangles for
+// culling on the GPU, and the pipelines of that would be missing.
+void time_start(NativeDevice &dev, std::chrono::steady_clock::time_point begun) {
+    auto t0 = begun;
+    int pipelines = 0;
+    auto step_done = [&](const char *name) {
+        dev.wait_idle();
+        const int here = kCountsMade ? int(made.pipelines) : -1;
+        std::printf("start: %.3f %d %s\n", ms_since(t0), here, name);
+        pipelines = kCountsMade ? pipelines + here : -1;
+        made = Made{};
+        t0 = std::chrono::steady_clock::now();
+    };
+    step_done("device");
+    const Bytes glb = lattice_glb(64, 64, 44);
+    step_done("test data made");
+    Stage s(dev, -1, 1, -1, 1);
+    s.perspective(2000, 30, kViewNear, kViewFar);
+    step_done("renderer");
+    const GlbLoadResult res = load_glb_bytes(s.r, glb, cost_options());
+    step_done("model loaded");
+    s.r.render(s.target.view(), Stage::kSize, Stage::kSize);
+    step_done("first frame");
+    const double total = ms_since(begun);
+    const int total_pipelines = pipelines;
+    s.r.render(s.target.view(), Stage::kSize, Stage::kSize);
+    step_done("second frame");
+    std::printf("start: %.3f %d all up to the first frame\n", total, total_pipelines);
+    CHECK(res.triangles == 180224ull * 12 && res.feature_edges == 180224ull * 12);
+}
+
+// A new folder among the temporary files, removed with all in it.
+struct TemporaryFolder {
+    std::filesystem::path path;
+    TemporaryFolder() {
+        std::random_device random;
+        do
+            path = std::filesystem::temp_directory_path() / ("adacpp-render-start-" + std::to_string(random()));
+        while (!std::filesystem::create_directory(path)); // false: there already
+    }
+    ~TemporaryFolder() {
+        // On Windows a file can stay in use for a moment after the process that used it has ended.
+        std::error_code error;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            std::filesystem::remove_all(path, error);
+            if (!error)
+                return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+    TemporaryFolder(const TemporaryFolder &) = delete;
+    TemporaryFolder &operator=(const TemporaryFolder &) = delete;
+};
+
+struct Ended {
+    std::string printed;
+    int code = -1;       // the exit code; -1: ended otherwise
+    std::string problem; // empty: ended by itself, with exit code 0
+    bool left = false;   // it, or a process it started, could not be ended
+};
+
+// Environment variables. The values are paths, to be in the system's own encoding.
+using Variables = std::vector<std::pair<std::string, std::filesystem::path>>;
+
+// Each system's own part: this program's file, and run_process(). That starts `program` with `set` added to a copy of
+// this process's environment, reads what it prints while it runs, and waits for it, though not beyond `limit`: then it
+// is killed. Nor does it outlive this process.
+#ifdef __linux__
+constexpr bool kRunsProcesses = true;
+
+std::filesystem::path this_program() {
+    return std::filesystem::read_symlink("/proc/self/exe");
+}
+
+Ended run_process(const std::filesystem::path &program, const Variables &set, std::chrono::seconds limit) {
+    // Built before the process is made: with a driver's threads around, little may be done between fork and exec.
+    std::vector<std::string> variables;
+    for (char **v = environ; *v; ++v) {
+        const std::string variable = *v;
+        const std::string name = variable.substr(0, variable.find('='));
+        if (std::none_of(set.begin(), set.end(), [&](const auto &s) { return s.first == name; }))
+            variables.push_back(variable);
+    }
+    for (const auto &[name, value] : set)
+        variables.push_back(std::string(name).append("=").append(value.native()));
+    std::vector<char *> env;
+    env.reserve(variables.size() + 1);
+    for (std::string &v : variables)
+        env.push_back(v.data());
+    env.push_back(nullptr);
+    std::string name = program.native();
+    char *const argv[] = {name.data(), nullptr};
+
+    Ended ended;
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC) != 0) {
+        ended.problem = "no pipe: error " + std::to_string(errno);
+        return ended;
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, ends[1], STDOUT_FILENO);
+    pid_t pid = 0;
+    const int error = posix_spawn(&pid, program.c_str(), &actions, nullptr, argv, env.data());
+    posix_spawn_file_actions_destroy(&actions);
+    ::close(ends[1]);
+    if (error) {
+        ::close(ends[0]);
+        ended.problem = "not started: error " + std::to_string(error);
+        return ended;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    pollfd from{ends[0], POLLIN, 0};
+    int status = 0;
+    bool gone = false, killed = false;
+    for (;;) {
+        // What it prints is read as it comes; once it is gone, what is left is.
+        bool read_some = false;
+        if (poll(&from, 1, gone ? 0 : 20) > 0) {
+            char text[4096];
+            const ssize_t n = read(from.fd, text, sizeof text);
+            read_some = n > 0;
+            if (read_some)
+                ended.printed.append(text, size_t(n));
+            else
+                from.fd = -1; // closed at the other end: poll only waits from here on
+        }
+        if (gone && !read_some)
+            break;
+        if (gone)
+            continue;
+        const auto waited = std::chrono::steady_clock::now() - t0;
+        if (const pid_t got = waitpid(pid, &status, WNOHANG); got == pid) {
+            gone = true;
+        } else if (got < 0 && errno != EINTR) {
+            status = -1;
+            gone = true;
+        } else if (!killed && waited > limit) {
+            kill(pid, SIGKILL);
+            killed = true;
+        } else if (killed && waited > limit + std::chrono::seconds(5)) {
+            break; // stuck in the driver, where no signal reaches it
+        }
+    }
+    ::close(ends[0]);
+    ended.left = !gone;
+    if (killed)
+        ended.problem = "killed after " + std::to_string(limit.count()) + " s";
+    else if (WIFSIGNALED(status))
+        ended.problem = "ended by signal " + std::to_string(WTERMSIG(status));
+    else if (!WIFEXITED(status))
+        ended.problem = "exit code unknown";
+    else if (ended.code = WEXITSTATUS(status); ended.code != 0)
+        ended.problem = "exit code " + std::to_string(ended.code);
+    return ended;
+}
+#elif defined(_WIN32)
+constexpr bool kRunsProcesses = true;
+
+struct Handle {
+    HANDLE h = nullptr;
+    Handle() = default;
+    explicit Handle(HANDLE handle) : h(handle) {}
+    ~Handle() {
+        reset();
+    }
+    void reset() {
+        if (h)
+            CloseHandle(h);
+        h = nullptr;
+    }
+    Handle(const Handle &) = delete;
+    Handle &operator=(const Handle &) = delete;
+};
+
+std::filesystem::path this_program() {
+    std::wstring name(256, L'\0');
+    for (;;) {
+        const DWORD n = GetModuleFileNameW(nullptr, name.data(), DWORD(name.size()));
+        if (n == 0)
+            throw std::runtime_error("GetModuleFileNameW: error " + std::to_string(GetLastError()));
+        if (n < name.size()) {
+            name.resize(n);
+            return name;
+        }
+        name.resize(name.size() * 2);
+    }
+}
+
+// This process's environment with `set` in it, as CreateProcessW takes it: NAME=value, each with a null at its end,
+// sorted by name without regard to case, and one more null.
+std::wstring environment_with(const Variables &set) {
+    std::vector<std::pair<std::wstring, std::wstring>> all;
+    auto same = [](const std::wstring &a, const std::wstring &b) {
+        return CompareStringOrdinal(a.c_str(), int(a.size()), b.c_str(), int(b.size()), TRUE) == CSTR_EQUAL;
+    };
+    for (const auto &[name, value] : set)
+        all.emplace_back(std::wstring(name.begin(), name.end()), value.native());
+    if (wchar_t *own = GetEnvironmentStringsW()) {
+        for (const wchar_t *v = own; *v; v += std::wcslen(v) + 1) {
+            const std::wstring variable = v;
+            const size_t equals = variable.find(L'=', 1); // a drive's current folder is kept as "=C:=C:\..."
+            if (equals == std::wstring::npos)
+                continue;
+            const std::wstring name = variable.substr(0, equals);
+            if (std::none_of(set.begin(), set.end(),
+                             [&](const auto &s) { return same(std::wstring(s.first.begin(), s.first.end()), name); }))
+                all.emplace_back(name, variable.substr(equals + 1));
+        }
+        FreeEnvironmentStringsW(own);
+    }
+    std::sort(all.begin(), all.end(), [](const auto &a, const auto &b) {
+        return CompareStringOrdinal(a.first.c_str(), int(a.first.size()), b.first.c_str(), int(b.first.size()), TRUE) ==
+               CSTR_LESS_THAN;
+    });
+    std::wstring block;
+    for (const auto &[name, value] : all)
+        block.append(name).append(1, L'=').append(value).append(1, L'\0');
+    return block.append(1, L'\0');
+}
+
+Ended run_process(const std::filesystem::path &program, const Variables &set, std::chrono::seconds limit) {
+    Ended ended;
+    auto failed = [&](const char *what) {
+        ended.problem = std::string(what) + ": error " + std::to_string(GetLastError());
+        return ended;
+    };
+    // All in the job ends when its last handle is closed, which the system does if this process is killed.
+    const Handle job(CreateJobObjectW(nullptr, nullptr));
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!job.h || !SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &limits, sizeof limits))
+        return failed("no job object");
+    Handle from, to;
+    if (!CreatePipe(&from.h, &to.h, nullptr, 0) ||
+        !SetHandleInformation(to.h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+        return failed("no pipe");
+
+    // It inherits its end of the pipe and nothing else.
+    SIZE_T bytes = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+    std::vector<unsigned char> space(bytes);
+    auto *attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(space.data());
+    if (!InitializeProcThreadAttributeList(attributes, 1, 0, &bytes))
+        return failed("no attribute list");
+    STARTUPINFOEXW startup = {};
+    startup.StartupInfo.cb = sizeof startup;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdOutput = to.h;
+    startup.StartupInfo.hStdError = to.h;
+    startup.lpAttributeList = attributes;
+    std::wstring environment = environment_with(set);
+    std::wstring command = L"\"" + program.native() + L"\"";
+    PROCESS_INFORMATION made_process = {};
+    const bool started =
+        UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &to.h, sizeof to.h, nullptr,
+                                  nullptr) &&
+        CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, TRUE,
+                       CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS,
+                       environment.data(), nullptr, &startup.StartupInfo, &made_process);
+    if (!started)
+        failed("not started");
+    DeleteProcThreadAttributeList(attributes);
+    if (!started)
+        return ended;
+    const Handle process(made_process.hProcess), thread(made_process.hThread);
+    to.reset();
+    if (!AssignProcessToJobObject(job.h, process.h) || ResumeThread(thread.h) == DWORD(-1)) {
+        failed("not started");
+        TerminateProcess(process.h, 1);
+        ended.left = WaitForSingleObject(process.h, 5000) != WAIT_OBJECT_0;
+        return ended;
+    }
+
+    // Reads what is in the pipe, without waiting for more.
+    auto read_waiting = [&] {
+        DWORD waiting = 0, n = 0;
+        char text[4096];
+        while (PeekNamedPipe(from.h, nullptr, 0, nullptr, &waiting, nullptr) && waiting > 0 &&
+               ReadFile(from.h, text, std::min<DWORD>(waiting, sizeof text), &n, nullptr) && n > 0)
+            ended.printed.append(text, n);
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    bool gone = false, killed = false;
+    while (!gone && !killed) {
+        gone = WaitForSingleObject(process.h, 20) == WAIT_OBJECT_0;
+        read_waiting();
+        killed = !gone && std::chrono::steady_clock::now() - t0 > limit;
+    }
+    // Whatever it started itself and is still there ends too.
+    TerminateJobObject(job.h, 1);
+    auto running = [&] {
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION counts = {};
+        return !QueryInformationJobObject(job.h, JobObjectBasicAccountingInformation, &counts, sizeof counts,
+                                          nullptr) ||
+               counts.ActiveProcesses > 0;
+    };
+    ended.left = WaitForSingleObject(process.h, 5000) != WAIT_OBJECT_0;
+    for (int wait = 0; wait < 250 && running(); ++wait)
+        Sleep(20);
+    ended.left |= running();
+    read_waiting();
+
+    DWORD code = 0;
+    if (killed) {
+        ended.problem = "killed after " + std::to_string(limit.count()) + " s";
+    } else if (!GetExitCodeProcess(process.h, &code)) {
+        ended.problem = "exit code unknown";
+    } else if (code >= 0xC0000000u) { // an exception nothing handled
+        char text[32];
+        std::snprintf(text, sizeof text, "crash code 0x%08lX", static_cast<unsigned long>(code));
+        ended.problem = text;
+    } else if (ended.code = int(code); code != 0) {
+        ended.problem = "exit code " + std::to_string(code);
+    }
+    return ended;
+}
+#else
+constexpr bool kRunsProcesses = false;
+
+std::filesystem::path this_program() {
+    return {};
+}
+
+Ended run_process(const std::filesystem::path &, const Variables &, std::chrono::seconds) {
+    Ended ended;
+    ended.problem = "not on this system";
+    return ended;
+}
+#endif
+
+constexpr std::chrono::seconds kStartLimit{60};
+
+// Runs this program again to time a start, with `shader_cache` as the folder of the driver's shader cache. Empty: with
+// the driver's cache as it is without a word from here.
+Ended run_start(const std::filesystem::path &shader_cache) {
+    Variables set{{kStartVariable, "1"}};
+    if (!shader_cache.empty()) {
+        std::filesystem::create_directories(shader_cache);
+        // NVIDIA documents its two for Linux, OpenGL and Vulkan alike, and not for Windows: measure_starts looks
+        // whether the driver heeds them.
+        set.insert(set.end(), {{"__GL_SHADER_DISK_CACHE", "1"},
+                               {"__GL_SHADER_DISK_CACHE_PATH", shader_cache},
+                               {"MESA_SHADER_CACHE_DISABLE", "false"},
+                               {"MESA_SHADER_CACHE_DIR", shader_cache}});
+    }
+    return run_process(this_program(), set, kStartLimit);
+}
+
+// The steps of starts with one kind of shader cache, in the order they are taken.
+struct Starts {
+    struct Step {
+        std::string name;
+        std::vector<double> ms, pipelines;
+    };
+    const char *shader_cache;
+    std::vector<Step> steps;
+    int measured = 0;
+
+    void add(const Ended &ended, const std::string &which) {
+        // Exit code 1: a check failed in there, and was printed where it did.
+        check(ended.code != 1, "a start in a process of its own", __LINE__);
+        check(!ended.left, "a start in a process of its own has ended", __LINE__);
+        std::vector<Step> took;
+        std::string others; // lines
+        std::istringstream lines(ended.printed);
+        for (std::string line; std::getline(lines, line);) {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            std::istringstream words(line);
+            std::string head, name;
+            double ms = 0, pipelines = 0;
+            if (words >> head >> ms >> pipelines && head == "start:" && std::getline(words >> std::ws, name))
+                took.push_back({name, {ms}, {pipelines}});
+            else if (head != "time_start:")
+                others += line + "\n";
+        }
+        if (!ended.problem.empty() || took.empty()) {
+            std::printf("cost: start, %s, %s: not measured (%s)\n", shader_cache, which.c_str(),
+                        ended.problem.empty() ? "it printed no times" : ended.problem.c_str());
+            std::istringstream printed(ended.printed);
+            for (std::string line; std::getline(printed, line);)
+                std::printf("cost:   it printed: %s\n", line.c_str());
+            return;
+        }
+        ++measured;
+        std::fputs(others.c_str(), stderr); // errors, where it has no stderr of its own
+        for (const Step &t : took) {
+            auto known = std::find_if(steps.begin(), steps.end(), [&](const Step &s) { return s.name == t.name; });
+            if (known == steps.end())
+                known = steps.insert(steps.end(), {t.name, {}, {}});
+            known->ms.push_back(t.ms[0]);
+            known->pipelines.push_back(t.pipelines[0]);
+        }
+    }
+    void print() {
+        if (steps.empty())
+            std::printf("cost: start, %s: not measured\n", shader_cache);
+        for (Step &s : steps) {
+            std::sort(s.ms.begin(), s.ms.end());
+            std::sort(s.pipelines.begin(), s.pipelines.end());
+            std::printf("cost: start, %s, %s: %d runs, median %.3f, lowest %.3f, highest %.3f ms", shader_cache,
+                        s.name.c_str(), int(s.ms.size()), s.ms[s.ms.size() / 2], s.ms.front(), s.ms.back());
+            if (const double made_here = s.pipelines[s.pipelines.size() / 2]; made_here >= 0)
+                std::printf("; made %.0f pipelines\n", made_here);
+            else
+                std::printf("; pipelines not counted\n");
+        }
+    }
+};
+
+struct Files {
+    int count = 0;
+    unsigned long long bytes = 0;
+};
+
+Files files_in(const std::filesystem::path &folder) {
+    Files files;
+    std::error_code error;
+    for (std::filesystem::recursive_directory_iterator at(folder, error), end; !error && at != end; at.increment(error))
+        if (std::error_code gone; at->is_regular_file(gone)) {
+            const auto bytes = at->file_size(gone);
+            ++files.count;
+            files.bytes += gone ? 0 : bytes;
+        }
+    return files;
+}
+
+// What the processes of test_processes do, on no device. The exit code.
+int act_as(const std::string &what) {
+    if (what == "print") {
+        // More than a pipe holds: it ends only if it is read while it runs.
+        for (int line = 0; line < 20000; ++line)
+            std::printf("line %d\n", line);
+#ifdef _WIN32
+        std::wstring folder(32768, L'\0');
+        folder.resize(GetEnvironmentVariableW(L"MESA_SHADER_CACHE_DIR", folder.data(), DWORD(folder.size())));
+#else
+        const std::string folder = env_text("MESA_SHADER_CACHE_DIR", "");
+#endif
+        std::ofstream(std::filesystem::path(folder) / "written") << "here";
+        return 3;
+    }
+    std::printf("about to %s\n", what.c_str());
+    if (what == "crash") {
+#ifdef _WIN32
+        RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+#else
+#ifdef __linux__
+        prctl(PR_SET_DUMPABLE, 0); // no core file
+#endif
+        std::raise(SIGSEGV);
+#endif
+    }
+    while (what == "hang")
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    return 1;
+}
+
+// That a process is started, read and ended, whatever it does: from a file and with a folder whose names have a space
+// and letters no single 8-bit code page has.
+void test_processes() {
+    if (!kRunsProcesses) {
+        std::printf("processes: not started on this system\n");
+        return;
+    }
+    const TemporaryFolder folder;
+    const std::filesystem::path place = folder.path / std::filesystem::path(u8"a \u00e9 \u0416");
+    const std::filesystem::path program = place / this_program().filename();
+    std::filesystem::create_directory(place);
+    std::filesystem::copy_file(this_program(), program);
+    auto act = [&](const char *what, int seconds) {
+        const Ended ended = run_process(program, {{kStartVariable, what}, {"MESA_SHADER_CACHE_DIR", place}},
+                                        std::chrono::seconds(seconds));
+        std::printf("processes: %s: %s, %d bytes read, %s\n", what, ended.problem.c_str(), int(ended.printed.size()),
+                    ended.left ? "a process is left" : "no process is left");
+        CHECK(!ended.left);
+        return ended;
+    };
+    const Ended printed = act("print", 60);
+    CHECK(printed.code == 3 && printed.problem == "exit code 3");
+    CHECK(std::count(printed.printed.begin(), printed.printed.end(), '\n') == 20000);
+    CHECK(printed.printed.find("line 19999") != std::string::npos);
+    CHECK(files_in(place).count == 2); // the program, and what it wrote where the variable said
+    const Ended crashed = act("crash", 60);
+    CHECK(crashed.code == -1 && crashed.printed.find("about to crash") == 0);
+    CHECK(crashed.problem.find("crash code") == 0 || crashed.problem.find("ended by signal") == 0);
+    const Ended hung = act("hang", 5);
+    CHECK(hung.code == -1 && hung.problem == "killed after 5 s" && hung.printed.find("about to hang") == 0);
+}
+
+void measure_starts() {
+    if (!kRunsProcesses) {
+        std::printf("cost: start: not measured on this system\n");
+        return;
+    }
+    const TemporaryFolder folder;
+    int too_long = 0;
+    auto one = [&](Starts &starts, const std::filesystem::path &cache, int run) {
+        const std::string which = "run " + std::to_string(run);
+        if (too_long >= 2) { // and so would the rest: a minute each
+            std::printf("cost: start, %s, %s: not measured (two before it were killed)\n", starts.shader_cache,
+                        which.c_str());
+            return;
+        }
+        const Ended ended = run_start(cache);
+        too_long += ended.problem.rfind("killed", 0) == 0;
+        starts.add(ended, which);
+    };
+
+    // The first is told to keep its cache in an empty folder. Whether the driver does is seen only by looking. It is
+    // printed on its own: where the driver does not, it may be the only one to compile shaders that have changed.
+    const std::filesystem::path shared = folder.path / "filled";
+    Starts first{"first run", {}};
+    one(first, shared, 1);
+    first.print();
+    if (first.measured && files_in(shared).count) {
+        // Taken in turns, so that a GPU that warms up or changes its clock does it to both alike.
+        Starts empty{"empty shader cache", {}}, filled{"filled shader cache", {}};
+        for (int run = 1; run <= 5; ++run) {
+            one(empty, folder.path / ("empty" + std::to_string(run)), run);
+            one(filled, shared, run);
+        }
+        empty.print();
+        filled.print();
+        const Files files = files_in(folder.path);
+        std::printf("cost: start, shader cache: the driver wrote %d files, %llu bytes, into the folders given\n",
+                    files.count, files.bytes);
+        return;
+    }
+    std::printf(first.measured
+                    ? "cost: start, shader cache: the driver did not use the folder given, so an empty and a filled "
+                      "cache cannot be told apart\n"
+                    : "cost: start, shader cache: not known whether the driver uses the folder given, as the first run "
+                      "was not measured\n");
+    Starts as_it_is{"shader cache as this computer has it", {}};
+    for (int run = 1; run <= 5; ++run)
+        one(as_it_is, {}, run);
+    as_it_is.print();
+}
+
 // What a frame and a load cost, so that neither grows unnoticed: a model of 180 224 parts with its feature edges,
 // seen whole, is drawn with the triangles and the edges in view only, the edges as plain lines; and loading four
 // times the parts takes about four times as long. Counted where it can be (RenderStats), so it holds on any
 // adapter; the times are compared with each other, never with a number of milliseconds.
 void test_cost(NativeDevice &dev) {
     using Clock = std::chrono::steady_clock;
-    GlbOptions options;
-    options.feature_edge_angle_deg = 30.0f;
-    options.section_caps = true;
-    options.line_color = {0, 0, 0, 1};
+    const GlbOptions options = cost_options();
 
     // Loading: a quarter of the model, then all of it. The quarter twice, the faster one counting (the first
     // load also compiles the pipelines).
@@ -2017,8 +2603,10 @@ void test_cost(NativeDevice &dev) {
         std::printf("cost: and %.2f ms with no far edge chunks\n", frame_ms());
         s.r.set_edge_lod(48);
     }
-    if (const int frames = env_int("ADACPP_TEST_COST_FRAMES"); frames > 0)
+    if (const int frames = env_int("ADACPP_TEST_COST_FRAMES"); frames > 0) {
         measure_cost(dev, s, glb, options, frames);
+        measure_starts();
+    }
 
     // Close on a corner of it: what is out of view is not drawn, edges included, though they are strips here.
     s.perspective(2000, 3, kViewNear, kViewFar);
@@ -3105,25 +3693,52 @@ template <typename Test> void run(const char *name, Test &&test) {
 } // namespace
 
 int main() {
+    const auto begun = std::chrono::steady_clock::now();
     // Each line is written at once: what was printed is there when the program is killed on a time-out.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const std::string backend = env_text("ADACPP_TEST_BACKEND", "auto");
     const std::string require = env_text("ADACPP_TEST_REQUIRE_GPU", "0");
     const bool require_gpu = require != "0";
+    const std::string start = env_text(kStartVariable, "");
+    const bool starting = !start.empty();
+#ifdef __linux__
+    if (starting) // it does not outlive the test that started it
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+#elif defined(_WIN32)
+    if (starting) // a crash ends it, with no window that waits for an answer
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+#endif
     if (backend != "auto" && backend != "vulkan" && backend != "dx12" && backend != "gl" && backend != "metal") {
         std::printf("FAILED: ADACPP_TEST_BACKEND is \"%s\", not auto, vulkan, dx12, gl or metal\n", backend.c_str());
         return 1;
     }
+    if (starting && start != "1")
+        return act_as(start);
+    const bool only_starts = !starting && env_int("ADACPP_TEST_ONLY_STARTS") != 0;
+    if (only_starts)
+        run("test_processes", test_processes);
     std::unique_ptr<NativeDevice> dev;
     try {
         dev = std::make_unique<NativeDevice>(backend);
     } catch (const std::exception &e) {
         std::printf("%s: no adapter to draw with (%s)\n", require_gpu ? "FAILED" : "SKIPPED", e.what());
+        if (only_starts && !require_gpu)
+            return failures ? 1 : 0;
         return require_gpu ? 1 : 77;
     }
-    print_adapter(*dev);
+    if (!starting)
+        print_adapter(*dev);
     if (require_gpu && !is_wanted_gpu(*dev, backend))
         return 1;
+    if (starting) {
+        run("time_start", [&] { time_start(*dev, begun); });
+        return failures ? 1 : 0;
+    }
+    if (only_starts) {
+        run("measure_starts", measure_starts);
+        std::printf("%d checks, %d failed\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     run("test_animation", [&] { test_animation(*dev); });
     run("test_feature_edge_objects", [&] { test_feature_edge_objects(*dev); });
     run("test_offset", [&] { test_offset(*dev); });
