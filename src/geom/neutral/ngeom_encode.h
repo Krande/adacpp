@@ -175,6 +175,8 @@ private:
             return boolean_rec(it.boolean);
         if (it.sweep)
             return sweep_rec(it.sweep);
+        if (it.sphere)
+            return sphere_rec(it.sphere);
         if (!it.faces.empty()) {
             std::vector<uint8_t> b;
             put_i32(b, (int) it.faces.size());
