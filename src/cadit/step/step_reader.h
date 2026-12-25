@@ -1347,8 +1347,8 @@ private:
     }
 
     // SWEPT_DISK_SOLID('', #directrix, radius, inner_radius, start, end) -> ng::SweepN. Directrix is a
-    // POLYLINE of 3D points; radius/inner give the disk/annulus. The inverse of emit_swept_disk, so an
-    // IFC->STEP->IFC rebar recovers the same swept disk (shared make_swept_disk with the IFC reader).
+    // POLYLINE of 3D points; radius/inner give the disk/annulus. The inverse of emit_swept_disk;
+    // make_swept_disk notes the radii, so STEP->IFC keeps the swept disk.
     std::shared_ptr<ng::SweepN> build_swept_disk(const Instance *in) {
         if (!in || in->args.size() < 3 || !in->args[1].is_ref())
             return nullptr;

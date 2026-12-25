@@ -319,23 +319,6 @@ inline std::string step_header_block(double unit_scale) {
     return b;
 }
 
-// Why emit_solid_step has nothing for `root`, where its emitter gave no reason of its own.
-inline const char *step_skip_reason(const adacpp::ngeom::NgeomRoot &root) {
-    if (root.extrusion)
-        return "extrusion:degenerate-profile";
-    if (root.revolve)
-        return "revolve:degenerate-profile";
-    if (root.boolean)
-        return "boolean:operand-not-written";
-    if (!root.faces.empty())
-        return "brep:no-faces-written";
-    if (root.trimesh)
-        return "trimesh:no-step-form";
-    if (!root.polylines.empty())
-        return "curves:not-a-solid";
-    return "root:no-geometry";
-}
-
 // Emit one solid instance (geometry baked by `em`'s transform) as a self-contained AP242 part:
 // MANIFOLD_SOLID_BREP / EXTRUDED_AREA_SOLID -> (ADVANCED_BREP_)SHAPE_REPRESENTATION (placement #13,
 // context #9) -> PRODUCT chain -> SHAPE_DEFINITION_REPRESENTATION. Returns true if a solid was emitted.
@@ -362,7 +345,7 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
     } else if (root.revolve) { // a mirror or a scale goes into the definition, a shear is skipped
         solid = em.emit_revolve(buf, *root.revolve, nm);
         rep_kw = "SHAPE_REPRESENTATION";
-    } else if (root.sweep) { // disk/annulus -> SWEPT_DISK_SOLID, any other section -> a B-rep
+    } else if (root.sweep) { // disk/annulus of arcs -> SWEPT_DISK_SOLID, any other section -> a B-rep
         bool brep = false;
         solid = em.emit_sweep(buf, *root.sweep, nm, &brep);
         if (!brep)
@@ -381,7 +364,7 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
         // caller goes on numbering from where this solid began, so those records would share their ids with
         // the next solid's.
         buf.resize(before);
-        em.solid_skipped(step_skip_reason(root));
+        em.solid_skipped(adacpp::brep_emit::skip_reason(root));
         return 0;
     }
     if (solid_out)
