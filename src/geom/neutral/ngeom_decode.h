@@ -199,6 +199,8 @@ inline NgeomDoc decode(const uint8_t *data, size_t n) {
             it.sweep = s.sweep;
         else if (s.boolean)
             it.boolean = s.boolean;
+        else if (s.sphere)
+            it.sphere = s.sphere;
         else if (s.cfs)
             it.faces = s.cfs->faces;
         else if (s.face)

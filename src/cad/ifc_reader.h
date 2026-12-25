@@ -3187,6 +3187,8 @@ private:
         if (inner > 1e-9)
             holes.push_back(circle_poly(inner));
         sw->profile = make_profile(circle_poly(radius), holes);
+        sw->disk_radius = radius;
+        sw->disk_inner = holes.empty() ? 0.0 : inner;
         return sw->profile ? sw : nullptr;
     }
     // IfcCartesianPointList3D(CoordList) -> 1-based point array (index 0 is a placeholder).
