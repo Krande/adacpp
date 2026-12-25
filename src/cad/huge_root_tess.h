@@ -15,12 +15,12 @@
 #include <cstddef>
 #include <mutex>
 #include <optional>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #include "../geom/neutral/ngeom_tessellate.h"
 #include "../geom/neutral/ngeom_weld.h"
+#include "worker_pool.h"
 
 namespace adacpp {
 
@@ -95,13 +95,7 @@ HugeRootMesh tessellate_root_by_faces(int nthreads, size_t nfaces, const ngeom::
             append_ready();
         }
     };
-    std::vector<std::thread> pool;
-    pool.reserve((size_t) nthreads - 1);
-    for (int t = 1; t < nthreads; ++t)
-        pool.emplace_back(worker, t);
-    worker(0);
-    for (std::thread &th : pool)
-        th.join();
+    adacpp::run_workers(nthreads, next, worker);
     if (tp.weld && !m.indices.empty())
         ngeom::weld_mesh(m.positions, m.indices, m.normals);
     return out;
