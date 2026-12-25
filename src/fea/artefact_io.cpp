@@ -2,7 +2,12 @@
 
 #include <cstring>
 #include <filesystem>
+#include <limits>
+#include <optional>
 #include <stdexcept>
+#include <utility>
+
+#include "checked_size.h"
 
 namespace adacpp::fea {
 
@@ -160,7 +165,7 @@ struct FlatJson {
             }
         }
     }
-    // Returns true and sets `out` for a non-negative integer; skips any other value.
+    // Returns true and sets the output for a string or an integer that fits int64; skips any other value.
     bool value(std::string *str_out, int64_t *int_out, bool *is_str) {
         ws();
         if (p >= end)
@@ -172,23 +177,28 @@ struct FlatJson {
         }
         *is_str = false;
         if (*p == '-' || (*p >= '0' && *p <= '9')) {
-            const char *start = p;
             bool neg = false;
             if (*p == '-') {
                 neg = true;
                 ++p;
             }
+            const char *digits = p;
             int64_t v = 0;
             bool integral = true;
-            while (p < end && *p >= '0' && *p <= '9')
-                v = v * 10 + (*p++ - '0');
+            for (; p < end && *p >= '0' && *p <= '9'; ++p) {
+                const int digit = *p - '0';
+                if (v > (std::numeric_limits<int64_t>::max() - digit) / 10)
+                    integral = false;
+                else
+                    v = v * 10 + digit;
+            }
+            if (p == digits)
+                fail("bad number");
             while (p < end &&
                    (*p == '.' || *p == 'e' || *p == 'E' || *p == '+' || *p == '-' || (*p >= '0' && *p <= '9'))) {
                 integral = false;
                 ++p;
             }
-            if (p == start)
-                fail("bad number");
             *int_out = neg ? -v : v;
             return integral;
         }
@@ -223,25 +233,46 @@ struct FlatJson {
     }
 };
 
-uint64_t as_u64(int64_t v, const char *key) {
-    if (v < 0)
-        throw std::runtime_error(std::string("blob header: negative ") + key);
-    return static_cast<uint64_t>(v);
+// What is wrong with the sizes of `h`: they are more than a file can have, or nothing bounds the components.
+std::optional<std::string> size_error(const BlobHeader &h) {
+    const bool elements = h.kind == BlobKind::AFEL;
+    const uint64_t points = elements ? h.n_elements : h.n_points, ips = elements ? h.n_ips : 1;
+    if (!checked_product({h.n_steps, points, ips, h.n_components, 4}, std::numeric_limits<int64_t>::max()))
+        return std::string("blob header: n_steps x ") + (elements ? "n_elements x n_ips" : "n_points") +
+               " x n_components is too large";
+    if (h.rows() == 0 && h.n_components > MAX_COMPONENTS_WITHOUT_ROWS)
+        return "blob header: n_components is more than " + std::to_string(MAX_COMPONENTS_WITHOUT_ROWS) +
+               " in a blob without rows";
+    return std::nullopt;
 }
+
+BlobHeader with_stride(BlobHeader h) {
+    if (const auto error = size_error(h))
+        throw std::invalid_argument(*error);
+    h.stride_bytes = h.floats_per_step() * 4;
+    return h;
+}
+
+// A key every header of the format has: a string or a non-negative integer.
+struct HeaderKey {
+    const char *name;
+    std::string *text;
+    uint64_t *number;
+    bool seen = false;
+};
 
 } // namespace
 
 BlobHeader BlobHeader::with_steps(uint64_t steps) const {
     BlobHeader h = *this;
     h.n_steps = steps;
-    return h;
+    return with_stride(std::move(h));
 }
 
 BlobHeader BlobHeader::with_components(uint64_t ncomp) const {
     BlobHeader h = *this;
     h.n_components = ncomp;
-    h.stride_bytes = h.rows() * ncomp * 4;
-    return h;
+    return with_stride(std::move(h));
 }
 
 BlobHeader make_afbl_header(const std::string &name, uint64_t n_steps, uint64_t n_points, uint64_t n_components) {
@@ -251,8 +282,7 @@ BlobHeader make_afbl_header(const std::string &name, uint64_t n_steps, uint64_t 
     h.n_steps = n_steps;
     h.n_points = n_points;
     h.n_components = n_components;
-    h.stride_bytes = n_points * n_components * 4;
-    return h;
+    return with_stride(std::move(h));
 }
 
 BlobHeader make_afel_header(const std::string &name, const std::string &elem_type, uint64_t n_steps,
@@ -265,8 +295,7 @@ BlobHeader make_afel_header(const std::string &name, const std::string &elem_typ
     h.n_elements = n_elements;
     h.n_ips = n_ips;
     h.n_components = n_components;
-    h.stride_bytes = n_elements * n_ips * n_components * 4;
-    return h;
+    return with_stride(std::move(h));
 }
 
 std::string python_json_string(const std::string &s) {
@@ -395,7 +424,18 @@ BlobHeader decode_header(const uint8_t *prefix, std::size_t len) {
     FlatJson pj{reinterpret_cast<const char *>(prefix + 12), reinterpret_cast<const char *>(prefix + 12 + json_len)};
     pj.expect('{');
     pj.ws();
-    bool have_stride = false;
+    std::vector<HeaderKey> keys = {{"name", &h.name, nullptr},
+                                   {"n_steps", nullptr, &h.n_steps},
+                                   {"n_components", nullptr, &h.n_components},
+                                   {"dtype", &h.dtype, nullptr},
+                                   {"stride_bytes", nullptr, &h.stride_bytes}};
+    if (h.kind == BlobKind::AFEL) {
+        keys.push_back({"elem_type", &h.elem_type, nullptr});
+        keys.push_back({"n_elements", nullptr, &h.n_elements});
+        keys.push_back({"n_ips", nullptr, &h.n_ips});
+    } else {
+        keys.push_back({"n_points", nullptr, &h.n_points});
+    }
     if (pj.p < pj.end && *pj.p == '}') {
         ++pj.p;
     } else {
@@ -406,28 +446,17 @@ BlobHeader decode_header(const uint8_t *prefix, std::size_t len) {
             int64_t iv = 0;
             bool is_str = false;
             const bool ok = pj.value(&sv, &iv, &is_str);
-            if (ok && is_str) {
-                if (key == "name")
-                    h.name = sv;
-                else if (key == "elem_type")
-                    h.elem_type = sv;
-                else if (key == "dtype")
-                    h.dtype = sv;
-            } else if (ok) {
-                if (key == "n_steps")
-                    h.n_steps = as_u64(iv, "n_steps");
-                else if (key == "n_points")
-                    h.n_points = as_u64(iv, "n_points");
-                else if (key == "n_elements")
-                    h.n_elements = as_u64(iv, "n_elements");
-                else if (key == "n_ips")
-                    h.n_ips = as_u64(iv, "n_ips");
-                else if (key == "n_components")
-                    h.n_components = as_u64(iv, "n_components");
-                else if (key == "stride_bytes") {
-                    h.stride_bytes = as_u64(iv, "stride_bytes");
-                    have_stride = true;
-                }
+            for (HeaderKey &k : keys) {
+                if (key != k.name)
+                    continue;
+                if (!ok || is_str != (k.text != nullptr) || (!is_str && iv < 0))
+                    throw std::runtime_error("blob header: " + key +
+                                             (k.text ? " is not a string" : " is not an integer from 0 to 2^63 - 1"));
+                if (k.text)
+                    *k.text = sv;
+                else
+                    *k.number = static_cast<uint64_t>(iv);
+                k.seen = true;
             }
             pj.ws();
             if (pj.p < pj.end && *pj.p == ',') {
@@ -438,10 +467,13 @@ BlobHeader decode_header(const uint8_t *prefix, std::size_t len) {
             break;
         }
     }
+    for (const HeaderKey &k : keys)
+        if (!k.seen)
+            throw std::runtime_error(std::string("blob header: no ") + k.name);
     if (h.dtype != "float32")
         throw std::runtime_error("blob dtype '" + h.dtype + "' is not float32");
-    if (!have_stride)
-        h.stride_bytes = h.floats_per_step() * 4;
+    if (const auto error = size_error(h))
+        throw std::runtime_error(*error);
     if (h.stride_bytes != h.floats_per_step() * 4)
         throw std::runtime_error("blob header: stride_bytes does not match the declared shape");
     return h;
@@ -493,6 +525,8 @@ BlobReader::BlobReader(const std::string &path) : path_(path) {
     const std::size_t got = std::fread(buf, 1, BLOB_HEADER_BYTES, fh_);
     try {
         header_ = decode_header(buf, got);
+        if (header_.stride_bytes > static_cast<uint64_t>(PTRDIFF_MAX))
+            throw std::runtime_error("blob header: stride_bytes is more than this process can address");
     } catch (const std::exception &e) {
         std::fclose(fh_);
         fh_ = nullptr;
@@ -505,12 +539,22 @@ BlobReader::~BlobReader() {
         std::fclose(fh_);
 }
 
-void BlobReader::read_step(uint64_t step, float *out) {
+uint64_t BlobReader::step_offset(uint64_t step) const {
     if (step >= header_.n_steps)
         throw std::out_of_range(path_ + ": step " + std::to_string(step) + " out of range (n_steps " +
                                 std::to_string(header_.n_steps) + ")");
-    const uint64_t offset = BLOB_HEADER_BYTES + step * header_.stride_bytes;
-    if (seek_to(fh_, offset) != 0)
+    return BLOB_HEADER_BYTES + step * header_.stride_bytes;
+}
+
+void BlobReader::require_step(uint64_t step) {
+    const uint64_t end = step_offset(step) + header_.stride_bytes;
+    if (header_.stride_bytes > 0 && (seek_to(fh_, end - 1) != 0 || std::fgetc(fh_) == EOF))
+        throw std::runtime_error(path_ + ": short read for step " + std::to_string(step) +
+                                 " (the file ends before the header's stride_bytes)");
+}
+
+void BlobReader::read_step(uint64_t step, float *out) {
+    if (seek_to(fh_, step_offset(step)) != 0)
         throw std::runtime_error(path_ + ": seek failed");
     const std::size_t n = static_cast<std::size_t>(header_.floats_per_step());
     if (std::fread(out, sizeof(float), n, fh_) != n)
