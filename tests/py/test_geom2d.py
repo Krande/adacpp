@@ -7,6 +7,9 @@ out by hand in tests/geom2d/test_geom2d.cpp, which CI runs natively and compiled
 from __future__ import annotations
 
 import math
+import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -100,6 +103,31 @@ def test_offset_square_per_join():
         g2.offset(sq, 1.0, join="pointy")
 
 
+def test_offset_is_of_the_region_the_polygons_cover():
+    inner = lists(box(0.1, 0.1, 1.9, 0.9))
+    touching = [box(0, 0, 1, 1), box(1, 0, 2, 1)]
+    overlapping = [box(0, 0, 1.1, 1), box(1, 0, 2, 1)]
+    separate = [box(0, 0, 1, 1), box(1.5, 0, 2.5, 1)]
+
+    def close(got, want):
+        got = as_lists(got)
+        assert [len(p) for p in got] == [len(p) for p in want]
+        for p, q in zip(got, want):
+            for r, s in zip(p, q):
+                assert np.array(r) == pytest.approx(np.array(s), abs=1e-9)
+
+    for join in ("round", "miter", "square", "bevel"):
+        close(g2.offset(touching, -0.1, join=join), inner)
+        assert g2.area(g2.offset(touching, -0.1, join=join)) == pytest.approx(1.44)
+        close(g2.offset(overlapping, -0.1, join=join), inner)
+        close(g2.offset(separate, -0.1, join=join), lists(box(0.1, 0.1, 0.9, 0.9), box(1.6, 0.1, 2.4, 0.9)))
+    outer = lists(box(-0.1, -0.1, 2.1, 1.1))
+    close(g2.offset(touching, 0.1, join="miter"), outer)
+    assert g2.area(g2.offset(touching, 0.1, join="miter")) == pytest.approx(2.64)
+    close(g2.offset(overlapping, 0.1, join="miter"), outer)
+    close(g2.offset(separate, 0.1, join="miter"), lists(box(-0.1, -0.1, 1.1, 1.1), box(1.4, -0.1, 2.6, 1.1)))
+
+
 # ---- simplify, area, orient, hull, points, pole ---------------------------------------------------
 
 
@@ -152,3 +180,36 @@ def test_pole_of_inaccessibility():
     # a ridge with a very fine tolerance stops at the cell budget with the right radius
     rb = g2.pole_of_inaccessibility(box(0, 0, 4, 2), 1e-12, max_cells=10_000)
     assert not rb.converged and rb.radius == pytest.approx(1)
+
+
+NON_FINITE_POLE = """
+import sys
+
+try:
+    import resource
+except ImportError:  # Windows
+    pass
+else:
+    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
+from adacpp import geom2d as g2
+
+bad = float(sys.argv[1])
+square = [(0, 0), (4, 0), (4, 4), (0, 4)]
+for poly in ([[(0, 0), (4, 0), (4, bad), (0, 4)]], [square, [(1, 1), (2, 1), (2, bad)]]):
+    try:
+        result = g2.pole_of_inaccessibility(poly, 1e-3)
+    except ValueError as e:
+        assert "pole_of_inaccessibility point is not finite" in str(e), e
+    else:
+        raise AssertionError(result)
+"""
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
+def test_pole_of_inaccessibility_refuses_points_that_are_not_finite(bad):
+    # In a process with a memory and a time limit: a search over an unbounded box ends only with the memory.
+    env = {**os.environ, "OPENBLAS_NUM_THREADS": "1"}
+    run = subprocess.run(
+        [sys.executable, "-c", NON_FINITE_POLE, bad], env=env, capture_output=True, text=True, timeout=120, check=False
+    )
+    assert run.returncode == 0, run.stderr[-2000:]
