@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "spf_text.h"
 #include "step_part21.h"
 
 using namespace adacpp::step;
@@ -59,7 +60,7 @@ static void test_nested_list_and_typed() {
 static void test_string_escape() {
     Instance in = stmt("#3=P('O''Brien',#1)");
     CHECK(in.args[0].kind == Kind::Str && in.args[0].s == "O''Brien", "raw '' kept in view");
-    CHECK(unescape(in.args[0].s) == "O'Brien", "unescape collapses ''");
+    CHECK(adacpp::spf::read_text(in.args[0].s) == "O'Brien", "read_text undoes ''");
     CHECK(in.args[1].kind == Kind::Ref && in.args[1].i == 1, "arg after escaped string");
 }
 

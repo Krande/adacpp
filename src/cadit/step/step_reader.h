@@ -41,6 +41,7 @@
 #include "ngeom_sweep.h"    // make_swept_disk (shared with the IFC reader)
 #include "ngeom_topology.h" // pulls ngeom_curves.h / ngeom_surfaces.h / ngeom_math.h
 #include "step_binio.h"
+#include "spf_text.h"
 #include "step_part21.h"
 
 namespace adacpp::step {
@@ -1244,7 +1245,7 @@ private:
 
     std::string solid_name(const Instance *in, long id) const {
         if (!in->args.empty() && in->args[0].kind == Kind::Str && !in->args[0].s.empty())
-            return unescape(in->args[0].s);
+            return spf::read_text(in->args[0].s);
         return "#" + std::to_string(id);
     }
 
@@ -2269,7 +2270,7 @@ private:
             if (prod && prod->args.size() >= 2)
                 for (int k : {1, 0}) // PRODUCT(id, name, ...): prefer name, fall back to id
                     if (prod->args[k].kind == Kind::Str) {
-                        std::string nm = unescape(prod->args[k].s);
+                        std::string nm = spf::read_text(prod->args[k].s);
                         // Match the Python path's cand.strip(): trim surrounding whitespace and skip
                         // whitespace-only candidates, so product names compare 1:1 (e.g. "M10 x 20").
                         const char *ws = " \t\n\r\f\v";
@@ -2468,7 +2469,7 @@ private:
                 if (prod && prod->args.size() >= 2)
                     for (int k : {1, 0}) // PRODUCT(id, name, ...): prefer name, fall back to id
                         if (prod->args[k].kind == Kind::Str) {
-                            std::string nm = unescape(prod->args[k].s);
+                            std::string nm = spf::read_text(prod->args[k].s);
                             const char *ws = " \t\n\r\f\v";
                             size_t a = nm.find_first_not_of(ws), b = nm.find_last_not_of(ws);
                             if (a != std::string::npos)
