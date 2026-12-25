@@ -13,7 +13,12 @@
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRep_Builder.hxx>
 #include <DESTEP_Parameters.hxx>
+#include <OSD_FileSystem.hxx>
+#include <StepData_Protocol.hxx>
 #include <StepData_StepModel.hxx>
+#include <StepData_StepWriter.hxx>
+#include <Interface_Check.hxx>
+#include <Interface_CheckIterator.hxx>
 #include <TCollection_HAsciiString.hxx>
 #include <TopLoc_Location.hxx>
 #include <UnitsMethods_LengthUnit.hxx>
@@ -33,6 +38,135 @@
 #include <XCAFDoc_ShapeTool.hxx>
 #include "../../helpers/helpers.h"
 #include "step_writer.h"
+
+namespace {
+
+// The code point at s[i], moving i past it. A byte that starts no well-formed UTF-8 sequence is taken
+// as Latin-1. (OCCT's own decoder doesn't check, and reads past the end of a truncated sequence.)
+char32_t next_code_point(const std::string &s, std::size_t &i) {
+    const auto lead = static_cast<unsigned char>(s[i++]);
+    const std::size_t extra = lead < 0xC0 || lead >= 0xF8 ? 0 : lead < 0xE0 ? 1 : lead < 0xF0 ? 2 : 3;
+    if (extra == 0 || i + extra > s.size())
+        return lead;
+    char32_t cp = lead & (0x3F >> extra);
+    for (std::size_t k = 0; k < extra; ++k) {
+        const auto c = static_cast<unsigned char>(s[i + k]);
+        if ((c & 0xC0) != 0x80)
+            return lead;
+        cp = (cp << 6) | (c & 0x3F);
+    }
+    constexpr char32_t smallest[] = {0, 0x80, 0x800, 0x10000};
+    if (cp < smallest[extra] || cp > 0x10FFFF || (cp >= 0xD800 && cp < 0xE000))
+        return lead;
+    i += extra;
+    return cp;
+}
+
+bool is_plain(char c) {
+    return c >= 0x20 && c < 0x7F;
+}
+
+// Whether StepData_StepWriter::CleanTextForSend would take the backslash at s[i] for the start of a
+// control directive (\X2\, \X41\, \S\, \PA\ ...) and leave it as it is instead of doubling it.
+bool looks_like_directive(const std::string &s, std::size_t i) {
+    const auto at = [&](std::size_t k) { return i + k < s.size() ? s[i + k] : ' '; };
+    // What step_string encodes starts with a backslash too.
+    const auto slash = [&](std::size_t k) { return at(k) == '\\' || !is_plain(at(k)); };
+    const auto hex = [&](std::size_t k) { return std::isxdigit(static_cast<unsigned char>(at(k))) != 0; };
+    const char kind = at(1);
+    if (kind == 'X')
+        return ((at(2) == '0' || at(2) == '2' || at(2) == '4') && slash(3)) || (hex(2) && hex(3) && slash(4));
+    if (kind == 'P')
+        return std::isalpha(static_cast<unsigned char>(at(2))) != 0 && slash(3);
+    return (kind == 'S' || kind == 'N' || kind == 'T') && slash(2);
+}
+
+// UTF-8 text as the ASCII to hand to OCCT for a STEP string. OCCT writes the bytes above ASCII as they
+// are, which ISO 10303-21 doesn't allow, but keeps control directives: so everything outside printable
+// ASCII becomes \X2\ (or \X4\ above the basic plane) here. Quotes and backslashes stay, OCCT doubles them.
+// Neighbours share a directive, up to 8 of them: write_model doesn't break a line inside one.
+std::string step_string(const std::string &utf8) {
+    std::string out;
+    out.reserve(utf8.size());
+    std::size_t digits = 0, count = 0; // hex digits per character in the open directive (0: none), characters in it
+    const auto set_directive = [&](std::size_t wanted) {
+        if (wanted == digits && count < 8)
+            return;
+        if (digits != 0)
+            out += "\\X0\\";
+        if (wanted != 0)
+            out += wanted == 8 ? "\\X4\\" : "\\X2\\";
+        digits = wanted;
+        count = 0;
+    };
+    for (std::size_t i = 0; i < utf8.size();) {
+        const std::size_t start = i;
+        const char32_t cp = next_code_point(utf8, i);
+        if (is_plain(utf8[start]) && !(cp == '\\' && looks_like_directive(utf8, start))) {
+            set_directive(0);
+            out += utf8[start];
+            continue;
+        }
+        set_directive(cp > 0xFFFF ? 8 : 4);
+        for (std::size_t k = digits; k-- > 0;)
+            out += "0123456789ABCDEF"[(cp >> (4 * k)) & 0xF];
+        ++count;
+    }
+    set_directive(0);
+    return out;
+}
+
+// STEPCAFControl_Writer::Write, but with sound line breaks in strings. OCCT breaks a long string after a
+// space, else after a backslash, else anywhere, so also inside a '' or \\ or \X2\...\X0\. Its reader then
+// doesn't recognise them. Here such a break moves to the end of what it would have cut in two.
+bool write_model(STEPCAFControl_Writer &writer, const std::string &filename) {
+    const Handle(StepData_StepModel) model = writer.ChangeWriter().Model();
+    APIHeaderSection_MakeHeader().Apply(model);
+    StepData_StepWriter lines(model);
+    lines.SendModel(Handle(StepData_Protocol)::DownCast(model->Protocol()));
+    const std::shared_ptr<std::ostream> file = OSD_FileSystem::DefaultFileSystem()->OpenOStream(
+        filename.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!file || lines.CheckList().CCheck(0)->HasFailed())
+        return false;
+
+    std::string out;
+    std::string token; // the '' or \\ or directive begun but not complete, empty between them
+    bool in_string = false, break_due = false;
+    for (int i = 1; i <= lines.NbLines(); ++i) {
+        out.clear();
+        const std::string line = lines.Line(i)->ToCString();
+        for (const char c : line) {
+            if (break_due && token.empty()) {
+                out += '\n';
+                break_due = false;
+            }
+            out += c;
+            if (!token.empty()) {
+                token += c;
+                if (token == "''" || token == "\\\\" || token.ends_with("\\X0\\"))
+                    token.clear();
+            } else if (c == '\'') {
+                in_string = !in_string;
+            } else if (in_string && c == '\\') {
+                token = c;
+            }
+        }
+        // A quote on both sides of a break is a '' cut in two: a string that ends has a , or ) after it.
+        if (token.empty() && !in_string && line.ends_with('\'') && i < lines.NbLines() &&
+            *lines.Line(i + 1)->ToCString() == '\'') {
+            token = '\'';
+            in_string = true;
+        }
+        break_due = !token.empty();
+        if (!break_due)
+            out += '\n';
+        *file << out;
+    }
+    file->flush();
+    return file->good();
+}
+
+} // namespace
 
 class AdaCPPStepWriter {
 public:
@@ -61,7 +195,7 @@ public:
         comp_builder_.MakeCompound(comp_);
 
         tll_ = shape_tool_->AddShape(comp_, Standard_True);
-        set_name(tll_, top_level_name);
+        set_name(tll_, step_string(top_level_name));
     }
 
     void add_shape(const TopoDS_Shape &shape, const std::string &name, const Color &rgb_color,
@@ -75,7 +209,7 @@ public:
             //            std::endl;
         }
         set_color(shape_label, rgb_color, color_tool_);
-        set_name(shape_label, name);
+        set_name(shape_label, step_string(name));
     }
 
     void add_shape_handle(const TopoDS_Shape &shape, const std::string &name, const Color &rgb_color) {
@@ -120,9 +254,7 @@ public:
         Interface_Static::SetCVal("write.step.schema", schema.c_str());
 
         writer.Transfer(doc_, STEPControl_AsIs);
-        IFSelect_ReturnStatus status = writer.Write(step_file.string().c_str());
-
-        if (status != IFSelect_RetDone) {
+        if (!write_model(writer, step_file.string())) {
             throw std::runtime_error("STEP export failed");
         }
     }
@@ -227,7 +359,7 @@ void write_named_solids_to_step(const std::string &filename, const std::vector<T
         TDF_Label root;
         if (!assembly_name.empty()) {
             root = st->NewShape();
-            set_name(root, assembly_name);
+            set_name(root, step_string(assembly_name));
         }
         for (std::size_t i = 0; i < shapes.size(); ++i) {
             if (shapes[i].IsNull())
@@ -235,7 +367,7 @@ void write_named_solids_to_step(const std::string &filename, const std::vector<T
             const TopoDS_Shape sh =
                 scale == 1.0 ? shapes[i] : BRepBuilderAPI_Transform(shapes[i], trsf, Standard_True).Shape();
             const TDF_Label lab = st->AddShape(sh, Standard_False, Standard_False);
-            set_name(lab, names[i]);
+            set_name(lab, step_string(names[i]));
             if (!colors.empty())
                 set_color(lab, colors[i], ct);
             if (!root.IsNull())
@@ -263,13 +395,13 @@ void write_named_solids_to_step(const std::string &filename, const std::vector<T
             std::filesystem::create_directories(out.parent_path());
         APIHeaderSection_MakeHeader header(writer.ChangeWriter().Model());
         const std::string fname = file_name.empty() ? out.filename().string() : file_name;
-        header.SetName(new TCollection_HAsciiString(fname.c_str()));
-        header.SetDescriptionValue(1, new TCollection_HAsciiString(file_description.c_str()));
-        header.SetAuthorValue(1, new TCollection_HAsciiString(author.c_str()));
-        header.SetOrganizationValue(1, new TCollection_HAsciiString(organization.c_str()));
+        header.SetName(new TCollection_HAsciiString(step_string(fname).c_str()));
+        header.SetDescriptionValue(1, new TCollection_HAsciiString(step_string(file_description).c_str()));
+        header.SetAuthorValue(1, new TCollection_HAsciiString(step_string(author).c_str()));
+        header.SetOrganizationValue(1, new TCollection_HAsciiString(step_string(organization).c_str()));
         header.SetOriginatingSystem(new TCollection_HAsciiString("adacpp"));
 
-        if (writer.Write(filename.c_str()) != IFSelect_RetDone)
+        if (!write_model(writer, filename))
             throw std::runtime_error("write_step_solids: writing '" + filename + "' failed");
     } catch (const Standard_Failure &e) {
         throw std::runtime_error(std::string("OCCT STEP write failed: ") + occt_failure_type(e) + ": " +
