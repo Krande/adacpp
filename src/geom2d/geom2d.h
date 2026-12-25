@@ -53,6 +53,9 @@ Polygons boolean_op(BoolOp op, const Polygons &a, const Polygons &b, int precisi
 Polygons union_all(const Polygons &polys, int precision = kDefaultPrecision);
 
 // Offset of the region `polys` covers by `delta` (negative shrinks), with the given corner join.
+// Shrinking joins the polygons first, so no gap opens along an edge two of them share. They join on the grid:
+// where a vertex of one lies on a slanted edge of another and rounds off it, the gap that leaves (less
+// than a grid step wide) is a boundary, and shrinking opens it. A vertex at that place in both avoids it.
 // miter_limit is a multiple of |delta| (as Clipper2 and shapely's mitre_limit). arc_tolerance is the
 // greatest distance a round join's chord may stray from the true arc; <= 0 means the default,
 // |delta| * (1 - cos(pi / 64)): 64 segments per full circle, as many as shapely's default buffer
@@ -98,6 +101,7 @@ double boundary_distance(const Polygon &poly, const Point &p);
 // ridge_length / tolerance cells, so a tolerance far below the shape's size can hit the budget; the
 // search then stops with converged = false, and the radius is still the best found (within the
 // largest bound left unexplored). A polygon with no area returns its first vertex and radius 0.
+// A point that is not finite, in any ring, throws std::invalid_argument.
 struct Pole {
     Point centre;
     double radius;

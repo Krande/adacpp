@@ -18,6 +18,7 @@
 #include "../geom/neutral/ngeom_surfaces.h"
 #include "../geom/neutral/ngeom_topology.h"
 #include "ifc_emit.h" // ifc_real, ifc_bool, compact_knots, EmitStats
+#include "solid_form.h"
 #include "sweep_brep.h"
 #include "vertex_key.h"
 
@@ -59,17 +60,21 @@ public:
     // Emit the root's faces as one CLOSED_SHELL -> MANIFOLD_SOLID_BREP; return the brep id (0 if no
     // emittable face). `name` is the SPF name of the brep.
     long emit_manifold_brep(std::string &out, const NgeomRoot &root, const std::string &name) {
+        return emit_faces_brep(out, root.faces, name);
+    }
+    long emit_faces_brep(std::string &out, const std::vector<std::shared_ptr<FaceSurfaceN>> &faces,
+                         const std::string &name = "") {
         vcache_.clear();
         if (!placement_.similar)
-            for (const auto &fc : root.faces)
-                if (fc->surface && !surface_keeps_kind(fc->surface.get())) {
+            for (const auto &fc : faces)
+                if (fc && fc->surface && !surface_keeps_kind(fc->surface.get())) {
                     stats_.skip("brep:non-uniform-placement");
                     return 0;
                 }
         std::vector<long> face_ids;
-        face_ids.reserve(root.faces.size());
-        for (const auto &fc : root.faces) {
-            long fid = face(out, *fc);
+        face_ids.reserve(faces.size());
+        for (const auto &fc : faces) {
+            long fid = fc ? face(out, *fc) : 0;
             if (fid)
                 face_ids.push_back(fid);
         }
@@ -112,64 +117,30 @@ public:
         long ax = emit(out, "AXIS1_PLACEMENT('',#" + std::to_string(pt_raw(out, local_pt(rv.axis_origin))) + ",#" +
                                 std::to_string(dir_raw(out, axis)) + ")"); // local to Position
         return emit(out, "REVOLVED_AREA_SOLID('" + name + "',#" + std::to_string(prof) + ",#" + std::to_string(pos) +
-                             ",#" + std::to_string(ax) + "," + ifc_real(rv.angle) + ")");
+                             ",#" + std::to_string(ax) + "," + ifc_real(brep_emit::revolve_angle(rv)) + ")");
     }
 
-    // A disk/annulus swept along a directrix -> SWEPT_DISK_SOLID (radius recovered from the circular
-    // profile; directrix = origin[] baked to world via frame o tf). Matches the ng:: swept-disk.
+    // A disk/annulus swept along a directrix -> SWEPT_DISK_SOLID (radius recovered from the arcs
+    // of the profile; directrix = origin[] baked to world via frame o tf). Matches the ng:: swept-disk.
     long emit_swept_disk(std::string &out, const SweepN &sw, const std::string &name = "") {
         if (sw.origin.size() < 2 || !sw.profile || sw.profile->bounds.empty() || !sw.profile->bounds[0].loop)
             return 0;
         if (!placement_.similar) // a disk no more: the caller's B-rep takes any placement
             return 0;
-        const LoopN &lp = *sw.profile->bounds[0].loop;
-        std::vector<Vec3> ring = lp.is_poly ? lp.polygon : lp.discretize(deflection_, angular_);
-        if (ring.size() < 3)
+        // Any other section returns 0, and the caller falls back to the exact B-rep.
+        const auto disk = brep_emit::swept_disk(sw, deflection_, angular_, false);
+        if (!disk)
             return 0;
-        const Vec3 c{0, 0, 0}; // a swept disk is centred on its directrix
-        // Only a disk / concentric annulus IS a swept disk. Any other section (a flat bar swept on a
-        // bent path) returns 0 and the caller falls back to the exact BREP, instead of writing a round
-        // bar of the section's corner radius.
-        // On one circle AND sampled densely (no gap over 45 degrees): a centred rectangle's corners are
-        // on a circle too. A polygon outline is never a disk.
-        auto on_circle = [](const std::vector<Vec3> &pts, const Vec3 &ctr) {
-            if (pts.size() < 3)
-                return -1.0;
-            double r0 = (pts[0] - ctr).norm();
-            if (r0 <= 1e-12)
-                return -1.0;
-            for (size_t i = 0; i < pts.size(); ++i) {
-                const Vec3 a = pts[i] - ctr, b = pts[(i + 1) % pts.size()] - ctr;
-                if (std::abs(a.norm() - r0) > 1e-6 * std::max(1.0, r0))
-                    return -1.0;
-                if (a.dot(b) / (a.norm() * b.norm()) < std::cos(PI / 4.0) - 1e-12)
-                    return -1.0;
-            }
-            return r0;
-        };
-        if (lp.is_poly)
-            return 0;
-        double radius = on_circle(ring, c);
-        if (radius <= 1e-9)
-            return 0;
-        double inner = 0.0;
-        if (sw.profile->bounds.size() > 1) {
-            if (sw.profile->bounds.size() > 2 || !sw.profile->bounds[1].loop)
-                return 0;
-            const LoopN &ih = *sw.profile->bounds[1].loop;
-            std::vector<Vec3> il = ih.is_poly ? ih.polygon : ih.discretize(deflection_, angular_);
-            inner = on_circle(il, c);
-            if (inner <= 1e-9 || inner >= radius)
-                return 0;
-        }
         std::vector<long> dids;
         dids.reserve(sw.origin.size());
         for (const Vec3 &o : sw.origin)
             dids.push_back(pt_raw(out, tp(sw.frame.to_world(o.x, o.y, o.z))));
         long directrix = emit(out, "POLYLINE(''," + refs(dids) + ")");
-        std::string inner_s = inner > 1e-9 ? ifc_real(inner * placement_.scale) : "$";
+        // The start and end parameters are mandatory here, unlike in IFC: a polyline of n points runs from 0 to n - 1.
+        std::string inner_s = disk->inner > 1e-9 ? ifc_real(disk->inner * placement_.scale) : "$";
         return emit(out, "SWEPT_DISK_SOLID('" + name + "',#" + std::to_string(directrix) + "," +
-                             ifc_real(radius * placement_.scale) + "," + inner_s + ",$,$)");
+                             ifc_real(disk->radius * placement_.scale) + "," + inner_s + ",0.," +
+                             ifc_real(static_cast<double>(dids.size() - 1)) + ")");
     }
     // A profile swept along a path: a disk or annulus as SWEPT_DISK_SOLID, any other section as a
     // MANIFOLD_SOLID_BREP (sweep_brep.h) whose faces share their edges and vertices. 0, with the reason
@@ -195,32 +166,23 @@ public:
 
     // A sphere -> CSG_SOLID over a SPHERE primitive (centre baked to world).
     long emit_sphere(std::string &out, const SphereN &sp, const std::string &name = "") {
+        const long sph = emit_sphere_primitive(out, sp);
+        return sph ? emit(out, "CSG_SOLID('" + name + "',#" + std::to_string(sph) + ")") : 0;
+    }
+    long emit_sphere_primitive(std::string &out, const SphereN &sp) {
         if (!placement_.similar) { // an ellipsoid
             stats_.skip("sphere:non-uniform-placement");
             return 0;
         }
         long ctr = pt_raw(out, tp(sp.frame.o));
-        long sph = emit(out, "SPHERE(''," + ifc_real(sp.radius * placement_.scale) + ",#" + std::to_string(ctr) + ")");
-        return emit(out, "CSG_SOLID('" + name + "',#" + std::to_string(sph) + ")");
+        return emit(out, "SPHERE(''," + ifc_real(sp.radius * placement_.scale) + ",#" + std::to_string(ctr) + ")");
     }
 
-    // Emit a boolean-operand solid -> its STEP id (0 if unrepresentable). Recursive for nested booleans.
-    long emit_solid_item(std::string &out, const SolidItemN &it) {
-        if (it.extrusion)
-            return emit_extrusion(out, *it.extrusion);
-        if (it.revolve)
-            return emit_revolve(out, *it.revolve);
-        if (it.sweep)
-            return emit_sweep(out, *it.sweep);
-        if (it.boolean)
-            return emit_boolean(out, *it.boolean);
-        return 0; // brep-faces operands not emitted here (rare in CSG) -> caller drops to OCC
-    }
     // ng::BooleanN -> BOOLEAN_RESULT('',op,#first,#second). Operands keep their analytic STEP form (the
     // CSG tree is preserved, not evaluated); a kernel-equipped consumer evaluates it.
     long emit_boolean(std::string &out, const BooleanN &bn) {
-        long a = emit_solid_item(out, bn.a);
-        long b = emit_solid_item(out, bn.b);
+        const long a = brep_emit::emit_operand(*this, out, bn.a);
+        const long b = brep_emit::emit_operand(*this, out, bn.b);
         if (!a || !b)
             return 0;
         const char *op = bn.op == 1 ? "UNION" : bn.op == 2 ? "INTERSECTION" : "DIFFERENCE";
@@ -283,6 +245,8 @@ public:
     }
 
 private:
+    template <class Emitter> friend long brep_emit::emit_operand(Emitter &, std::string &, const ngeom::SolidItemN &);
+
     // What the instance transform does to a definition written in a placement of its own. The placement
     // records of the format hold a right-handed rotation and a move, nothing more.
     struct Placement {
