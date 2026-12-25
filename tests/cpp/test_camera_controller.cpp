@@ -660,6 +660,14 @@ void test_clip_range() {
     c.set_clip_range(0.0, 0.0);
     CHECK(c.projection(1.5) == automatic);
     CHECK(c.clip_range() == range);
+    // With something in front of the scene, near stays by the camera; far does not move, nor do set planes.
+    c.set_open_foreground(true);
+    CHECK(c.clip_range()[0] < 2e-3 * c.distance() && c.clip_range()[1] == range[1]);
+    c.set_clip_range(0.0125, 4000.0);
+    CHECK(c.clip_range() == (std::array<double, 2>{0.0125, 4000.0}));
+    c.set_clip_range(0.0, 0.0);
+    c.set_open_foreground(false);
+    CHECK(c.clip_range() == range);
 }
 
 void test_reversed_z() {

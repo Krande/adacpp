@@ -100,7 +100,10 @@ about:
   # matches nothing and rattler-build fails the build outright with "No license files were copied".
   # A bare name resolves against the source dir, which `source: path: ../` above populates with the
   # whole repo — so this IS the repo-root LICENSE, landing at info/licenses/LICENSE.
-  license_file: LICENSE
+  # The second file is the notice of the MIT code compiled into adacpp._render; the same rule applies to it.
+  license_file:
+    - LICENSE
+    - src/render/THIRD_PARTY_LICENSES.txt
   summary: A module with drop-in replacement functions for ada-py written in c++ to improve performance.
   homepage: https://github.com/Krande/adacpp
 

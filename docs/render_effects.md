@@ -156,6 +156,40 @@ A path that is not a straight line can be followed in either of two ways:
 - one emitter per straight piece, each with its own `start` and `end`;
 - moving `origin` each frame. Particles still alive then move with it.
 
+## Ocean and painted steel
+
+These two are set by the host only. They are not part of `ada_effects`, and the Python bindings do not have them yet.
+They are drawn in the [presentation mode](#presentation-mode) alone, which is off by default.
+
+![A synthetic structure in the sea: its shadow on the water (left) and the water cut open (right)](images/render_ocean.jpg)
+
+| C++ (`Renderer`) | Browser (`WebRenderer`) |
+| --- | --- |
+| `set_presentation_mode(on)`, `presentation_mode()` | `setPresentationMode(on)`, `presentationMode()` |
+| `set_ocean(OceanDesc)` | `setOcean({...})` |
+| `set_appearance(AppearanceDesc)` | `setAppearance({...})` |
+| `set_steel_materials(materials, n)` | `setSteelMaterials([{...}])` |
+| `set_segment_material(instance, segments, n, index)` | `setSegmentMaterial(instance, ptr, n, index)` |
+| `set_segment_finish(instance, segments, n, roughness)` | `setSegmentFinish(instance, ptr, n, roughness)` |
+
+`effects.h` describes every setting; the browser takes the same names in camelCase.
+
+- **Ocean.** A wind sea and one swell train, simulated on the GPU with an FFT of a wave spectrum and drawn out to the horizon. The method is ported from [web-ocean](../src/render/THIRD_PARTY_LICENSES.txt) (MIT). The water is see-through, with a visibility in metres (`clarity`), and it can be cut open by a vertical plane (`cutaway`). It has a sand seabed, and the model's shadow and reflection. The world is z-up and in metres. The waves follow the renderer's clock, so the same time gives the same sea, and `animating()` is true while the ocean is on.
+- **Appearance.** A sun, its shadows, and a painted-steel look: slight colour variation, weathering and a fine orange-peel texture in the reflections.
+- **Steel materials.** A table of at most 64 paints or finishes. A segment points at one by index, so painting a structure uploads no colours. A highlighted segment (a colour override with `kSegmentMatte`) shows the highlight, not its material or finish.
+
+The renderer runs on a device with WebGPU's default limits, except for the two buffer sizes that large models need.
+
+### Presentation mode
+
+`set_presentation_mode(true)` is the one switch for everything in this section: the sea and the sky it brings, the sun and its shadows, weathering, colour variation and paint texture, the steel materials and the segment finishes. No setting and no model turns it on.
+
+- **Off** (the default), the calls above only keep what they are given. Nothing is compiled, put on the GPU or drawn for them, `animating()` does not become true for them, and a frame makes the same WebGPU calls, with the same shaders and buffers, as in a renderer that never got them (`tests/cpp/test_presentation_mode.cpp`).
+- **On**, what they were given last takes effect. `OceanDesc::enabled` and `AppearanceDesc::realistic` choose what is drawn. The scene is then drawn with shaders, pipelines and frame data of the mode's own (`src/render/presentation_shaders.h`), so the first frames take longer than later ones, and every frame costs more than one of the normal view, also with neither of the two enabled.
+- **Off again**, all of that is released, and the background, environment, section caps and near plane the sea had taken over are back. The settings are kept for the next time. Renderers of one device share the mode's shader and pipelines: those are released when the last of them switches it off.
+
+Each switch makes GPU objects anew, so it is one for a change of view, not for every frame.
+
 ## Cost
 
 All figures were measured on an NVIDIA RTX A2000 (Vulkan) at 1920 x 1080, with the GPU waited for after every frame.
