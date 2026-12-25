@@ -254,8 +254,7 @@ int main(int argc, char **argv) {
         r.set_background(0.13f, 0.14f, 0.16f);
         Scene s = build(r);
         const float eye[3] = {1.55f, -1.75f, 1.05f}, target[3] = {0.0f, 0.0f, 0.12f};
-        const Camera fit = frame_bounds(r.bounds(), {1, -1, 0.7f}, {0, 0, 1}, 45.0f, float(w) / float(h));
-        const Camera cam = look_at(eye, target, {0, 0, 1}, 45.0f, float(w) / float(h), fit.proj);
+        const Camera cam = look_at(eye, target, {0, 0, 1}, 45.0f, float(w) / float(h), r.bounds());
         r.set_camera(cam.view.data(), cam.proj.data(), false);
         OffscreenTarget t(dev, w, h);
 

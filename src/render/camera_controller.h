@@ -32,6 +32,10 @@ struct CameraPose {
     double ortho_height = 1.0; // world height of the orthographic view; <= 0 in set_pose() = derive it
 };
 
+// Whether there is nothing in the box (min xyz, max xyz): min above max on every axis, as bounds that nothing was
+// added to report, or an extent no float holds. A box with only some axes the wrong way round still has a size.
+bool empty_bounds(const std::array<float, 6> &bounds);
+
 class CameraController {
 public:
     static constexpr double kDefaultFitMargin = 1.15;
@@ -53,6 +57,7 @@ public:
         return ortho_;
     }
     // What near and far wrap (min xyz, max xyz), and what limits zoom. Until it is set, fit() sets it.
+    // An empty box (empty_bounds()) is none: as before any was set.
     void set_scene_bounds(const std::array<float, 6> &bounds);
     // Near and far planes (distances along the view direction) for the projection to use as they are, in
     // either projection, wherever the camera goes. Both above 0 with far beyond near sets them; anything
@@ -83,6 +88,7 @@ public:
     // Look at the centre of `bounds` (min xyz, max xyz) from the current direction, from as far as makes
     // their bounding sphere fill the view (times `margin`), for the viewport's aspect or the one given.
     // `seconds` above 0 moves there over that time (see update()). Forgets the orbit pivot.
+    // An empty box (empty_bounds()) has nothing to look at: the controller is left as it is.
     void fit(const std::array<float, 6> &bounds, double margin = kDefaultFitMargin, double seconds = 0.0);
     void fit_aspect(const std::array<float, 6> &bounds, double aspect, double margin = kDefaultFitMargin,
                     double seconds = 0.0);

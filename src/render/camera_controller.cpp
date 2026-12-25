@@ -64,6 +64,17 @@ double speed(const std::array<double, 2> &v) {
 
 } // namespace
 
+bool empty_bounds(const std::array<float, 6> &b) {
+    int inverted = 0;
+    for (int k = 0; k < 3; ++k) {
+        const float extent = b[3 + k] - b[k];
+        if (!std::isfinite(extent))
+            return true;
+        inverted += extent < 0.0f;
+    }
+    return inverted == 3;
+}
+
 void CameraController::set_viewport(uint32_t width, uint32_t height) {
     width_ = std::max<uint32_t>(width, 1);
     height_ = std::max<uint32_t>(height, 1);
@@ -102,6 +113,11 @@ void CameraController::set_orthographic(bool orthographic) {
 }
 
 void CameraController::set_scene_bounds(const std::array<float, 6> &b) {
+    if (empty_bounds(b)) {
+        has_scene_ = false;
+        scene_radius_ = 0.0;
+        return;
+    }
     has_scene_ = true;
     scene_center_ = {0.5 * (double(b[0]) + b[3]), 0.5 * (double(b[1]) + b[4]), 0.5 * (double(b[2]) + b[5])};
     scene_radius_ =
@@ -328,6 +344,8 @@ void CameraController::fit(const std::array<float, 6> &bounds, double margin, do
 }
 
 void CameraController::fit_aspect(const std::array<float, 6> &b, double aspect, double margin, double seconds) {
+    if (empty_bounds(b))
+        return;
     if (!(margin > 0.0))
         margin = kDefaultFitMargin;
     const Vec3 center{0.5 * (double(b[0]) + b[3]), 0.5 * (double(b[1]) + b[4]), 0.5 * (double(b[2]) + b[5])};

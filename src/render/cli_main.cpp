@@ -235,7 +235,7 @@ int main(int argc, char **argv) {
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_t0).count();
         Camera cam = frame_bounds(renderer.bounds(), vit->second, {0, 0, 1}, 60.0f, float(w) / float(h));
         if (cam_set)
-            cam = look_at(cam_eye, cam_target, {0, 0, 1}, 60.0f, float(w) / float(h), cam.proj);
+            cam = look_at(cam_eye, cam_target, {0, 0, 1}, 60.0f, float(w) / float(h), renderer.bounds());
         renderer.set_camera(cam.view.data(), cam.proj.data(), false);
         OffscreenTarget target(dev, w, h);
         renderer.render(target.view(), w, h);
