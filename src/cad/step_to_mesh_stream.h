@@ -20,13 +20,14 @@
 #include <deque>
 #include <filesystem>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "mem_trim.h"
 #include "mem_tune.h"
 #include "effective_concurrency.h"
 #include "posix_compat.h"
+#include "scope_guards.h"
+#include "worker_pool.h"
 
 #include "../cadit/step/step_reader.h"
 #include "../geom/neutral/ngeom_profile.h"
@@ -289,6 +290,7 @@ inline long stream_step_to_mesh(const std::string &in_path, const std::string &o
     if (spill.empty())
         return -1;
 
+    const TempDirGuard spill_guard(spill, remove_after); // when a worker's error leaves here
     std::deque<meshwrite::MeshLane> lanes;
     for (int t = 0; t < nthreads; ++t)
         lanes.emplace_back(spill, t, fmt);
@@ -362,13 +364,7 @@ inline long stream_step_to_mesh(const std::string &in_path, const std::string &o
         lane.flush();
     };
 
-    std::vector<std::thread> pool;
-    pool.reserve(nthreads - 1);
-    for (int t = 1; t < nthreads; ++t)
-        pool.emplace_back(worker, t);
-    worker(0);
-    for (std::thread &th : pool)
-        th.join();
+    adacpp::run_workers(nthreads, next, worker);
     prof.phase("stream(resolve+tess+bake)");
 
     // ── assemble the final file from the lane temp files ──
