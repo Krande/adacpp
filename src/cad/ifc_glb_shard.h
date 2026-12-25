@@ -9,6 +9,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -97,8 +98,10 @@ public:
             return -1;
         open_lane(lane_dir, lane);
         long n = 0;
-        for (long i = std::max(0L, begin); i < end && i < (long) order_.size(); ++i)
+        for (long i = std::max(0L, begin); i < end && i < (long) order_.size(); ++i) {
             n += ifc_bake_product(*r_, order_[(size_t) i], tp_, usc_, *lane_) ? 1 : 0;
+            report_loss(order_[(size_t) i]);
+        }
         return n;
     }
 
@@ -114,8 +117,9 @@ public:
             return -1;
         r_->set_face_window((size_t) f0, (size_t) f1);
         ngeom::NgeomDoc one;
-        one.roots.push_back(r_->resolve_product(huge_[(size_t) h].first));
+        one.roots.push_back(r_->resolve_product_partial(huge_[(size_t) h].first));
         r_->clear_face_window();
+        report_loss(huge_[(size_t) h].first);
         r_->clear_cache();
         ngeom::TessParams tpu = tp_;
         tpu.weld = false; // welded once over the whole product by assemble_huge
@@ -136,7 +140,7 @@ public:
         ngeom::NgeomRoot rr;
         for (size_t w = 1;; w *= 64) { // widen past unresolvable leading faces
             r_->set_face_window(0, w);
-            rr = r_->resolve_product(huge_[(size_t) h].first);
+            rr = r_->resolve_product_partial(huge_[(size_t) h].first);
             r_->clear_face_window();
             r_->clear_cache();
             if (!rr.faces.empty() || w >= (size_t) huge_faces(h))
@@ -150,6 +154,21 @@ public:
     }
 
 private:
+    // Name a product that lost a part of its body, on stderr. The workers share no memory, so each names
+    // what it met itself: a huge product is named by every worker that lost some of its faces.
+    void report_loss(long pid) {
+        const adacpp::ifc_read::ProductLoss &loss = r_->loss();
+        if (!loss.body)
+            return;
+        const std::string text = loss.text();
+        if (!said_.insert(std::to_string(pid) + text).second)
+            return; // the same loss, in another slice of the same product
+        const std::vector<IfcDroppedProduct> one = {
+            {pid, r_->product_guid(pid), r_->product_name(pid), r_->product_type(pid), text}};
+        std::fprintf(stderr, "[IFC-DROPPED] a product is in the GLB WITHOUT a part of its body, or not at all: %s\n",
+                     adacpp::ifc_read::dropped_text(one, 1).c_str());
+    }
+
     static constexpr uint64_t kMagic = 0x3258444943464949ull; // "IIFCIDX2"
     void open_lane(const std::string &lane_dir, int lane) {
         if (!lane_)
@@ -157,6 +176,7 @@ private:
     }
     std::unique_ptr<adacpp::step::StreamIndex> idx_; // the resolver keeps a reference: heap-pinned
     std::unique_ptr<adacpp::ifc_read::IfcResolver> r_;
+    std::unordered_set<std::string> said_; // report_loss
     std::vector<long> order_;
     std::vector<uint64_t> costs_;
     std::vector<std::pair<long, uint64_t>> huge_;
