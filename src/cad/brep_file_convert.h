@@ -350,9 +350,11 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
         } else { // scale/shear/mirror or hollow profile -> bake to a B-rep (annular caps for voids)
             solid = em.emit_extrusion_baked(buf, *root.extrusion, nm);
         }
-    } else if (root.revolve) { // a mirror or a scale goes into the definition, a shear is skipped
-        solid = em.emit_revolve(buf, *root.revolve, nm);
-        rep_kw = "SHAPE_REPRESENTATION";
+    } else if (root.revolve) { // a mirror or an equal scale goes into the definition, else a B-rep
+        bool brep = false;
+        solid = em.emit_revolve(buf, *root.revolve, nm, &brep);
+        if (!brep)
+            rep_kw = "SHAPE_REPRESENTATION";
     } else if (root.sweep) { // disk/annulus of arcs -> SWEPT_DISK_SOLID, any other section -> a B-rep
         bool brep = false;
         solid = em.emit_sweep(buf, *root.sweep, nm, &brep);

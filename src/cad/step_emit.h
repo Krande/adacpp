@@ -19,6 +19,7 @@
 #include "../geom/neutral/ngeom_topology.h"
 #include "ifc_emit.h" // ifc_real, ifc_bool, compact_knots, EmitStats
 #include "solid_form.h"
+#include "solid_transform.h" // revolve_as_sweep
 #include "sweep_brep.h"
 #include "vertex_key.h"
 
@@ -102,11 +103,12 @@ public:
 
     // Emit a revolved-area solid -> REVOLVED_AREA_SOLID id (0 on failure). Instance transform baked into
     // Position, a mirror or a scale into the 2D profile + the revolution Axis, which are local to it. Under
-    // any other placement the solid is no solid of revolution: skipped, with the reason counted.
-    long emit_revolve(std::string &out, const RevolveN &rv, const std::string &name = "") {
+    // any other placement the solid is no solid of revolution, and gives the B-rep of its profile's sweep round
+    // the axis. `brep_out` as in emit_sweep.
+    long emit_revolve(std::string &out, const RevolveN &rv, const std::string &name = "", bool *brep_out = nullptr) {
         if (!placement_.similar) {
-            stats_.skip("revolve:non-uniform-placement");
-            return 0;
+            const std::shared_ptr<SweepN> sw = solid_transform::revolve_as_sweep(rv);
+            return sw ? emit_sweep(out, *sw, name, brep_out) : 0;
         }
         const long prof = area_profile(out, rv.profile.get());
         if (!prof)

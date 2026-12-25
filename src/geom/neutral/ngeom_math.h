@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 
 namespace adacpp::ngeom {
 
@@ -86,6 +87,18 @@ struct Frame {
 
 inline double clampd(double v, double lo, double hi) {
     return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// Whether a column-major 4x4 mirrors. The corners of a triangle then go round the other way, so a mesh placed by it
+// would face inwards.
+template <class T> bool mirrors(const T *M) {
+    return M[0] * (M[5] * M[10] - M[6] * M[9]) - M[4] * (M[1] * M[10] - M[2] * M[9]) +
+               M[8] * (M[1] * M[6] - M[2] * M[5]) <
+           T(0);
+}
+// Entry `i` of a triangle index list, or, where `turn`, of the list with every triangle's corners the other way round.
+inline std::size_t turned_corner(std::size_t i, bool turn) {
+    return !turn || i % 3 == 0 ? i : i % 3 == 1 ? i + 1 : i - 1;
 }
 
 // wrap an angle into [0, 2pi)

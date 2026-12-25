@@ -472,9 +472,9 @@ def test_scaled_and_sheared_revolve(tmp_path):
     stats, data = write(tmp_path, blob, affine(-2.0 * TURN, (1, 2, 3)))
     assert (stats["solids_out"], stats["drop_reasons"]) == (1, {})
     assert cad.volume(revolved_solid(tmp_path, data)) == pytest.approx(8 * first_moment(OUTER), rel=1e-6)
-    stats, data = write(tmp_path, blob, SHEAR, SHEAR)  # the reason once, not for each placement
-    assert (stats["solids_out"], stats["solids_skipped"]) == (0, 1)
-    assert stats["drop_reasons"] == {"revolve:non-uniform-placement": 1}
+    stats, data = write(tmp_path, blob, SHEAR)  # no solid of revolution: a B-rep
+    assert (stats["solids_out"], stats["drop_reasons"]) == (1, {})
+    assert cad.volume(occ_solid(data)) == pytest.approx(0.8 * first_moment(OUTER), rel=1e-5)
 
 
 def test_sheared_boolean_takes_faces(tmp_path):
