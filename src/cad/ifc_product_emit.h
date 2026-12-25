@@ -33,6 +33,7 @@
 #include "ifc_emit.h"
 #include "ifc_member_emit.h"
 #include "ifc_schema.h"
+#include "length_unit.h"
 
 namespace adacpp::ifc_product_emit {
 
@@ -314,10 +315,7 @@ public:
         ctx_axis_ = E("IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Axis','Model',*,*,*,*,#" + std::to_string(ctx_) +
                       ",$,.GRAPH_VIEW.,$)");
         E("IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Box','Model',*,*,*,*,#" + std::to_string(ctx_) + ",$,.MODEL_VIEW.,$)");
-        const std::string pf = prefix();
-        const long lu = E("IFCSIUNIT(*,.LENGTHUNIT.," + pf + ",.METRE.)");
-        const long au = E("IFCSIUNIT(*,.AREAUNIT.," + pf + ",.SQUARE_METRE.)");
-        const long vu = E("IFCSIUNIT(*,.VOLUMEUNIT.," + pf + ",.CUBIC_METRE.)");
+        const auto [lu, au, vu] = length_area_volume_units(E);
         const long pu = E("IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.)");
         const long ua = E("IFCUNITASSIGNMENT((#" + std::to_string(lu) + ",#" + std::to_string(au) + ",#" +
                           std::to_string(vu) + ",#" + std::to_string(pu) + "))");
@@ -887,19 +885,31 @@ private:
         return project_guid_;
     }
 
-    std::string prefix() const {
-        auto close = [](double a, double b) { return std::abs(a - b) <= 1e-9 * std::max(1.0, std::abs(b)); };
-        if (close(unit_scale_, 1e-3))
-            return ".MILLI.";
-        if (close(unit_scale_, 1e-2))
-            return ".CENTI.";
-        if (close(unit_scale_, 1e-1))
-            return ".DECI.";
-        if (close(unit_scale_, 1e3))
-            return ".KILO.";
-        if (close(unit_scale_, 1e-6))
-            return ".MICRO.";
-        return "$";
+    // The length, area and volume units. The model's quantities are written as given, in its own length
+    // unit squared and cubed, so all three follow unit_scale: the same SI prefix, or conversion-based
+    // units with the factor, its square and its cube.
+    template <class Entity> std::array<long, 3> length_area_volume_units(Entity &&E) const {
+        const units::LengthUnit u = units::length_unit(unit_scale_);
+        static constexpr const char *TYPE[] = {"LENGTHUNIT", "AREAUNIT", "VOLUMEUNIT"};
+        static constexpr const char *SI_NAME[] = {"METRE", "SQUARE_METRE", "CUBIC_METRE"};
+        static constexpr const char *MEASURE[] = {"IFCLENGTHMEASURE", "IFCAREAMEASURE", "IFCVOLUMEMEASURE"};
+        static constexpr const char *POWER[] = {"", "square ", "cubic "}; // "square inch"
+        std::array<long, 3> ids{};
+        double factor = 1.0;
+        for (int k = 0; k < 3; ++k) {
+            const std::string type = std::string(".") + TYPE[k] + ".";
+            const long si = E("IFCSIUNIT(*," + type + "," + u.si_prefix + ",." + SI_NAME[k] + ".)");
+            ids[k] = si;
+            if (!u.conversion)
+                continue;
+            factor *= u.factor;
+            const long dims = E("IFCDIMENSIONALEXPONENTS(" + std::to_string(k + 1) + ",0,0,0,0,0,0)");
+            const long measure = E(std::string("IFCMEASUREWITHUNIT(") + MEASURE[k] + "(" +
+                                   units::exact_real(factor, k ? 15 : 17) + "),#" + std::to_string(si) + ")");
+            ids[k] = E("IFCCONVERSIONBASEDUNIT(#" + std::to_string(dims) + "," + type + ",'" + POWER[k] + u.ifc_name +
+                       "',#" + std::to_string(measure) + ")");
+        }
+        return ids;
     }
 
     static void check_guid(const std::string &g, const std::string &label) {
