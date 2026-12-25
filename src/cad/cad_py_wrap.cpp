@@ -4314,7 +4314,7 @@ blobs_to_ifc_impl(const std::vector<nb::bytes> &blobs, const std::vector<std::ar
     BrepEmitter em(100, nullptr, 2.0, 20.0);
     std::vector<long> proxies;
     std::vector<IfcPath> proxy_paths;
-    long sid = 0;
+    long sid = 0, refused = 0;
     for (size_t i = 0; i < blobs.size(); ++i) {
         adacpp::ngeom::NgeomDoc doc =
             adacpp::ngeom::decode(reinterpret_cast<const uint8_t *>(blobs[i].c_str()), blobs[i].size());
@@ -4333,7 +4333,7 @@ blobs_to_ifc_impl(const std::vector<nb::bytes> &blobs, const std::vector<std::ar
             if (i < paths.size())
                 root.instance_paths = paths[i];
             size_t before = proxies.size();
-            emit_solid_ifc(em, buf, root, sid, (uint64_t) sid * 1000u, proxies, &proxy_paths);
+            refused += emit_solid_ifc(em, buf, root, sid, (uint64_t) sid * 1000u, proxies, &proxy_paths);
             if (proxies.size() > before)
                 ++fs.solids_out;
         }
@@ -4344,6 +4344,8 @@ blobs_to_ifc_impl(const std::vector<nb::bytes> &blobs, const std::vector<std::ar
     flush(true);
     std::fclose(fp);
     fs.geom = em.stats();
+    if (refused)
+        fs.geom.drop_reasons[IFC_PLACEMENT_REFUSED] += refused;
     return fs;
 }
 
@@ -4493,7 +4495,8 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
             BrepEmitter em(K, nullptr, deflection, angular_deg);
             std::vector<long> local_proxies;
             std::vector<IfcPath> local_paths;
-            emit_solid_ifc(em, sb, root, roots[i], (uint64_t) i * 1000u, local_proxies, &local_paths);
+            if (long n = emit_solid_ifc(em, sb, root, roots[i], (uint64_t) i * 1000u, local_proxies, &local_paths))
+                L.stats.drop_reasons[IFC_PLACEMENT_REFUSED] += n;
             long n = em.current_id() - K; // local ids K+1..K+n
             if (!local_proxies.empty()) {
                 long gbase = id_counter.fetch_add(n, std::memory_order_relaxed); // reserve [gbase, gbase+n-1]
@@ -4937,7 +4940,8 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
             sb.clear();
             BrepEmitter emi(17, nullptr, deflection, angular_deg);
             std::vector<long> proxies;
-            emit_solid_ifc(emi, sb, root, roots[i], (uint64_t) i * 1000u, proxies, nullptr);
+            if (long n = emit_solid_ifc(emi, sb, root, roots[i], (uint64_t) i * 1000u, proxies, nullptr))
+                LI.geom.drop_reasons[IFC_PLACEMENT_REFUSED] += n;
             if (!proxies.empty())
                 ++LI.solids_out;
             LI.instances += (long) proxies.size();
@@ -5906,25 +5910,22 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_step_impl(nb::iterable record
 
 // A member's openings (member description "openings"): each solid is emitted by the NGEOM emitter
 // as the body of an IfcOpeningElement placed by its own world matrix, voiding `host`. An opening
-// whose solid does not emit is dropped (and logged by the count it returns being short).
-static int emit_member_openings(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, long host,
-                                const nb::object &member, uint64_t guid_seed) {
+// whose solid does not emit, or whose placement no IFC transform holds, is dropped. Returns how many are.
+static int emit_member_openings(adacpp::ifc_emit::BrepEmitter &em, adacpp::ifc_member_emit::MemberWriter &members,
+                                std::string &buf, long host, const nb::object &member, uint64_t guid_seed) {
     using namespace adacpp::ifc_emit;
     nb::dict d = nb::cast<nb::dict>(member);
     if (!d.contains("openings") || d["openings"].is_none())
         return 0;
-    int written = 0;
+    int dropped = 0;
     uint64_t k = 0;
     for (nb::handle oh : nb::cast<nb::sequence>(d["openings"])) {
+        ++dropped; // until it is written
         nb::dict od = nb::cast<nb::dict>(oh);
         nb::bytes blob = nb::cast<nb::bytes>(od["blob"]);
         adacpp::ngeom::NgeomDoc doc =
             adacpp::ngeom::decode(reinterpret_cast<const uint8_t *>(blob.c_str()), blob.size());
         if (doc.roots.empty())
-            continue;
-        std::string rep_type;
-        long solid = em.emit_solid(buf, doc.roots[0], rep_type);
-        if (!solid)
             continue;
         std::array<double, 16> M{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
         if (od.contains("placement") && !od["placement"].is_none()) {
@@ -5933,6 +5934,14 @@ static int emit_member_openings(adacpp::ifc_emit::BrepEmitter &em, std::string &
                 if (i < 16)
                     M[i++] = nb::cast<double>(v);
         }
+        const adacpp::ifc_transform::Split place = adacpp::ifc_transform::split(M);
+        if (!place.holds_body())
+            continue;
+        M = place.rigid;
+        std::string rep_type;
+        long solid = em.emit_solid(buf, doc.roots[0], rep_type);
+        if (!solid)
+            continue;
         namespace me = adacpp::ifc_member_emit;
         auto R = [](double v) { return me::real(v); };
         auto pt = [&](double x, double y, double z) {
@@ -5947,6 +5956,8 @@ static int emit_member_openings(adacpp::ifc_emit::BrepEmitter &em, std::string &
         long lp = em.emit_entity(buf, "IFCLOCALPLACEMENT(#11,#" + std::to_string(a2) + ")");
         long sr = em.emit_entity(buf, "IFCSHAPEREPRESENTATION(#6,'Body','" + rep_type + "',(#" + std::to_string(solid) +
                                           "))");
+        if (place.fit == adacpp::ifc_transform::Fit::Scaled)
+            sr = members.mapped_rep(buf, 6, "Body", sr, place.rest);
         long pds = em.emit_entity(buf, "IFCPRODUCTDEFINITIONSHAPE($,$,(#" + std::to_string(sr) + "))");
         const std::string guid = od.contains("guid") ? nb::cast<std::string>(od["guid"]) : ifc_guid(guid_seed + k);
         const std::string name = od.contains("name") ? nb::cast<std::string>(od["name"]) : std::string("opening");
@@ -5954,10 +5965,10 @@ static int emit_member_openings(adacpp::ifc_emit::BrepEmitter &em, std::string &
                                           std::to_string(lp) + ",#" + std::to_string(pds) + ",$,.OPENING.)");
         em.emit_entity(buf, "IFCRELVOIDSELEMENT('" + ifc_guid(0xC0000000ull + guid_seed + k) + "',$,$,$,#" +
                                 std::to_string(host) + ",#" + std::to_string(op) + ")");
-        ++written;
+        --dropped;
         ++k;
     }
-    return written;
+    return dropped;
 }
 
 // NGEOM records -> IFC file. The record-stream sibling of blobs_to_ifc_impl (which takes parallel
@@ -5992,7 +6003,7 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_ifc_impl(nb::iterable records
     const bool ifc4x3 = schema.rfind("IFC4X3", 0) == 0;
     em.set_ifc4x3(ifc4x3);
     members.set_ifc4x3(ifc4x3);
-    long sid = 0;
+    long sid = 0, refused = 0;
     for (nb::handle item : records) {
         NgeomEmitRecord rec = parse_ngeom_record(item);
         if (!rec.member.is_none()) {
@@ -6014,7 +6025,8 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_ifc_impl(nb::iterable records
                 ++fs.instances_out;
                 proxies.push_back(product);
                 proxy_paths.push_back(rec.paths.empty() ? IfcPath{} : rec.paths[0]);
-                emit_member_openings(em, buf, product, rec.member, (uint64_t) sid * 1000u);
+                if (emit_member_openings(em, members, buf, product, rec.member, (uint64_t) sid * 1000u))
+                    ++fs.products_skipped; // written, but not with every opening
                 flush(false);
                 continue;
             }
@@ -6034,11 +6046,12 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_ifc_impl(nb::iterable records
             apply_record_meta(root, rec);
             size_t before = proxies.size();
             // guid seed strided by 1000 per solid (instances use seed+k) — matches blobs_to_ifc.
-            emit_solid_ifc(em, buf, root, sid, (uint64_t) sid * 1000u, proxies, &proxy_paths);
+            const long n = emit_solid_ifc(em, buf, root, sid, (uint64_t) sid * 1000u, proxies, &proxy_paths);
+            refused += n;
             if (proxies.size() > before)
                 ++fs.solids_out;
-            else
-                ++fs.products_skipped;
+            if (proxies.size() == before || n)
+                ++fs.products_skipped; // not written, or not in every place
             fs.instances_out += (long) (proxies.size() - before);
             flush(false);
         }
@@ -6050,6 +6063,8 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_ifc_impl(nb::iterable records
     flush(true);
     std::fclose(fp);
     fs.geom = em.stats();
+    if (refused)
+        fs.geom.drop_reasons[IFC_PLACEMENT_REFUSED] += refused;
     return fs;
 }
 

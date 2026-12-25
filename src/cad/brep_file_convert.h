@@ -32,6 +32,7 @@
 #include "mem_tune.h"
 #include "ifc_emit.h"
 #include "ifc_reader.h"
+#include "ifc_transform.h"
 #include "step_emit.h"
 
 namespace adacpp::brep_convert {
@@ -41,17 +42,20 @@ namespace adacpp::brep_convert {
 // by both writers. Flat solids (transforms empty) -> one IfcBuildingElementProxy; instanced solids ->
 // one IfcRepresentationMap + one IfcMappedItem+IfcCartesianTransformationOperator3D+proxy per world
 // placement (geometry shared). Appends every proxy id to `proxies`. guid_seed must be unique per
-// solid (instances use guid_seed+k; reserve a gap > max instances).
+// solid (instances use guid_seed+k; reserve a gap > max instances). Returns how many placements are left out because
+// no operator holds them (sheared or flattened): the caller reports them.
 using IfcPath = std::vector<std::pair<int, std::string>>; // root-first (rep_id, product_name) levels
+// The drop reason emit_solid_ifc's callers count its refused placements under.
+inline constexpr const char *IFC_PLACEMENT_REFUSED = "placement:sheared-or-flattened";
 
-inline void emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, const adacpp::ngeom::NgeomRoot &root,
+inline long emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, const adacpp::ngeom::NgeomRoot &root,
                            long sid, uint64_t guid_seed, std::vector<long> &proxies,
                            std::vector<IfcPath> *proxy_paths) {
     using namespace adacpp::ifc_emit;
     std::string rep_type = "AdvancedBrep";
     long solid = em.emit_solid(buf, root, rep_type); // brep for face sets, else the analytic IFC solid
     if (!solid)
-        return;
+        return 0;
     // Presentation colour: style the shared solid item so it colours every (mapped) instance. The
     // NgeomRoot already carries the colour resolved by the STEP/IFC reader (has_color/cr/cg/cb/ca) —
     // emit it as IfcStyledItem -> IfcSurfaceStyle -> IfcColourRgb (was dropped; the viewer fell back
@@ -87,27 +91,25 @@ inline void emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
         long proxy = em.emit_entity(buf, "IfcBuildingElementProxy('" + ifc_guid(guid_seed) + "',$,'" + leaf_name(0) +
                                              "',$,$,#11,#" + std::to_string(pds) + ",$,$)");
         record(proxy, 0);
-        return;
+        return 0;
     }
     long repmap = em.emit_entity(buf, "IfcRepresentationMap(#4,#" + std::to_string(mrep) + ")");
     int k = 0;
+    long refused = 0;
     for (const auto &T : root.transforms) {
-        auto R = [](float v) { return ifc_real(v); };
-        auto D = [&](float a, float b, float cc) {
-            return em.emit_entity(buf, "IfcDirection((" + R(a) + "," + R(b) + "," + R(cc) + "))");
-        };
-        // A uniform scale in the matrix (a reader folding a file's length unit into it) is the
-        // operator's Scale: IFC directions are normalised, so scaled axes alone would lose it.
-        float sc = std::sqrt(T[0] * T[0] + T[1] * T[1] + T[2] * T[2]);
-        if (!(sc > 0.0f))
-            sc = 1.0f;
-        long axx = D(T[0] / sc, T[1] / sc, T[2] / sc), axy = D(T[4] / sc, T[5] / sc, T[6] / sc),
-             axz = D(T[8] / sc, T[9] / sc, T[10] / sc);
-        long org = em.emit_entity(buf, "IfcCartesianPoint((" + R(T[12]) + "," + R(T[13]) + "," + R(T[14]) + "))");
-        const std::string scale = std::fabs(sc - 1.0f) < 1e-6f ? std::string("1.") : R(sc);
-        long op = em.emit_entity(buf, "IfcCartesianTransformationOperator3D(#" + std::to_string(axx) + ",#" +
-                                          std::to_string(axy) + ",#" + std::to_string(org) + "," + scale + ",#" +
-                                          std::to_string(axz) + ")");
+        // A scale in the matrix (a reader folding a file's length unit into it, say) is the operator's Scale: IFC
+        // directions are normalised, so scaled axes alone would lose it.
+        adacpp::ifc_transform::Operator<float> to;
+        if (!adacpp::ifc_transform::operator_of(T, to)) {
+            ++refused;
+            ++k;
+            continue;
+        }
+        if (to.uniform && std::fabs(to.scales[0] - 1.0f) < 1e-6f)
+            to.scales[0] = 1.0f;
+        long op =
+            adacpp::ifc_transform::write_operator([&](const std::string &body) { return em.emit_entity(buf, body); },
+                                                  [](float v) { return ifc_real(v); }, to);
         long mi = em.emit_entity(buf, "IfcMappedItem(#" + std::to_string(repmap) + ",#" + std::to_string(op) + ")");
         long sr = em.emit_entity(buf, "IfcShapeRepresentation(#6,'Body','MappedRepresentation',(#" +
                                           std::to_string(mi) + "))");
@@ -117,6 +119,7 @@ inline void emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
         record(proxy, k);
         ++k;
     }
+    return refused;
 }
 
 // Emit the nested IfcElementAssembly tree from per-proxy assembly paths, aligned with the STEP->GLB
@@ -265,6 +268,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
     BrepEmitter em(100, nullptr, deflection, angular_deg);
     std::vector<long> proxies;
     std::vector<IfcPath> proxy_paths;
+    long refused = 0;
     for (long sid : idx.lists.roots) {
         if (max_solids > 0 && fs.solids_in >= max_solids)
             break;
@@ -272,7 +276,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
         ++fs.solids_in;
         prof.solid(root.faces.size());
         size_t before = proxies.size();
-        emit_solid_ifc(em, buf, root, sid, (uint64_t) fs.solids_in * 1000u, proxies, &proxy_paths);
+        refused += emit_solid_ifc(em, buf, root, sid, (uint64_t) fs.solids_in * 1000u, proxies, &proxy_paths);
         if (proxies.size() > before)
             ++fs.solids_out;
         r.clear_geom_cache();
@@ -285,6 +289,8 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
     std::fclose(fp);
     prof.phase("spatial_tree+write");
     fs.geom = em.stats();
+    if (refused)
+        fs.geom.drop_reasons[IFC_PLACEMENT_REFUSED] += refused;
     return fs;
 }
 
