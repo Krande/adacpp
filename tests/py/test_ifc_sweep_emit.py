@@ -107,7 +107,8 @@ def blob_volume(blob) -> float:
     return volume(p, np.asarray(m.indices, dtype=np.int64).reshape(-1, 3))
 
 
-def glb_volume(path) -> float:
+def glb_meshes(path):
+    """(positions, triangles) of every mesh primitive of a GLB."""
     b = Path(path).read_bytes()
     n = struct.unpack("<I", b[12:16])[0]
     j = json.loads(b[20 : 20 + n])
@@ -123,14 +124,16 @@ def glb_volume(path) -> float:
         )
         return arr.reshape(-1, k) if k > 1 else arr
 
-    total = 0.0
     for node in j["nodes"]:
         if "mesh" not in node:
             continue
         for prim in j["meshes"][node["mesh"]]["primitives"]:
             p = acc(prim["attributes"]["POSITION"]).astype(np.float64)
-            total += volume(p, acc(prim["indices"]).astype(np.int64).reshape(-1, 3))
-    return total
+            yield p, acc(prim["indices"]).astype(np.int64).reshape(-1, 3)
+
+
+def glb_volume(path) -> float:
+    return sum(volume(p, t) for p, t in glb_meshes(path))
 
 
 IFC_SHELL = """ISO-10303-21;
