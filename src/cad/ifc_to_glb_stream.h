@@ -22,6 +22,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -45,16 +46,27 @@ namespace adacpp {
 // curve-only body (an alignment axis), which a triangles-only GLB leaves out by design.
 enum class IfcBake { Written, Empty, CurveOnly };
 
-// Every product stream_ifc_to_glb did NOT write, so no caller has to infer drops from a count.
-struct IfcDroppedProduct {
-    long id = 0;
-    std::string guid, name, type;
-};
+// Every product stream_ifc_to_glb did NOT write, or not wholly, so no caller has to infer drops from a
+// count. `reason` is what its representation states and the reader could not read (empty when it was
+// read whole, and tessellated to nothing).
+using IfcDroppedProduct = ifc_read::DroppedProduct;
 struct IfcGlbReport {
     long total = 0;                         // products attempted (after the include_guids filter)
     long written = 0;                       // products with triangles in the GLB
     long curve_only = 0;                    // curve-only bodies, left out by design
     std::vector<IfcDroppedProduct> dropped; // tessellated to nothing: never silent
+    // Products counted in `written` that lost a part of their body. There is no other way to convert one
+    // product here (the browser module has none at all), so what could be read is in the GLB.
+    std::vector<IfcDroppedProduct> incomplete;
+
+    // (id, guid, name, type, reason) of each incomplete product.
+    std::vector<std::tuple<long, std::string, std::string, std::string, std::string>> incomplete_rows() const {
+        std::vector<std::tuple<long, std::string, std::string, std::string, std::string>> rows;
+        rows.reserve(incomplete.size());
+        for (const IfcDroppedProduct &p : incomplete)
+            rows.emplace_back(p.id, p.guid, p.name, p.type, p.reason);
+        return rows;
+    }
 };
 // The report of the last stream_ifc_to_glb in this process (copied out under a lock).
 inline IfcGlbReport &ifc_glb_report_slot(std::mutex *&mu) {
@@ -122,12 +134,12 @@ inline IfcBake ifc_bake_mesh_status(const ngeom::NgeomRoot &rr, ngeom::TessMesh 
 
 // Resolve one product, tessellate it, bake it to metres and add it to `lane`. Returns true when the
 // product produced triangles. The per-product body of stream_ifc_to_glb, shared with the sharded
-// browser path (ifc_glb_shard.h) so both write the same solids.
+// browser path (ifc_glb_shard.h) so both write the same solids. What the product lost is in r.loss().
 inline IfcBake ifc_bake_product_status(adacpp::ifc_read::IfcResolver &r, long pid, const ngeom::TessParams &tpp,
                                        double usc, adacpp::glb::GlbSpillWriter &lane,
                                        adacpp::prof::StepProfiler *prof = nullptr) {
     using namespace adacpp::ngeom;
-    NgeomRoot root = r.resolve_product(pid);
+    NgeomRoot root = r.resolve_product_partial(pid);
     r.clear_cache(); // bounded memory: statement/surface caches don't grow across products
     const size_t nfaces = root.faces.size();
     NgeomDoc one;
@@ -289,15 +301,18 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
     std::atomic<long> nwritten{0};
     std::atomic<long> ncurve{0};
     std::mutex drop_mu;
-    std::vector<long> dropped; // products that tessellated to nothing (reported below, never silent)
-    auto account = [&](IfcBake st, long pid) {
+    // Products that tessellated to nothing, and those short of a part, each with the reason (reported
+    // below, never silent). Curves are left out of a GLB by design, so a lost one is no loss here; a solid
+    // lost beside a curve is.
+    std::vector<std::pair<long, std::string>> dropped, incomplete;
+    auto account = [&](IfcBake st, long pid, const adacpp::ifc_read::ProductLoss &loss) {
         if (st == IfcBake::Written)
             nwritten.fetch_add(1, std::memory_order_relaxed);
-        else if (st == IfcBake::CurveOnly)
+        else if (st == IfcBake::CurveOnly && !loss.body)
             ncurve.fetch_add(1, std::memory_order_relaxed);
-        else {
+        if (st == IfcBake::Empty || loss.body) {
             std::lock_guard<std::mutex> lk(drop_mu);
-            dropped.push_back(pid);
+            (st == IfcBake::Written ? incomplete : dropped).emplace_back(pid, loss.text());
         }
     };
     bool ok = false;
@@ -311,7 +326,8 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
         // bake to metres + spill. Shared by the huge-prefix phase and the worker pool.
         auto process = [&](adacpp::ifc_read::IfcResolver &r, adacpp::glb::GlbSpillWriter &lane, size_t i,
                            const TessParams &tpp) {
-            account(ifc_bake_product_status(r, roots[i], tpp, usc, lane, &prof), roots[i]);
+            const IfcBake st = ifc_bake_product_status(r, roots[i], tpp, usc, lane, &prof);
+            account(st, roots[i], r.loss());
         };
 
         // Phase A — the huge prefix, one product at a time with every thread on its faces.
@@ -339,16 +355,21 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
                         rs.push_back(std::make_unique<adacpp::ifc_read::IfcResolver>(idx));
                         rs.back()->copy_metadata_from(master);
                     }
+                adacpp::ifc_read::ProductLoss loss; // of all the slices
                 HugeRootMesh hm = tessellate_root_by_faces(nthreads, nf, tp, [&](int t, size_t lo, size_t hi) {
                     adacpp::ifc_read::IfcResolver &rt = *rs[(size_t) t];
                     rt.set_face_window(lo, hi);
-                    NgeomRoot slice = rt.resolve_product(roots[i]);
+                    NgeomRoot slice = rt.resolve_product_partial(roots[i]);
                     rt.clear_face_window();
                     rt.clear_cache();
+                    if (!rt.loss().empty()) {
+                        std::lock_guard<std::mutex> lk(drop_mu);
+                        loss.merge(rt.loss());
+                    }
                     return slice;
                 });
                 prof.solid(hm.mesh.indices.size() / 3);
-                account(ifc_bake_mesh_status(hm.meta, std::move(hm.mesh), usc, lanes[0]), roots[i]);
+                account(ifc_bake_mesh_status(hm.meta, std::move(hm.mesh), usc, lanes[0]), roots[i], loss);
             }
             adacpp::mem_trim();
         }
@@ -394,17 +415,18 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
     rep.total = (long) roots.size();
     rep.written = nwritten.load();
     rep.curve_only = ncurve.load();
-    std::sort(dropped.begin(), dropped.end());
-    for (long pid : dropped)
-        rep.dropped.push_back({pid, master.product_guid(pid), master.product_name(pid), master.product_type(pid)});
-    if (!rep.dropped.empty()) {
-        std::string names;
-        for (size_t k = 0; k < rep.dropped.size() && k < 20; ++k)
-            names += (k ? ", #" : "#") + std::to_string(rep.dropped[k].id) + " " + rep.dropped[k].type + " '" +
-                     rep.dropped[k].name + "'";
-        std::fprintf(stderr, "[IFC-DROPPED] %zu of %ld products tessellated to nothing and are NOT in the GLB: %s%s\n",
-                     rep.dropped.size(), rep.total, names.c_str(), rep.dropped.size() > 20 ? ", ..." : "");
-    }
+    auto name_products = [&](std::vector<std::pair<long, std::string>> &from, std::vector<IfcDroppedProduct> &to,
+                             const char *what) {
+        std::sort(from.begin(), from.end());
+        for (auto &[pid, reason] : from)
+            to.push_back(
+                {pid, master.product_guid(pid), master.product_name(pid), master.product_type(pid), std::move(reason)});
+        if (!to.empty())
+            std::fprintf(stderr, "[IFC-DROPPED] %zu of %ld products %s: %s\n", to.size(), rep.total, what,
+                         adacpp::ifc_read::dropped_text(to, to.size()).c_str());
+    };
+    name_products(dropped, rep.dropped, "tessellated to nothing and are NOT in the GLB");
+    name_products(incomplete, rep.incomplete, "are in the GLB WITHOUT a part of their body");
     set_last_ifc_glb_report(std::move(rep));
     return ok ? nwritten.load() : -1;
 }
