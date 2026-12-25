@@ -68,7 +68,7 @@ inline long emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
         long ss = em.emit_entity(buf, "IfcSurfaceStyle($,.BOTH.,(#" + std::to_string(sh) + "))");
         em.emit_entity(buf, "IfcStyledItem(#" + std::to_string(solid) + ",(#" + std::to_string(ss) + "),$)");
     }
-    std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : ifc_str(root.id);
+    std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : spf::text(root.id);
     auto record = [&](long proxy, size_t k) {
         proxies.push_back(proxy);
         if (proxy_paths)
@@ -81,7 +81,7 @@ inline long emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
         if (k < root.instance_paths.size() && !root.instance_paths[k].empty()) {
             const std::string &ln = root.instance_paths[k].back().second;
             if (!ln.empty())
-                return ifc_str(ln);
+                return spf::text(ln);
         }
         return nm;
     };
@@ -132,7 +132,6 @@ inline long emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
 inline void emit_spatial_tree(std::string &out, const std::function<long()> &next_id, const std::vector<long> &proxies,
                               const std::vector<IfcPath> &paths) {
     using adacpp::ifc_emit::ifc_guid;
-    using adacpp::ifc_emit::ifc_str;
     // Generic, domain-neutral spatial hierarchy: each assembly-path level is an IfcSpatialZone (not a
     // building-specific IfcBuildingStorey / element-grouping IfcElementAssembly). Zones nest under the
     // root zone (#12) via IfcRelAggregates; the leaf elements are contained in their deepest zone via
@@ -156,7 +155,7 @@ inline void emit_spatial_tree(std::string &out, const std::function<long()> &nex
                 zid = next_id();
                 zone_id[prefix] = zid;
                 std::string zn =
-                    path[d].second.empty() ? ("zone_" + std::to_string(path[d].first)) : ifc_str(path[d].second);
+                    path[d].second.empty() ? ("zone_" + std::to_string(path[d].first)) : spf::text(path[d].second);
                 out += "#" + std::to_string(zid) + "=IFCSPATIALZONE('" + ifc_guid(aguid++) + "',$,'" + zn +
                        "',$,$,#11,$,$,.NOTDEFINED.);\n";
                 agg_children[parent_zone].push_back(zid);
@@ -339,7 +338,7 @@ inline std::string step_header_block(double unit_scale) {
 inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string &buf,
                             const adacpp::ngeom::NgeomRoot &root, long sid, long *rep_out = nullptr,
                             long *solid_out = nullptr) {
-    std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : adacpp::ifc_emit::ifc_str(root.id);
+    std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : spf::text(root.id);
     const size_t before = buf.size();
     long solid = 0;
     const char *rep_kw = "ADVANCED_BREP_SHAPE_REPRESENTATION";
@@ -575,14 +574,13 @@ private:
 template <class Flush>
 void emit_step_assembly_tree(adacpp::step_emit::StepBrepEmitter &em, std::string &buf, const StepAssemblyLeaves &tree,
                              Flush &&flush, long identity_axis_id = 13) {
-    using adacpp::ifc_emit::ifc_str;
     auto ref = [](long id) { return "#" + std::to_string(id); };
     struct AsmNode {
         long pd = 0, rep = 0;
     };
     std::vector<AsmNode> nodes(tree.levels().size()); // written when the first leaf below needs them
     auto write_node = [&](const StepAssemblyLeaves::Level &level) -> AsmNode {
-        std::string nm = level.name.empty() ? ("asm_" + std::to_string(level.id)) : ifc_str(level.name);
+        std::string nm = level.name.empty() ? ("asm_" + std::to_string(level.id)) : spf::text(level.name);
         AsmNode n;
         n.rep = em.emit_entity(buf, "SHAPE_REPRESENTATION('" + nm + "',(" + ref(identity_axis_id) + "),#9)");
         long product = em.emit_entity(buf, "PRODUCT('" + nm + "','" + nm + "','',(#3))");
@@ -596,7 +594,7 @@ void emit_step_assembly_tree(adacpp::step_emit::StepBrepEmitter &em, std::string
     // Full occurrence link (identity placement): NAUO + PDS + IDT + complex-RR + CDSR. A child
     // with no representation id (defensive; shouldn't happen) gets the bare NAUO only.
     auto nauo = [&](const AsmNode &parent, long child_pd, long child_rep, const std::string &nm) {
-        long id = em.emit_entity(buf, "NEXT_ASSEMBLY_USAGE_OCCURRENCE('','" + nm + "','',#" +
+        long id = em.emit_entity(buf, "NEXT_ASSEMBLY_USAGE_OCCURRENCE('','" + spf::text(nm) + "','',#" +
                                           std::to_string(parent.pd) + "," + ref(child_pd) + ",$)");
         if (!child_rep)
             return;

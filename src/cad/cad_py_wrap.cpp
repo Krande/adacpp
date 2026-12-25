@@ -4699,7 +4699,7 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
                 long pd = emit_solid_step(em, sb, root, roots[i], &rep_id);
                 if (pd) {
                     std::string nm =
-                        root.id.empty() ? ("solid_" + std::to_string(roots[i])) : adacpp::ifc_emit::ifc_str(root.id);
+                        root.id.empty() ? ("solid_" + std::to_string(roots[i])) : adacpp::spf::text(root.id);
                     std::vector<long> axes_local;
                     emit_step_mapped_instances(em, sb, rep_id, pd, nm, roots[i], root.transforms, ROOT_PD, WORLD_REP,
                                                IDENTITY_AXIS, axes_local);
@@ -5817,7 +5817,7 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_step_impl(nb::iterable record
             ++sid;
             ++fs.solids_in;
             apply_record_meta(root, rec);
-            std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : adacpp::ifc_emit::ifc_str(root.id);
+            std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : adacpp::spf::text(root.id);
             bool any = false;
             if (!bake_forced && step_mapped_eligible(root)) {
                 StepBrepEmitter em(nid, nullptr, deflection, angular_deg);

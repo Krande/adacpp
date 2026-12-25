@@ -14,7 +14,7 @@
 // not list, a mandatory attribute left out) throws std::invalid_argument: a description that
 // cannot be written is reported, never written as an invalid file or dropped.
 //
-// Dep-free (stdlib only).
+// Dep-free (stdlib and spf_text.h only).
 #pragma once
 
 #include <array>
@@ -34,6 +34,7 @@
 #include <charconv>
 #endif
 
+#include "../cadit/step/spf_text.h"
 #include "ifc_schema_table.h"
 
 namespace adacpp::ifc_member_emit {
@@ -79,55 +80,7 @@ inline std::string real(double x) {
     return mant + exp;
 }
 
-// An SPF string literal (without the quotes): '' for ', \\ for \, and \X2\...\X0\ (UTF-16 hex) for
-// anything outside printable ASCII -- the encoding ifcopenshell and the native reader decode.
-inline std::string text(const std::string &s) {
-    std::string o;
-    o.reserve(s.size());
-    auto hex4 = [](unsigned v) {
-        static const char *H = "0123456789ABCDEF";
-        std::string h(4, '0');
-        for (int k = 3; k >= 0; --k, v >>= 4)
-            h[k] = H[v & 15];
-        return h;
-    };
-    for (size_t i = 0; i < s.size();) {
-        unsigned char c = (unsigned char) s[i];
-        if (c >= 0x20 && c < 0x7F) {
-            if (c == '\'')
-                o += "''";
-            else if (c == '\\')
-                o += "\\\\";
-            else
-                o += (char) c;
-            ++i;
-            continue;
-        }
-        // Decode one UTF-8 code point (an invalid byte is taken as Latin-1).
-        unsigned cp = c;
-        size_t len = 1;
-        if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
-            cp = ((c & 0x1F) << 6) | (s[i + 1] & 0x3F);
-            len = 2;
-        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
-            cp = ((c & 0x0F) << 12) | ((s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F);
-            len = 3;
-        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
-            cp = ((c & 0x07) << 18) | ((s[i + 1] & 0x3F) << 12) | ((s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F);
-            len = 4;
-        }
-        i += len;
-        o += "\\X2\\";
-        if (cp >= 0x10000) {
-            cp -= 0x10000;
-            o += hex4(0xD800 + (cp >> 10)) + hex4(0xDC00 + (cp & 0x3FF));
-        } else {
-            o += hex4(cp);
-        }
-        o += "\\X0\\";
-    }
-    return o;
-}
+using adacpp::spf::text; // what to write between the quotes of an SPF string
 
 inline std::string upper(std::string s) {
     for (char &c : s)

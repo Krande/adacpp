@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../cadit/step/spf_text.h"
 #include "../geom/neutral/ngeom_bspline.h"
 #include "../geom/neutral/ngeom_curves.h"
 #include "../geom/neutral/ngeom_surfaces.h"
@@ -858,15 +859,6 @@ inline std::string ifc_guid(uint64_t n) {
         s += B[(x >> 58) & (i == 0 ? 3u : 63u)];
     }
     return s;
-}
-
-// Escape an IFC SPF single-quoted string (only ' needs doubling; keep it simple/ASCII).
-inline std::string ifc_str(const std::string &s) {
-    std::string o;
-    o.reserve(s.size());
-    for (char c : s)
-        o += (c == '\'') ? std::string("''") : std::string(1, c);
-    return o;
 }
 
 struct FileStats {
