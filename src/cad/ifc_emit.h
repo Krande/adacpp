@@ -24,6 +24,7 @@
 #include "../geom/neutral/ngeom_curves.h"
 #include "../geom/neutral/ngeom_surfaces.h"
 #include "../geom/neutral/ngeom_topology.h"
+#include "solid_form.h"
 #include "vertex_key.h"
 
 namespace adacpp::ifc_emit {
@@ -72,12 +73,15 @@ struct EmitStats {
     // sweeps written from station to station: IFC, one with no fixed reference (an IfcFacetedBrep); STEP,
     // one with a stretch that is no line, arc or spline (sweep_brep.h)
     long sweeps_faceted = 0;
+    long reasons = 0;                                   // all that drop_reasons counts, in one emitter
     std::unordered_map<std::string, long> drop_reasons; // e.g. "surface:unknown", "loop:empty"
     void drop(const std::string &why) {
         ++faces_dropped;
+        ++reasons;
         ++drop_reasons[why];
     }
-    void skip(const std::string &why) { // a whole solid that isn't written
+    void skip(const std::string &why) { // a whole solid that isn't written, or lacks something
+        ++reasons;
         ++drop_reasons[why];
     }
 };
@@ -116,8 +120,51 @@ public:
     // (IfcExtrudedAreaSolid / IfcRevolvedAreaSolid / IfcSweptDiskSolid / IfcCsgSolid(sphere) /
     // IfcBooleanResult) â€” the inverse of the IFC reader, so a native round-trip keeps the CSG analytic
     // (never tessellated). Sets `rep_type` to the matching IfcShapeRepresentation.RepresentationType.
-    // Returns the solid item id, or 0 if unrepresentable.
+    // Returns the solid item id, or 0 if unrepresentable, with the reason counted.
     long emit_solid(std::string &out, const NgeomRoot &root, std::string &rep_type) {
+        const long reasons = stats_.reasons;
+        const long id = emit_root(out, root, rep_type);
+        if (!id && stats_.reasons == reasons)
+            stats_.skip(root.trimesh ? "trimesh:empty" : brep_emit::skip_reason(root));
+        return id;
+    }
+
+    // The schema point lists are written for: IFC4X3 adds IfcCartesianPointList.TagList.
+    void set_ifc4x3(bool v) {
+        ifc4x3_ = v;
+    }
+
+    // A pre-triangulated body (TRI_MESH) -> IfcTriangulatedFaceSet, as the triangles are; 0 if empty.
+    long emit_trimesh(std::string &out, const TriMeshN &tm) {
+        if (tm.positions.size() < 3 || tm.indices.size() < 3)
+            return 0;
+        std::string pts = "IfcCartesianPointList3D((";
+        for (size_t i = 0; i < tm.positions.size(); ++i) {
+            const Vec3 p = tp(tm.positions[i]);
+            pts += (i ? ",(" : "(") + ifc_real(p.x) + "," + ifc_real(p.y) + "," + ifc_real(p.z) + ")";
+        }
+        pts += ifc4x3_ ? "),$)" : "))";
+        long pl = emit(out, pts);
+        std::string tris = "(";
+        for (size_t t = 0; t + 2 < tm.indices.size(); t += 3)
+            tris += (t ? ",(" : "(") + std::to_string(tm.indices[t] + 1) + "," + std::to_string(tm.indices[t + 1] + 1) +
+                    "," + std::to_string(tm.indices[t + 2] + 1) + ")";
+        tris += ")";
+        ++stats_.faces_out;
+        return emit(out, "IfcTriangulatedFaceSet(#" + std::to_string(pl) + ",$,$," + tris + ",$)");
+    }
+
+private:
+    template <class Emitter> friend long brep_emit::emit_operand(Emitter &, std::string &, const ngeom::SolidItemN &);
+
+    bool ifc4x3_ = true;
+    long nid_;
+    const double *tf_;
+    double deflection_, angular_;
+    EmitStats stats_;
+    brep_emit::VertexIds vcache_;
+
+    long emit_root(std::string &out, const NgeomRoot &root, std::string &rep_type) {
         vcache_.clear();
         if (!root.faces.empty()) {
             rep_type = "AdvancedBrep";
@@ -149,39 +196,6 @@ public:
         }
         return 0;
     }
-
-    // The schema point lists are written for: IFC4X3 adds IfcCartesianPointList.TagList.
-    void set_ifc4x3(bool v) {
-        ifc4x3_ = v;
-    }
-
-    // A pre-triangulated body (TRI_MESH) -> IfcTriangulatedFaceSet, as the triangles are; 0 if empty.
-    long emit_trimesh(std::string &out, const TriMeshN &tm) {
-        if (tm.positions.size() < 3 || tm.indices.size() < 3)
-            return 0;
-        std::string pts = "IfcCartesianPointList3D((";
-        for (size_t i = 0; i < tm.positions.size(); ++i) {
-            const Vec3 p = tp(tm.positions[i]);
-            pts += (i ? ",(" : "(") + ifc_real(p.x) + "," + ifc_real(p.y) + "," + ifc_real(p.z) + ")";
-        }
-        pts += ifc4x3_ ? "),$)" : "))";
-        long pl = emit(out, pts);
-        std::string tris = "(";
-        for (size_t t = 0; t + 2 < tm.indices.size(); t += 3)
-            tris += (t ? ",(" : "(") + std::to_string(tm.indices[t] + 1) + "," + std::to_string(tm.indices[t + 1] + 1) +
-                    "," + std::to_string(tm.indices[t + 2] + 1) + ")";
-        tris += ")";
-        ++stats_.faces_out;
-        return emit(out, "IfcTriangulatedFaceSet(#" + std::to_string(pl) + ",$,$," + tris + ",$)");
-    }
-
-private:
-    bool ifc4x3_ = true;
-    long nid_;
-    const double *tf_;
-    double deflection_, angular_;
-    EmitStats stats_;
-    brep_emit::VertexIds vcache_;
 
     // faces -> IfcClosedShell -> IfcAdvancedBrep (shared by root faces + boolean shell operands).
     long emit_faces_brep(std::string &out, const std::vector<std::shared_ptr<FaceSurfaceN>> &faces) {
@@ -242,6 +256,8 @@ private:
             std::vector<Vec3> h = turned(pf.bounds[i].loop->discretize(deflection_, angular_));
             if (h.size() >= 3)
                 holes.push_back(polyline2d(out, h));
+            else
+                stats_.skip("profile:void-not-written");
         }
         if (!holes.empty())
             return emit(out,
@@ -265,35 +281,16 @@ private:
         if (!prof)
             return 0;
         long pos = axis2(out, rv.frame), ax = axis1(out, rv.axis_origin, rv.axis_dir);
-        double angle = rv.angle > 1e-9 ? rv.angle : TWO_PI; // 0 => full revolution
         return emit(out, "IfcRevolvedAreaSolid(#" + std::to_string(prof) + ",#" + std::to_string(pos) + ",#" +
-                             std::to_string(ax) + "," + ifc_real(angle) + ")");
+                             std::to_string(ax) + "," + ifc_real(brep_emit::revolve_angle(rv)) + ")");
     }
     long emit_sphere(std::string &out, const SphereN &sp) {
+        return emit(out, "IfcCsgSolid(#" + std::to_string(emit_sphere_primitive(out, sp)) + ")");
+    }
+    long emit_sphere_primitive(std::string &out, const SphereN &sp) {
         long pos = axis2(out, sp.frame);
-        long prim = emit(out, "IfcSphere(#" + std::to_string(pos) + "," + ifc_real(sp.radius) + ")");
-        return emit(out, "IfcCsgSolid(#" + std::to_string(prim) + ")");
+        return emit(out, "IfcSphere(#" + std::to_string(pos) + "," + ifc_real(sp.radius) + ")");
     }
-    // Radius of a ring of points about `c` when they sample one circle (every point on it, relative
-    // 1e-6, and no gap over 45 degrees between neighbours), else -1. The gap test matters: a centred
-    // rectangle's four corners are on a circle too.
-    static double ring_radius(const std::vector<Vec3> &ring, const Vec3 &c) {
-        if (ring.size() < 3)
-            return -1.0;
-        double r0 = (ring[0] - c).norm();
-        if (r0 <= 1e-12)
-            return -1.0;
-        for (size_t i = 0; i < ring.size(); ++i) {
-            const Vec3 a = ring[i] - c, b = ring[(i + 1) % ring.size()] - c;
-            if (std::abs(a.norm() - r0) > 1e-6 * std::max(1.0, r0))
-                return -1.0;
-            double cosg = a.dot(b) / (a.norm() * b.norm());
-            if (cosg < std::cos(PI / 4.0) - 1e-12)
-                return -1.0;
-        }
-        return r0;
-    }
-
     // A profile swept along a directrix. Two IFC forms, each read back by IfcResolver to the same
     // SweepN, so the round trip is exact:
     //  * a disk / concentric annulus -> IfcSweptDiskSolid(Directrix, Radius, InnerRadius);
@@ -305,7 +302,11 @@ private:
     // dropped and never a disk of the wrong section (a 40 x 420 flat bar used to come out as a 211 mm
     // round bar).
     long emit_sweep(std::string &out, const SweepN &sw, std::string *rep_type = nullptr) {
-        if (sw.origin.size() < 2 || !sw.profile || sw.profile->bounds.empty() || !sw.profile->bounds[0].loop)
+        if (sw.origin.size() < 2) {
+            stats_.skip("sweep:too-few-stations");
+            return 0;
+        }
+        if (!sw.profile || sw.profile->bounds.empty() || !sw.profile->bounds[0].loop)
             return 0;
         std::vector<Vec3> ring = sw.profile->bounds[0].loop->discretize(deflection_, angular_);
         if (ring.size() < 3)
@@ -315,23 +316,12 @@ private:
         for (const Vec3 &o : sw.origin)
             dpts.push_back(sw.frame.to_world(o.x, o.y, o.z));
 
-        // A swept disk is centred on its directrix: the profile must be a circle about the local origin.
-        const Vec3 c{0, 0, 0};
-        double radius = ring_radius(ring, c);
-        double inner = 0.0;
-        // a polygon outline is a polygon (written exactly below), never read as a circle
-        bool disk = radius > 1e-9 && !sw.profile->bounds[0].loop->is_poly;
-        if (disk && sw.profile->bounds.size() > 1) {
-            inner = -1.0;
-            if (sw.profile->bounds.size() == 2 && sw.profile->bounds[1].loop)
-                inner = ring_radius(sw.profile->bounds[1].loop->discretize(deflection_, angular_), c);
-            disk = inner > 1e-9 && inner < radius;
-        }
+        const auto disk = brep_emit::swept_disk(sw, deflection_, angular_, true);
         if (disk) {
             long directrix = polyline3d(out, dpts);
-            std::string inner_s = inner > 1e-9 ? ("," + ifc_real(inner)) : ",$";
-            return emit(out,
-                        "IfcSweptDiskSolid(#" + std::to_string(directrix) + "," + ifc_real(radius) + inner_s + ",$,$)");
+            std::string inner_s = disk->inner > 1e-9 ? ("," + ifc_real(disk->inner)) : ",$";
+            return emit(out, "IfcSweptDiskSolid(#" + std::to_string(directrix) + "," + ifc_real(disk->radius) +
+                                 inner_s + ",$,$)");
         }
 
         const size_t n = sw.origin.size();
@@ -414,8 +404,10 @@ private:
             std::vector<Vec3> r = b.loop->discretize(deflection_, angular_);
             if (r.size() > 1 && (r.front() - r.back()).norm() < 1e-12)
                 r.pop_back();
-            if (r.size() < 3)
+            if (r.size() < 3) {
+                stats_.skip("profile:void-not-written");
                 continue;
+            }
             double area2 = 0.0;
             for (size_t i = 0; i < r.size(); ++i)
                 area2 += r[i].x * r[(i + 1) % r.size()].y - r[(i + 1) % r.size()].x * r[i].y;
@@ -472,21 +464,8 @@ private:
         long shell = emit(out, "IfcClosedShell(" + refs(faces) + ")");
         return emit(out, "IfcFacetedBrep(" + ref(shell) + ")");
     }
-    long emit_solid_operand(std::string &out, const SolidItemN &it) {
-        if (it.extrusion)
-            return emit_extrusion(out, *it.extrusion);
-        if (it.revolve)
-            return emit_revolve(out, *it.revolve);
-        if (it.sweep)
-            return emit_sweep(out, *it.sweep);
-        if (it.boolean)
-            return emit_boolean(out, *it.boolean);
-        if (!it.faces.empty())
-            return emit_faces_brep(out, it.faces);
-        return 0;
-    }
     long emit_boolean(std::string &out, const BooleanN &b) {
-        long a = emit_solid_operand(out, b.a), bb = emit_solid_operand(out, b.b);
+        const long a = brep_emit::emit_operand(*this, out, b.a), bb = brep_emit::emit_operand(*this, out, b.b);
         if (!a || !bb)
             return 0;
         const char *op = b.op == 1 ? ".UNION." : (b.op == 2 ? ".INTERSECTION." : ".DIFFERENCE.");

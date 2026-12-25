@@ -607,15 +607,12 @@ def test_mirrored_mapped_item(kind, tmp_path):
     assert cad.volume(back) == pytest.approx(want, rel=1e-6)
 
 
-@pytest.mark.parametrize("writer", ["stream_step_to_step", "step_parity"])
-def test_step_to_step_counts_a_solid_it_skips(writer, tmp_path):
-    g = Ngeom()  # sheared, its operands are written as faces, which this writer's booleans don't take
+def test_step_to_step_keeps_a_boolean_of_faces(tmp_path):
+    g = Ngeom()  # sheared, its operands are written as faces
     blob = g.blob(boolean(g, 0, extrusion(g, [ANGLE]), extrusion(g, [rectangle(2, -1, 4, 1)])))
     _, data = write(tmp_path, blob, SHEAR)
-    source = tmp_path / "in.stp"
+    source, again = tmp_path / "in.stp", tmp_path / "again.stp"
     source.write_bytes(data)
-    if writer == "step_parity":
-        stats = cad.step_parity(str(source), num_threads=1)["step"]
-    else:
-        stats = cad.stream_step_to_step(str(source), str(tmp_path / "again.stp"), num_threads=1)
-    assert stats["solids_out"] == 0 and stats["drop_reasons"] == {"boolean:operand-not-written": 1}
+    stats = cad.stream_step_to_step(str(source), str(again), num_threads=1)
+    assert (stats["solids_out"], stats["drop_reasons"]) == (1, {})
+    assert again.read_bytes().count(b"=MANIFOLD_SOLID_BREP(") == 2
