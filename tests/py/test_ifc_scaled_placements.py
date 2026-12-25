@@ -107,9 +107,10 @@ def _measure(f, element, library="opencascade") -> tuple[float, np.ndarray]:
     settings = geom.settings()
     settings.set("use-world-coords", True)
     settings.set("context-ids", [body.ContextOfItems.id()])
-    shape = geom.create_shape(settings, element, geometry_library=library).geometry
-    v = np.array(shape.verts).reshape(-1, 3)
-    a, b, c = (v[np.array(shape.faces).reshape(-1, 3)[:, i]] - v.mean(0) for i in range(3))
+    shape = geom.create_shape(settings, element, geometry_library=library)  # its geometry lives as long as it does
+    v = np.array(shape.geometry.verts).reshape(-1, 3)
+    faces = np.array(shape.geometry.faces).reshape(-1, 3)
+    a, b, c = (v[faces[:, i]] - v.mean(0) for i in range(3))
     volume = np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6
     return abs(volume), np.array([v.min(0), v.max(0)])
 
