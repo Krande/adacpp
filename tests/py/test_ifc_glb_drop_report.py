@@ -37,7 +37,7 @@ def test_full_conversion_reports_every_product_written(ifc_file, tmp_path):
     n = adacpp.cad.stream_ifc_to_glb(ifc_file, str(tmp_path / "all.glb"))
     rep = adacpp.cad.last_stream_ifc_to_glb_report()
     assert n == 7
-    assert rep == {"total": 7, "written": 7, "curve_only": 0, "dropped": []}
+    assert rep == {"total": 7, "written": 7, "curve_only": 0, "dropped": [], "incomplete": []}
 
 
 def test_a_body_that_tessellates_to_nothing_is_reported(ifc_plate_cut_to_nothing, tmp_path, capfd):
