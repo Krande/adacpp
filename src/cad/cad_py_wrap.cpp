@@ -78,6 +78,8 @@
 #include "mem_trim.h"
 #include "mem_tune.h"
 #include "effective_concurrency.h"
+#include "scope_guards.h"
+#include "worker_pool.h"
 #include "faceted_solid.h"
 #include "edge_analysis.h" // per-edge geometric validity (gaps, duplicates, back-tracks, open shells)
 
@@ -4447,7 +4449,12 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
     if (!dir)
         return fs;
     std::string tdir = dir;
+    const adacpp::TempDirGuard tdir_guard(tdir); // when a worker's error leaves here
     struct Lane {
+        ~Lane() {
+            if (fp)
+                std::fclose(fp);
+        }
         std::FILE *fp = nullptr;
         std::string path, buf;
         std::vector<long> proxies;
@@ -4533,13 +4540,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
             prof.thread_done(
                 t, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count(), w_solids);
     };
-    std::vector<std::thread> pool;
-    pool.reserve(nth - 1);
-    for (int t = 1; t < nth; ++t)
-        pool.emplace_back(worker, t);
-    worker(0);
-    for (std::thread &th : pool)
-        th.join();
+    adacpp::run_workers(nth, next, worker);
     prof.phase("emit_lanes(parallel)");
 
     // assemble: header + concat lanes (ids globally disjoint) + containment over all proxies.
@@ -4643,7 +4644,12 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
     if (!dir)
         return fs;
     std::string tdir = dir;
+    const adacpp::TempDirGuard tdir_guard(tdir); // when a worker's error leaves here
     struct Lane {
+        ~Lane() {
+            if (fp)
+                std::fclose(fp);
+        }
         std::FILE *fp = nullptr;
         std::string path, buf;
         adacpp::ifc_emit::EmitStats stats;
@@ -4782,13 +4788,7 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
             prof.thread_done(
                 t, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count(), w_solids);
     };
-    std::vector<std::thread> pool;
-    pool.reserve(nth - 1);
-    for (int t = 1; t < nth; ++t)
-        pool.emplace_back(worker, t);
-    worker(0);
-    for (std::thread &th : pool)
-        th.join();
+    adacpp::run_workers(nth, next, worker);
     prof.phase("emit_lanes(parallel)");
     std::FILE *out_fp = std::fopen(out_path.c_str(), "wb");
     if (!out_fp) {
@@ -5008,13 +5008,7 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
             LS.geom.drop_reasons["face:degenerate-skipped(read)"] += r.degenerate_faces_skipped_;
         }
     };
-    std::vector<std::thread> pool;
-    pool.reserve(nth - 1);
-    for (int t = 1; t < nth; ++t)
-        pool.emplace_back(worker, t);
-    worker(0);
-    for (std::thread &th : pool)
-        th.join();
+    adacpp::run_workers(nth, next, worker);
     for (int t = 0; t < nth; ++t) {
         ifc_out.merge(ifc_lanes[t]);
         step_out.merge(step_lanes[t]);
