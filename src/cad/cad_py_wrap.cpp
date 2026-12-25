@@ -963,6 +963,7 @@ public:
             charge();
             return out;
         }
+        r_->report_dropped("the NGEOM stream", products_total());
         charge();
         PyErr_SetNone(PyExc_StopIteration);
         throw nb::python_error();
@@ -7818,11 +7819,14 @@ void cad_module(nb::module_ &m) {
                 dropped.append(e);
             }
             d["dropped"] = dropped;
+            d["incomplete"] = r.incomplete_rows(); // written, but short of a part: (id, guid, name, type, reason)
             return d;
         },
         "Accounting of the last stream_ifc_to_glb in this process: total products attempted, written, "
         "curve_only (left out by design) and dropped ([{id, guid, name, type}] -- bodies that "
-        "tessellated to nothing, e.g. a failed boolean). total == written + curve_only + len(dropped).");
+        "tessellated to nothing, e.g. a failed boolean). total == written + curve_only + len(dropped). "
+        "incomplete lists the written products that lost a part of their body the reader has no form for, as "
+        "(id, guid, name, type, reason).");
 
     m.def("stream_step_to_mesh", &stream_step_to_mesh_impl, "in_path"_a, "out_path"_a, "fmt"_a, "deflection"_a = 2.0,
           "angular_deg"_a = 20.0, "num_threads"_a = 0, "model_scale"_a = 0.0,
