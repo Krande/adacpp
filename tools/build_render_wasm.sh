@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the browser WebGPU renderer: adacpp_render.js + adacpp_render.wasm.
+# Build the browser WebGPU renderer: adacpp_render.js + adacpp_render.wasm, with THIRD_PARTY_LICENSES.txt, the
+# notices of the code compiled into them, which have to go wherever these two go.
 #
 # Needs emscripten >= 4.0.10 for the emdawnwebgpu port; conda-forge stops at 4.0.9 (pyodide's), so this
 # runs inside the emscripten/emsdk image unless emcc is already new enough on PATH (as it is inside that
@@ -29,4 +30,5 @@ emcmake cmake -S "$ROOT/src/render" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$BUILD" -j"$(nproc)"
 mkdir -p "$OUT"
 cp "$BUILD/adacpp_render.js" "$BUILD/adacpp_render.wasm" "$OUT/"
+cp "$ROOT/src/render/THIRD_PARTY_LICENSES.txt" "$OUT/"
 ls -la "$OUT"
