@@ -58,6 +58,11 @@ public:
     // either projection, wherever the camera goes. Both above 0 with far beyond near sets them; anything
     // else, (0, 0) say, gives back the automatic planes that wrap the scene bounds (the default).
     void set_clip_range(double near_z, double far_z);
+    // Whether something is drawn in front of the scene bounds too (the sea, which reaches the camera): the
+    // automatic near plane of a perspective view then stays close to the camera instead of wrapping them.
+    void set_open_foreground(bool open) {
+        open_foreground_ = open;
+    }
     // The near and far planes the projection uses now, set or automatic.
     std::array<double, 2> clip_range() const;
 
@@ -164,6 +169,7 @@ private:
     double scene_radius_ = 0.0; // 0: no bounds yet
 
     std::array<double, 2> clip_{0, 0}; // set_clip_range(); 0: automatic
+    bool open_foreground_ = false;
 
     bool has_pivot_ = false;
     Vec3 pivot_{0, 0, 0};

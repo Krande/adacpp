@@ -363,6 +363,28 @@ public:
     void reset_environment_map() {
         renderer_->reset_environment_map();
     }
+    // The presentation mode: off by default, and what setOcean, setAppearance, setSteelMaterials, setSegmentMaterial
+    // and setSegmentFinish are given is only kept until it is on (Renderer::set_presentation_mode).
+    void set_presentation_mode(bool on) {
+        renderer_->set_presentation_mode(on);
+    }
+    bool presentation_mode() const {
+        return renderer_->presentation_mode();
+    }
+    // {enabled, levelZ, windSpeed (m/s), windDirection (radians), fetch (m), swellHs (m), swellDirection
+    // (radians), swellPeriod (s), waterColor: [r, g, b], transparent, clarity (m of visibility), absorption
+    // (1/m, instead of clarity), opacity, patchSize (m), quality: "low" | "high", reflections, shadows,
+    // seabed, waterDepth (m, 0 = the model's own bottom), cutaway, cutawayDirection: "camera" | "x" | "y",
+    // cutawayPosition (-1..1 across the model), cutawaySteel}; sanitized
+    // (fx::sanitize_ocean), so bad values fall back rather than throw.
+    void set_ocean(emscripten::val settings) {
+        renderer_->set_ocean(ocean_from_json(to_json(settings)));
+    }
+    // {realistic, jitterStrength, weatheringStrength, waterlineZ, orangePeelStrength, shadows,
+    // highQualityShadows, sunElevation, sunAzimuth, sunColor, overcast}; sanitized (fx::sanitize_appearance).
+    void set_appearance(emscripten::val settings) {
+        renderer_->set_appearance(appearance_from_json(to_json(settings)));
+    }
     // The clock of every effect (seconds); animating(): whether the page should keep drawing frames.
     void set_time(double seconds) {
         renderer_->set_time(seconds);
@@ -400,6 +422,22 @@ public:
     // `count` segment indices (u32) in the heap glow with `ramp` (-1: as their instance does).
     void set_segment_emissive(uint32_t instance, uintptr_t segments, uint32_t count, int ramp) {
         renderer_->set_segment_emissive(instance, ptr<uint32_t>(segments), count, ramp < 0 ? kNoRamp : uint32_t(ramp));
+    }
+    // `count` segment indices (u32) in the heap get their own roughness (0..1), a structure's own paint
+    // finish over the instance's own roughness; `roughness` < 0 clears the override.
+    void set_segment_finish(uint32_t instance, uintptr_t segments, uint32_t count, float roughness) {
+        renderer_->set_segment_finish(instance, ptr<uint32_t>(segments), count, roughness);
+    }
+    // A JS ARRAY of SteelMaterial objects (glb_effects.h's steel_materials_from_json), replacing the whole
+    // table: {color: [r, g, b] (linear), roughness, orangePeel, weatheringBias, rustBias, unpainted}.
+    void set_steel_materials(emscripten::val settings) {
+        const std::vector<SteelMaterial> materials = steel_materials_from_json(to_json(settings));
+        renderer_->set_steel_materials(materials.data(), materials.size());
+    }
+    // `count` segment indices (u32) in the heap take their colour/roughness/orange-peel/weathering from
+    // `materials[materialIndex]` (set_steel_materials); `materialIndex` < 0 clears the override.
+    void set_segment_material(uint32_t instance, uintptr_t segments, uint32_t count, int32_t material_index) {
+        renderer_->set_segment_material(instance, ptr<uint32_t>(segments), count, material_index);
     }
     uint32_t add_emitter() {
         return renderer_->add_emitter();
@@ -959,6 +997,10 @@ EMSCRIPTEN_BINDINGS(adacpp_render) {
         .function("setEnvironmentHdr", &WebRenderer::set_environment_hdr)
         .function("setEnvironmentMap", &WebRenderer::set_environment_map)
         .function("resetEnvironmentMap", &WebRenderer::reset_environment_map)
+        .function("setPresentationMode", &WebRenderer::set_presentation_mode)
+        .function("presentationMode", &WebRenderer::presentation_mode)
+        .function("setOcean", &WebRenderer::set_ocean)
+        .function("setAppearance", &WebRenderer::set_appearance)
         .function("setTime", &WebRenderer::set_time)
         .function("animating", &WebRenderer::animating)
         .function("addPointLight", &WebRenderer::add_point_light)
@@ -969,6 +1011,9 @@ EMSCRIPTEN_BINDINGS(adacpp_render) {
         .function("removeEmissiveRamp", &WebRenderer::remove_emissive_ramp)
         .function("setInstanceEmissive", &WebRenderer::set_instance_emissive)
         .function("setSegmentEmissive", &WebRenderer::set_segment_emissive)
+        .function("setSegmentFinish", &WebRenderer::set_segment_finish)
+        .function("setSteelMaterials", &WebRenderer::set_steel_materials)
+        .function("setSegmentMaterial", &WebRenderer::set_segment_material)
         .function("addEmitter", &WebRenderer::add_emitter)
         .function("setEmitter", &WebRenderer::set_emitter)
         .function("removeEmitter", &WebRenderer::remove_emitter)

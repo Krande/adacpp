@@ -84,8 +84,19 @@ enum InstanceFlags : uint32_t {
 enum SegmentFlags : uint32_t {
     kSegmentHidden = 1u << 0,
     // The colour override is a matte surface (metalness 0, roughness 1: three.js' default
-    // MeshStandardMaterial, e.g. the selection highlight), not the instance's own material.
+    // MeshStandardMaterial, e.g. the selection highlight), not the instance's own material. It also wins over
+    // the segment's kSegmentFinish and kSegmentMaterial below.
     kSegmentMatte = 1u << 1,
+    // set_segment_finish() gave this segment its own roughness (bits 24..31, 0..255 -> 0..1), whatever
+    // its colour, unless that is a kSegmentMatte override: a structure's own paint "finish" (semi-gloss/matte), not a
+    // selection highlight. Kept apart from kSegmentMatte (hard-coded fully matte, metalness 0 too) on purpose: a
+    // painted finish is a continuous roughness over the structure's OWN colour and metalness, not a flat
+    // stand-in material.
+    kSegmentFinish = 1u << 3,
+    // set_segment_material() gave this segment a SteelMaterial table index (bits 16..23 of the same word):
+    // its colour, roughness, orange peel and weathering/rust bias come from that material, over
+    // kSegmentFinish and a plain colour override. Only a kSegmentMatte override, the selection highlight, wins over it.
+    kSegmentMaterial = 1u << 4,
 };
 
 // Sprite flags. Keep in step with the WGSL constants in shaders.h and with the TypeScript bridge.
@@ -373,15 +384,46 @@ public:
     // Post-processing: HDR target, tone mapping, exposure, bloom.
     void set_post(const PostSettings &post);
     const PostSettings &post() const;
+    // The presentation mode: the sea, the sun with its shadows, weathering and paint, the steel materials and segment
+    // finishes. Off by default, and only this call switches it: set_ocean(), set_appearance(), set_steel_materials(),
+    // set_segment_material() and set_segment_finish() keep what they are given, but while the mode is off nothing of
+    // it is compiled, put on the GPU or drawn; the picture, animating() and the cost of a frame are those of a
+    // renderer that never got the calls. Switched on, what they were given last takes effect, and OceanDesc::enabled
+    // and AppearanceDesc::realistic say which of it is drawn. The mode has shaders, pipelines and frame data of its
+    // own, made here and in the next frames: the first of those takes longer. Switching it off lets go of all of
+    // that, puts back the background, environment, section caps and near plane the ocean had taken over (see
+    // set_ocean()), and keeps the settings for the next time. The renderers of a device share the mode's shaders and
+    // pipelines: those go when the last one switches it off. Not per frame: each switch makes GPU objects anew.
+    void set_presentation_mode(bool on);
+    bool presentation_mode() const;
     // Image-based lighting.
     void set_environment(const EnvironmentDesc &env);
     const EnvironmentDesc &environment() const;
+    // "Realistic" shading mode (effects.h AppearanceDesc): a world-space sun instead of the camera
+    // headlight, per-instance jitter, and waterline/underside weathering. Sanitized first (fx::
+    // sanitize_appearance). Off by default. Drawn in the presentation mode alone (set_presentation_mode): while that
+    // is off, the settings are only kept.
+    void set_appearance(const AppearanceDesc &appearance);
+    const AppearanceDesc &appearance() const;
     // The environment image: `width` x `height` linear RGB floats (3 per texel), equirectangular, row 0 at the
     // zenith. Resampled to the renderer's own size. reset_environment_map() goes back to the procedural studio.
     void set_environment_map(const float *rgb, uint32_t width, uint32_t height);
     // The same from the bytes of a Radiance .hdr file; throws std::runtime_error when it cannot be read.
     void set_environment_hdr(const uint8_t *bytes, size_t size);
     void reset_environment_map();
+    // A wind-driven FFT ocean (effects.h OceanDesc), drawn after the opaque model and section caps, before
+    // the transparent instances, against the renderer's own depth buffer. Sanitized first (fx::sanitize_
+    // ocean): invalid fields fall back to a safe default rather than breaking the simulation. While it is
+    // enabled and no custom environment map is set (set_environment_map / set_environment_hdr), it also
+    // supplies the environment's image: a procedural sky (fx::ocean_sky_environment), replacing the
+    // procedural studio as the IBL source the ocean (and the model's own PBR surfaces) reflect, and sets
+    // set_background() to that sky's own horizon colour (a flat stand-in for a full per-pixel sky render,
+    // which needs a screen-space ray reconstruction). Switching the ocean off puts back the environment and the
+    // background there were before it, except what the host has set itself meanwhile: that stays. animating() is true
+    // while it is on. All of this in the presentation mode alone (set_presentation_mode): while that is off, `desc` is
+    // only kept, and the sea is off whatever OceanDesc::enabled says.
+    void set_ocean(const OceanDesc &desc);
+    const OceanDesc &ocean() const;
     // The clock every time-dependent effect reads (flicker, emissive ramps, particles), in seconds.
     void set_time(double seconds);
     double time() const;
@@ -398,6 +440,26 @@ public:
     // Segments `segments[0 .. count)` of an instance glow with `ramp` (kNoRamp: as the instance does), over
     // InstanceDesc::emissive: one object of a batched geometry. Kept apart from set_segment_states().
     void set_segment_emissive(uint32_t instance, const uint32_t *segments, size_t count, uint32_t ramp);
+    // Segments `segments[0 .. count)` of an instance get their OWN roughness (clamped 0..1), over
+    // InstanceDesc::roughness -- a structure's own paint "finish" (semi-gloss vs matte), one object of a
+    // batched geometry, kept apart from set_segment_states() the same way set_segment_emissive is.
+    // `roughness < 0` (or NaN) clears the override: the segment reads the instance's own roughness again. Drawn in the
+    // presentation mode alone (set_presentation_mode): while that is off, the values are only kept.
+    void set_segment_finish(uint32_t instance, const uint32_t *segments, size_t count, float roughness);
+    // The SteelMaterial table (effects.h): at most kMaxSteelMaterials entries, shared by every instance and
+    // segment that points at one by index (set_segment_material) -- replaces this call's own previous
+    // contents, not merged with it. `count` past kMaxSteelMaterials is clamped (the extra materials are
+    // dropped, not an error). Drawn in the presentation mode alone (set_presentation_mode): while that is off, the
+    // table is only kept.
+    void set_steel_materials(const SteelMaterial *materials, size_t count);
+    // Segments `segments[0 .. count)` of an instance take their colour, roughness, orange-peel strength and
+    // weathering/rust bias from `materials[material_index]` (set_steel_materials) instead of their own
+    // vertex/segment colour and InstanceDesc::roughness / set_segment_finish. Only a colour override with
+    // kSegmentMatte (set_segment_states), the selection highlight, wins over a material. `material_index < 0`
+    // (or >= kMaxSteelMaterials) clears the material: the segment is shaded exactly as it would be without this
+    // call. So it is while the table has no such entry; the index is kept, and counts once the table has one. Drawn in
+    // the presentation mode alone (set_presentation_mode): while that is off, the indices are only kept.
+    void set_segment_material(uint32_t instance, const uint32_t *segments, size_t count, int32_t material_index);
     // Particle emitters (EmitterDesc); each draws at most kMaxParticlesPerEmitter at once.
     static constexpr uint32_t kMaxParticlesPerEmitter = 4096;
     uint32_t add_emitter();
@@ -430,6 +492,7 @@ public:
 private:
     struct Impl;
     void apply_controlled_camera(uint32_t width, uint32_t height);
+    void paint_segments(uint32_t instance, const uint32_t *segments, size_t count, bool finish, uint8_t value);
 
     std::unique_ptr<Impl> impl_;
     RenderStats stats_;
