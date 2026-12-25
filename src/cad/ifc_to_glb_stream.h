@@ -38,6 +38,8 @@
 #include "huge_root_tess.h"
 #include "ifc_reader.h"
 #include "step_reader.h" // StreamIndex
+#include "scope_guards.h"
+#include "worker_pool.h"
 
 namespace adacpp {
 
@@ -315,6 +317,7 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
             (st == IfcBake::Written ? incomplete : dropped).emplace_back(pid, loss.text());
         }
     };
+    const TempDirGuard spill_guard(spill, remove_after); // when a worker's error leaves here
     bool ok = false;
     { // lanes scoped so their temp files are gone before the (maybe) rmdir
         std::deque<adacpp::glb::GlbSpillWriter> lanes;
@@ -389,13 +392,7 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
                     adacpp::mem_trim();
             }
         };
-        std::vector<std::thread> pool;
-        pool.reserve(nthreads - 1);
-        for (int t = 1; t < nthreads; ++t)
-            pool.emplace_back(worker, t);
-        worker(0);
-        for (std::thread &th : pool)
-            th.join();
+        adacpp::run_workers(nthreads, next, worker);
         prof.phase("stream(resolve+tess+spill)");
 
         std::vector<adacpp::glb::GlbSpillWriter *> lane_ptrs;
