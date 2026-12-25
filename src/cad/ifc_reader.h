@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "../cadit/step/spf_text.h"
 #include "../cadit/step/step_part21.h"
 #include "../cadit/step/step_reader.h" // StreamIndex
 #include "../geom/neutral/ngeom_bspline.h"
@@ -743,7 +744,7 @@ public:
         if (!mi)
             return;
         if (!mi->args.empty() && mi->args[0].kind == adacpp::step::Kind::Str)
-            m.material = spf_text(mi->args[0].s);
+            m.material = spf::read_text(mi->args[0].s);
         auto props = mat_props_.find(mat);
         if (props == mat_props_.end())
             return;
@@ -760,7 +761,7 @@ public:
                     continue;
                 if (pv->args[0].kind != adacpp::step::Kind::Str)
                     continue;
-                std::string name(pv->args[0].s);
+                std::string name = spf::read_text(pv->args[0].s);
                 // A TYPED value -- IFCPRESSUREMEASURE(355000000.) -- is not one argument but two
                 // adjacent ones, a keyword and a list (see step_part21.h's own note). Reading
                 // NominalValue as args[2] therefore hands back the type NAME and never a value,
@@ -771,7 +772,7 @@ public:
                     !pv->args[3].items.empty())
                     nv = &pv->args[3].items[0];
                 if (nv->kind == adacpp::step::Kind::Str)
-                    m.material_text_props.emplace_back(std::move(name), std::string(nv->s));
+                    m.material_text_props.emplace_back(std::move(name), spf::read_text(nv->s));
                 else if (numeric(*nv))
                     m.material_props.emplace_back(std::move(name), nv->as_double());
             }
@@ -1092,7 +1093,7 @@ public:
     std::string product_name(long pid) {
         const Instance *p = inst(pid);
         if (p && p->args.size() > 2 && p->args[2].kind == adacpp::step::Kind::Str)
-            return std::string(p->args[2].s);
+            return spf::read_text(p->args[2].s);
         return {};
     }
     std::string product_type(long pid) {
@@ -1120,7 +1121,7 @@ public:
         m.name = name_of(*p);
         // IfcRoot.Description (arg 3), IfcObject.ObjectType (arg 4), IfcElement.Tag (arg 7).
         auto text_arg = [&](size_t i) -> std::string {
-            return (p->args.size() > i && p->args[i].kind == adacpp::step::Kind::Str) ? spf_text(p->args[i].s)
+            return (p->args.size() > i && p->args[i].kind == adacpp::step::Kind::Str) ? spf::read_text(p->args[i].s)
                                                                                       : std::string{};
         };
         m.description = text_arg(3);
@@ -1187,7 +1188,7 @@ public:
                     if (prof) {
                         m.profile_type = prof->type;
                         if (prof->args.size() > 1 && prof->args[1].kind == adacpp::step::Kind::Str)
-                            m.profile_name = spf_text(prof->args[1].s);
+                            m.profile_name = spf::read_text(prof->args[1].s);
                     }
                     m.depth = it->args[3].as_double() * us;
                     long pos = ref_arg(*it, 1);
@@ -1398,87 +1399,6 @@ public:
         c.has_segments = has_segs;
     }
 
-    // SPF string -> UTF-8 text: undo '' and \\, and decode \X2\<UTF-16 hex>\X0\ runs (how a writer
-    // states anything outside printable ASCII). Other directives are kept verbatim.
-    static std::string spf_text(std::string_view s) {
-        auto put = [](std::string &o, unsigned cp) {
-            if (cp < 0x80) {
-                o += (char) cp;
-            } else if (cp < 0x800) {
-                o += (char) (0xC0 | (cp >> 6));
-                o += (char) (0x80 | (cp & 0x3F));
-            } else if (cp < 0x10000) {
-                o += (char) (0xE0 | (cp >> 12));
-                o += (char) (0x80 | ((cp >> 6) & 0x3F));
-                o += (char) (0x80 | (cp & 0x3F));
-            } else {
-                o += (char) (0xF0 | (cp >> 18));
-                o += (char) (0x80 | ((cp >> 12) & 0x3F));
-                o += (char) (0x80 | ((cp >> 6) & 0x3F));
-                o += (char) (0x80 | (cp & 0x3F));
-            }
-        };
-        auto hexv = [](char c) -> int {
-            if (c >= '0' && c <= '9')
-                return c - '0';
-            if (c >= 'A' && c <= 'F')
-                return c - 'A' + 10;
-            if (c >= 'a' && c <= 'f')
-                return c - 'a' + 10;
-            return -1;
-        };
-        std::string o;
-        o.reserve(s.size());
-        for (size_t i = 0; i < s.size(); ++i) {
-            if (s[i] == '\'' && i + 1 < s.size() && s[i + 1] == '\'') {
-                o += '\'';
-                ++i;
-            } else if (s[i] == '\\' && i + 1 < s.size() && s[i + 1] == '\\') {
-                o += '\\';
-                ++i;
-            } else if (s.substr(i, 4) == "\\X2\\") {
-                size_t j = i + 4;
-                unsigned hi = 0;
-                std::string run;
-                while (j + 4 <= s.size() && s[j] != '\\') {
-                    unsigned v = 0;
-                    bool ok = true;
-                    for (size_t k = 0; k < 4; ++k) {
-                        int h = hexv(s[j + k]);
-                        ok = ok && h >= 0;
-                        v = (v << 4) | (unsigned) (h < 0 ? 0 : h);
-                    }
-                    if (!ok)
-                        break;
-                    j += 4;
-                    if (v >= 0xD800 && v < 0xDC00) {
-                        hi = v;
-                        continue;
-                    }
-                    if (v >= 0xDC00 && v < 0xE000 && hi) {
-                        put(run, 0x10000 + ((hi - 0xD800) << 10) + (v - 0xDC00));
-                        hi = 0;
-                        continue;
-                    }
-                    put(run, v);
-                }
-                if (s.substr(j, 4) == "\\X0\\") {
-                    o += run;
-                    i = j + 3;
-                } else {
-                    o += s[i]; // not a well-formed run: keep the text as written
-                }
-            } else if (s.substr(i, 3) == "\\X\\" && i + 4 < s.size() && hexv(s[i + 3]) >= 0 && hexv(s[i + 4]) >= 0) {
-                // \X\hh: one ISO 8859-1 character, e.g. \X\27 for an apostrophe some writers escape.
-                put(o, (unsigned) (hexv(s[i + 3]) * 16 + hexv(s[i + 4])));
-                i += 4;
-            } else {
-                o += s[i];
-            }
-        }
-        return o;
-    }
-
     // One (possibly typed) value starting at items[k]: a typed value is TWO adjacent Values, the type
     // keyword and a one-element list (step_part21.h). Returns how many Values it consumed.
     static size_t read_value(const std::vector<Value> &items, size_t k, MemberInfo::PropValue &out) {
@@ -1499,7 +1419,7 @@ public:
         switch (v->kind) {
         case adacpp::step::Kind::Str:
             out.kind = K::Text;
-            out.s = spf_text(v->s);
+            out.s = spf::read_text(v->s);
             break;
         case adacpp::step::Kind::Int:
             // An integer literal is an integer only where the type says so (or states none): an
@@ -1542,7 +1462,7 @@ public:
         if (!ps || ps->args.size() <= props_at)
             return;
         std::string set_name =
-            ps->args[name_at].kind == adacpp::step::Kind::Str ? spf_text(ps->args[name_at].s) : std::string();
+            ps->args[name_at].kind == adacpp::step::Kind::Str ? spf::read_text(ps->args[name_at].s) : std::string();
         std::vector<long> prop_ids;
         if (ps->args[props_at].is_list())
             for (const Value &pr : ps->args[props_at].items)
@@ -1553,7 +1473,7 @@ public:
             const Instance *pv = inst(pid);
             if (!pv || pv->args.size() < 3 || pv->args[0].kind != adacpp::step::Kind::Str)
                 continue;
-            std::string name = spf_text(pv->args[0].s);
+            std::string name = spf::read_text(pv->args[0].s);
             MemberInfo::PropValue val;
             if (iequals(pv->type, "IFCPROPERTYSINGLEVALUE")) {
                 read_value(pv->args, 2, val); // (Name, Description, NominalValue, Unit)
@@ -1897,7 +1817,7 @@ private:
     static std::string name_of(const Instance &in) {
         // rooted entities: GlobalId, OwnerHistory, Name(arg2) ...
         if (in.args.size() > 2 && in.args[2].kind == adacpp::step::Kind::Str)
-            return spf_text(in.args[2].s);
+            return spf::read_text(in.args[2].s);
         return {};
     }
     // Display/picking id for a rooted entity: its Name (arg2) if set, else its GlobalId (arg0). Rebar
@@ -3267,6 +3187,8 @@ private:
         if (inner > 1e-9)
             holes.push_back(circle_poly(inner));
         sw->profile = make_profile(circle_poly(radius), holes);
+        sw->disk_radius = radius;
+        sw->disk_inner = holes.empty() ? 0.0 : inner;
         return sw->profile ? sw : nullptr;
     }
     // IfcCartesianPointList3D(CoordList) -> 1-based point array (index 0 is a placeholder).

@@ -5,8 +5,8 @@ import struct
 
 import numpy as np
 
-PLACEMENT3, CIRCLE, PLANE = 1, 20, 40
-FIXED_REF_SWEPT_SOLID = 54
+PLACEMENT3, PLACEMENT1, CIRCLE, PLANE = 1, 2, 20, 40
+REVOLVED_SOLID, FIXED_REF_SWEPT_SOLID = 51, 54
 EXTRUDED_SOLID, BOOLEAN_RESULT = 50, 52
 EDGE_CURVE, ORIENTED_EDGE, EDGE_LOOP, POLY_LOOP, FACE_BOUND, FACE_SURFACE = 60, 61, 62, 63, 64, 65
 
@@ -48,6 +48,11 @@ class Ngeom:
             FIXED_REF_SWEPT_SOLID,
             struct.pack("<iii", profile, self.placement3(), n) + flat(origin) + flat(dx) + flat(dy),
         )
+
+    def revolve(self, profile, angle, origin=(0, 0, 0), axis=(0, 1, 0)) -> int:
+        """The profile turned by `angle` (radians) about the line through `origin` along `axis`."""
+        turn = self.add(PLACEMENT1, struct.pack("<6d", *origin, *axis))
+        return self.add(REVOLVED_SOLID, struct.pack("<iiid", profile, self.placement3(), turn, angle))
 
     def blob(self, root) -> bytes:
         out = b"ADANGEOM" + struct.pack("<ii", 1, len(self.recs)) + b"".join(self.recs)
