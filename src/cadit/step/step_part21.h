@@ -15,12 +15,22 @@
 #include <cstdlib>
 #include <cstring>
 #endif
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace adacpp::step {
+
+// How deep the lists of one record may nest; its argument list is level 1. parse_value and parse_seq call
+// each other once per level (as do the copy and the destructor of the nested Value they return), so
+// without a limit the input decides how much stack they take: a few hundred thousand '(' overflow any.
+// STEP and IFC schemas nest aggregates and typed parameters about five levels, so no real file comes
+// near 64. A level takes about 300 bytes of stack (450 unoptimised), so the limit is reached within 30 KiB:
+// that fits the smallest stacks this runs on, a worker thread's (128 KiB with some C libraries) and a wasm
+// module's (1 MiB).
+inline constexpr int kMaxListDepth = 64;
 
 enum class Kind {
     Int,     // integer literal           -> i
@@ -145,18 +155,26 @@ inline Value classify_scalar(std::string_view tok) {
     return v;
 }
 
-inline std::vector<Value> parse_seq(const char *&p, const char *end, char end_char);
+[[noreturn]] inline void throw_too_deep(long id) {
+    throw std::runtime_error("record #" + std::to_string(id) + " nests lists more than " +
+                             std::to_string(kMaxListDepth) + " levels deep");
+}
 
-inline Value parse_value(const char *&p, const char *end) {
+// `depth` is the level of the list being read and `id` its record's, for the error.
+inline std::vector<Value> parse_seq(const char *&p, const char *end, char end_char, int depth, long id);
+
+inline Value parse_value(const char *&p, const char *end, int depth, long id) {
     skip_ws(p, end);
     Value v;
     if (p >= end)
         return v; // Null
     char c = *p;
     if (c == '(') {
+        if (depth >= kMaxListDepth)
+            throw_too_deep(id);
         ++p;
         v.kind = Kind::List;
-        v.items = parse_seq(p, end, ')');
+        v.items = parse_seq(p, end, ')', depth + 1, id);
         return v;
     }
     if (c == '\'') {
@@ -215,7 +233,7 @@ inline Value parse_value(const char *&p, const char *end) {
     return classify_scalar(trim(std::string_view(s0, p - s0)));
 }
 
-inline std::vector<Value> parse_seq(const char *&p, const char *end, char end_char) {
+inline std::vector<Value> parse_seq(const char *&p, const char *end, char end_char, int depth, long id) {
     std::vector<Value> vals;
     while (p < end) {
         skip_ws(p, end);
@@ -230,7 +248,7 @@ inline std::vector<Value> parse_seq(const char *&p, const char *end, char end_ch
             ++p;
             continue;
         }
-        vals.push_back(parse_value(p, end));
+        vals.push_back(parse_value(p, end, depth, id));
     }
     return vals;
 }
@@ -238,7 +256,8 @@ inline std::vector<Value> parse_seq(const char *&p, const char *end, char end_ch
 } // namespace p21_detail
 
 // Parse a single statement body (no trailing ';'), e.g. "#12=AXIS2_PLACEMENT_3D('',#10,#11,#13)".
-// Returns false for header lines / anything not starting with '#id='.
+// Returns false for header lines / anything not starting with '#id='. Throws std::runtime_error, naming
+// the record, when its lists nest deeper than kMaxListDepth: `out` is then incomplete.
 inline bool parse_statement(std::string_view stmt, Instance &out) {
     using namespace p21_detail;
     const char *p = stmt.data();
@@ -281,7 +300,7 @@ inline bool parse_statement(std::string_view stmt, Instance &out) {
             skip_ws(p, end);
             if (p < end && *p == '(') {
                 ++p;
-                out.subs.emplace_back(name, parse_seq(p, end, ')'));
+                out.subs.emplace_back(name, parse_seq(p, end, ')', 1, id));
             } else {
                 break;
             }
@@ -296,7 +315,7 @@ inline bool parse_statement(std::string_view stmt, Instance &out) {
     skip_ws(p, end);
     if (p < end && *p == '(') {
         ++p;
-        out.args = parse_seq(p, end, ')');
+        out.args = parse_seq(p, end, ')', 1, id);
     }
     return true;
 }

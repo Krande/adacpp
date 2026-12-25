@@ -1,6 +1,7 @@
 // Unit tests for the Part-21 tokenizer (src/cadit/step/step_part21.h).
 // Build: g++ -std=c++20 -O2 -I src/cadit/step tests/step/test_step_part21.cpp -o /tmp/p21 && /tmp/p21
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -76,6 +77,56 @@ static void test_complex_record() {
     CHECK(in.subs[2].first == "RATIONAL_B_SPLINE_CURVE", "rational sub name");
 }
 
+// `levels` lists inside each other, each opened by `open` ("(" or, for a typed parameter, "A(").
+static std::string nested(int levels, const char *open) {
+    std::string s;
+    for (int i = 0; i < levels; ++i)
+        s += open;
+    return s + "1" + std::string((size_t) levels, ')');
+}
+
+static std::string parse_error(const std::string &text) {
+    Instance in;
+    try {
+        parse_statement(text, in);
+    } catch (const std::runtime_error &e) {
+        return e.what();
+    }
+    return {};
+}
+
+static void test_nesting_limit() {
+    const std::string limit = std::to_string(kMaxListDepth);
+    for (const char *open : {"(", "A("}) {
+        // the argument list is level 1, so kMaxListDepth - 1 lists fit inside it
+        const std::string at = "#21=T(" + nested(kMaxListDepth - 1, open) + ",#5)";
+        Instance in;
+        CHECK(parse_statement(at, in), "a record at the limit is read");
+        CHECK(!in.args.empty() && in.args.back().is_ref() && in.args.back().i == 5, "the argument after it too");
+        const Instance copy = in;
+        const std::vector<Value> *level = &copy.args;
+        int depth = 1;
+        while (level->size() > 1 || (*level)[0].is_list()) {
+            const size_t k = (*level)[0].is_list() ? 0 : 1; // a typed parameter is a keyword, then its list
+            level = &(*level)[k].items;
+            ++depth;
+        }
+        CHECK(depth == kMaxListDepth && (*level)[0].i == 1, "every level is there");
+
+        for (int levels : {kMaxListDepth, 400000}) {
+            const std::string simple = parse_error("#22=T(" + nested(levels, open) + ")");
+            CHECK(simple.find("#22 ") != std::string::npos, "the error names the record");
+            CHECK(simple.find(" " + limit + " ") != std::string::npos, "the error names the limit");
+            const std::string complex = parse_error("#23=(T(1)U(" + nested(levels, open) + "))");
+            CHECK(complex.find("#23 ") != std::string::npos, "a complex record has the same limit");
+        }
+    }
+    CHECK(!parse_error("#24=T(" + std::string(400000, '(')).empty(), "lists that are never closed");
+    Instance in;
+    CHECK(parse_statement("#25=T('" + std::string(400000, '(') + "',#5)", in) && in.args.size() == 2,
+          "parentheses in a string are text");
+}
+
 static void test_scan_instances() {
     const char *step = "ISO-10303-21;\n"
                        "HEADER;\n"
@@ -103,6 +154,7 @@ int main() {
     test_nested_list_and_typed();
     test_string_escape();
     test_complex_record();
+    test_nesting_limit();
     test_scan_instances();
     if (g_fail == 0)
         std::printf("step part21: ALL PASS\n");
