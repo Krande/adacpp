@@ -185,11 +185,9 @@ def test_pole_of_inaccessibility():
 NON_FINITE_POLE = """
 import sys
 
-try:
+if sys.platform == "linux":  # macOS refuses the limit, Windows has no resource module
     import resource
-except ImportError:  # Windows
-    pass
-else:
+
     resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
 from adacpp import geom2d as g2
 
@@ -207,7 +205,7 @@ for poly in ([[(0, 0), (4, 0), (4, bad), (0, 4)]], [square, [(1, 1), (2, 1), (2,
 
 @pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
 def test_pole_of_inaccessibility_refuses_points_that_are_not_finite(bad):
-    # In a process with a memory and a time limit: a search over an unbounded box ends only with the memory.
+    # In a process with a time limit and, on Linux, a memory limit: a search over an unbounded box ends only with the memory.
     env = {**os.environ, "OPENBLAS_NUM_THREADS": "1"}
     run = subprocess.run(
         [sys.executable, "-c", NON_FINITE_POLE, bad], env=env, capture_output=True, text=True, timeout=120, check=False
