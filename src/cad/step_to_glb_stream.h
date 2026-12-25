@@ -21,7 +21,6 @@
 #include <filesystem>
 #include <memory>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -29,6 +28,8 @@
 #include "mem_tune.h"
 #include "effective_concurrency.h"
 #include "posix_compat.h"
+#include "scope_guards.h"
+#include "worker_pool.h"
 
 #include "../cadit/step/step_reader.h"
 #include "../geom/neutral/ada_ext_schema.h" // GENERATED from the adapy ADA_EXT_data JSON schema
@@ -164,6 +165,7 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
         if (std::filesystem::is_directory(spill_dir, ec))
             spill = spill_dir; // user-supplied: use as-is, do NOT remove
     }
+    const TempDirGuard spill_guard(spill, remove_after); // when a worker's error leaves here
     bool ok = false;
     std::atomic<int> nwritten{0};
     if (!spill.empty()) {
@@ -333,13 +335,7 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
                 }
                 prof.thread_done(t, busy_ms, (size_t) local);
             };
-            std::vector<std::thread> pool;
-            pool.reserve(nthreads - 1);
-            for (int t = 1; t < nthreads; ++t)
-                pool.emplace_back(worker, t);
-            worker(0); // this thread runs lane 0
-            for (std::thread &th : pool)
-                th.join();
+            adacpp::run_workers(nthreads, next, worker);
             prof.phase("stream(resolve+tess+spill)");
 
             std::vector<adacpp::glb::GlbSpillWriter *> lane_ptrs;

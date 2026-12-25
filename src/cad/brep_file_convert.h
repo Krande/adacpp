@@ -30,6 +30,7 @@
 #include "../geom/neutral/ngeom_profile.h"
 #include "length_unit.h"
 #include "mem_tune.h"
+#include "scope_guards.h"
 #include "ifc_emit.h"
 #include "ifc_reader.h"
 #include "step_emit.h"
@@ -253,6 +254,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
     std::FILE *fp = std::fopen(out_path.c_str(), "wb");
     if (!fp)
         return fs;
+    const adacpp::OutputFileGuard fp_guard(fp, out_path); // when an error leaves here
     std::string buf;
     buf.reserve(1 << 22);
     auto flush = [&](bool force) {
@@ -283,6 +285,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
     buf += "ENDSEC;\nEND-ISO-10303-21;\n";
     flush(true);
     std::fclose(fp);
+    fp = nullptr;
     prof.phase("spatial_tree+write");
     fs.geom = em.stats();
     return fs;
@@ -661,6 +664,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_
     std::FILE *fp = std::fopen(out_path.c_str(), "wb");
     if (!fp)
         return fs;
+    const adacpp::OutputFileGuard fp_guard(fp, out_path); // when an error leaves here
     std::string buf;
     buf.reserve(1 << 22);
     std::string hdr = step_header_block(fs.unit_scale);
@@ -737,6 +741,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_
     buf += foot;
     flush(true);
     std::fclose(fp);
+    fp = nullptr;
     prof.phase("write_tail");
     return fs;
 }
