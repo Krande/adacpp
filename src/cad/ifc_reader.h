@@ -7,7 +7,10 @@
 // solid is skipped, counted, never silently mangled).
 #pragma once
 
+#include <cstdio>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -42,6 +45,73 @@ inline bool iequals(std::string_view a, const char *b) {
             return false;
     }
     return n == a.size();
+}
+
+// What one product's representation states and its NgeomRoot does not hold: items, faces, holes,
+// openings, operands and curve segments the reader could not read. Keyed by what was lost, with the
+// ids of the entities, so the losses of a product resolved in face slices merge to the same answer.
+struct ProductLoss {
+    std::map<std::string, std::set<long>> parts;
+    bool body = false; // something other than a curve was lost
+    size_t calls = 0;  // how often add() ran: tells whether a nested read already gave the reason
+
+    bool empty() const {
+        return parts.empty();
+    }
+    void clear() {
+        parts.clear();
+        body = false;
+        calls = 0;
+    }
+    void add(long id, std::string what, bool is_body) {
+        std::set<long> &ids = parts[std::move(what)];
+        if (id > 0)
+            ids.insert(id);
+        body |= is_body;
+        ++calls;
+    }
+    void merge(const ProductLoss &o) {
+        for (const auto &[what, ids] : o.parts)
+            parts[what].insert(ids.begin(), ids.end());
+        body |= o.body;
+        calls += o.calls;
+    }
+    // "<what> (#1, #2, #3 and 9 more); <what> (#7)"
+    std::string text() const {
+        constexpr size_t MAX_PARTS = 4, MAX_IDS = 3;
+        std::string out;
+        size_t n = 0;
+        for (const auto &[what, ids] : parts) {
+            if (n++ == MAX_PARTS)
+                return out + "; and " + std::to_string(parts.size() - MAX_PARTS) + " more";
+            out += (n > 1 ? "; " : "") + what;
+            size_t k = 0;
+            for (auto it = ids.begin(); it != ids.end() && k < MAX_IDS; ++it, ++k)
+                out += (k ? ", #" : " (#") + std::to_string(*it);
+            if (ids.size() > MAX_IDS)
+                out += " and " + std::to_string(ids.size() - MAX_IDS) + " more";
+            out += ids.empty() ? "" : ")";
+        }
+        return out;
+    }
+};
+
+// A product that is not, or not wholly, in the output.
+struct DroppedProduct {
+    long id = 0;
+    std::string guid, name, type, reason;
+    static constexpr size_t MAX_NAMED = 20; // in one report on stderr
+};
+// "#12 IFCBEAM 'b1' (reason), #15 ..." for a report on stderr; `total` counts those not in `products`.
+inline std::string dropped_text(const std::vector<DroppedProduct> &products, size_t total) {
+    std::string out;
+    for (size_t k = 0; k < products.size() && k < DroppedProduct::MAX_NAMED; ++k) {
+        const DroppedProduct &p = products[k];
+        out += (k ? ", #" : "#") + std::to_string(p.id) + " " + p.type + " '" + p.name + "'";
+        if (!p.reason.empty())
+            out += " (" + p.reason + ")";
+    }
+    return total > DroppedProduct::MAX_NAMED ? out + ", ..." : out;
 }
 
 // One member of a structural model, as an IFC file states it -- NOT as geometry.
@@ -773,10 +843,45 @@ public:
         return path;
     }
 
-    // Build the NgeomRoot for a product id (faces + name + per-instance transforms). Empty faces => the
-    // product had no resolvable advanced-brep (skipped by the caller).
+    // Build the NgeomRoot for a product id (faces + name + per-instance transforms). A product that can't
+    // be read WHOLE comes back without geometry: the caller counts it as skipped, and may convert it
+    // another way without getting any part of it twice. report_dropped() names those products.
     NgeomRoot resolve_product(long pid) {
+        NgeomRoot root = resolve_product_partial(pid);
+        const bool drawable = !root.faces.empty() || root.extrusion || root.revolve || root.sweep || root.boolean ||
+                              !root.polylines.empty();
+        if (!drawable && !root.recognized_empty && loss_.empty())
+            lose(0, "no solid, surface or curve among its items");
+        if (!loss_.empty()) {
+            root.faces.clear();
+            root.extrusion = nullptr;
+            root.revolve = nullptr;
+            root.sweep = nullptr;
+            root.boolean = nullptr;
+            root.polylines.clear();
+            if (n_dropped_++ < DroppedProduct::MAX_NAMED) // the rest are only counted
+                dropped_.push_back({pid, product_guid(pid), product_name(pid), product_type(pid), loss_.text()});
+        }
+        return root;
+    }
+    // Name on stderr the products resolve_product() withheld since the last call, out of `total`.
+    void report_dropped(const char *output, long total) {
+        if (n_dropped_)
+            std::fprintf(stderr, "[IFC-DROPPED] %zu of %ld products can't be read whole and are NOT in %s: %s\n",
+                         n_dropped_, total, output, dropped_text(dropped_, n_dropped_).c_str());
+        dropped_.clear();
+        n_dropped_ = 0;
+    }
+    // What the last resolve_product_partial() left out (of the face window's faces, where one is set).
+    const ProductLoss &loss() const {
+        return loss_;
+    }
+
+    // resolve_product, but keeping what could be read of an incomplete product, for a caller with no
+    // other way to convert it. That caller must report loss().
+    NgeomRoot resolve_product_partial(long pid) {
         NgeomRoot root;
+        loss_.clear();
         face_seen_ = 0;
         solid_src_ = 0;
         mixed_ = false;
@@ -824,8 +929,10 @@ public:
         std::vector<long> item_ids; // the rep-item ids (IfcStyledItem keys colour on these)
         for (const Value &srref : pds->args[2].items) {
             const Instance *sr = inst(srref.i);
-            if (!sr || sr->args.size() < 4)
+            if (!sr || sr->args.size() < 4) {
+                lose_unreadable(srref.i);
                 continue;
+            }
             std::string_view id = rep_id(sr);
             if (is_2d_only(id))
                 continue; // 2D reps are never rendered in 3D
@@ -877,17 +984,26 @@ public:
                 root.instance_paths.push_back(std::move(path));
         }
         // A product mixing >1 distinct solid (or brep+procedural) doesn't fit the single-solid root
-        // model — leave it for OCC rather than emit partial geometry.
+        // model. A swept solid is what stays of it here, wherever it stands among the items;
+        // resolve_product() leaves the product for OCC altogether.
         if (mixed_) {
+            lose(0, "several solids, or a solid and faces, in one body");
             root.faces.clear();
             root.extrusion = nullptr;
             root.revolve = nullptr;
             root.boolean = nullptr;
         }
+        // A curve beside a solid: the solid is the body. The consumers take a root with polylines for a
+        // curve-only one, so leaving them there would hide the solid.
+        if (!root.polylines.empty() &&
+            (!root.faces.empty() || root.extrusion || root.revolve || root.sweep || root.boolean)) {
+            loss_.add(0, "a curve beside the solid", false);
+            root.polylines.clear();
+        }
         // IfcRelVoidsElement: subtract each opening element's solid (a hole/recess) from this host. The
         // opening geometry is in the OPENING element's local frame; move it into THIS host's local frame
         // (inverse(host placement) * opening placement) before the difference — the host's placement is
-        // applied to the whole result below. Face-set openings (no single frame to move) are skipped.
+        // applied to the whole result below. Face-set openings (no single frame to move) are lost.
         if (auto vit = voids_.find(pid); vit != voids_.end()) {
             SolidItemN base = root_to_solid(root);
             if (solid_ok(base)) {
@@ -896,17 +1012,29 @@ public:
                 int cuts = 0;
                 for (long opid : vit->second) {
                     const Instance *op = inst(opid);
-                    long bid = op ? first_body_item(opid) : 0;
-                    if (!bid)
+                    if (!op) {
+                        lose_unreadable(opid);
                         continue;
+                    }
+                    const std::vector<long> body = body_items(opid);
+                    if (body.empty())
+                        continue; // an opening with no body cuts nothing
+                    const long bid = body[0];
+                    if (body.size() > 1)
+                        lose(opid, "all but the first item of an opening");
                     // The opening's placement BEFORE its solid resolves: that may drop cache_ (see above).
                     const std::array<float, 16> op_place = object_placement(ref_arg(*op, 5));
+                    const size_t told = loss_.calls;
                     SolidItemN cut = resolve_solid_item(bid);
-                    if (!solid_ok(cut))
+                    if (!solid_ok(cut)) {
+                        lose_unless(told, bid);
                         continue;
+                    }
                     std::array<float, 16> rel = mat_mul(host_inv, op_place);
-                    if (!xform_solid_item(cut, rel))
+                    if (!xform_solid_item(cut, rel)) {
+                        lose(opid, "an opening made of faces");
                         continue;
+                    }
                     auto bn = std::make_shared<BooleanN>();
                     bn->op = 0; // difference
                     bn->a = acc;
@@ -944,10 +1072,13 @@ public:
         if (root.revolve || root.boolean)
             for (const auto &m : root.transforms)
                 if (!is_rigid(m)) {
+                    lose(0, "a revolved solid or a boolean under a scaled placement");
                     root.revolve = nullptr;
                     root.boolean = nullptr;
                     break;
                 }
+        if (!loss_.empty())
+            root.recognized_empty = false; // nothing left, but not on purpose
         return root;
     }
 
@@ -980,6 +1111,7 @@ public:
     // -- and a consumer asking "what meets what" cannot tell the two authoring styles apart.
     MemberInfo product_member(long pid) {
         MemberInfo m;
+        loss_.clear(); // profile_face below records into it, and nothing here reads it
         const Instance *p = inst(pid);
         if (!p)
             return m;
@@ -1440,7 +1572,7 @@ public:
         bound_cache_ = true;
     }
 
-    // Build only faces [lo, hi) of the next resolve_product's shells and polygonal face sets (counted in
+    // Build only faces [lo, hi) of the next resolve_product_partial's shells and polygonal face sets (counted in
     // resolve order across all its items). The sharded browser path splits ONE huge product across
     // workers this way; see IfcGlbShard. root_faces_seen() reports the count the last resolve walked,
     // which equals the product's face count when every face came through this path (the shard's
@@ -1461,7 +1593,7 @@ public:
     // triangulated face set, no opening to subtract, not a mixed product -- else 0. Builds no faces.
     size_t splittable_faces(long pid) {
         set_face_window(0, 0);
-        NgeomRoot r = resolve_product(pid);
+        NgeomRoot r = resolve_product_partial(pid);
         clear_face_window();
         clear_cache();
         const bool pure = !mixed_ && !voids_.count(pid) && r.faces.empty() && !r.extrusion && !r.revolve && !r.sweep &&
@@ -1591,9 +1723,13 @@ private:
     size_t face_lo_ = 0, face_hi_ = (size_t) -1, face_seen_ = 0; // set_face_window
     std::vector<long> recent_; // ids parsed while bounding is on, in order (iter_faces_bounded's marks)
     std::string pread_scratch_;
-    long solid_src_ = 0;       // entity id of the one solid this product carries (mapped instances share it)
-    bool mixed_ = false;       // product has >1 distinct solid / mixes brep+procedural -> skip (OCC)
-    double angle_scale_ = 0.0; // radians per model plane-angle unit (0 => not yet computed)
+    long solid_src_ = 0;                  // entity id of the one solid this product carries (mapped instances share it)
+    bool in_curve_item_ = false;          // resolving a curve that is itself an item: its losses are a curve's
+    bool mixed_ = false;                  // product has >1 distinct solid / mixes brep+procedural -> skip (OCC)
+    ProductLoss loss_;                    // of the product being resolved
+    std::vector<DroppedProduct> dropped_; // the first products resolve_product() withheld (report_dropped)
+    size_t n_dropped_ = 0;                // how many there were
+    double angle_scale_ = 0.0;            // radians per model plane-angle unit (0 => not yet computed)
     std::unordered_map<long, std::array<float, 4>> colour_map_; // rep-item id -> rgba (IfcStyledItem)
     bool colour_map_built_ = false;
     std::unordered_map<long, long> contained_of_;       // product -> containing spatial element (IfcRelContained…)
@@ -1601,6 +1737,21 @@ private:
     std::unordered_map<long, std::vector<long>> voids_; // host element -> opening elements (IfcRelVoidsElement)
     std::unordered_set<long> openings_;                 // opening element ids (cut from host, not rendered standalone)
     bool rel_maps_built_ = false;
+
+    // Record a part of the product that the root will not hold.
+    void lose(long id, std::string what) {
+        loss_.add(id, std::move(what), !in_curve_item_);
+    }
+    // ... whose reason is only that its entity isn't one the reader can turn into geometry.
+    void lose_unreadable(long id) {
+        const Instance *in = inst(id);
+        lose(id, in ? "unreadable " + std::string(in->type) : std::string("a missing entity"));
+    }
+    // ... unless a nested read has said why since loss_.calls was `told`.
+    void lose_unless(size_t told, long id) {
+        if (loss_.calls == told)
+            lose_unreadable(id);
+    }
 
     const Instance *inst(long id) {
         if (id <= 0)
@@ -1908,7 +2059,15 @@ private:
         }
         return nullptr;
     }
+    // Null when the face can't be read, which is then in loss_: a shell short of a face isn't the shell.
     std::shared_ptr<FaceSurfaceN> face(long id) {
+        const size_t told = loss_.calls;
+        std::shared_ptr<FaceSurfaceN> f = build_face(id);
+        if (!f)
+            lose_unless(told, id);
+        return f;
+    }
+    std::shared_ptr<FaceSurfaceN> build_face(long id) {
         const Instance *in = inst(id);
         if (!in)
             return nullptr;
@@ -1922,8 +2081,11 @@ private:
         auto fc = std::make_shared<FaceSurfaceN>();
         if (analytic) {
             fc->surface = surface(ref_arg(*in, 1));
-            if (!fc->surface)
+            if (!fc->surface) {
+                const Instance *su = inst(ref_arg(*in, 1));
+                lose(id, "a face on an unreadable " + (su ? std::string(su->type) : std::string("surface")));
                 return nullptr;
+            }
             fc->same_sense =
                 !(in->args.size() > 2 && in->args[2].kind == adacpp::step::Kind::Enum && in->args[2].s == "F");
         } else {
@@ -1939,8 +2101,11 @@ private:
                 return nullptr;
             FaceBoundN fb;
             fb.loop = loop(ref_arg(*b, 0));
-            if (!fb.loop)
+            if (!fb.loop) {
+                const Instance *lp = inst(ref_arg(*b, 0));
+                lose(id, "a face with an unreadable " + (lp ? std::string(lp->type) : std::string("bound")));
                 return nullptr;
+            }
             fb.orientation =
                 !(b->args.size() > 1 && b->args[1].kind == adacpp::step::Kind::Enum && b->args[1].s == "F");
             // outer bound first
@@ -2103,12 +2268,16 @@ private:
             if (in->args.size() > 3 && in->args[3].is_list())
                 for (const Value &cr : in->args[3].items)
                     if (cr.is_ref()) {
+                        const size_t told = loss_.calls;
                         auto h = curve_points2d(cr.i);
                         if (h.size() >= 3)
                             holes.push_back(std::move(h));
+                        else
+                            lose_unless(told, cr.i);
                     }
             return make_profile(std::move(outer), std::move(holes));
         } else {
+            lose_unreadable(pid);
             return nullptr;
         }
         return make_poly_profile(std::move(poly));
@@ -2270,8 +2439,10 @@ private:
                     if (!sref.is_ref())
                         continue;
                     const Instance *seg = inst(sref.i);
-                    if (!seg || seg->args.size() < 3 || !seg->args[2].is_ref())
+                    if (!seg || seg->args.size() < 3 || !seg->args[2].is_ref()) {
+                        lose_unreadable(sref.i);
                         continue;
+                    }
                     bool same = !(seg->args[1].kind == adacpp::step::Kind::Enum && seg->args[1].s == "F");
                     std::vector<Vec3> sp = curve_points2d(seg->args[2].i);
                     if (!same)
@@ -2282,6 +2453,8 @@ private:
         } else if (iequals(in->type, "IFCTRIMMEDCURVE")) {
             for (const Vec3 &q : trimmed_curve_points2d(*in))
                 push(q);
+        } else {
+            lose_unreadable(cid); // a whole outline, or the stretch of one that a segment covers
         }
         if (pts.size() > 1 && (pts.front() - pts.back()).norm() < 1e-9)
             pts.pop_back();
@@ -2294,8 +2467,10 @@ private:
     std::vector<Vec3> trimmed_curve_points2d(const Instance &in) {
         std::vector<Vec3> out;
         const Instance *basis = inst(ref_arg(in, 0));
-        if (!basis)
+        if (!basis) {
+            lose_unreadable(ref_arg(in, 0));
             return out;
+        }
         bool sense = !(in.args.size() > 3 && in.args[3].kind == adacpp::step::Kind::Enum && in.args[3].s == "F");
         // Trim1/Trim2 are SETs of IfcTrimmingSelect: an IfcParameterValue ([Keyword, List[Real]] or a
         // bare number) and/or an IfcCartesianPoint ref.
@@ -2365,6 +2540,8 @@ private:
                 double a = phi0 + a1 + (a2 - a1) * i / n;
                 out.push_back({center.x + r * std::cos(a), center.y + r * std::sin(a), 0});
             }
+        } else {
+            lose_unreadable(ref_arg(in, 0));
         }
         return out;
     }
@@ -2509,11 +2686,18 @@ private:
                         face_ids.push_back(fref.i);
             iter_faces_bounded(face_ids, [&](long fid) {
                 const Instance *pf = inst(fid); // IfcIndexedPolygonalFace(CoordIndex[, Inner])
-                if (!pf || pf->args.empty() || !pf->args[0].is_list())
+                if (!pf || pf->args.empty() || !pf->args[0].is_list()) {
+                    lose_unreadable(fid);
                     return;
+                }
+                if (pf->args.size() > 1 && pf->args[1].is_list() && !pf->args[1].items.empty())
+                    lose(fid, "the holes of a polygonal face");
                 std::vector<Vec3> poly;
+                bool whole = true;
                 for (const Value &iv : pf->args[0].items)
-                    push_pt(poly, pts, iv);
+                    whole &= push_pt(poly, pts, iv);
+                if (!whole || poly.size() < 3)
+                    lose(fid, "a corner of a polygonal face");
                 if (auto f = make_profile(poly)) {
                     f->fit_plane_from_loop = true; // 3D face: fit its real plane, not z=0
                     out.faces.push_back(f);
@@ -2526,8 +2710,11 @@ private:
                 for (const Value &tri : in->args[3].items)
                     if (tri.is_list() && tri.items.size() >= 3) {
                         std::vector<Vec3> poly;
+                        bool whole = true;
                         for (const Value &iv : tri.items)
-                            push_pt(poly, pts, iv);
+                            whole &= push_pt(poly, pts, iv);
+                        if (!whole)
+                            lose(id, "a corner of a triangle");
                         if (poly.size() >= 3)
                             if (auto f = make_profile(poly)) {
                                 f->fit_plane_from_loop = true; // 3D triangle: fit its real plane
@@ -2753,15 +2940,19 @@ private:
     // Sample the IfcCurveSegments of a composite/base curve -> (cumulative arc length s, 2D point).
     void alignment_sample(long curve_id, int n_per, std::vector<double> &s_out, std::vector<Vec3> &p_out) {
         const Instance *in = inst(curve_id);
-        if (!in || in->args.empty() || !in->args[0].is_list())
+        if (!in || in->args.empty() || !in->args[0].is_list()) {
+            lose_unreadable(curve_id);
             return;
+        }
         double s_acc = 0.0;
         for (const Value &sref : in->args[0].items) {
             if (!sref.is_ref())
                 continue;
             const Instance *seg = inst(sref.i);
-            if (!seg || !iequals(seg->type, "IFCCURVESEGMENT"))
+            if (!seg || !iequals(seg->type, "IFCCURVESEGMENT")) {
+                lose_unreadable(sref.i);
                 continue;
+            }
             double L = 0.0;
             std::vector<double> meas;
             for (const Value &a : seg->args)
@@ -2776,6 +2967,8 @@ private:
                 if (alignment_seg_eval(seg, L * i / n_per, gp, gt)) {
                     s_out.push_back(s_acc + L * i / n_per);
                     p_out.push_back(gp);
+                } else {
+                    lose(sref.i, "a curve segment on an unreadable curve");
                 }
             }
             s_acc += L;
@@ -2915,6 +3108,8 @@ private:
                     Vec3 gp, gt;
                     if (alignment_seg_eval(in, L * i / 24, gp, gt))
                         pts.push_back(gp);
+                    else
+                        lose(cid, "a curve segment on an unreadable curve");
                 }
             return pts;
         }
@@ -2936,9 +3131,12 @@ private:
                     if (seg && seg->args.size() > 2 && seg->args[2].is_ref())
                         for (const Vec3 &p : directrix_points(seg->args[2].i))
                             push(pts, p);
+                    else
+                        lose_unreadable(sref.i);
                 }
             return pts;
         }
+        lose_unreadable(cid); // a whole path, or the stretch of one that a segment covers
         return {};
     }
     // Disk/annulus swept along a directrix -> SweepN with rotation-minimising (parallel-transport)
@@ -2996,10 +3194,13 @@ private:
                     pts.push_back({row.items[0].as_double(), row.items[1].as_double(), row.items[2].as_double()});
         return pts;
     }
-    static void push_pt(std::vector<Vec3> &poly, const std::vector<Vec3> &pts, const Value &iv) {
+    // False when the list has no such point.
+    static bool push_pt(std::vector<Vec3> &poly, const std::vector<Vec3> &pts, const Value &iv) {
         long ix = (iv.kind == adacpp::step::Kind::Int) ? iv.i : (long) iv.as_double(); // 1-based CoordIndex
-        if (ix >= 1 && (size_t) ix < pts.size())
-            poly.push_back(pts[ix]);
+        if (ix < 1 || (size_t) ix >= pts.size())
+            return false;
+        poly.push_back(pts[ix]);
+        return true;
     }
     // Iterate a COPIED list of face ref-ids, invoking emit(id) per face, dropping cache_ (parsed
     // statements) every 1024 faces when bounding is on. Callers MUST copy the ids out first: the clear
@@ -3025,8 +3226,10 @@ private:
     // A shell (IfcClosedShell/IfcOpenShell/IfcConnectedFaceSet): CfsFaces (arg 0) is a list of IfcFace.
     void add_shell_faces(long shell_id, SolidItemN &out) {
         const Instance *sh = inst(shell_id);
-        if (!sh || sh->args.empty() || !sh->args[0].is_list())
+        if (!sh || sh->args.empty() || !sh->args[0].is_list()) {
+            lose_unreadable(shell_id);
             return;
+        }
         std::vector<long> face_ids;
         face_ids.reserve(sh->args[0].items.size());
         for (const Value &fref : sh->args[0].items) // copy first — iter_faces_bounded may clear cache_
@@ -3046,14 +3249,20 @@ private:
         std::string_view op =
             (in->args[0].kind == adacpp::step::Kind::Enum) ? in->args[0].s : std::string_view("DIFFERENCE");
         bn->op = (op == "UNION") ? 1 : (op == "INTERSECTION") ? 2 : 0;
+        size_t told = loss_.calls;
         bn->a = resolve_solid_item(ref_arg(*in, 1));
-        if (!solid_ok(bn->a))
+        if (!solid_ok(bn->a)) {
+            lose_unless(told, ref_arg(*in, 1));
             return nullptr;
+        }
         Vec3 amin, amax;
         bool hb = solid_item_bbox(bn->a, amin, amax);
+        told = loss_.calls;
         bn->b = resolve_solid_item(ref_arg(*in, 2), hb ? &amin : nullptr, hb ? &amax : nullptr);
-        if (!solid_ok(bn->b))
+        if (!solid_ok(bn->b)) {
+            lose_unless(told, ref_arg(*in, 2));
             return nullptr;
+        }
         return bn;
     }
     // Loose world bbox of a SolidItemN (over-estimate is fine — only used to size a half-space box).
@@ -3143,8 +3352,10 @@ private:
     // procedural solid (extrusion/revolve/CSG primitive/boolean) is one-per-root. IfcMappedItem places.
     void resolve_item(long id, NgeomRoot &root) {
         const Instance *in = inst(id);
-        if (!in)
+        if (!in) {
+            lose_unreadable(id);
             return;
+        }
         if (iequals(in->type, "IFCMAPPEDITEM")) {
             // (MappingSource=IfcRepresentationMap, MappingTarget=IfcCartesianTransformationOperator3D)
             // Read everything needed from `in` / the map first: resolving an item may drop cache_ mid-shell
@@ -3160,6 +3371,8 @@ private:
                         if (it.is_ref())
                             items.push_back(it.i);
             }
+            if (items.empty())
+                lose_unreadable(id);
             for (long iid : items)
                 resolve_item(iid, root); // appends the brep faces (shared geometry)
             // transform operator -> a world-placement matrix appended to root.transforms.
@@ -3174,18 +3387,30 @@ private:
             iequals(in->type, "IFCCOMPOSITECURVE") || iequals(in->type, "IFCPOLYLINE") ||
             iequals(in->type, "IFCINDEXEDPOLYCURVE") || iequals(in->type, "IFCTRIMMEDCURVE") ||
             iequals(in->type, "IFCCURVESEGMENT")) {
+            in_curve_item_ = true;
             std::vector<Vec3> pts = directrix_points(id);
+            in_curve_item_ = false;
             if (pts.size() >= 2)
                 root.polylines.push_back(std::move(pts));
             else
                 root.recognized_empty = true; // recognized curve, but degenerate (e.g. zero-length segment)
             return;
         }
+        if (is_annotation_type(in->type))
+            return; // no part of the body
+        const size_t told = loss_.calls;
+        const size_t seen = face_seen_;
+        in_curve_item_ = is_curve_type(in->type); // one this reader has no polyline for
         SolidItemN it = resolve_solid_item(id);
-        if (!solid_ok(it))
-            return; // unsupported geometry -> product yields nothing here -> OCC fallback
+        if (!solid_ok(it)) {
+            // Nothing for this item: unsupported geometry, unless its faces are all outside the window.
+            if (face_seen_ == seen || !face_windowed())
+                lose_unless(told, id);
+            in_curve_item_ = false;
+            return;
+        }
         if (!it.faces.empty() && !it.extrusion && !it.revolve && !it.boolean) {
-            if (root.extrusion || root.revolve || root.boolean) { // brep mixed with a procedural solid
+            if (root.extrusion || root.revolve || root.boolean || root.sweep) { // brep + a procedural solid
                 mixed_ = true;
                 return;
             }
@@ -3196,7 +3421,39 @@ private:
             root.revolve = it.revolve;
             root.boolean = it.boolean;
             root.sweep = it.sweep;
+        } else if (it.sweep && !root.sweep) {
+            root.sweep = it.sweep; // what stays of a mixed product, in any order of its items
         }
+    }
+    bool face_windowed() const {
+        return face_lo_ != 0 || face_hi_ != (size_t) -1;
+    }
+    // Items that place or label something and have no extent of their own.
+    static bool is_annotation_type(std::string_view t) {
+        static const char *kinds[] = {"IFCCARTESIANPOINT", "IFCPOINTONCURVE",      "IFCPOINTONSURFACE",
+                                      "IFCVERTEXPOINT",    "IFCTEXTLITERAL",       "IFCTEXTLITERALWITHEXTENT",
+                                      "IFCBOUNDINGBOX",    "IFCANNOTATIONFILLAREA"};
+        for (const char *k : kinds)
+            if (iequals(t, k))
+                return true;
+        return false;
+    }
+    static bool is_curve_type(std::string_view t) {
+        static const char *kinds[] = {"IFCLINE",
+                                      "IFCCIRCLE",
+                                      "IFCELLIPSE",
+                                      "IFCTRIMMEDCURVE",
+                                      "IFCBSPLINECURVEWITHKNOTS",
+                                      "IFCRATIONALBSPLINECURVEWITHKNOTS",
+                                      "IFCOFFSETCURVE2D",
+                                      "IFCOFFSETCURVE3D",
+                                      "IFCOFFSETCURVEBYDISTANCES",
+                                      "IFCPOLYNOMIALCURVE",
+                                      "IFCGEOMETRICCURVESET"};
+        for (const char *k : kinds)
+            if (iequals(t, k))
+                return true;
+        return false;
     }
     // IfcCartesianTransformationOperator3D(Axis1,Axis2,LocalOrigin,Scale,Axis3[,Scale2,Scale3])
     // -> column-major glTF M. Scale (arg3) scales all axes; the 3DNonUniform subtype adds Scale2(arg5),
@@ -3318,14 +3575,15 @@ private:
         s.faces = r.faces;
         return s;
     }
-    // First 3D body/solid rep-item id of an element (skips 2D FootPrint/Profile/… and Axis reps). 0 if none.
-    long first_body_item(long pid) {
+    // The rep-item ids of an element's first 3D body (skips 2D FootPrint/Profile/… and Axis reps).
+    std::vector<long> body_items(long pid) {
+        std::vector<long> items;
         const Instance *p = inst(pid);
         if (!p)
-            return 0;
+            return items;
         const Instance *pds = inst(ref_arg(*p, 6));
         if (!pds || pds->args.size() < 3)
-            return 0;
+            return items;
         for (const Value &srref : pds->args[2].items) {
             const Instance *sr = inst(srref.i);
             if (!sr || sr->args.size() < 4)
@@ -3338,9 +3596,11 @@ private:
                 continue;
             for (const Value &item : sr->args[3].items)
                 if (item.is_ref())
-                    return item.i;
+                    items.push_back(item.i);
+            if (!items.empty())
+                break;
         }
-        return 0;
+        return items;
     }
     static bool is_identity(const std::array<float, 16> &M) {
         static const std::array<float, 16> I = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
