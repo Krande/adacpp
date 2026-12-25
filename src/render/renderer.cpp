@@ -1540,6 +1540,8 @@ struct Renderer::Impl {
     float edge_min_px = 1.5f;                  // see Renderer::set_edge_min_face
     uint32_t samples = Renderer::kSampleCount; // see Renderer::set_sample_count
     uint32_t target_samples = 0;               // what the current targets were made with
+    // Their depth format: a change of `depth_format` makes them again.
+    WGPUTextureFormat target_depth_format = WGPUTextureFormat_Undefined;
     uint32_t tri_inst_count = 0;
     uint64_t scene_triangles = 0;
     BindGroupRef frame_bind_early, frame_bind_late, cull_bind_early, cull_bind_late, hzb_init_bind;
@@ -1885,7 +1887,7 @@ struct Renderer::Impl {
     }
 
     // Section caps need a stencil, which the depth target only gets once they are asked for: a viewer that
-    // never caps keeps the plain depth format, and its memory.
+    // never caps keeps the plain depth format, and its memory. ensure_targets() remakes the targets on a change.
     void set_section_caps(bool enabled) {
         caps_enabled = enabled;
         if (enabled) {
@@ -1893,11 +1895,9 @@ struct Renderer::Impl {
                 return;
             depth_format = wgpuDeviceHasFeature(device, WGPUFeatureName_Depth32FloatStencil8) ? kDepthStencilFormat
                                                                                               : kDepthStencilFallback;
-            msaa_tex.reset(); // ensure_targets() makes the targets again, in the new format
         } else if (depth_format == kDepthStencilFallback) {
             // Restore 32-bit float depth when leaving the 24-bit fixed-point fallback.
             depth_format = kDepthFormat;
-            msaa_tex.reset();
         }
     }
 
@@ -1927,11 +1927,7 @@ struct Renderer::Impl {
             apply_ocean();
         } else {
             give_back_sky();
-            if (depth_format != mode->host_depth_format) {
-                depth_format = mode->host_depth_format;
-                msaa_tex.reset(); // ensure_targets() makes the targets again, in the host's format
-                depth_tex.reset();
-            }
+            depth_format = mode->host_depth_format; // ensure_targets() remakes the targets on a change
             caps_enabled = caps_wanted;
             pipes = cache.get();
             mode.reset();
@@ -2634,11 +2630,13 @@ struct Renderer::Impl {
     void ensure_targets(uint32_t w, uint32_t h) {
         // The ocean draws between two passes over the same targets, which takes multisampled ones.
         const uint32_t want = ocean_on() ? Renderer::kSampleCount : samples;
-        if (w == target_w && h == target_h && depth_tex && target_samples == want && (want == 1 || msaa_tex))
+        if (w == target_w && h == target_h && depth_tex && target_samples == want &&
+            target_depth_format == depth_format && (want == 1 || msaa_tex))
             return;
         target_w = w;
         target_h = h;
         target_samples = want;
+        target_depth_format = depth_format;
         auto make = [&](WGPUTextureFormat fmt, TextureRef &tex, TextureViewRef &view, const char *label) {
             WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
             d.label = sv(label);

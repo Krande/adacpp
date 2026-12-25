@@ -2745,24 +2745,27 @@ void test_section_caps(NativeDevice &dev) {
                                      -1, -1, 1,  1, -1, 1,  1, 1, 1,  -1, 1, 1};
     const std::vector<uint32_t> faces = {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
                                          3, 7, 6, 3, 6, 2, 0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5};
-    {
+    // Switched on and off between frames, which changes the format of the depth target: multisampled, then one
+    // sample a pixel.
+    for (const uint32_t samples : {Renderer::kSampleCount, 1u}) {
         Stage s(dev, -2, 2, -2, 2);
+        s.r.set_sample_count(samples);
         add_shape(s.r, Topology::Triangles, cube, faces, {0.5f, 0.5f, 0.5f, 1}, kUnlit | kClipped | kCapped);
         // Over the cube's left part, below the cut: a green plate, in front of the cap there.
         add_rect(s.r, -1.5f, -1.5f, -0.5f, 1.5f, 0.25f, {0, 1, 0, 1}, kUnlit | kDoubleSided);
         const float plane[4] = {0, 0, -1, 0}; // keeps z < 0
         s.r.set_clip_planes(plane, 1);
-        s.draw();
-        CHECK(s.background(0.5f, 0)); // looking into the cut solid: its inside faces are back faces
-        s.r.set_section_caps(true);
         s.r.set_section_cap_color(1, 0, 0);
-        s.draw();
-        const auto c = s.at(0.5f, 0);
-        CHECK(c[0] > 100 && c[1] < 40 && c[2] < 40); // the cap, lit
-        CHECK(s.shows(-1, 0, 0, 255, 0) && s.background(1.5f, 0));
-        s.r.set_section_caps(false);
-        s.draw();
-        CHECK(s.background(0.5f, 0) && s.shows(-1, 0, 0, 255, 0));
+        for (const bool caps : {false, true, false, true, false}) {
+            s.r.set_section_caps(caps);
+            s.draw();
+            const auto c = s.at(0.5f, 0);
+            if (caps)
+                CHECK(c[0] > 100 && c[1] < 40 && c[2] < 40); // the cap, lit
+            else
+                CHECK(s.background(0.5f, 0)); // looking into the cut solid: its inside faces are back faces
+            CHECK(s.shows(-1, 0, 0, 255, 0) && s.background(1.5f, 0));
+        }
     }
 
     // Geometry-coloured caps (alpha 0): two solids of different colours keep their own colours on the cut,
