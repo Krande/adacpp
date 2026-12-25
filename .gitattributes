@@ -1,2 +1,6 @@
 # Vendored patches are applied with patch(1) on LF sources: never convert their line endings.
 cmake/patches/** -text
+
+# Shell scripts run inside a Linux container (tools/build_render_wasm.sh): bash cannot parse the CRLF line
+# endings a Windows checkout with core.autocrlf=true gives them otherwise.
+*.sh text eol=lf

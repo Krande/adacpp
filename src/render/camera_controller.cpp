@@ -161,7 +161,8 @@ std::array<double, 2> CameraController::clip_range() const {
     const double depth = dot(sub(center, eye(state_, up_axis_)), basis(state_, up_axis_).forward);
     if (ortho_)
         return {depth - radius * kDepthRadii, depth + radius * kDepthRadii};
-    const double near_z = std::max({depth - radius * kDepthRadii, state_.distance * 1e-3, 1e-4});
+    const double wrap = open_foreground_ ? 0.0 : depth - radius * kDepthRadii;
+    const double near_z = std::max({wrap, state_.distance * 1e-3, 1e-4});
     double far_z = depth + radius * kDepthRadii;
     if (far_z <= near_z) // the whole scene is behind the camera: any valid range will do
         far_z = near_z * 2.0;

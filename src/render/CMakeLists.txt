@@ -18,6 +18,8 @@ add_library(
     renderer.cpp
     effects.cpp
     effects_gpu.cpp
+    ocean_math.cpp
+    ocean_gpu.cpp
     camera_controller.cpp
     ${MESHOPT_SOURCES}
 )
@@ -223,6 +225,21 @@ else()
         )
     endif()
 
+    # The ocean on a synthetic jacket-like structure: stills (off / on, eye level / from above, low / high
+    # quality) and per-tier frame timings (ocean_demo.cpp).
+    add_executable(adacpp_render_ocean_demo ocean_demo.cpp)
+    target_link_libraries(
+        adacpp_render_ocean_demo
+        PRIVATE adacpp_render_headless
+    )
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(adacpp_render_ocean_demo PRIVATE dl pthread m)
+        set_target_properties(
+            adacpp_render_ocean_demo
+            PROPERTIES BUILD_RPATH "$ENV{CONDA_PREFIX}/lib"
+        )
+    endif()
+
     add_executable(adacpp_render cli_main.cpp)
     target_link_libraries(adacpp_render PRIVATE adacpp_render_headless)
     if(UNIX AND NOT APPLE)
@@ -271,8 +288,25 @@ else()
         add_test(NAME render_effects COMMAND adacpp_render_effects_test)
     endif()
 
-    # What needs a device to check (GLB animations, Draco, textured quads) draws offscreen and reads the
-    # image back; the test skips itself (exit code 77) on a machine with no adapter.
+    # The ocean's CPU math (OceanDesc validation, the JONSWAP/Donelan-Banner spectrum): no GPU either.
+    set(ADACPP_RENDER_OCEAN_TEST ${ADACPP_ROOT}/tests/cpp/test_ocean.cpp)
+    if(ADACPP_RENDER_TESTS AND EXISTS ${ADACPP_RENDER_OCEAN_TEST})
+        enable_testing()
+        add_executable(
+            adacpp_render_ocean_test
+            ${ADACPP_RENDER_OCEAN_TEST}
+            effects.cpp
+            ocean_math.cpp
+        )
+        target_include_directories(
+            adacpp_render_ocean_test
+            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+        )
+        add_test(NAME ocean_math COMMAND adacpp_render_ocean_test)
+    endif()
+
+    # What needs a device to check (GLB animations, Draco, textured quads, the ocean) draws offscreen and
+    # reads the image back; each test skips itself (exit code 77) on a machine with no adapter.
     set(ADACPP_RENDER_SCENE_TEST ${ADACPP_ROOT}/tests/cpp/test_render_scene.cpp)
     if(ADACPP_RENDER_TESTS AND EXISTS ${ADACPP_RENDER_SCENE_TEST})
         enable_testing()
@@ -296,6 +330,120 @@ else()
         endif()
         add_test(NAME render_scene COMMAND adacpp_render_scene_test)
         set_tests_properties(render_scene PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
+    set(ADACPP_RENDER_OCEAN_SCENE_TEST
+        ${ADACPP_ROOT}/tests/cpp/test_ocean_scene.cpp
+    )
+    if(ADACPP_RENDER_TESTS AND EXISTS ${ADACPP_RENDER_OCEAN_SCENE_TEST})
+        enable_testing()
+        add_executable(
+            adacpp_render_ocean_scene_test
+            ${ADACPP_RENDER_OCEAN_SCENE_TEST}
+        )
+        target_link_libraries(
+            adacpp_render_ocean_scene_test
+            PRIVATE adacpp_render_headless
+        )
+        if(ADACPP_RENDER_DRACO)
+            target_compile_definitions(
+                adacpp_render_ocean_scene_test
+                PRIVATE ADACPP_RENDER_DRACO
+            )
+        endif()
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(
+                adacpp_render_ocean_scene_test
+                PRIVATE dl pthread m
+            )
+            set_target_properties(
+                adacpp_render_ocean_scene_test
+                PROPERTIES BUILD_RPATH "$ENV{CONDA_PREFIX}/lib"
+            )
+        endif()
+        add_test(NAME ocean_scene COMMAND adacpp_render_ocean_scene_test)
+        set_tests_properties(ocean_scene PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
+    # What the presentation mode costs while it is off: nothing. The test records every WebGPU call the renderer
+    # makes (tests/cpp/wgpu_calls.h), which takes a linker that can wrap them.
+    set(ADACPP_RENDER_MODE_TEST
+        ${ADACPP_ROOT}/tests/cpp/test_presentation_mode.cpp
+    )
+    if(
+        ADACPP_RENDER_TESTS
+        AND EXISTS ${ADACPP_RENDER_MODE_TEST}
+        AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+    )
+        enable_testing()
+        set(ADACPP_RENDER_WRAPPED_CALLS
+            wgpuAdapterRequestDevice
+            wgpuBindGroupLayoutAddRef
+            wgpuBindGroupLayoutRelease
+            wgpuBindGroupRelease
+            wgpuBufferMapAsync
+            wgpuBufferRelease
+            wgpuCommandEncoderBeginComputePass
+            wgpuCommandEncoderBeginRenderPass
+            wgpuCommandEncoderCopyBufferToBuffer
+            wgpuCommandEncoderCopyTextureToBuffer
+            wgpuCommandEncoderResolveQuerySet
+            wgpuComputePassEncoderDispatchWorkgroups
+            wgpuComputePassEncoderSetBindGroup
+            wgpuComputePassEncoderSetPipeline
+            wgpuComputePipelineGetBindGroupLayout
+            wgpuComputePipelineRelease
+            wgpuDeviceCreateBindGroup
+            wgpuDeviceCreateBindGroupLayout
+            wgpuDeviceCreateBuffer
+            wgpuDeviceCreateComputePipeline
+            wgpuDeviceCreatePipelineLayout
+            wgpuDeviceCreateQuerySet
+            wgpuDeviceCreateRenderPipeline
+            wgpuDeviceCreateSampler
+            wgpuDeviceCreateShaderModule
+            wgpuDeviceCreateTexture
+            wgpuPipelineLayoutRelease
+            wgpuQueueSubmit
+            wgpuQueueWriteBuffer
+            wgpuQueueWriteTexture
+            wgpuRenderPassEncoderDraw
+            wgpuRenderPassEncoderDrawIndexed
+            wgpuRenderPassEncoderDrawIndirect
+            wgpuRenderPassEncoderSetBindGroup
+            wgpuRenderPassEncoderSetIndexBuffer
+            wgpuRenderPassEncoderSetPipeline
+            wgpuRenderPassEncoderSetVertexBuffer
+            wgpuRenderPipelineRelease
+            wgpuSamplerRelease
+            wgpuShaderModuleRelease
+            wgpuTextureCreateView
+            wgpuTextureRelease
+            wgpuTextureViewRelease
+        )
+        list(
+            TRANSFORM ADACPP_RENDER_WRAPPED_CALLS
+            PREPEND "LINKER:--wrap="
+            OUTPUT_VARIABLE ADACPP_RENDER_WRAP_OPTIONS
+        )
+        add_executable(
+            adacpp_render_presentation_test
+            ${ADACPP_RENDER_MODE_TEST}
+        )
+        target_link_options(
+            adacpp_render_presentation_test
+            PRIVATE ${ADACPP_RENDER_WRAP_OPTIONS}
+        )
+        target_link_libraries(
+            adacpp_render_presentation_test
+            PRIVATE adacpp_render_headless dl pthread m
+        )
+        set_target_properties(
+            adacpp_render_presentation_test
+            PROPERTIES BUILD_RPATH "$ENV{CONDA_PREFIX}/lib"
+        )
+        add_test(NAME presentation_mode COMMAND adacpp_render_presentation_test)
+        set_tests_properties(presentation_mode PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
     # adacpp._render, the Python module (nanobind). Its own small extension, so headless rendering does not
