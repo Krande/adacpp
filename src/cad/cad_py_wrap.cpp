@@ -285,6 +285,17 @@ struct ImprintResult {
     std::vector<int> free_edges;
 };
 
+// `shape`, for a function (`what`) that needs one. A handle can be empty: OCCT returns a null shape where a
+// boolean has no result, such as a solid minus a face. Asking a null shape for its type reads through a null
+// pointer. `index` is the position of the shape when the function takes a list.
+const TopoDS_Shape &require_shape(const TopoDS_Shape &shape, const char *what,
+                                  std::optional<size_t> index = std::nullopt) {
+    if (shape.IsNull())
+        throw std::runtime_error(std::string(what) + ": ShapeHandle is null" +
+                                 (index ? " at index " + std::to_string(*index) : std::string()));
+    return shape;
+}
+
 // ----------------------------------------------------------------------------
 // Primitive factories — single OCCT-backed code path on native + wasm
 // ----------------------------------------------------------------------------
@@ -408,10 +419,7 @@ static void append_shape_triangles(const TopoDS_Shape &shape_in, double linear_d
 }
 
 Mesh tessellate_impl(const ShapeHandle &sh, double linear_deflection) {
-    const TopoDS_Shape &shape = sh.topods();
-    if (shape.IsNull()) {
-        throw std::runtime_error("tessellate: ShapeHandle is null");
-    }
+    const TopoDS_Shape &shape = require_shape(sh.topods(), "tessellate");
     std::vector<float> positions;
     std::vector<uint32_t> indices;
     append_shape_triangles(shape, linear_deflection, positions, indices);
@@ -1198,10 +1206,7 @@ ShapeHandle from_topods_pointer_impl(uintptr_t ptr) {
 // Bnd_Box::Get and as adapy.occ.utils.get_boundingbox, so this slots in as
 // a drop-in replacement for callers using either side.
 std::array<double, 6> bbox_impl(const ShapeHandle &sh, bool optimal = true) {
-    const TopoDS_Shape &shape = sh.topods();
-    if (shape.IsNull()) {
-        throw std::runtime_error("bbox: ShapeHandle is null");
-    }
+    const TopoDS_Shape &shape = require_shape(sh.topods(), "bbox");
     Bnd_Box bb;
     if (optimal) {
         // AddOptimal uses geometric extents (BSpline/B-rep aware) for a tight
@@ -1241,10 +1246,7 @@ std::array<double, 6> bbox_impl(const ShapeHandle &sh, bool optimal = true) {
 // half-sizes; the orientation axes are not exposed (callers reconstruct an
 // axis-aligned span from centre +/- half-size, matching the adapy walls path).
 std::pair<std::array<double, 3>, std::array<double, 3>> obb_impl(const ShapeHandle &sh) {
-    const TopoDS_Shape &shape = sh.topods();
-    if (shape.IsNull()) {
-        throw std::runtime_error("obb: ShapeHandle is null");
-    }
+    const TopoDS_Shape &shape = require_shape(sh.topods(), "obb");
     Bnd_OBB obb;
     BRepBndLib::AddOBB(shape, obb,
                        /*useTriangulation=*/Standard_True,
@@ -1542,10 +1544,7 @@ nb::bytes step_bytes_to_glb_bytes_impl(nb::bytes data, double linear_deflection,
 }
 
 nb::bytes write_glb_bytes_impl(const ShapeHandle &sh, double linear_deflection) {
-    const TopoDS_Shape &shape = sh.topods();
-    if (shape.IsNull()) {
-        throw std::runtime_error("write_glb_bytes: ShapeHandle is null");
-    }
+    const TopoDS_Shape &shape = require_shape(sh.topods(), "write_glb_bytes");
     if (linear_deflection <= 0.0)
         linear_deflection = 0.1;
 
@@ -1669,7 +1668,7 @@ double area_impl(const ShapeHandle &sh) {
 // "vertex"/"compound"/"compsolid"). Lets tests classify a built shape without
 // isinstance(TopoDS_Solid/Face/Compound) against pythonocc types.
 std::string shape_type_impl(const ShapeHandle &sh) {
-    switch (sh.topods().ShapeType()) {
+    switch (require_shape(sh.topods(), "shape_type").ShapeType()) {
     case TopAbs_COMPOUND:
         return "compound";
     case TopAbs_COMPSOLID:
@@ -1696,7 +1695,7 @@ std::string shape_type_impl(const ShapeHandle &sh) {
 // face found is used. Replaces BRep_Tool::Surface(face)->DynamicType()->Name()
 // / IsKind(Geom_BSplineSurface) introspection in tests.
 std::string face_surface_type_impl(const ShapeHandle &sh) {
-    const TopoDS_Shape &s = sh.topods();
+    const TopoDS_Shape &s = require_shape(sh.topods(), "face_surface_type");
     TopoDS_Face face;
     if (s.ShapeType() == TopAbs_FACE) {
         face = TopoDS::Face(s);
@@ -1739,7 +1738,7 @@ std::string face_surface_type_impl(const ShapeHandle &sh) {
 // surface, fits a plane) so only the genuinely-ruled corner-transition panels
 // come back non-planar. Mirrors adapy's OccBackend.is_planar_face.
 bool is_planar_face_impl(const ShapeHandle &sh, double tol) {
-    const TopoDS_Shape &s = sh.topods();
+    const TopoDS_Shape &s = require_shape(sh.topods(), "is_planar_face");
     TopoDS_Face face;
     if (s.ShapeType() == TopAbs_FACE) {
         face = TopoDS::Face(s);
@@ -1825,10 +1824,11 @@ std::vector<std::array<double, 3>> vertex_points_impl(const ShapeHandle &sh) {
 
 // The single edge `sh` is or holds; raises if it holds none or several.
 static TopoDS_Edge single_edge(const ShapeHandle &sh, const char *what) {
-    if (sh.topods().ShapeType() == TopAbs_EDGE)
-        return TopoDS::Edge(sh.topods());
+    const TopoDS_Shape &s = require_shape(sh.topods(), what);
+    if (s.ShapeType() == TopAbs_EDGE)
+        return TopoDS::Edge(s);
     TopTools_IndexedMapOfShape emap;
-    TopExp::MapShapes(sh.topods(), TopAbs_EDGE, emap);
+    TopExp::MapShapes(s, TopAbs_EDGE, emap);
     if (emap.Extent() != 1)
         throw std::invalid_argument(std::string(what) + ": expected one edge, the shape holds " +
                                     std::to_string(emap.Extent()));
@@ -2678,8 +2678,8 @@ std::vector<ShapeHandle> free_faces_impl(const std::vector<ShapeHandle> &solids)
     BRep_Builder bld;
     TopoDS_Compound comp;
     bld.MakeCompound(comp);
-    for (const auto &s : solids)
-        bld.Add(comp, s.topods());
+    for (size_t i = 0; i < solids.size(); ++i)
+        bld.Add(comp, require_shape(solids[i].topods(), "free_faces", i));
     TopTools_IndexedDataMapOfShapeListOfShape amap;
     TopExp::MapShapesAndAncestors(comp, TopAbs_FACE, TopAbs_SOLID, amap);
     std::vector<ShapeHandle> out;
@@ -2708,7 +2708,7 @@ int point_in_solid_impl(const ShapeHandle &solid, const std::array<double, 3> &p
 }
 
 std::array<double, 3> center_of_mass_impl(const ShapeHandle &sh) {
-    const TopoDS_Shape &s = sh.topods();
+    const TopoDS_Shape &s = require_shape(sh.topods(), "center_of_mass");
     GProp_GProps props;
     const TopAbs_ShapeEnum st = s.ShapeType();
     if (st == TopAbs_SOLID || st == TopAbs_COMPSOLID || st == TopAbs_COMPOUND)
@@ -2748,7 +2748,7 @@ ShapeHandle unify_coplanar_faces_impl(const ShapeHandle &sh) {
 }
 
 std::vector<std::array<double, 3>> wire_points_impl(const ShapeHandle &sh) {
-    const TopoDS_Shape &s = sh.topods();
+    const TopoDS_Shape &s = require_shape(sh.topods(), "wire_points");
     TopoDS_Wire wire;
     if (s.ShapeType() == TopAbs_FACE)
         wire = BRepTools::OuterWire(TopoDS::Face(s));
@@ -3559,7 +3559,7 @@ PcurveData extract_pcurve(const TopoDS_Edge &edge, const TopoDS_Face &face) {
 // (+ get_bsplinesurface_with_knots / get_wires_from_face). Lets the SAT/STEP
 // face→AdvancedFace round-trip run on adacpp with no pythonocc.
 AdvancedFaceData face_to_advanced_face_impl(const ShapeHandle &sh) {
-    const TopoDS_Shape &s = sh.topods();
+    const TopoDS_Shape &s = require_shape(sh.topods(), "face_to_advanced_face");
     TopoDS_Face face;
     if (s.ShapeType() == TopAbs_FACE) {
         face = TopoDS::Face(s);
@@ -4517,15 +4517,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
                 ++L.solids_out;
             }
             const EmitStats &s = em.stats();
-            L.stats.faces_in += s.faces_in;
-            L.stats.faces_out += s.faces_out;
-            L.stats.faces_dropped += s.faces_dropped;
-            L.stats.edges_analytic += s.edges_analytic;
-            L.stats.edges_polyline_approx += s.edges_polyline_approx;
-            L.stats.sweeps_faceted += s.sweeps_faceted;
-            L.stats.edges_degenerate += s.edges_degenerate;
-            for (const auto &[k, v] : s.drop_reasons)
-                L.stats.drop_reasons[k] += v;
+            L.stats.add(s);
             r.clear_geom_cache();
             if (++local % 128 == 0)
                 adacpp::mem_trim();
@@ -4567,15 +4559,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
         for (auto &pth : L.proxy_paths)
             all_paths.push_back(std::move(pth));
         fs.solids_out += L.solids_out;
-        fs.geom.faces_in += L.stats.faces_in;
-        fs.geom.faces_out += L.stats.faces_out;
-        fs.geom.faces_dropped += L.stats.faces_dropped;
-        fs.geom.edges_analytic += L.stats.edges_analytic;
-        fs.geom.edges_polyline_approx += L.stats.edges_polyline_approx;
-        fs.geom.sweeps_faceted += L.stats.sweeps_faceted;
-        fs.geom.edges_degenerate += L.stats.edges_degenerate;
-        for (const auto &[k, v] : L.stats.drop_reasons)
-            fs.geom.drop_reasons[k] += v;
+        fs.geom.add(L.stats);
     }
     fs.solids_in = solids_in.load();
     // Nested IfcElementAssembly tree over all proxies (ids from the shared atomic counter).
@@ -4713,16 +4697,7 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
                     L.instances_out += (long) root.transforms.size();
                 }
                 // also of a solid that isn't written: they have the reason
-                const auto &s = em.stats();
-                L.stats.faces_in += s.faces_in;
-                L.stats.faces_out += s.faces_out;
-                L.stats.faces_dropped += s.faces_dropped;
-                L.stats.edges_analytic += s.edges_analytic;
-                L.stats.edges_polyline_approx += s.edges_polyline_approx;
-                L.stats.sweeps_faceted += s.sweeps_faceted;
-                L.stats.edges_degenerate += s.edges_degenerate;
-                for (const auto &[rk, rv] : s.drop_reasons)
-                    L.stats.drop_reasons[rk] += rv;
+                L.stats.add(em.stats());
             } else {
                 // One baked part per instance (or one identity part when flat).
                 size_t ninst = root.transforms.empty() ? 1 : root.transforms.size();
@@ -4759,16 +4734,7 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
                     }
                     if (ok || !skipped) { // a skipped solid's reason once, however many placements it has
                         skipped = skipped || !ok;
-                        const auto &s = em.stats();
-                        L.stats.faces_in += s.faces_in;
-                        L.stats.faces_out += s.faces_out;
-                        L.stats.faces_dropped += s.faces_dropped;
-                        L.stats.edges_analytic += s.edges_analytic;
-                        L.stats.edges_polyline_approx += s.edges_polyline_approx;
-                        L.stats.sweeps_faceted += s.sweeps_faceted;
-                        L.stats.edges_degenerate += s.edges_degenerate;
-                        for (const auto &[rk, rv] : s.drop_reasons)
-                            L.stats.drop_reasons[rk] += rv;
+                        L.stats.add(em.stats());
                     }
                 }
             }
@@ -4833,15 +4799,7 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
         }
         fs.solids_out += L.solids_out;
         fs.instances_out += L.instances_out;
-        fs.geom.faces_in += L.stats.faces_in;
-        fs.geom.faces_out += L.stats.faces_out;
-        fs.geom.faces_dropped += L.stats.faces_dropped;
-        fs.geom.edges_analytic += L.stats.edges_analytic;
-        fs.geom.edges_polyline_approx += L.stats.edges_polyline_approx;
-        fs.geom.sweeps_faceted += L.stats.sweeps_faceted;
-        fs.geom.edges_degenerate += L.stats.edges_degenerate;
-        for (const auto &[k, v] : L.stats.drop_reasons)
-            fs.geom.drop_reasons[k] += v;
+        fs.geom.add(L.stats);
     }
     fs.solids_in = solids_in.load();
     const char *foot = "ENDSEC;\nEND-ISO-10303-21;\n";
@@ -4866,29 +4824,9 @@ struct ParityFormat {
     void merge(const ParityFormat &o) {
         solids_out += o.solids_out;
         instances += o.instances;
-        geom.faces_in += o.geom.faces_in;
-        geom.faces_out += o.geom.faces_out;
-        geom.faces_dropped += o.geom.faces_dropped;
-        geom.edges_analytic += o.geom.edges_analytic;
-        geom.edges_polyline_approx += o.geom.edges_polyline_approx;
-        geom.sweeps_faceted += o.geom.sweeps_faceted;
-        geom.edges_degenerate += o.geom.edges_degenerate;
-        for (const auto &[k, v] : o.geom.drop_reasons)
-            geom.drop_reasons[k] += v;
+        geom.add(o.geom);
     }
 };
-
-static void accum_geom(adacpp::ifc_emit::EmitStats &dst, const adacpp::ifc_emit::EmitStats &s) {
-    dst.faces_in += s.faces_in;
-    dst.faces_out += s.faces_out;
-    dst.faces_dropped += s.faces_dropped;
-    dst.edges_analytic += s.edges_analytic;
-    dst.edges_polyline_approx += s.edges_polyline_approx;
-    dst.sweeps_faceted += s.sweeps_faceted;
-    dst.edges_degenerate += s.edges_degenerate;
-    for (const auto &[k, v] : s.drop_reasons)
-        dst.drop_reasons[k] += v;
-}
 
 static void step_parity_impl(const std::string &in_path, double deflection, double angular_deg, int num_threads,
                              long max_solids, long &solids_in_out, long &total_instances_out, double &unit_scale_out,
@@ -4946,7 +4884,7 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
             if (!proxies.empty())
                 ++LI.solids_out;
             LI.instances += (long) proxies.size();
-            accum_geom(LI.geom, emi.stats());
+            LI.geom.add(emi.stats());
 
             // ── STEP: mirror write_step_file_impl — shared prototype + per-placement references
             // for mapped-eligible solids (geometry counted ONCE, instances = placements), else one
@@ -4959,7 +4897,7 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
                     any = true;
                     LS.instances += (long) root.transforms.size();
                 }
-                accum_geom(LS.geom, ems.stats());
+                LS.geom.add(ems.stats());
             } else {
                 size_t ninst = root.transforms.empty() ? 1 : root.transforms.size();
                 bool skipped = false;
@@ -4987,10 +4925,10 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
                     if (emit_solid_step(ems, sb, root, roots[i])) {
                         any = true;
                         ++LS.instances;
-                        accum_geom(LS.geom, ems.stats());
+                        LS.geom.add(ems.stats());
                     } else if (!skipped) { // the reason once, however many placements the solid has
                         skipped = true;
-                        accum_geom(LS.geom, ems.stats());
+                        LS.geom.add(ems.stats());
                     }
                 }
             }
@@ -5821,18 +5759,20 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_step_impl(nb::iterable record
             bool any = false;
             if (!bake_forced && step_mapped_eligible(root)) {
                 StepBrepEmitter em(nid, nullptr, deflection, angular_deg);
-                long rep_id = 0, solid_id = 0;
-                long pd = emit_solid_step(em, buf, root, sid, &rep_id, &solid_id);
+                long rep_id = 0;
+                std::vector<long> solid_ids;
+                long pd = emit_solid_step(em, buf, root, sid, &rep_id, &solid_ids);
                 if (pd) {
                     emit_step_mapped_instances(em, buf, rep_id, pd, nm, sid, root.transforms, ROOT_PD, WORLD_REP,
                                                IDENTITY_AXIS, world_axes);
-                    if (root.has_color && solid_id)
-                        styled.push_back(emit_step_color(em, buf, solid_id, root.cr, root.cg, root.cb));
+                    if (root.has_color)
+                        for (const long id : solid_ids)
+                            styled.push_back(emit_step_color(em, buf, id, root.cr, root.cg, root.cb));
                     nid = em.current_id();
                     any = true;
                     fs.instances_out += (long) root.transforms.size();
                 }
-                accum_geom(fs.geom, em.stats()); // also of a solid that isn't written: it has the reason
+                fs.geom.add(em.stats()); // also of a solid that isn't written: it has the reason
             } else {
                 size_t ninst = root.transforms.empty() ? 1 : root.transforms.size();
                 bool skipped = false;
@@ -5857,19 +5797,21 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_step_impl(nb::iterable record
                         tfp = tf;
                     }
                     StepBrepEmitter em(nid, tfp, deflection, angular_deg);
-                    long solid_id = 0, rep_id = 0;
-                    long pd = emit_solid_step(em, buf, root, sid, &rep_id, &solid_id);
+                    long rep_id = 0;
+                    std::vector<long> solid_ids;
+                    long pd = emit_solid_step(em, buf, root, sid, &rep_id, &solid_ids);
                     if (pd) {
-                        if (root.has_color && solid_id)
-                            styled.push_back(emit_step_color(em, buf, solid_id, root.cr, root.cg, root.cb));
+                        if (root.has_color)
+                            for (const long id : solid_ids)
+                                styled.push_back(emit_step_color(em, buf, id, root.cr, root.cg, root.cb));
                         nid = em.current_id();
                         any = true;
                         ++fs.instances_out;
                         leaves.add(pd, rep_id, k < root.instance_paths.size() ? &root.instance_paths[k] : nullptr);
-                        accum_geom(fs.geom, em.stats());
+                        fs.geom.add(em.stats());
                     } else if (!skipped) { // the reason once, however many placements the solid has
                         skipped = true;
-                        accum_geom(fs.geom, em.stats());
+                        fs.geom.add(em.stats());
                     }
                 }
             }
@@ -6583,6 +6525,14 @@ static nb::tuple ngeom_to_ifc_body_spf_impl(nb::bytes blob, long first_id, doubl
                           nb::str(rep_type.c_str(), rep_type.size()));
 }
 
+// EmitStats::shell_notes, for the stats dict of every STEP writer: always there, empty if all shells close.
+static nb::dict shell_notes_dict(const adacpp::ifc_emit::EmitStats &geom) {
+    nb::dict notes;
+    for (const auto &[what, n] : geom.shell_notes)
+        notes[what.c_str()] = n;
+    return notes;
+}
+
 // The shared stats dict for the two NGEOM-record writers (mirrors stream_step_to_step's audit).
 static nb::dict ngeom_emit_stats_dict(const adacpp::ifc_emit::FileStats &fs) {
     nb::dict d;
@@ -6951,32 +6901,58 @@ static nb::ndarray<nb::numpy, T, nb::ndim<2>> vec_to_np2d(std::vector<T> &&v, si
     return nb::ndarray<nb::numpy, T, nb::ndim<2>>(heap->data(), 2, shape, owner);
 }
 
+// `ptr` points into `keep`. That is the caller's array, or the copy try_cast converted it into, which
+// nothing else holds: it has to be kept here, not the object that was passed in.
 template <typename T> struct Contig2D {
-    nb::object keep;
+    nb::ndarray<const T, nb::ndim<2>, nb::c_contig, nb::device::cpu> keep;
     const T *ptr = nullptr;
     size_t rows = 0;
     size_t cols = 0;
 };
 
 template <typename T> struct Contig1D {
-    nb::object keep;
+    nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cpu> keep;
     const T *ptr = nullptr;
     size_t len = 0;
 };
 
+// `obj`, or a ValueError when converting it to the integer type T would change a value: numpy and nanobind
+// wrap and truncate without a message. What holds T already isn't looked at. `err_msg` starts with
+// "function: argument must".
+template <typename T> static nb::object exact_integers(nb::object obj, const std::string &err_msg) {
+    nb::ndarray<const T, nb::device::cpu> same;
+    if (nb::try_cast(obj, same, false))
+        return obj;
+    nb::module_ np = nb::module_::import_("numpy");
+    nb::object given = np.attr("asarray")(obj);
+    if (nb::cast<size_t>(given.attr("size")) == 0)
+        return given;
+    // As Python numbers, which compare exactly whatever their types; false for nan.
+    auto number = [&](const char *which) { return np.attr("asarray")(given.attr(which)()).attr("tolist")(); };
+    bool exact = number("min") >= nb::int_(std::numeric_limits<T>::min()) &&
+                 number("max") <= nb::int_(std::numeric_limits<T>::max());
+    const std::string kind = nb::cast<std::string>(given.attr("dtype").attr("kind"));
+    if (exact && kind != "i" && kind != "u" && kind != "b") // trunc is faster, but raises for a nan object
+        exact = nb::cast<bool>(
+            np.attr("array_equal")(given, kind == "f" ? np.attr("trunc")(given) : np.attr("floor_divide")(given, 1)));
+    if (!exact)
+        throw std::invalid_argument(err_msg.substr(0, err_msg.find(" must")) + " has a value that is not a whole " +
+                                    "number the type of the argument can hold");
+    return given;
+}
+
 template <typename T>
 static Contig2D<T> coerce_contig_2d(nb::object obj, size_t expected_cols, const char *dtype_name,
                                     const std::string &err_msg) {
-    using Arr2 = nb::ndarray<const T, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
     Contig2D<T> out;
-    out.keep = std::move(obj);
-    Arr2 arr;
-    if (!nb::try_cast(out.keep, arr)) {
+    if constexpr (std::is_integral_v<T>)
+        obj = exact_integers<T>(std::move(obj), err_msg);
+    if (!nb::try_cast(obj, out.keep)) {
         nb::module_ np = nb::module_::import_("numpy");
-        out.keep = np.attr("ascontiguousarray")(out.keep, "dtype"_a = np.attr(dtype_name));
-        if (!nb::try_cast(out.keep, arr)) {
+        obj = np.attr("ascontiguousarray")(obj, "dtype"_a = np.attr(dtype_name));
+        if (!nb::try_cast(obj, out.keep)) {
             nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cpu> arr1;
-            if (expected_cols > 0 && nb::try_cast(out.keep, arr1) && arr1.shape(0) == 0) {
+            if (expected_cols > 0 && nb::try_cast(obj, arr1) && arr1.shape(0) == 0) {
                 out.rows = 0;
                 out.cols = expected_cols;
                 out.ptr = nullptr;
@@ -6985,28 +6961,27 @@ static Contig2D<T> coerce_contig_2d(nb::object obj, size_t expected_cols, const 
             throw std::invalid_argument(err_msg);
         }
     }
-    if (expected_cols > 0 && arr.shape(1) != expected_cols)
+    if (expected_cols > 0 && out.keep.shape(1) != expected_cols)
         throw std::invalid_argument(err_msg);
-    out.rows = arr.shape(0);
-    out.cols = arr.shape(1);
-    out.ptr = arr.data();
+    out.rows = out.keep.shape(0);
+    out.cols = out.keep.shape(1);
+    out.ptr = out.keep.data();
     return out;
 }
 
 template <typename T>
 static Contig1D<T> coerce_contig_1d(nb::object obj, const char *dtype_name, const std::string &err_msg) {
-    using Arr1 = nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
     Contig1D<T> out;
-    out.keep = std::move(obj);
-    Arr1 arr;
-    if (!nb::try_cast(out.keep, arr)) {
+    if constexpr (std::is_integral_v<T>)
+        obj = exact_integers<T>(std::move(obj), err_msg);
+    if (!nb::try_cast(obj, out.keep)) {
         nb::module_ np = nb::module_::import_("numpy");
-        out.keep = np.attr("ascontiguousarray")(out.keep, "dtype"_a = np.attr(dtype_name));
-        if (!nb::try_cast(out.keep, arr))
+        obj = np.attr("ascontiguousarray")(obj, "dtype"_a = np.attr(dtype_name));
+        if (!nb::try_cast(obj, out.keep))
             throw std::invalid_argument(err_msg);
     }
-    out.len = arr.shape(0);
-    out.ptr = arr.data();
+    out.len = out.keep.shape(0);
+    out.ptr = out.keep.data();
     return out;
 }
 
@@ -7162,8 +7137,9 @@ void cad_module(nb::module_ &m) {
             [](Mesh &self, double aspect_min, double outlier_k) {
                 // Crows-nest tessellation-spike scan (same detector as the viewer's client-side
                 // meshStats.ts) — usable from Python for audits/CI without the browser.
-                adacpp::geom::SpikeStats s =
-                    adacpp::geom::mesh_spike_stats(self.positions, self.indices, aspect_min, outlier_k);
+                adacpp::geom::SpikeStats s; // a mesh of lines or points has no triangles
+                if (self.mesh_type == MeshType::TRIANGLES)
+                    s = adacpp::geom::mesh_spike_stats(self.positions, self.indices, aspect_min, outlier_k);
                 nb::dict d;
                 d["max_spike"] = s.max_spike;
                 d["spike_tris"] = s.spike_tris;
@@ -7181,10 +7157,12 @@ void cad_module(nb::module_ &m) {
     // as Mesh.spike_stats and the viewer's client-side meshStats.ts.
     m.def(
         "mesh_spike_stats",
-        [](nb::ndarray<const float, nb::ndim<1>> positions, nb::ndarray<const uint32_t, nb::ndim<1>> indices,
+        [](nb::ndarray<const float, nb::ndim<1>, nb::c_contig, nb::device::cpu> positions, nb::object indices,
            double aspect_min, double outlier_k) {
+            auto idx =
+                coerce_contig_1d<uint32_t>(std::move(indices), "uint32", "mesh_spike_stats: indices must be 1D uint32");
             std::vector<float> p(positions.data(), positions.data() + positions.size());
-            std::vector<uint32_t> ix(indices.data(), indices.data() + indices.size());
+            std::vector<uint32_t> ix(idx.ptr, idx.ptr + idx.len);
             adacpp::geom::SpikeStats s = adacpp::geom::mesh_spike_stats(p, ix, aspect_min, outlier_k);
             nb::dict d;
             d["max_spike"] = s.max_spike;
@@ -7465,8 +7443,11 @@ void cad_module(nb::module_ &m) {
         "stream_ngeom_to_step",
         [](nb::iterable records, const std::string &out_path, double unit_scale, double deflection,
            double angular_deg) -> nb::dict {
-            return ngeom_emit_stats_dict(
-                stream_ngeom_to_step_impl(records, out_path, unit_scale, deflection, angular_deg));
+            const adacpp::ifc_emit::FileStats fs =
+                stream_ngeom_to_step_impl(records, out_path, unit_scale, deflection, angular_deg);
+            nb::dict d = ngeom_emit_stats_dict(fs);
+            d["shell_notes"] = shell_notes_dict(fs.geom);
+            return d;
         },
         "records"_a, "out_path"_a, "unit_scale"_a = 1.0, "deflection"_a = 2.0, "angular_deg"_a = 20.0,
         "Native AP242 STEP writer from a stream of NGEOM records. Each record is a sequence "
@@ -7480,7 +7461,10 @@ void cad_module(nb::module_ &m) {
         "all-baked form); everything else is baked per instance. Records may come from a generator — "
         "they are pulled lazily, so a 100k-solid model streams at bounded memory. unit_scale = metres "
         "per model unit (sets the header length unit). Returns the losslessness audit dict "
-        "(solids_in/out, instances_out, solids_skipped, faces_in/out/dropped, drop_reasons).");
+        "(solids_in/out, instances_out, solids_skipped, faces_in/out/dropped, drop_reasons, shell_notes). drop_reasons "
+        "counts what is missing from the file; shell_notes, face sets that are written but whose shells do not "
+        "close, as {'shell:open' | 'shell:edge-of-more-than-two-faces' | 'shell:faces-turned-against-each-other': "
+        "count}. Both are empty for a clean run.");
 
     m.def(
         "stream_ngeom_to_ifc",
@@ -7673,6 +7657,7 @@ void cad_module(nb::module_ &m) {
             for (const auto &[k, v] : fs.geom.drop_reasons)
                 reasons[k.c_str()] = v;
             d["drop_reasons"] = reasons;
+            d["shell_notes"] = shell_notes_dict(fs.geom);
             return d;
         },
         "in_path"_a, "out_path"_a, "deflection"_a = 2.0, "angular_deg"_a = 20.0, "max_solids"_a = 0,
@@ -7681,7 +7666,8 @@ void cad_module(nb::module_ &m) {
         "MANIFOLD_SOLID_BREP part, no OCC. Multi-instance B-rep solids with rigid placements are "
         "written once as a shared prototype + per-placement NAUO/CDSR references (AP242 assembly "
         "instancing); other solids are baked per instance. ADACPP_STEP_BAKE_INSTANCES=1 forces the "
-        "all-baked form. Returns the losslessness audit dict (instances_out = placed occurrences).");
+        "all-baked form. Returns the losslessness audit dict (instances_out = placed occurrences; "
+        "shell_notes as in stream_ngeom_to_step).");
 
     // Cross-format parity in ONE parse (the fan-out of stream_step_to_ifc + stream_step_to_step):
     // resolve each root once, run both emitters, count what each format preserves — no file output.
@@ -7712,13 +7698,16 @@ void cad_module(nb::module_ &m) {
             d["total_instances"] = total_instances; // source placed-instance count == the parity baseline
             d["unit_scale"] = unit_scale;
             d["ifc"] = fmt_dict(ifc_fmt);
-            d["step"] = fmt_dict(step_fmt);
+            nb::dict step = fmt_dict(step_fmt);
+            step["shell_notes"] = shell_notes_dict(step_fmt.geom);
+            d["step"] = step;
             return d;
         },
         "in_path"_a, "deflection"_a = 2.0, "angular_deg"_a = 20.0, "max_solids"_a = 0, "num_threads"_a = 0,
         "Cross-format STEP parity in a single native parse: resolve every root once and run both the "
         "STEP->IFC and STEP->STEP emitters over it, returning {solids_in, unit_scale, ifc:{...}, step:{...}} "
-        "where each format dict is {solids_out, instances, faces_in, faces_out, faces_dropped, drop_reasons}. "
+        "where each format dict is {solids_out, instances, faces_in, faces_out, faces_dropped, drop_reasons}, "
+        "and shell_notes for step (see stream_ngeom_to_step). "
         "No output file is written — the fan-out of stream_step_to_ifc + stream_step_to_step for the parity "
         "check, so the expensive per-solid resolve is shared and nothing is serialised to disk.");
 
@@ -7745,12 +7734,13 @@ void cad_module(nb::module_ &m) {
             for (const auto &[k, v] : fs.geom.drop_reasons)
                 reasons[k.c_str()] = v;
             d["drop_reasons"] = reasons;
+            d["shell_notes"] = shell_notes_dict(fs.geom);
             return d;
         },
         "in_path"_a, "out_path"_a, "deflection"_a = 2.0, "angular_deg"_a = 20.0, "max_solids"_a = 0,
         "Native IFC->STEP (AP242): read an IFC advanced-B-rep file (IfcAdvancedBrep + analytic "
         "surfaces/curves + IfcMappedItem instancing) and re-export as STEP MANIFOLD_SOLID_BREP parts, "
-        "no OCC. Returns the losslessness audit dict.");
+        "no OCC. Returns the losslessness audit dict (shell_notes as in stream_ngeom_to_step).");
 
     m.def("stream_step_to_meshes", &stream_step_to_meshes_impl, "path"_a, "pipeline"_a = "libtess2",
           "deflection"_a = 0.0, "angular_deg"_a = 20.0,
@@ -8140,8 +8130,14 @@ void cad_module(nb::module_ &m) {
                        "touch a cell and its face neighbours only (no global model).")
             .def(nb::init<>())
             .def_static("from_brep", &PS::from_brep, "text"_a, "Cells = the solids of the BREP, ids 1.. in order.")
-            .def("to_brep", &PS::to_brep, "order"_a = std::vector<int>{},
-                 "BREP text of the cells in `order` (all, in id order, when empty).")
+            .def(
+                "to_brep",
+                [](const PS &s, const std::vector<int> &order) {
+                    for (int id : order.empty() ? s.ids() : order)
+                        require_shape(s.get(id), "PlateState.to_brep");
+                    return s.to_brep(order);
+                },
+                "order"_a = std::vector<int>{}, "BREP text of the cells in `order` (all, in id order, when empty).")
             .def_rw("closed_check", &PS::closed_check, "Split trials also refuse pieces with an open shell.")
             .def_rw(
                 "exact_trial", &PS::exact_trial,
@@ -8152,7 +8148,9 @@ void cad_module(nb::module_ &m) {
             .def("has", &PS::has, "id"_a)
             .def("volume", &PS::volume, "id"_a)
             .def(
-                "centroid", [](const PS &s, int id) { return pc::centroid_of(s.get(id)); }, "id"_a)
+                "centroid",
+                [](const PS &s, int id) { return pc::centroid_of(require_shape(s.get(id), "PlateState.centroid")); },
+                "id"_a)
             .def(
                 "bbox", [](const PS &s, int id) { return pc::bbox_of(s.get(id)); }, "id"_a)
             .def("face_neighbours", &PS::face_neighbours, "id"_a)
@@ -8338,7 +8336,10 @@ void cad_module(nb::module_ &m) {
             "(a copy with the tolerances recomputed from the geometry, whether that copy is valid): every tolerance "
             "is set to `tmin`, then the edges, vertices and faces get what they need. Left-over tolerances of fuzzy "
             "booleans make later booleans lose pieces silently.");
-        m.def("shape_centroid", [](const ShapeHandle &h) { return pc::centroid_of(h.topods()); }, "shape"_a);
+        m.def(
+            "shape_centroid",
+            [](const ShapeHandle &h) { return pc::centroid_of(require_shape(h.topods(), "shape_centroid")); },
+            "shape"_a);
         m.def(
             "shapes_from_brep",
             [](const std::string &text) {

@@ -190,13 +190,6 @@ def occ_solid(data):  # not read_step_bytes: its length unit depends on what the
     return solid
 
 
-def occ_shell(data):
-    """A B-rep whose faces come from the source as they are: OCC sews no solid of them, but has their volume."""
-    (shape,) = [s.shape for s in cad.read_step_shapes(data)]
-    assert cad.is_valid(shape)
-    return shape
-
-
 def assert_corners(solid, corners, tol=1e-5):
     v = np.array(cad.vertex_points(solid))
     assert np.linalg.norm(np.asarray(corners)[:, None] - v[None], axis=2).min(axis=1).max() < tol
@@ -391,7 +384,7 @@ def test_mirrored_body_with_an_extruded_side(mirror, tmp_path):
     blob = g.blob(vault(g))
     stats, data = write(tmp_path, blob, *([MIRRORS[mirror]] if mirror else []))
     assert (stats["solids_out"], stats["faces_out"], stats["drop_reasons"]) == (1, 4, {})
-    solid = occ_shell(data)
+    solid = occ_solid(data)
     assert cad.volume(solid) == pytest.approx(VAULT, rel=1e-6)
     corners = [(x, y, 0) for x in (0, LENGTH) for y in (-1, 1)]
     assert_corners(solid, placed(corners, MIRRORS[mirror]) if mirror else corners)
@@ -435,8 +428,8 @@ def test_mirrored_analytic_faces(body, mirror, tmp_path):
             "cut sphere": b"SPHERICAL_SURFACE" in data,
             "twisted loft": b"B_SPLINE_SURFACE" in data,
         }[body]
-        volumes.append((cad.volume(occ_shell(data)), native_volume(tmp_path, data)))
-        solid = occ_shell(data)
+        volumes.append((cad.volume(occ_solid(data)), native_volume(tmp_path, data)))
+        solid = occ_solid(data)
     want = abs(cad.volume(shape))
     assert volumes[0][0] == pytest.approx(want, rel=1e-5) and volumes[1][0] == pytest.approx(want, rel=1e-5)
     # two coarse meshes, whose facets need not fall in the same places
@@ -491,9 +484,9 @@ def test_cylinder_under_a_stretch_and_a_shear(tmp_path):
     blob = bytes(cad.stream_step_to_ngeom(str(source))[0])
     stats, data = write(tmp_path, blob, STRETCH)  # along the axis: a longer cylinder
     assert stats["solids_out"] == 1
-    assert cad.volume(occ_shell(data)) == pytest.approx(4 * math.pi, rel=1e-6)
+    assert cad.volume(occ_solid(data)) == pytest.approx(4 * math.pi, rel=1e-6)
     stats, data = write(tmp_path, blob, affine(-3 * np.eye(3)))
-    assert cad.volume(occ_shell(data)) == pytest.approx(27 * 2 * math.pi, rel=1e-6)
+    assert cad.volume(occ_solid(data)) == pytest.approx(27 * 2 * math.pi, rel=1e-6)
     stats, data = write(tmp_path, blob, SHEAR)  # an elliptic cylinder, which has no entity
     assert stats["solids_out"] == 0 and stats["drop_reasons"] == {"brep:non-uniform-placement": 1}
 
@@ -525,7 +518,8 @@ def test_surface_extruded_along_x(form, tmp_path):
     slope = 2 * HEIGHT  # the parabola z = HEIGHT (1 - y^2) has this slope at y = 1
     arc = math.sqrt(1 + slope**2) + math.asinh(slope) / slope
     if form == "vector":
-        assert cad.area(occ_shell(data)) == pytest.approx(LENGTH * arc, rel=1e-6)
+        (shape,) = [s.shape for s in cad.read_step_shapes(data)]  # one face, no solid
+        assert cad.is_valid(shape) and cad.area(shape) == pytest.approx(LENGTH * arc, rel=1e-6)
     else:
         data = with_direction(data)
     assert extruded_surfaces(tmp_path, data) == [((1, 0, 0), LENGTH if form == "vector" else 1.0)]
@@ -544,6 +538,7 @@ def test_an_unreadable_direction_drops_the_face_and_counts_it(tmp_path):
     stats = cad.stream_step_to_step(str(source), str(out), num_threads=1)
     assert (stats["faces_in"], stats["faces_out"]) == (4, 3)
     assert stats["drop_reasons"] == {"surface:null": 1}
+    assert stats["shell_notes"] == {"shell:open": 1}  # the hole that the face leaves
 
 
 # -- whole files -----------------------------------------------------------------------------------------

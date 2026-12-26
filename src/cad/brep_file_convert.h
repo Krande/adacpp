@@ -333,14 +333,15 @@ inline std::string step_header_block(double unit_scale) {
 // Returns the leaf PRODUCT_DEFINITION id (0 on failure) so the caller can hang a NEXT_ASSEMBLY_USAGE_
 // OCCURRENCE assembly tree off it; treat nonzero as success. `rep_out` (optional) receives the id of
 // the solid's SHAPE_REPRESENTATION — the mapped-instance emitter needs it as the CDSR child rep.
-// `solid_out` (optional) receives the id of the solid geometry item itself (the MANIFOLD_SOLID_BREP /
-// EXTRUDED_AREA_SOLID / ...) — the presentation-colour emitter styles that item.
+// `solids_out` (optional) receives the ids of the solid geometry items themselves (the EXTRUDED_AREA_SOLID, ...,
+// or a MANIFOLD_SOLID_BREP for each separate piece) — the presentation-colour emitter styles those items.
 inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string &buf,
                             const adacpp::ngeom::NgeomRoot &root, long sid, long *rep_out = nullptr,
-                            long *solid_out = nullptr) {
+                            std::vector<long> *solids_out = nullptr) {
     std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : spf::text(root.id);
     const size_t before = buf.size();
     long solid = 0;
+    std::vector<long> solids;
     const char *rep_kw = "ADVANCED_BREP_SHAPE_REPRESENTATION";
     if (root.extrusion) {
         bool hollow = root.extrusion->profile && root.extrusion->profile->bounds.size() > 1;
@@ -348,7 +349,7 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
             solid = em.emit_extrusion(buf, *root.extrusion, nm);
             rep_kw = "SHAPE_REPRESENTATION";
         } else { // scale/shear/mirror or hollow profile -> bake to a B-rep (annular caps for voids)
-            solid = em.emit_extrusion_baked(buf, *root.extrusion, nm);
+            solid = em.emit_extrusion_swept(buf, *root.extrusion, nm);
         }
     } else if (root.revolve) { // a mirror or an equal scale goes into the definition, else a B-rep
         bool brep = false;
@@ -367,9 +368,11 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
         solid = em.emit_boolean(buf, *root.boolean);
         rep_kw = "SHAPE_REPRESENTATION";
     } else {
-        solid = em.emit_manifold_brep(buf, root, nm);
+        solids = em.emit_faces_breps(buf, root.faces, nm);
     }
-    if (!solid) {
+    if (solid)
+        solids.push_back(solid);
+    if (solids.empty()) {
         // Take back what was written before it failed (a boolean's first operand, a B-rep's surfaces): the
         // caller goes on numbering from where this solid began, so those records would share their ids with
         // the next solid's.
@@ -377,9 +380,12 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
         em.solid_skipped(adacpp::brep_emit::skip_reason(root));
         return 0;
     }
-    if (solid_out)
-        *solid_out = solid;
-    long rep = em.emit_entity(buf, std::string(rep_kw) + "('" + nm + "',(#13,#" + std::to_string(solid) + "),#9)");
+    std::string items = "(#13";
+    for (const long s : solids)
+        items += ",#" + std::to_string(s);
+    if (solids_out)
+        *solids_out = std::move(solids);
+    long rep = em.emit_entity(buf, std::string(rep_kw) + "('" + nm + "'," + items + "),#9)");
     if (rep_out)
         *rep_out = rep;
     long product = em.emit_entity(buf, "PRODUCT('" + nm + "','" + nm + "','',(#3))");
@@ -705,16 +711,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_
             }
             if (pd || !skipped) { // a skipped solid's reason once, however many placements it has
                 skipped = skipped || !pd;
-                const auto &s = em.stats();
-                fs.geom.faces_in += s.faces_in;
-                fs.geom.faces_out += s.faces_out;
-                fs.geom.faces_dropped += s.faces_dropped;
-                fs.geom.edges_analytic += s.edges_analytic;
-                fs.geom.edges_polyline_approx += s.edges_polyline_approx;
-                fs.geom.sweeps_faceted += s.sweeps_faceted;
-                fs.geom.edges_degenerate += s.edges_degenerate;
-                for (const auto &[rk, rv] : s.drop_reasons)
-                    fs.geom.drop_reasons[rk] += rv;
+                fs.geom.add(em.stats());
             }
         }
         if (any)
