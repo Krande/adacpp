@@ -881,6 +881,20 @@ inline std::string ifc_guid(uint64_t n) {
     return s;
 }
 
+// The number `ifc_guid` makes the k-th id of a solid from (its placements, a member's openings). Ids of one
+// kind have the range [base, end): 1000 numbers for each solid, and what doesn't fit there (k >= 1000, or a
+// solid whose numbers would pass `end`) is numbered from bit 63 on, which no other id reaches. Distinct for
+// solid < 2^30 and k < 2^32, whichever thread asks.
+inline constexpr uint64_t GUID_SOLIDS_END = 0xC0000000ull;   // the solids' and openings' own ids start at 0
+inline constexpr uint64_t GUID_OPENING_RELS = 0xC0000000ull; // IfcRelVoidsElement
+inline constexpr uint64_t GUID_MEMBER_RELS = 0xD0000000ull;  // MemberWriter's; the spatial tree's: 0xE0000000
+inline uint64_t guid_number(uint64_t solid, uint64_t k, uint64_t base = 0, uint64_t end = GUID_SOLIDS_END) {
+    const uint64_t n = base + solid * 1000u + k;
+    if (k < 1000u && n < end)
+        return n;
+    return (1ull << 63) | (base ? 1ull << 62 : 0) | (solid << 32) | k;
+}
+
 struct FileStats {
     long solids_in = 0, solids_out = 0;
     // Placed occurrences written (baked parts + mapped-instance references). Reported by the

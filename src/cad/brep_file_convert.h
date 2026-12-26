@@ -42,15 +42,15 @@ namespace adacpp::brep_convert {
 // running id for the serial path, or to the solid's disjoint id block for the parallel path). Shared
 // by both writers. Flat solids (transforms empty) -> one IfcBuildingElementProxy; instanced solids ->
 // one IfcRepresentationMap + one IfcMappedItem+IfcCartesianTransformationOperator3D+proxy per world
-// placement (geometry shared). Appends every proxy id to `proxies`. guid_seed must be unique per
-// solid (instances use guid_seed+k; reserve a gap > max instances). Returns how many placements are left out because
-// no operator holds them (sheared or flattened): the caller reports them.
+// placement (geometry shared). Appends every proxy id to `proxies`. guid_solid must be unique per
+// solid (guid_number: a flat solid has its id 0, placement k its id 1 + k). Returns how many placements are left out
+// because no operator holds them (sheared or flattened): the caller reports them.
 using IfcPath = std::vector<std::pair<int, std::string>>; // root-first (rep_id, product_name) levels
 // The drop reason emit_solid_ifc's callers count its refused placements under.
 inline constexpr const char *IFC_PLACEMENT_REFUSED = "placement:sheared-or-flattened";
 
 inline long emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, const adacpp::ngeom::NgeomRoot &root,
-                           long sid, uint64_t guid_seed, std::vector<long> &proxies,
+                           long sid, uint64_t guid_solid, std::vector<long> &proxies,
                            std::vector<IfcPath> *proxy_paths) {
     using namespace adacpp::ifc_emit;
     std::string rep_type = "AdvancedBrep";
@@ -89,8 +89,8 @@ inline long emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
         em.emit_entity(buf, "IfcShapeRepresentation(#6,'Body','" + rep_type + "',(#" + std::to_string(solid) + "))");
     if (root.transforms.empty()) {
         long pds = em.emit_entity(buf, "IfcProductDefinitionShape($,$,(#" + std::to_string(mrep) + "))");
-        long proxy = em.emit_entity(buf, "IfcBuildingElementProxy('" + ifc_guid(guid_seed) + "',$,'" + leaf_name(0) +
-                                             "',$,$,#11,#" + std::to_string(pds) + ",$,$)");
+        long proxy = em.emit_entity(buf, "IfcBuildingElementProxy('" + ifc_guid(guid_number(guid_solid, 0)) + "',$,'" +
+                                             leaf_name(0) + "',$,$,#11,#" + std::to_string(pds) + ",$,$)");
         record(proxy, 0);
         return 0;
     }
@@ -115,8 +115,9 @@ inline long emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
         long sr = em.emit_entity(buf, "IfcShapeRepresentation(#6,'Body','MappedRepresentation',(#" +
                                           std::to_string(mi) + "))");
         long pds = em.emit_entity(buf, "IfcProductDefinitionShape($,$,(#" + std::to_string(sr) + "))");
-        long proxy = em.emit_entity(buf, "IfcBuildingElementProxy('" + ifc_guid(guid_seed + 1 + k) + "',$,'" +
-                                             leaf_name(k) + "',$,$,#11,#" + std::to_string(pds) + ",$,$)");
+        long proxy =
+            em.emit_entity(buf, "IfcBuildingElementProxy('" + ifc_guid(guid_number(guid_solid, 1 + (uint64_t) k)) +
+                                    "',$,'" + leaf_name(k) + "',$,$,#11,#" + std::to_string(pds) + ",$,$)");
         record(proxy, k);
         ++k;
     }
@@ -277,7 +278,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
         ++fs.solids_in;
         prof.solid(root.faces.size());
         size_t before = proxies.size();
-        refused += emit_solid_ifc(em, buf, root, sid, (uint64_t) fs.solids_in * 1000u, proxies, &proxy_paths);
+        refused += emit_solid_ifc(em, buf, root, sid, (uint64_t) fs.solids_in, proxies, &proxy_paths);
         if (proxies.size() > before)
             ++fs.solids_out;
         r.clear_geom_cache();
