@@ -73,8 +73,14 @@ struct EmitStats {
     // sweeps written from station to station: IFC, one with no fixed reference (an IfcFacetedBrep); STEP,
     // one with a stretch that is no line, arc or spline (sweep_brep.h)
     long sweeps_faceted = 0;
-    long reasons = 0;                                   // all that drop_reasons counts, in one emitter
-    std::unordered_map<std::string, long> drop_reasons; // e.g. "surface:unknown", "loop:empty"
+    // What is missing from the file, by reason, e.g. "surface:unknown", "loop:empty"; `reasons` is their sum.
+    // Callers take any entry for geometry left behind, so nothing that is written belongs here.
+    long reasons = 0;
+    std::unordered_map<std::string, long> drop_reasons;
+    // STEP: face sets that are written but whose shells don't close, by what is wrong: "shell:open",
+    // "shell:edge-of-more-than-two-faces", "shell:faces-turned-against-each-other". Each one counts once, under
+    // the worst of them. No loss by itself: a face that is missing is in drop_reasons.
+    std::unordered_map<std::string, long> shell_notes;
     void drop(const std::string &why) {
         ++faces_dropped;
         ++reasons;
@@ -83,6 +89,20 @@ struct EmitStats {
     void skip(const std::string &why) { // a whole solid that isn't written, or lacks something
         ++reasons;
         ++drop_reasons[why];
+    }
+    void add(const EmitStats &o) {
+        faces_in += o.faces_in;
+        faces_out += o.faces_out;
+        faces_dropped += o.faces_dropped;
+        edges_analytic += o.edges_analytic;
+        edges_polyline_approx += o.edges_polyline_approx;
+        edges_degenerate += o.edges_degenerate;
+        sweeps_faceted += o.sweeps_faceted;
+        reasons += o.reasons;
+        for (const auto &[why, n] : o.drop_reasons)
+            drop_reasons[why] += n;
+        for (const auto &[what, n] : o.shell_notes)
+            shell_notes[what] += n;
     }
 };
 
