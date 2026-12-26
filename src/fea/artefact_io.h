@@ -23,6 +23,10 @@ namespace adacpp::fea {
 
 enum class BlobKind { AFBL, AFEL };
 
+// The most components a blob without rows may declare. Rows are bounded by the file that holds them, and with them
+// their components; without rows nothing else bounds what is sized by the count (the ranges of each component).
+inline constexpr uint64_t MAX_COMPONENTS_WITHOUT_ROWS = 65536;
+
 struct BlobHeader {
     BlobKind kind = BlobKind::AFBL;
     std::string name;
@@ -41,7 +45,8 @@ struct BlobHeader {
     uint64_t floats_per_step() const {
         return rows() * n_components;
     }
-    // Same blob, a different step count / name / component count (stride recomputed).
+    // Same blob, a different step count / component count (stride recomputed). Throws std::invalid_argument when
+    // the new sizes are not those of a blob.
     BlobHeader with_steps(uint64_t steps) const;
     BlobHeader with_components(uint64_t ncomp) const;
 };
@@ -58,7 +63,8 @@ std::vector<uint8_t> encode_header(const BlobHeader &h);
 // The header JSON alone (what adapy's json.dumps produced).
 std::string header_json(const BlobHeader &h);
 
-// Parse a 1024-byte prefix; throws std::runtime_error on a bad magic / version / JSON.
+// Parse a 1024-byte prefix; throws std::runtime_error on a bad magic / version / JSON, a key of the layout above
+// that is missing or of another type, and sizes whose product does not fit or is not stride_bytes.
 BlobHeader decode_header(const uint8_t *prefix, std::size_t len);
 BlobHeader read_header(const std::string &path);
 
@@ -83,10 +89,14 @@ public:
     const BlobHeader &header() const {
         return header_;
     }
+    // Throws unless the file holds the whole of step `step`: to call before sizing a buffer by the header.
+    void require_step(uint64_t step);
     // Reads step `step` into `out` (floats_per_step() floats). Throws on a short read / bad index.
     void read_step(uint64_t step, float *out);
 
 private:
+    uint64_t step_offset(uint64_t step) const;
+
     std::string path_;
     std::FILE *fh_ = nullptr;
     BlobHeader header_;

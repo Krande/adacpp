@@ -1406,8 +1406,23 @@ private:
             it.sweep = build_swept_disk(in);
         else if (in->type == "BOOLEAN_RESULT")
             it.boolean = build_boolean(in);
-        else if (in->type == "MANIFOLD_SOLID_BREP" && in->args.size() > 1 && in->args[1].is_ref())
-            shell_into(in->args[1].i, it.faces);
+        else if (in->type == "MANIFOLD_SOLID_BREP" || in->type == "BREP_WITH_VOIDS") {
+            std::vector<long> shells; // first, as shell_into may free `in`
+            if (in->args.size() > 1 && in->args[1].is_ref())
+                shells.push_back(in->args[1].i);
+            if (in->type == "BREP_WITH_VOIDS" && in->args.size() > 2 && in->args[2].kind == Kind::List)
+                for (const Value &v : in->args[2].items)
+                    if (v.is_ref())
+                        shells.push_back(v.i);
+            // shell_into ignores the flag of a void, so one given as .F. would add its volume: the operand is left out
+            for (const long shell : shells)
+                if (const Instance *sh = inst(shell); sh && sh->type == "ORIENTED_CLOSED_SHELL" &&
+                                                      sh->args.size() > 3 && sh->args[3].kind == Kind::Enum &&
+                                                      sh->args[3].s == "F")
+                    return it;
+            for (const long shell : shells)
+                shell_into(shell, it.faces);
+        }
         return it;
     }
     // BOOLEAN_RESULT('', operator, #first, #second) -> ng::BooleanN (null if an operand is unresolvable).

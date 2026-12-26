@@ -72,6 +72,36 @@ struct SweepBrep {
     const char *reason = nullptr; // why there is no solid (faces is empty)
 };
 
+// The faces that hang together through their edges, in the order of their first faces.
+inline std::vector<std::vector<int>> connected_faces(const SweepBrep &s) {
+    std::vector<int> root(s.faces.size()), first(s.edges.size(), -1), shell(s.faces.size(), -1);
+    auto find = [&](int f) {
+        while (root[f] != f)
+            f = root[f] = root[root[f]];
+        return f;
+    };
+    for (int f = 0; f < static_cast<int>(s.faces.size()); ++f) {
+        root[f] = f;
+        for (const auto &loop : s.faces[f].loops)
+            for (const auto &[edge, forward] : loop) {
+                if (first[edge] < 0)
+                    first[edge] = f;
+                const int a = find(first[edge]), b = find(f);
+                root[std::max(a, b)] = std::min(a, b);
+            }
+    }
+    std::vector<std::vector<int>> out;
+    for (int f = 0; f < static_cast<int>(s.faces.size()); ++f) {
+        const int r = find(f);
+        if (r == f) {
+            shell[f] = static_cast<int>(out.size());
+            out.emplace_back();
+        }
+        out[shell[r]].push_back(f);
+    }
+    return out;
+}
+
 namespace sweep_detail {
 
 using ngeom::Frame;
@@ -551,6 +581,11 @@ private:
             q.reserve(static_cast<size_t>(n));
             for (int k = 0; k < n; ++k)
                 q.push_back(ring_[p.j0 + k][i]);
+            double reach = 0;
+            for (const Vec3 &at : q)
+                reach = std::max(reach, (at - q[0]).norm());
+            if (reach <= tol_) // a corner on the axis of a turn stays where it is: no curve
+                return false;
             std::vector<double> turn(static_cast<size_t>(n), 0.0);
             for (int k = 1; k + 1 < n; ++k)
                 turn[k] = angle(q[k] - q[k - 1], q[k + 1] - q[k]);

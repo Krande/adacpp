@@ -23,6 +23,7 @@
 #include "../geom/neutral/ngeom_curves.h"
 #include "../geom/neutral/ngeom_surfaces.h"
 #include "../geom/neutral/ngeom_topology.h"
+#include "solid_transform.h"
 
 namespace adacpp::ifc_read {
 
@@ -885,6 +886,11 @@ public:
         face_seen_ = 0;
         solid_src_ = 0;
         mixed_ = false;
+        uses_.clear();
+        face_items_.clear();
+        mapped_path_.clear();
+        nested_mapped_ = 0;
+        mapped_over_ = false;
         const Instance *p = inst(pid);
         if (!p)
             return root;
@@ -947,6 +953,7 @@ public:
         // touched again; `p` is looked up anew below.
         for (long iid : item_ids)
             resolve_item(iid, root);
+        place_body(root);
         p = inst(pid);
         if (!p)
             return root;
@@ -1010,6 +1017,11 @@ public:
                 std::array<float, 16> host_inv = rigid_inverse(object_placement(ref_arg(*p, 5)));
                 SolidItemN acc = base;
                 int cuts = 0;
+                // The host's own mapped items: the cutter goes back through a single one, and the copies of
+                // several are placed and joined first, as each opening is somewhere else in each of them.
+                HostFrame host;
+                if (root.transforms.size() > 1 || (root.transforms.size() == 1 && !is_identity(root.transforms[0])))
+                    host = host_frame(pid, base, root.transforms, acc);
                 for (long opid : vit->second) {
                     const Instance *op = inst(opid);
                     if (!op) {
@@ -1024,23 +1036,25 @@ public:
                         lose(opid, "all but the first item of an opening");
                     // The opening's placement BEFORE its solid resolves: that may drop cache_ (see above).
                     const std::array<float, 16> op_place = object_placement(ref_arg(*op, 5));
+                    if (host.kind == HostFrame::Lost)
+                        continue;
+                    const std::array<float, 16> rel = mat_mul(host_inv, op_place);
+                    const Instance *item = inst(bid);
+                    if (host.kind == HostFrame::Through || (item && iequals(item->type, "IFCMAPPEDITEM"))) {
+                        cuts += cut_mapped_opening(opid, bid, solid_transform::widen(rel), host, acc);
+                        continue;
+                    }
                     const size_t told = loss_.calls;
                     SolidItemN cut = resolve_solid_item(bid);
                     if (!solid_ok(cut)) {
                         lose_unless(told, bid);
                         continue;
                     }
-                    std::array<float, 16> rel = mat_mul(host_inv, op_place);
                     if (!xform_solid_item(cut, rel)) {
                         lose(opid, "an opening made of faces");
                         continue;
                     }
-                    auto bn = std::make_shared<BooleanN>();
-                    bn->op = 0; // difference
-                    bn->a = acc;
-                    bn->b = cut;
-                    acc = SolidItemN{};
-                    acc.boolean = bn;
+                    acc = combine(0, std::move(acc), std::move(cut)); // difference
                     ++cuts;
                 }
                 if (cuts > 0) {
@@ -1049,6 +1063,8 @@ public:
                     root.revolve = nullptr;
                     root.sweep = nullptr;
                     root.boolean = acc.boolean;
+                    if (host.kind == HostFrame::Joined)
+                        root.transforms.clear(); // they are in the geometry now
                 }
             }
         }
@@ -1067,16 +1083,10 @@ public:
                         m = mat_mul(objp, m);
             }
         }
-        // A revolve/boolean under a non-rigid (scale/shear) instance distorts in a way the analytic
-        // forms can't carry -> drop it to OCC rather than emit wrong geometry.
-        if (root.revolve || root.boolean)
-            for (const auto &m : root.transforms)
-                if (!is_rigid(m)) {
-                    lose(0, "a revolved solid or a boolean under a scaled placement");
-                    root.revolve = nullptr;
-                    root.boolean = nullptr;
-                    break;
-                }
+        // Any other matrix is the consumers' to apply: a mesh takes it as it is, the STEP writer writes the
+        // solid's definition or its surfaces under it. One that flattens leaves no solid.
+        if (root.polylines.empty() && std::any_of(root.transforms.begin(), root.transforms.end(), may_flatten))
+            drop_flattened(root);
         if (!loss_.empty())
             root.recognized_empty = false; // nothing left, but not on purpose
         return root;
@@ -1723,8 +1733,21 @@ private:
     size_t face_lo_ = 0, face_hi_ = (size_t) -1, face_seen_ = 0; // set_face_window
     std::vector<long> recent_; // ids parsed while bounding is on, in order (iter_faces_bounded's marks)
     std::string pread_scratch_;
-    long solid_src_ = 0;                  // entity id of the one solid this product carries (mapped instances share it)
-    bool in_curve_item_ = false;          // resolving a curve that is itself an item: its losses are a curve's
+    long solid_src_ = 0;            // entity id of the one solid this product carries (mapped instances share it)
+    bool in_curve_item_ = false;    // resolving a curve that is itself an item: its losses are a curve's
+    std::vector<long> mapped_path_; // the mapped items being resolved, each inside the one before
+    size_t nested_mapped_ = 0;      // how many mapped items inside another this product has had resolved
+    bool mapped_over_ = false;      // ... which was more than it may have
+    // Where an item of the body stands: once for each time it is used, in the order they are resolved.
+    struct ItemUse {
+        enum Kind { Solid, Faces, Curve } kind = Solid;
+        bool placed = false; // by a mapped item; else `matrix` is the identity
+        long id = 0;
+        size_t from = 0, count = 0; // its faces in the root, stated by its first use
+        std::array<float, 16> matrix = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    };
+    std::vector<ItemUse> uses_;
+    std::set<long> face_items_;           // the items whose faces the root has: used again, only their placement is new
     bool mixed_ = false;                  // product has >1 distinct solid / mixes brep+procedural -> skip (OCC)
     ProductLoss loss_;                    // of the product being resolved
     std::vector<DroppedProduct> dropped_; // the first products resolve_product() withheld (report_dropped)
@@ -3380,11 +3403,13 @@ private:
             }
             if (items.empty())
                 lose_unreadable(id);
+            if (!enter_mapped(id, root.faces.size() * uses_.size() > MAX_NESTED_FACES))
+                return;
+            const size_t first = uses_.size();
             for (long iid : items)
                 resolve_item(iid, root); // appends the brep faces (shared geometry)
-            // transform operator -> a world-placement matrix appended to root.transforms.
-            std::array<float, 16> M = op_matrix(target);
-            root.transforms.push_back(M);
+            mapped_path_.pop_back();
+            place_uses(op_matrix(target), first);
             return;
         }
         // Curve-only body (alignment axis / reference curve / a bare curve rep item) -> a polyline
@@ -3397,14 +3422,19 @@ private:
             in_curve_item_ = true;
             std::vector<Vec3> pts = directrix_points(id);
             in_curve_item_ = false;
-            if (pts.size() >= 2)
+            if (pts.size() >= 2) {
                 root.polylines.push_back(std::move(pts));
-            else
+                uses_.push_back({ItemUse::Curve, false, id});
+            } else
                 root.recognized_empty = true; // recognized curve, but degenerate (e.g. zero-length segment)
             return;
         }
         if (is_annotation_type(in->type))
             return; // no part of the body
+        if (face_items_.count(id)) {
+            uses_.push_back({ItemUse::Faces, false, id});
+            return;
+        }
         const size_t told = loss_.calls;
         const size_t seen = face_seen_;
         in_curve_item_ = is_curve_type(in->type); // one this reader has no polyline for
@@ -3413,6 +3443,8 @@ private:
             // Nothing for this item: unsupported geometry, unless its faces are all outside the window.
             if (face_seen_ == seen || !face_windowed())
                 lose_unless(told, id);
+            else
+                use_faces(id, root.faces.size(), 0);
             in_curve_item_ = false;
             return;
         }
@@ -3421,6 +3453,7 @@ private:
                 mixed_ = true;
                 return;
             }
+            use_faces(id, root.faces.size(), it.faces.size());
             for (auto &f : it.faces) // brep faces concatenate across items
                 root.faces.push_back(f);
         } else if (claim_solid(root, id)) {
@@ -3428,7 +3461,9 @@ private:
             root.revolve = it.revolve;
             root.boolean = it.boolean;
             root.sweep = it.sweep;
+            uses_.push_back({ItemUse::Solid, false, id});
         } else if (it.sweep && !root.sweep) {
+            uses_.push_back({ItemUse::Solid, false, id});
             root.sweep = it.sweep; // what stays of a mixed product, in any order of its items
         }
     }
@@ -3447,6 +3482,12 @@ private:
     }
     static bool is_curve_type(std::string_view t) {
         static const char *kinds[] = {"IFCLINE",
+                                      "IFCPOLYLINE",
+                                      "IFCINDEXEDPOLYCURVE",
+                                      "IFCCOMPOSITECURVE",
+                                      "IFCCURVESEGMENT",
+                                      "IFCGRADIENTCURVE",
+                                      "IFCSEGMENTEDREFERENCECURVE",
                                       "IFCCIRCLE",
                                       "IFCELLIPSE",
                                       "IFCTRIMMEDCURVE",
@@ -3463,8 +3504,8 @@ private:
         return false;
     }
     // IfcCartesianTransformationOperator3D(Axis1,Axis2,LocalOrigin,Scale,Axis3[,Scale2,Scale3])
-    // -> column-major glTF M. Scale (arg3) scales all axes; the 3DNonUniform subtype adds Scale2(arg5),
-    // Scale3(arg6) so the axes scale independently. Default scale 1.
+    // -> column-major glTF M. Scale (arg3, default 1) scales all axes; the 3DNonUniform subtype adds
+    // Scale2(arg5), Scale3(arg6) so the axes scale independently, each Scale where it isn't given.
     std::array<float, 16> op_matrix(long id) {
         std::array<float, 16> M = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
         const Instance *in = inst(id);
@@ -3493,8 +3534,8 @@ private:
         };
         double s1 = scale_at(3, 1.0), s2 = s1, s3 = s1;
         if (iequals(in->type, "IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM")) {
-            s2 = scale_at(5, 1.0);
-            s3 = scale_at(6, 1.0);
+            s2 = scale_at(5, s1);
+            s3 = scale_at(6, s1);
         }
         ax = ax * s1;
         ay = ay * s2;
@@ -3572,6 +3613,247 @@ private:
             return xform_solid_item(it.boolean->a, M) && xform_solid_item(it.boolean->b, M);
         return false; // face-set operand — no single frame; skip this cut
     }
+    using Mat4 = ifc_transform::Mat4;
+    static constexpr std::array<float, 16> IDENTITY = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    static constexpr size_t MAX_MAPPED_DEPTH = 64;
+    // Of one product. Items that hold two others each double at every level, so a small file can ask for any number.
+    static constexpr size_t MAX_NESTED_MAPPED = 250'000, MAX_NESTED_FACES = 5'000'000;
+    // Of one opening: the time of the mesh boolean grows with the square of it.
+    static constexpr size_t MAX_NESTED_CUTTERS = 20'000;
+
+    // Put a mapped item on the path, which its caller takes it off again. False, with the reason recorded, when it
+    // is on it already or the limits are reached. `full`: what they have brought so far is as much as it may be.
+    bool enter_mapped(long id, bool full) {
+        const char *why = nullptr;
+        if (std::find(mapped_path_.begin(), mapped_path_.end(), id) != mapped_path_.end())
+            why = "a mapped item that contains itself";
+        else if (mapped_path_.size() >= MAX_MAPPED_DEPTH)
+            why = "mapped items nested too deeply";
+        else if (!mapped_path_.empty() && (mapped_over_ || ++nested_mapped_ > MAX_NESTED_MAPPED || full)) {
+            why = "too many mapped items inside others";
+            mapped_over_ = true;
+        }
+        if (why)
+            lose(id, why);
+        else
+            mapped_path_.push_back(id);
+        return !why;
+    }
+    static void clear_body(NgeomRoot &root) {
+        root.faces.clear();
+        root.extrusion = nullptr;
+        root.revolve = nullptr;
+        root.sweep = nullptr;
+        root.boolean = nullptr;
+        root.polylines.clear();
+        root.transforms.clear();
+    }
+    void use_faces(long id, size_t from, size_t count) {
+        face_items_.insert(id);
+        uses_.push_back({ItemUse::Faces, false, id, from, count});
+    }
+    // The items used since `first` are those of one mapped item: put them under its matrix.
+    void place_uses(const std::array<float, 16> &m, size_t first) {
+        for (size_t k = first; k < uses_.size(); ++k) {
+            uses_[k].matrix = uses_[k].placed ? mat_mul(m, uses_[k].matrix) : m;
+            uses_[k].placed = true;
+        }
+    }
+    // The placements of the root, from those of its items.
+    void place_body(NgeomRoot &root) {
+        if (mapped_over_) { // any part of it would be an arbitrary one
+            clear_body(root);
+            return;
+        }
+        const auto is_faces = [](const ItemUse &u) { return u.kind == ItemUse::Faces; };
+        const ItemUse::Kind kind = root.extrusion || root.revolve || root.sweep || root.boolean ? ItemUse::Solid
+                                   : std::any_of(uses_.begin(), uses_.end(), is_faces)          ? ItemUse::Faces
+                                                                                                : ItemUse::Curve;
+        // An item that is not placed stands where it is, beside its placed copies. Not a curve, nor a solid of a mixed
+        // product: what stays of that may be another one.
+        const bool placed_only = kind == ItemUse::Curve || mixed_;
+        std::erase_if(uses_, [&](const ItemUse &u) { return u.kind != kind || (placed_only && !u.placed); });
+        if (std::none_of(uses_.begin(), uses_.end(), [](const ItemUse &u) { return u.placed; }))
+            return;
+        if (kind != ItemUse::Curve &&
+            std::any_of(uses_.begin(), uses_.end(), [](const ItemUse &u) { return may_flatten(u.matrix); }))
+            drop_flattened_uses(root);
+        if (kind == ItemUse::Faces && !share_placements()) {
+            lose(0, "bodies of faces that are not all placed alike");
+            clear_body(root);
+            return;
+        }
+        root.transforms.reserve(uses_.size());
+        for (const ItemUse &u : uses_)
+            if (kind != ItemUse::Curve || root.transforms.empty() || root.transforms.back() != u.matrix)
+                root.transforms.push_back(u.matrix); // the curves of one mapped item have one
+    }
+    // A root gives all of its faces every one of its placements. Leaves each placement once in uses_ where the items
+    // are different ones; false when they don't have the same.
+    bool share_placements() {
+        const auto differs = [&](auto ItemUse::*part) {
+            return std::any_of(uses_.begin(), uses_.end(),
+                               [&](const ItemUse &u) { return u.*part != uses_.front().*part; });
+        };
+        if (!differs(&ItemUse::id))
+            return true;
+        if (!differs(&ItemUse::matrix)) {
+            uses_.resize(1);
+            return true;
+        }
+        return share_several();
+    }
+    [[gnu::noinline, gnu::cold]] bool share_several() {
+        std::map<long, std::set<std::array<float, 16>>> places;
+        for (const ItemUse &u : uses_)
+            places[u.id].insert(u.matrix);
+        const auto &all = places.begin()->second;
+        for (const auto &[id, own] : places)
+            if (own != all)
+                return false;
+        uses_.clear();
+        for (const std::array<float, 16> &m : all)
+            uses_.push_back({ItemUse::Faces, true, 0, 0, 0, m});
+        return true;
+    }
+    static bool flattens(const std::array<float, 16> &m) {
+        return ifc_transform::split(solid_transform::widen(m)).fit == ifc_transform::Fit::Degenerate;
+    }
+    // Whether to ask flattens(): true for every matrix that split() calls degenerate, by a wide margin. The determinant
+    // over the lengths of the columns is the product of the two sines that split() wants above 1e-9.
+    static bool may_flatten(const std::array<float, 16> &m) {
+        const Vec3 x{m[0], m[1], m[2]}, y{m[4], m[5], m[6]}, z{m[8], m[9], m[10]};
+        const double volume = x.cross(y).dot(z), xx = x.dot(x), yy = y.dot(y), zz = z.dot(z);
+        return !(volume * volume > 1e-12 * xx * yy * zz && std::min({xx, yy, zz}) > 1e-20 &&
+                 std::isfinite(double(m[12]) + m[13] + m[14]));
+    }
+    // The flattened uses, and the faces of an item that has no other.
+    [[gnu::noinline, gnu::cold]] void drop_flattened_uses(NgeomRoot &root) {
+        const std::vector<ItemUse> all = uses_;
+        if (!std::erase_if(uses_, [](const ItemUse &u) { return flattens(u.matrix); }))
+            return;
+        lose(0, "a body flattened by its placement");
+        if (uses_.empty()) {
+            clear_body(root);
+            return;
+        }
+        std::set<long> kept;
+        for (const ItemUse &u : uses_)
+            kept.insert(u.id);
+        std::vector<std::shared_ptr<FaceSurfaceN>> faces;
+        for (const ItemUse &u : all)
+            if (kept.count(u.id))
+                faces.insert(faces.end(), root.faces.begin() + u.from, root.faces.begin() + u.from + u.count);
+        root.faces = std::move(faces);
+    }
+    [[gnu::noinline, gnu::cold]] void drop_flattened(NgeomRoot &root) {
+        if (!std::erase_if(root.transforms, flattens))
+            return;
+        lose(0, "a body flattened by its placement");
+        if (root.transforms.empty())
+            clear_body(root);
+    }
+    // How the openings of a body with mapped items of its own are cut. Through: `back` takes a cutter to the frame
+    // the body is in. Joined: the copies are placed and joined first, as each opening is somewhere else in each.
+    struct HostFrame {
+        enum Kind { Plain, Through, Joined, Lost } kind = Plain;
+        Mat4 back = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    };
+    [[gnu::noinline, gnu::cold]] HostFrame host_frame(long pid, const SolidItemN &base,
+                                                      const std::vector<std::array<float, 16>> &placements,
+                                                      SolidItemN &acc) {
+        HostFrame h;
+        if (placements.size() > 1) {
+            h.kind = join_copies(base, placements, acc) ? HostFrame::Joined : HostFrame::Lost;
+            if (h.kind == HostFrame::Lost)
+                lose(pid, "the openings of a body of faces placed several times");
+        } else {
+            h.kind = HostFrame::Through;
+            h.back = solid_transform::inverse(solid_transform::widen(placements[0]));
+        }
+        return h;
+    }
+    // Take the solids of an opening's item out of `acc`. False when there are none.
+    [[gnu::noinline, gnu::cold]] bool cut_mapped_opening(long opid, long item, const Mat4 &rel, const HostFrame &host,
+                                                         SolidItemN &acc) {
+        std::vector<PlacedItem> solids;
+        const size_t before = loss_.calls;
+        place_items(item, solid_transform::multiply(host.back, rel), solids);
+        if (mapped_over_)
+            return false;
+        if (solids.empty()) // nothing in it is a body
+            lose_unless(before, item);
+        std::vector<SolidItemN> cutters;
+        for (const PlacedItem &s : solids) {
+            const size_t told = loss_.calls;
+            const SolidItemN cut = resolve_solid_item(s.id);
+            SolidItemN placed;
+            if (!solid_ok(cut)) {
+                lose_unless(told, s.id);
+            } else if (solid_transform::transform(cut, s.matrix, placed)) {
+                cutters.push_back(std::move(placed));
+            } else {
+                const bool flat = ifc_transform::split(s.matrix).fit == ifc_transform::Fit::Degenerate;
+                lose(opid, flat ? "an opening flattened by its placement" : "an opening made of faces");
+            }
+        }
+        if (cutters.empty())
+            return false;
+        acc = combine(0, std::move(acc), join(std::move(cutters))); // difference
+        return true;
+    }
+    // An item of an opening, and where the mapped items round it place it.
+    struct PlacedItem {
+        long id = 0;
+        Mat4 matrix{};
+    };
+    // `id` itself, or the items a mapped item stands for, through any number of them.
+    void place_items(long id, const Mat4 &m, std::vector<PlacedItem> &out) {
+        const Instance *in = inst(id);
+        if (!in || !iequals(in->type, "IFCMAPPEDITEM")) {
+            if (mapped_path_.empty() || !in || !(is_annotation_type(in->type) || is_curve_type(in->type)))
+                out.push_back({id, m});
+            return;
+        }
+        const Instance *rm = inst(ref_arg(*in, 0));
+        const Instance *sr = rm && rm->args.size() > 1 ? inst(ref_arg(*rm, 1)) : nullptr;
+        if (!sr || sr->args.size() < 4 || !sr->args[3].is_list() || sr->args[3].items.empty()) {
+            lose_unreadable(id);
+            return;
+        }
+        if (!enter_mapped(id, out.size() >= MAX_NESTED_CUTTERS))
+            return;
+        const Mat4 placed = solid_transform::multiply(m, solid_transform::widen(op_matrix(ref_arg(*in, 1))));
+        for (const Value &it : sr->args[3].items)
+            if (it.is_ref())
+                place_items(it.i, placed, out);
+        mapped_path_.pop_back();
+    }
+    static SolidItemN combine(int op, SolidItemN a, SolidItemN b) {
+        SolidItemN out;
+        out.boolean = std::make_shared<BooleanN>();
+        out.boolean->op = op;
+        out.boolean->a = std::move(a);
+        out.boolean->b = std::move(b);
+        return out;
+    }
+    static SolidItemN join(std::vector<SolidItemN> solids) {
+        for (; solids.size() > 1; solids.resize((solids.size() + 1) / 2)) // in pairs: a chain nests too deep
+            for (size_t k = 0; k < solids.size(); k += 2)
+                solids[k / 2] = k + 1 < solids.size() ? combine(1, std::move(solids[k]), std::move(solids[k + 1]))
+                                                      : std::move(solids[k]);
+        return std::move(solids[0]);
+    }
+    // The union of `it` under each of the matrices. False when it can't be placed.
+    static bool join_copies(const SolidItemN &it, const std::vector<std::array<float, 16>> &placements,
+                            SolidItemN &out) {
+        std::vector<SolidItemN> copies(placements.size());
+        for (size_t k = 0; k < copies.size(); ++k)
+            if (!solid_transform::transform(it, solid_transform::widen(placements[k]), copies[k]))
+                return false;
+        out = join(std::move(copies));
+        return true;
+    }
     // A resolved root's geometry as a boolean operand (share the shared_ptrs — the caller replaces root).
     static SolidItemN root_to_solid(const NgeomRoot &r) {
         SolidItemN s;
@@ -3615,13 +3897,6 @@ private:
             if (std::abs(M[i] - I[i]) > 1e-9f)
                 return false;
         return true;
-    }
-    // Orthonormal 3x3 (rotation only, no scale/shear) — column-major glTF columns are unit length.
-    static bool is_rigid(const std::array<float, 16> &M) {
-        double c0 = std::sqrt((double) M[0] * M[0] + (double) M[1] * M[1] + (double) M[2] * M[2]);
-        double c1 = std::sqrt((double) M[4] * M[4] + (double) M[5] * M[5] + (double) M[6] * M[6]);
-        double c2 = std::sqrt((double) M[8] * M[8] + (double) M[9] * M[9] + (double) M[10] * M[10]);
-        return std::abs(c0 - 1) < 1e-4 && std::abs(c1 - 1) < 1e-4 && std::abs(c2 - 1) < 1e-4;
     }
     // IfcAxis2Placement3D -> column-major glTF matrix.
     std::array<float, 16> axis2_mat(long id) {
