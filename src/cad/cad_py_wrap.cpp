@@ -285,6 +285,17 @@ struct ImprintResult {
     std::vector<int> free_edges;
 };
 
+// `shape`, for a function (`what`) that needs one. A handle can be empty: OCCT returns a null shape where a
+// boolean has no result, such as a solid minus a face. Asking a null shape for its type reads through a null
+// pointer. `index` is the position of the shape when the function takes a list.
+const TopoDS_Shape &require_shape(const TopoDS_Shape &shape, const char *what,
+                                  std::optional<size_t> index = std::nullopt) {
+    if (shape.IsNull())
+        throw std::runtime_error(std::string(what) + ": ShapeHandle is null" +
+                                 (index ? " at index " + std::to_string(*index) : std::string()));
+    return shape;
+}
+
 // ----------------------------------------------------------------------------
 // Primitive factories — single OCCT-backed code path on native + wasm
 // ----------------------------------------------------------------------------
@@ -408,10 +419,7 @@ static void append_shape_triangles(const TopoDS_Shape &shape_in, double linear_d
 }
 
 Mesh tessellate_impl(const ShapeHandle &sh, double linear_deflection) {
-    const TopoDS_Shape &shape = sh.topods();
-    if (shape.IsNull()) {
-        throw std::runtime_error("tessellate: ShapeHandle is null");
-    }
+    const TopoDS_Shape &shape = require_shape(sh.topods(), "tessellate");
     std::vector<float> positions;
     std::vector<uint32_t> indices;
     append_shape_triangles(shape, linear_deflection, positions, indices);
@@ -1198,10 +1206,7 @@ ShapeHandle from_topods_pointer_impl(uintptr_t ptr) {
 // Bnd_Box::Get and as adapy.occ.utils.get_boundingbox, so this slots in as
 // a drop-in replacement for callers using either side.
 std::array<double, 6> bbox_impl(const ShapeHandle &sh, bool optimal = true) {
-    const TopoDS_Shape &shape = sh.topods();
-    if (shape.IsNull()) {
-        throw std::runtime_error("bbox: ShapeHandle is null");
-    }
+    const TopoDS_Shape &shape = require_shape(sh.topods(), "bbox");
     Bnd_Box bb;
     if (optimal) {
         // AddOptimal uses geometric extents (BSpline/B-rep aware) for a tight
@@ -1241,10 +1246,7 @@ std::array<double, 6> bbox_impl(const ShapeHandle &sh, bool optimal = true) {
 // half-sizes; the orientation axes are not exposed (callers reconstruct an
 // axis-aligned span from centre +/- half-size, matching the adapy walls path).
 std::pair<std::array<double, 3>, std::array<double, 3>> obb_impl(const ShapeHandle &sh) {
-    const TopoDS_Shape &shape = sh.topods();
-    if (shape.IsNull()) {
-        throw std::runtime_error("obb: ShapeHandle is null");
-    }
+    const TopoDS_Shape &shape = require_shape(sh.topods(), "obb");
     Bnd_OBB obb;
     BRepBndLib::AddOBB(shape, obb,
                        /*useTriangulation=*/Standard_True,
@@ -1542,10 +1544,7 @@ nb::bytes step_bytes_to_glb_bytes_impl(nb::bytes data, double linear_deflection,
 }
 
 nb::bytes write_glb_bytes_impl(const ShapeHandle &sh, double linear_deflection) {
-    const TopoDS_Shape &shape = sh.topods();
-    if (shape.IsNull()) {
-        throw std::runtime_error("write_glb_bytes: ShapeHandle is null");
-    }
+    const TopoDS_Shape &shape = require_shape(sh.topods(), "write_glb_bytes");
     if (linear_deflection <= 0.0)
         linear_deflection = 0.1;
 
@@ -1669,7 +1668,7 @@ double area_impl(const ShapeHandle &sh) {
 // "vertex"/"compound"/"compsolid"). Lets tests classify a built shape without
 // isinstance(TopoDS_Solid/Face/Compound) against pythonocc types.
 std::string shape_type_impl(const ShapeHandle &sh) {
-    switch (sh.topods().ShapeType()) {
+    switch (require_shape(sh.topods(), "shape_type").ShapeType()) {
     case TopAbs_COMPOUND:
         return "compound";
     case TopAbs_COMPSOLID:
@@ -1696,7 +1695,7 @@ std::string shape_type_impl(const ShapeHandle &sh) {
 // face found is used. Replaces BRep_Tool::Surface(face)->DynamicType()->Name()
 // / IsKind(Geom_BSplineSurface) introspection in tests.
 std::string face_surface_type_impl(const ShapeHandle &sh) {
-    const TopoDS_Shape &s = sh.topods();
+    const TopoDS_Shape &s = require_shape(sh.topods(), "face_surface_type");
     TopoDS_Face face;
     if (s.ShapeType() == TopAbs_FACE) {
         face = TopoDS::Face(s);
@@ -1739,7 +1738,7 @@ std::string face_surface_type_impl(const ShapeHandle &sh) {
 // surface, fits a plane) so only the genuinely-ruled corner-transition panels
 // come back non-planar. Mirrors adapy's OccBackend.is_planar_face.
 bool is_planar_face_impl(const ShapeHandle &sh, double tol) {
-    const TopoDS_Shape &s = sh.topods();
+    const TopoDS_Shape &s = require_shape(sh.topods(), "is_planar_face");
     TopoDS_Face face;
     if (s.ShapeType() == TopAbs_FACE) {
         face = TopoDS::Face(s);
@@ -1825,10 +1824,11 @@ std::vector<std::array<double, 3>> vertex_points_impl(const ShapeHandle &sh) {
 
 // The single edge `sh` is or holds; raises if it holds none or several.
 static TopoDS_Edge single_edge(const ShapeHandle &sh, const char *what) {
-    if (sh.topods().ShapeType() == TopAbs_EDGE)
-        return TopoDS::Edge(sh.topods());
+    const TopoDS_Shape &s = require_shape(sh.topods(), what);
+    if (s.ShapeType() == TopAbs_EDGE)
+        return TopoDS::Edge(s);
     TopTools_IndexedMapOfShape emap;
-    TopExp::MapShapes(sh.topods(), TopAbs_EDGE, emap);
+    TopExp::MapShapes(s, TopAbs_EDGE, emap);
     if (emap.Extent() != 1)
         throw std::invalid_argument(std::string(what) + ": expected one edge, the shape holds " +
                                     std::to_string(emap.Extent()));
@@ -2678,8 +2678,8 @@ std::vector<ShapeHandle> free_faces_impl(const std::vector<ShapeHandle> &solids)
     BRep_Builder bld;
     TopoDS_Compound comp;
     bld.MakeCompound(comp);
-    for (const auto &s : solids)
-        bld.Add(comp, s.topods());
+    for (size_t i = 0; i < solids.size(); ++i)
+        bld.Add(comp, require_shape(solids[i].topods(), "free_faces", i));
     TopTools_IndexedDataMapOfShapeListOfShape amap;
     TopExp::MapShapesAndAncestors(comp, TopAbs_FACE, TopAbs_SOLID, amap);
     std::vector<ShapeHandle> out;
@@ -2708,7 +2708,7 @@ int point_in_solid_impl(const ShapeHandle &solid, const std::array<double, 3> &p
 }
 
 std::array<double, 3> center_of_mass_impl(const ShapeHandle &sh) {
-    const TopoDS_Shape &s = sh.topods();
+    const TopoDS_Shape &s = require_shape(sh.topods(), "center_of_mass");
     GProp_GProps props;
     const TopAbs_ShapeEnum st = s.ShapeType();
     if (st == TopAbs_SOLID || st == TopAbs_COMPSOLID || st == TopAbs_COMPOUND)
@@ -2748,7 +2748,7 @@ ShapeHandle unify_coplanar_faces_impl(const ShapeHandle &sh) {
 }
 
 std::vector<std::array<double, 3>> wire_points_impl(const ShapeHandle &sh) {
-    const TopoDS_Shape &s = sh.topods();
+    const TopoDS_Shape &s = require_shape(sh.topods(), "wire_points");
     TopoDS_Wire wire;
     if (s.ShapeType() == TopAbs_FACE)
         wire = BRepTools::OuterWire(TopoDS::Face(s));
@@ -3559,7 +3559,7 @@ PcurveData extract_pcurve(const TopoDS_Edge &edge, const TopoDS_Face &face) {
 // (+ get_bsplinesurface_with_knots / get_wires_from_face). Lets the SAT/STEP
 // face→AdvancedFace round-trip run on adacpp with no pythonocc.
 AdvancedFaceData face_to_advanced_face_impl(const ShapeHandle &sh) {
-    const TopoDS_Shape &s = sh.topods();
+    const TopoDS_Shape &s = require_shape(sh.topods(), "face_to_advanced_face");
     TopoDS_Face face;
     if (s.ShapeType() == TopAbs_FACE) {
         face = TopoDS::Face(s);
@@ -8115,8 +8115,14 @@ void cad_module(nb::module_ &m) {
                        "touch a cell and its face neighbours only (no global model).")
             .def(nb::init<>())
             .def_static("from_brep", &PS::from_brep, "text"_a, "Cells = the solids of the BREP, ids 1.. in order.")
-            .def("to_brep", &PS::to_brep, "order"_a = std::vector<int>{},
-                 "BREP text of the cells in `order` (all, in id order, when empty).")
+            .def(
+                "to_brep",
+                [](const PS &s, const std::vector<int> &order) {
+                    for (int id : order.empty() ? s.ids() : order)
+                        require_shape(s.get(id), "PlateState.to_brep");
+                    return s.to_brep(order);
+                },
+                "order"_a = std::vector<int>{}, "BREP text of the cells in `order` (all, in id order, when empty).")
             .def_rw("closed_check", &PS::closed_check, "Split trials also refuse pieces with an open shell.")
             .def_rw(
                 "exact_trial", &PS::exact_trial,
@@ -8127,7 +8133,9 @@ void cad_module(nb::module_ &m) {
             .def("has", &PS::has, "id"_a)
             .def("volume", &PS::volume, "id"_a)
             .def(
-                "centroid", [](const PS &s, int id) { return pc::centroid_of(s.get(id)); }, "id"_a)
+                "centroid",
+                [](const PS &s, int id) { return pc::centroid_of(require_shape(s.get(id), "PlateState.centroid")); },
+                "id"_a)
             .def(
                 "bbox", [](const PS &s, int id) { return pc::bbox_of(s.get(id)); }, "id"_a)
             .def("face_neighbours", &PS::face_neighbours, "id"_a)
@@ -8313,7 +8321,10 @@ void cad_module(nb::module_ &m) {
             "(a copy with the tolerances recomputed from the geometry, whether that copy is valid): every tolerance "
             "is set to `tmin`, then the edges, vertices and faces get what they need. Left-over tolerances of fuzzy "
             "booleans make later booleans lose pieces silently.");
-        m.def("shape_centroid", [](const ShapeHandle &h) { return pc::centroid_of(h.topods()); }, "shape"_a);
+        m.def(
+            "shape_centroid",
+            [](const ShapeHandle &h) { return pc::centroid_of(require_shape(h.topods(), "shape_centroid")); },
+            "shape"_a);
         m.def(
             "shapes_from_brep",
             [](const std::string &text) {
