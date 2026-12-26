@@ -26,6 +26,7 @@
 
 #include "json_write.h"
 
+#include "ngeom_math.h"    // mirrors
 #include "ngeom_meshopt.h" // EXT_meshopt_compression codecs (vendored meshoptimizer)
 
 namespace adacpp::glb {
@@ -582,8 +583,9 @@ inline bool write_glb(const std::string &path, const std::vector<GlbSolid> &soli
                     m.hi[k] = std::max(m.hi[k], o[k]);
                 }
             }
-            for (uint32_t ix : s.indices) {
-                uint32_t v = base + ix;
+            const bool turn = ngeom::mirrors(M);
+            for (size_t i = 0; i < s.indices.size(); ++i) {
+                uint32_t v = base + s.indices[ngeom::turned_corner(i, turn)];
                 m.idx.push_back(v);
                 m.idx_max = std::max(m.idx_max, v);
             }
@@ -729,8 +731,9 @@ public:
                 }
                 ++m.vert_count;
             }
-            for (uint32_t ix : s.indices) {
-                uint32_t v = base + ix;
+            const bool turn = ngeom::mirrors(M);
+            for (size_t i = 0; i < s.indices.size(); ++i) {
+                uint32_t v = base + s.indices[ngeom::turned_corner(i, turn)];
                 append(m, key, /*is_pos=*/false, reinterpret_cast<const char *>(&v), 4);
                 m.idx_max = std::max(m.idx_max, v);
                 ++m.index_count;
