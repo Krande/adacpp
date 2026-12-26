@@ -392,9 +392,11 @@ def test_the_ifc_file_is_valid(tmp_path):
 def unwritable():
     """Records with no form in either format, and the reason to count."""
     g, h, k = Ngeom(), Ngeom(), Ngeom()
-    line = h.add(EXTRUDED_SOLID, struct.pack("<ii4d", h.profile([h.poly_bound([(0, 0), (1, 0)])]), 0, 0, 0, 1.0, 1.0))
+    flat = h.profile([h.poly_bound([(0, 0), (1, 0)])])
+    line = h.add(EXTRUDED_SOLID, struct.pack("<ii4d", flat, h.placement3(), 0, 0, 1.0, 1.0))
+    no_faces = g.add(CONNECTED_FACE_SET, struct.pack("<i", 0))
     return {
-        "boolean:operand-not-written": g.blob(boolean(g, "difference", box(g), g.placement3())),
+        "boolean:operand-not-written": g.blob(boolean(g, "difference", box(g), no_faces)),
         "extrusion:degenerate-profile": h.blob(line),
         "sweep:too-few-stations": k.blob(k.sweep(k.profile([k.circle_bound(1)]), PATH[:1], [(1, 0, 0)], [(0, 1, 0)])),
     }
