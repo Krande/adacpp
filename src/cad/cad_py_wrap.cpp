@@ -481,9 +481,11 @@ Mesh tessellate_stream_impl(nb::object buffer, const std::string &pipeline, doub
     NgeomDoc doc;
     try {
         doc = decode(static_cast<const uint8_t *>(view.buf), (size_t) view.len);
-    } catch (const std::exception &) {
+    } catch (const std::exception &e) {
         PyBuffer_Release(&view);
-        return Mesh(0, {}, {}); // malformed buffer -> empty mesh
+        // Callers count on the empty mesh; the reason tells it from an empty model.
+        std::fprintf(stderr, "[NGEOM-REFUSED] tessellate_stream returns an empty mesh: %s\n", e.what());
+        return Mesh(0, {}, {});
     }
     PyBuffer_Release(&view); // decode copies what it keeps; the view is no longer needed
 

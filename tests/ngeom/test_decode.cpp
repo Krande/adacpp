@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -343,11 +344,179 @@ static void test_bulk_arrays_roundtrip() {
     CHECK(poly_ok, "20-pt poly-loop matches (vec3s bulk read)");
 }
 
+// --- damaged buffers: each is refused, and the error names the record, its tag and what is wrong ---
+
+// The payload of a record, value by value.
+struct Pay {
+    std::vector<uint8_t> b;
+    Pay &i(std::initializer_list<int32_t> vs) {
+        for (int32_t v : vs)
+            Enc::put_i32(b, v);
+        return *this;
+    }
+    Pay &f(std::initializer_list<double> vs) {
+        for (double v : vs)
+            Enc::put_f64(b, v);
+        return *this;
+    }
+};
+
+static void refused(const std::vector<uint8_t> &buf, const std::string &reason) {
+    std::string got = "no error";
+    try {
+        decode(buf.data(), buf.size());
+    } catch (const std::exception &e) {
+        got = e.what();
+    }
+    if (got.rfind("NGEOM: ", 0) != 0 || got.find(reason) == std::string::npos) {
+        std::printf("FAIL: expected \"%s\", got \"%s\"\n", reason.c_str(), got.c_str());
+        ++g_fail;
+    }
+}
+// `payload` as a record behind 0 (placement), 1 (plane), 2 (poly loop), 3 (bound), 4 (face), 5 (line).
+static Enc six_records() {
+    Enc e;
+    e.record(tag::PLACEMENT3, Pay().f({0, 0, 0, 0, 0, 1, 1, 0, 0}).b);
+    e.record(tag::PLANE, Pay().i({0}).b);
+    e.record(tag::POLY_LOOP, Pay().i({3}).f({0, 0, 0, 1, 0, 0, 0, 1, 0}).b);
+    e.record(tag::FACE_BOUND, Pay().i({2, 1}).b);
+    e.record(tag::FACE_SURFACE, Pay().i({1, 1, 1, 3}).b);
+    e.record(tag::LINE, Pay().f({0, 0, 0, 1, 0, 0}).b);
+    return e;
+}
+static std::vector<uint8_t> behind(int t, const Pay &payload) {
+    Enc e = six_records();
+    e.record(t, payload.b);
+    return e.finish({{4, "r"}});
+}
+
+static void test_wrong_references() {
+    // every kind of reference, given an earlier record of another kind
+    const std::string at = "record 6 (tag ";
+    refused(behind(tag::PLANE, Pay().i({5})), at + "40): refers to record 5 (tag 10), which is not a placement");
+    refused(behind(tag::CIRCLE, Pay().i({1}).f({1})), at + "20): refers to record 1 (tag 40)");
+    refused(behind(tag::TRIMMED_CURVE, Pay().i({4}).f({0, 1}).i({1, 0})), "(tag 65), which is not a curve");
+    refused(behind(tag::COMPOSITE_CURVE, Pay().i({1, 0, 1})), "(tag 1), which is not a curve");
+    refused(behind(tag::SURF_LIN_EXTRUSION, Pay().i({1, -1}).f({0, 0, 1, 1})), "(tag 40), which is not a curve");
+    refused(behind(tag::EDGE_CURVE, Pay().f({0, 0, 0, 1, 0, 0}).i({1, 1})), "(tag 40), which is not a curve");
+    refused(behind(tag::ORIENTED_EDGE, Pay().i({5, 1, 0, 0})), "(tag 10), which is not an edge curve");
+    refused(behind(tag::EDGE_LOOP, Pay().i({1, 5})), "(tag 10), which is not an oriented edge");
+    refused(behind(tag::FACE_BOUND, Pay().i({4, 1})), "(tag 65), which is not a loop");
+    refused(behind(tag::FACE_SURFACE, Pay().i({5, 1, 1, 3})), "(tag 10), which is not a surface");
+    refused(behind(tag::FACE_SURFACE, Pay().i({1, 1, 1, 2})), "(tag 63), which is not a face bound");
+    refused(behind(tag::CONNECTED_FACE_SET, Pay().i({2, 4, 1})), "(tag 40), which is not a face");
+    refused(behind(tag::EXTRUDED_AREA_SOLID, Pay().i({3, 0}).f({0, 0, 1, 1})), "(tag 64), which is not a face");
+    refused(behind(tag::BOOLEAN_RESULT, Pay().i({0, 4, 1})), "(tag 40), which is not a solid or a shell");
+    // a record that isn't read yet: itself, a later one, one past the end; and none where one is needed
+    refused(behind(tag::BOOLEAN_RESULT, Pay().i({0, 6, 4})), at + "52): refers to record 6, not one of the 6");
+    refused(behind(tag::TRIMMED_CURVE, Pay().i({7}).f({0, 1}).i({1, 0})), "refers to record 7, not one of the 6");
+    refused(behind(tag::FACE_SURFACE, Pay().i({-1, 1, 0})), "refers to record -1, not one of the 6");
+    Enc e = six_records();
+    refused(e.finish({{9, "r"}}), "root 0: refers to record 9, not one of the 6");
+    refused(e.finish({{4, "r"}, {0, "s"}}), "root 1: refers to record 0 (tag 1), which is not a body");
+}
+
+static void test_edge_without_a_curve_is_allowed() {
+    Enc e = six_records();
+    e.record(tag::EDGE_CURVE, Pay().f({0, 0, 0, 1, 0, 0}).i({-1, 1}).b);
+    e.record(tag::ORIENTED_EDGE, Pay().i({6, 1, 0, 0}).b);
+    e.record(tag::EDGE_LOOP, Pay().i({1, 7}).b);
+    e.record(tag::FACE_BOUND, Pay().i({8, 1}).b);
+    // longer than its kind needs: the rest is ignored
+    e.record(tag::FACE_SURFACE, Pay().i({1, 1, 1, 9, 77, 78}).b);
+    auto buf = e.finish({{10, "r"}});
+    NgeomDoc doc = decode(buf.data(), buf.size());
+    CHECK(doc.roots[0].faces[0]->bounds[0].loop->edges[0].geometry == nullptr, "edge without a curve");
+}
+
+static void test_counts_and_lengths() {
+    for (int t : {tag::POLYLINE, tag::COMPOSITE_CURVE, tag::EDGE_LOOP, tag::POLY_LOOP, tag::CONNECTED_FACE_SET,
+                  tag::CURVE_SET, tag::TRI_MESH})
+        for (int count : {-1, 1000000000})
+            refused(behind(t, Pay().i({count, 0, 0})),
+                    "record 6 (tag " + std::to_string(t) + "): a count of " + std::to_string(count));
+    refused(behind(tag::CURVE_SET, Pay().i({1, 1000000000})), "a count of 1000000000");
+    refused(behind(tag::FACE_SURFACE, Pay().i({1, 1, 1000000000})), "a count of 1000000000");
+    refused(behind(tag::FIXED_REF_SWEPT_SOLID, Pay().i({4, 0, 1431655766})), "a count of 1431655766");
+    refused(behind(tag::COMPOSITE_CURVE, Pay().i({0})), "without a segment");
+    // read past the payload, although the buffer goes on
+    refused(behind(tag::CIRCLE, Pay().i({0})), "record 6 (tag 20): truncated");
+    // the product of the two counts of a grid, 65536 * 65536, does not fit an int
+    refused(behind(tag::BSPLINE_SURFACE, Pay().i({1, 1, 0, 0, 0, 65536, 65536})), "a count of 4294967296");
+    // knots: too few to evaluate with, negative, more than the record can stand for
+    auto spline = [](int degree, int m0, int m1) {
+        Pay p = Pay().i({degree, 0, 0, 3}).f({0, 0, 0, 1, 1, 0, 2, 0, 0}).i({2}).f({0, 1});
+        return behind(tag::BSPLINE_CURVE, p.i({m0, m1, 0}));
+    };
+    auto good = spline(2, 3, 3);
+    decode(good.data(), good.size());
+    refused(spline(2, 1, 1), "a B-spline of degree 2 with 3 control points and 2 knots");
+    refused(spline(-1, 3, 3), "a B-spline of degree -1");
+    refused(spline(2, 7, -1), "a knot multiplicity of -1");
+    refused(spline(2, 3, 2000000000), "and 2000000003 knots");
+    // the header, the head of a record, the trailer
+    auto buf = six_records().finish({{4, "r"}});
+    auto with = [&](size_t at, int32_t v) {
+        auto b = buf;
+        std::memcpy(&b[at], &v, 4);
+        return b;
+    };
+    refused(with(12, 1000000), "header: a count of 1000000");
+    refused(with(20, -4), "record 0 (tag 1): its length is -4");
+    refused(with(20, 1 << 30), "record 0 (tag 1): its length is 1073741824");
+    refused(with(buf.size() - 13, 1000000), "root count: a count of 1000000");
+    refused(with(buf.size() - 5, -2), "root 0: a count of -2");
+    // cut off anywhere
+    for (size_t n = 0; n < buf.size(); ++n)
+        refused(std::vector<uint8_t>(buf.begin(), buf.begin() + n), "");
+}
+
+static void test_nesting() {
+    auto chain = [](int t, int levels, bool twice) {
+        Enc e = six_records();
+        int r = t == tag::BOOLEAN_RESULT ? 4 : 5;
+        for (int k = 0; k < levels; ++k) {
+            if (t == tag::BOOLEAN_RESULT)
+                r = e.record(t, Pay().i({1, r, twice ? r : 4}).b);
+            else if (t == tag::TRIMMED_CURVE)
+                r = e.record(t, Pay().i({r}).f({0, 1}).i({1, 0}).b);
+            else
+                r = e.record(t, Pay().i({1, r, 1}).b);
+        }
+        return e.finish({{4, "r"}});
+    };
+    for (int t : {tag::BOOLEAN_RESULT, tag::TRIMMED_CURVE, tag::COMPOSITE_CURVE}) {
+        auto buf = chain(t, MAX_NESTING, false);
+        CHECK(decode(buf.data(), buf.size()).roots.size() == 1, "nested as deep as the limit");
+        refused(chain(t, MAX_NESTING + 1, false), "nested " + std::to_string(MAX_NESTING + 1) +
+                                                      " levels deep, the limit is " + std::to_string(MAX_NESTING));
+    }
+    // each level names the one below twice: 60 records unfold to 2^60
+    refused(chain(tag::BOOLEAN_RESULT, 60, true), "records, more than the buffer has bytes");
+}
+
+static void test_repeated_face_set() {
+    // 5000 roots name one set of 5000 faces: 25 million faces from 60 kB
+    Enc e = six_records();
+    Pay p = Pay().i({5000});
+    for (int k = 0; k < 5000; ++k)
+        p.i({4});
+    int set = e.record(tag::CONNECTED_FACE_SET, p.b);
+    refused(e.finish(std::vector<std::pair<int, std::string>>(5000, {set, ""})), "named too many times");
+    auto buf = e.finish({{set, "a"}, {set, "b"}});
+    CHECK(decode(buf.data(), buf.size()).roots[1].faces.size() == 5000, "a face set named twice");
+}
+
 int main() {
     test_planar_triangle();
     test_planar_disk_with_circle_edge();
     test_unknown_tag_skipped();
     test_bulk_arrays_roundtrip();
+    test_wrong_references();
+    test_edge_without_a_curve_is_allowed();
+    test_counts_and_lengths();
+    test_nesting();
+    test_repeated_face_set();
     if (g_fail == 0)
         std::printf("ngeom decode: ALL PASS\n");
     else
