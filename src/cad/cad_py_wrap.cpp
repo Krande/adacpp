@@ -4553,15 +4553,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
                 ++L.solids_out;
             }
             const EmitStats &s = em.stats();
-            L.stats.faces_in += s.faces_in;
-            L.stats.faces_out += s.faces_out;
-            L.stats.faces_dropped += s.faces_dropped;
-            L.stats.edges_analytic += s.edges_analytic;
-            L.stats.edges_polyline_approx += s.edges_polyline_approx;
-            L.stats.sweeps_faceted += s.sweeps_faceted;
-            L.stats.edges_degenerate += s.edges_degenerate;
-            for (const auto &[k, v] : s.drop_reasons)
-                L.stats.drop_reasons[k] += v;
+            L.stats.add(s);
             r.clear_geom_cache();
             if (++local % 128 == 0)
                 adacpp::mem_trim();
@@ -4603,15 +4595,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
         for (auto &pth : L.proxy_paths)
             all_paths.push_back(std::move(pth));
         fs.solids_out += L.solids_out;
-        fs.geom.faces_in += L.stats.faces_in;
-        fs.geom.faces_out += L.stats.faces_out;
-        fs.geom.faces_dropped += L.stats.faces_dropped;
-        fs.geom.edges_analytic += L.stats.edges_analytic;
-        fs.geom.edges_polyline_approx += L.stats.edges_polyline_approx;
-        fs.geom.sweeps_faceted += L.stats.sweeps_faceted;
-        fs.geom.edges_degenerate += L.stats.edges_degenerate;
-        for (const auto &[k, v] : L.stats.drop_reasons)
-            fs.geom.drop_reasons[k] += v;
+        fs.geom.add(L.stats);
     }
     fs.solids_in = solids_in.load();
     // Nested IfcElementAssembly tree over all proxies (ids from the shared atomic counter).
@@ -4749,16 +4733,7 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
                     L.instances_out += (long) root.transforms.size();
                 }
                 // also of a solid that isn't written: they have the reason
-                const auto &s = em.stats();
-                L.stats.faces_in += s.faces_in;
-                L.stats.faces_out += s.faces_out;
-                L.stats.faces_dropped += s.faces_dropped;
-                L.stats.edges_analytic += s.edges_analytic;
-                L.stats.edges_polyline_approx += s.edges_polyline_approx;
-                L.stats.sweeps_faceted += s.sweeps_faceted;
-                L.stats.edges_degenerate += s.edges_degenerate;
-                for (const auto &[rk, rv] : s.drop_reasons)
-                    L.stats.drop_reasons[rk] += rv;
+                L.stats.add(em.stats());
             } else {
                 // One baked part per instance (or one identity part when flat).
                 size_t ninst = root.transforms.empty() ? 1 : root.transforms.size();
@@ -4795,16 +4770,7 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
                     }
                     if (ok || !skipped) { // a skipped solid's reason once, however many placements it has
                         skipped = skipped || !ok;
-                        const auto &s = em.stats();
-                        L.stats.faces_in += s.faces_in;
-                        L.stats.faces_out += s.faces_out;
-                        L.stats.faces_dropped += s.faces_dropped;
-                        L.stats.edges_analytic += s.edges_analytic;
-                        L.stats.edges_polyline_approx += s.edges_polyline_approx;
-                        L.stats.sweeps_faceted += s.sweeps_faceted;
-                        L.stats.edges_degenerate += s.edges_degenerate;
-                        for (const auto &[rk, rv] : s.drop_reasons)
-                            L.stats.drop_reasons[rk] += rv;
+                        L.stats.add(em.stats());
                     }
                 }
             }
@@ -4869,15 +4835,7 @@ static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_pa
         }
         fs.solids_out += L.solids_out;
         fs.instances_out += L.instances_out;
-        fs.geom.faces_in += L.stats.faces_in;
-        fs.geom.faces_out += L.stats.faces_out;
-        fs.geom.faces_dropped += L.stats.faces_dropped;
-        fs.geom.edges_analytic += L.stats.edges_analytic;
-        fs.geom.edges_polyline_approx += L.stats.edges_polyline_approx;
-        fs.geom.sweeps_faceted += L.stats.sweeps_faceted;
-        fs.geom.edges_degenerate += L.stats.edges_degenerate;
-        for (const auto &[k, v] : L.stats.drop_reasons)
-            fs.geom.drop_reasons[k] += v;
+        fs.geom.add(L.stats);
     }
     fs.solids_in = solids_in.load();
     const char *foot = "ENDSEC;\nEND-ISO-10303-21;\n";
@@ -4902,29 +4860,9 @@ struct ParityFormat {
     void merge(const ParityFormat &o) {
         solids_out += o.solids_out;
         instances += o.instances;
-        geom.faces_in += o.geom.faces_in;
-        geom.faces_out += o.geom.faces_out;
-        geom.faces_dropped += o.geom.faces_dropped;
-        geom.edges_analytic += o.geom.edges_analytic;
-        geom.edges_polyline_approx += o.geom.edges_polyline_approx;
-        geom.sweeps_faceted += o.geom.sweeps_faceted;
-        geom.edges_degenerate += o.geom.edges_degenerate;
-        for (const auto &[k, v] : o.geom.drop_reasons)
-            geom.drop_reasons[k] += v;
+        geom.add(o.geom);
     }
 };
-
-static void accum_geom(adacpp::ifc_emit::EmitStats &dst, const adacpp::ifc_emit::EmitStats &s) {
-    dst.faces_in += s.faces_in;
-    dst.faces_out += s.faces_out;
-    dst.faces_dropped += s.faces_dropped;
-    dst.edges_analytic += s.edges_analytic;
-    dst.edges_polyline_approx += s.edges_polyline_approx;
-    dst.sweeps_faceted += s.sweeps_faceted;
-    dst.edges_degenerate += s.edges_degenerate;
-    for (const auto &[k, v] : s.drop_reasons)
-        dst.drop_reasons[k] += v;
-}
 
 static void step_parity_impl(const std::string &in_path, double deflection, double angular_deg, int num_threads,
                              long max_solids, long &solids_in_out, long &total_instances_out, double &unit_scale_out,
@@ -4982,7 +4920,7 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
             if (!proxies.empty())
                 ++LI.solids_out;
             LI.instances += (long) proxies.size();
-            accum_geom(LI.geom, emi.stats());
+            LI.geom.add(emi.stats());
 
             // ── STEP: mirror write_step_file_impl — shared prototype + per-placement references
             // for mapped-eligible solids (geometry counted ONCE, instances = placements), else one
@@ -4995,7 +4933,7 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
                     any = true;
                     LS.instances += (long) root.transforms.size();
                 }
-                accum_geom(LS.geom, ems.stats());
+                LS.geom.add(ems.stats());
             } else {
                 size_t ninst = root.transforms.empty() ? 1 : root.transforms.size();
                 bool skipped = false;
@@ -5023,10 +4961,10 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
                     if (emit_solid_step(ems, sb, root, roots[i])) {
                         any = true;
                         ++LS.instances;
-                        accum_geom(LS.geom, ems.stats());
+                        LS.geom.add(ems.stats());
                     } else if (!skipped) { // the reason once, however many placements the solid has
                         skipped = true;
-                        accum_geom(LS.geom, ems.stats());
+                        LS.geom.add(ems.stats());
                     }
                 }
             }
@@ -5864,18 +5802,20 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_step_impl(nb::iterable record
             bool any = false;
             if (!bake_forced && step_mapped_eligible(root)) {
                 StepBrepEmitter em(nid, nullptr, deflection, angular_deg);
-                long rep_id = 0, solid_id = 0;
-                long pd = emit_solid_step(em, buf, root, sid, &rep_id, &solid_id);
+                long rep_id = 0;
+                std::vector<long> solid_ids;
+                long pd = emit_solid_step(em, buf, root, sid, &rep_id, &solid_ids);
                 if (pd) {
                     emit_step_mapped_instances(em, buf, rep_id, pd, nm, sid, root.transforms, ROOT_PD, WORLD_REP,
                                                IDENTITY_AXIS, world_axes);
-                    if (root.has_color && solid_id)
-                        styled.push_back(emit_step_color(em, buf, solid_id, root.cr, root.cg, root.cb));
+                    if (root.has_color)
+                        for (const long id : solid_ids)
+                            styled.push_back(emit_step_color(em, buf, id, root.cr, root.cg, root.cb));
                     nid = em.current_id();
                     any = true;
                     fs.instances_out += (long) root.transforms.size();
                 }
-                accum_geom(fs.geom, em.stats()); // also of a solid that isn't written: it has the reason
+                fs.geom.add(em.stats()); // also of a solid that isn't written: it has the reason
             } else {
                 size_t ninst = root.transforms.empty() ? 1 : root.transforms.size();
                 bool skipped = false;
@@ -5900,19 +5840,21 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_step_impl(nb::iterable record
                         tfp = tf;
                     }
                     StepBrepEmitter em(nid, tfp, deflection, angular_deg);
-                    long solid_id = 0, rep_id = 0;
-                    long pd = emit_solid_step(em, buf, root, sid, &rep_id, &solid_id);
+                    long rep_id = 0;
+                    std::vector<long> solid_ids;
+                    long pd = emit_solid_step(em, buf, root, sid, &rep_id, &solid_ids);
                     if (pd) {
-                        if (root.has_color && solid_id)
-                            styled.push_back(emit_step_color(em, buf, solid_id, root.cr, root.cg, root.cb));
+                        if (root.has_color)
+                            for (const long id : solid_ids)
+                                styled.push_back(emit_step_color(em, buf, id, root.cr, root.cg, root.cb));
                         nid = em.current_id();
                         any = true;
                         ++fs.instances_out;
                         leaves.add(pd, rep_id, k < root.instance_paths.size() ? &root.instance_paths[k] : nullptr);
-                        accum_geom(fs.geom, em.stats());
+                        fs.geom.add(em.stats());
                     } else if (!skipped) { // the reason once, however many placements the solid has
                         skipped = true;
-                        accum_geom(fs.geom, em.stats());
+                        fs.geom.add(em.stats());
                     }
                 }
             }
@@ -6637,6 +6579,14 @@ static nb::tuple ngeom_to_ifc_body_spf_impl(nb::bytes blob, long first_id, doubl
         return nb::make_tuple(nb::str(""), first_id, (long) 0, nb::str(""));
     return nb::make_tuple(nb::str(buf.c_str(), buf.size()), em.current_id() + 1, body,
                           nb::str(rep_type.c_str(), rep_type.size()));
+}
+
+// EmitStats::shell_notes, for the stats dict of every STEP writer: always there, empty if all shells close.
+static nb::dict shell_notes_dict(const adacpp::ifc_emit::EmitStats &geom) {
+    nb::dict notes;
+    for (const auto &[what, n] : geom.shell_notes)
+        notes[what.c_str()] = n;
+    return notes;
 }
 
 // The shared stats dict for the two NGEOM-record writers (mirrors stream_step_to_step's audit).
@@ -7521,8 +7471,11 @@ void cad_module(nb::module_ &m) {
         "stream_ngeom_to_step",
         [](nb::iterable records, const std::string &out_path, double unit_scale, double deflection,
            double angular_deg) -> nb::dict {
-            return ngeom_emit_stats_dict(
-                stream_ngeom_to_step_impl(records, out_path, unit_scale, deflection, angular_deg));
+            const adacpp::ifc_emit::FileStats fs =
+                stream_ngeom_to_step_impl(records, out_path, unit_scale, deflection, angular_deg);
+            nb::dict d = ngeom_emit_stats_dict(fs);
+            d["shell_notes"] = shell_notes_dict(fs.geom);
+            return d;
         },
         "records"_a, "out_path"_a, "unit_scale"_a = 1.0, "deflection"_a = 2.0, "angular_deg"_a = 20.0,
         "Native AP242 STEP writer from a stream of NGEOM records. Each record is a sequence "
@@ -7536,7 +7489,10 @@ void cad_module(nb::module_ &m) {
         "all-baked form); everything else is baked per instance. Records may come from a generator — "
         "they are pulled lazily, so a 100k-solid model streams at bounded memory. unit_scale = metres "
         "per model unit (sets the header length unit). Returns the losslessness audit dict "
-        "(solids_in/out, instances_out, solids_skipped, faces_in/out/dropped, drop_reasons).");
+        "(solids_in/out, instances_out, solids_skipped, faces_in/out/dropped, drop_reasons, shell_notes). drop_reasons "
+        "counts what is missing from the file; shell_notes, face sets that are written but whose shells do not "
+        "close, as {'shell:open' | 'shell:edge-of-more-than-two-faces' | 'shell:faces-turned-against-each-other': "
+        "count}. Both are empty for a clean run.");
 
     m.def(
         "stream_ngeom_to_ifc",
@@ -7729,6 +7685,7 @@ void cad_module(nb::module_ &m) {
             for (const auto &[k, v] : fs.geom.drop_reasons)
                 reasons[k.c_str()] = v;
             d["drop_reasons"] = reasons;
+            d["shell_notes"] = shell_notes_dict(fs.geom);
             return d;
         },
         "in_path"_a, "out_path"_a, "deflection"_a = 2.0, "angular_deg"_a = 20.0, "max_solids"_a = 0,
@@ -7737,7 +7694,8 @@ void cad_module(nb::module_ &m) {
         "MANIFOLD_SOLID_BREP part, no OCC. Multi-instance B-rep solids with rigid placements are "
         "written once as a shared prototype + per-placement NAUO/CDSR references (AP242 assembly "
         "instancing); other solids are baked per instance. ADACPP_STEP_BAKE_INSTANCES=1 forces the "
-        "all-baked form. Returns the losslessness audit dict (instances_out = placed occurrences).");
+        "all-baked form. Returns the losslessness audit dict (instances_out = placed occurrences; "
+        "shell_notes as in stream_ngeom_to_step).");
 
     // Cross-format parity in ONE parse (the fan-out of stream_step_to_ifc + stream_step_to_step):
     // resolve each root once, run both emitters, count what each format preserves — no file output.
@@ -7768,13 +7726,16 @@ void cad_module(nb::module_ &m) {
             d["total_instances"] = total_instances; // source placed-instance count == the parity baseline
             d["unit_scale"] = unit_scale;
             d["ifc"] = fmt_dict(ifc_fmt);
-            d["step"] = fmt_dict(step_fmt);
+            nb::dict step = fmt_dict(step_fmt);
+            step["shell_notes"] = shell_notes_dict(step_fmt.geom);
+            d["step"] = step;
             return d;
         },
         "in_path"_a, "deflection"_a = 2.0, "angular_deg"_a = 20.0, "max_solids"_a = 0, "num_threads"_a = 0,
         "Cross-format STEP parity in a single native parse: resolve every root once and run both the "
         "STEP->IFC and STEP->STEP emitters over it, returning {solids_in, unit_scale, ifc:{...}, step:{...}} "
-        "where each format dict is {solids_out, instances, faces_in, faces_out, faces_dropped, drop_reasons}. "
+        "where each format dict is {solids_out, instances, faces_in, faces_out, faces_dropped, drop_reasons}, "
+        "and shell_notes for step (see stream_ngeom_to_step). "
         "No output file is written — the fan-out of stream_step_to_ifc + stream_step_to_step for the parity "
         "check, so the expensive per-solid resolve is shared and nothing is serialised to disk.");
 
@@ -7801,12 +7762,13 @@ void cad_module(nb::module_ &m) {
             for (const auto &[k, v] : fs.geom.drop_reasons)
                 reasons[k.c_str()] = v;
             d["drop_reasons"] = reasons;
+            d["shell_notes"] = shell_notes_dict(fs.geom);
             return d;
         },
         "in_path"_a, "out_path"_a, "deflection"_a = 2.0, "angular_deg"_a = 20.0, "max_solids"_a = 0,
         "Native IFC->STEP (AP242): read an IFC advanced-B-rep file (IfcAdvancedBrep + analytic "
         "surfaces/curves + IfcMappedItem instancing) and re-export as STEP MANIFOLD_SOLID_BREP parts, "
-        "no OCC. Returns the losslessness audit dict.");
+        "no OCC. Returns the losslessness audit dict (shell_notes as in stream_ngeom_to_step).");
 
     m.def("stream_step_to_meshes", &stream_step_to_meshes_impl, "path"_a, "pipeline"_a = "libtess2",
           "deflection"_a = 0.0, "angular_deg"_a = 20.0,
