@@ -581,6 +581,11 @@ private:
             q.reserve(static_cast<size_t>(n));
             for (int k = 0; k < n; ++k)
                 q.push_back(ring_[p.j0 + k][i]);
+            double reach = 0;
+            for (const Vec3 &at : q)
+                reach = std::max(reach, (at - q[0]).norm());
+            if (reach <= tol_) // a corner on the axis of a turn stays where it is: no curve
+                return false;
             std::vector<double> turn(static_cast<size_t>(n), 0.0);
             for (int k = 1; k + 1 < n; ++k)
                 turn[k] = angle(q[k] - q[k - 1], q[k + 1] - q[k]);
