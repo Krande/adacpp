@@ -86,9 +86,10 @@ jobs:
         if: steps.changes.outputs.run != 'false'
         run: |
           set -euo pipefail
-          # shellcheck disable=SC2016  # $CXX is the environment's
+          # Not every compiler package sets CXX, and without it CMake takes c++ from PATH.
+          # shellcheck disable=SC2016  # expanded in the environment
           files=$(pixi run -e ${{ matrix.env }} bash -euo pipefail -c '
-            for name in cc1 cc1plus as; do realpath -e "$($CXX -print-prog-name=$name)"; done')
+            for name in cc1 cc1plus as; do realpath -e "$("${CXX:-c++}" -print-prog-name=$name)"; done')
           echo "CCACHE_EXTRAFILES=$(paste -sd: <<<"$files")" >> "$GITHUB_ENV"
 
       - name: install package
