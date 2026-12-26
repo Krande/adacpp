@@ -5,12 +5,14 @@
 // The GIL is released around every loop.
 #include "fea_py_wrap.h"
 
+#include <algorithm>
 #include <string>
 
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
+#include "checked_size.h"
 #include "shell_stress.h"
 #ifdef ADACPP_HAVE_ZLIB
 #include "sin_index.h"
@@ -41,19 +43,28 @@ template <typename T> nb::ndarray<nb::numpy, T> to_numpy(std::vector<T> &&v, std
     return nb::ndarray<nb::numpy, T>(heap->data(), shape.size(), shape.data(), owner);
 }
 
-// (..., k) float32 or float64 in, (..., n_out) float64 out: shape and row count of a component-last array.
+// (..., k) float32 or float64 in, (..., n_out) float64 out: the shape in and the row count of a component-last array.
 template <class T> using AnyIn = nb::ndarray<const T, nb::c_contig, nb::device::cpu>;
 
-template <class T> std::pair<std::vector<std::size_t>, std::size_t> rows_of(const AnyIn<T> &a, std::size_t k) {
+template <class T>
+std::pair<std::vector<std::size_t>, std::size_t> rows_of(const std::string &name, const AnyIn<T> &a, std::size_t k,
+                                                         std::size_t n_out) {
     if (a.ndim() < 1 || a.shape(a.ndim() - 1) != k)
-        throw std::invalid_argument("expected the last axis to hold " + std::to_string(k) + " components");
+        throw std::invalid_argument(name + ": expected the last axis to hold " + std::to_string(k) + " components");
     std::vector<std::size_t> shape(a.ndim());
     std::size_t rows = 1;
+    // The bytes out, an axis of 0 counted as 1: the wider result of an array without rows may be no array.
+    std::optional<uint64_t> bytes = n_out * sizeof(double);
     for (std::size_t i = 0; i < a.ndim(); ++i) {
         shape[i] = a.shape(i);
-        if (i + 1 < a.ndim())
-            rows *= a.shape(i);
+        if (i + 1 < a.ndim()) {
+            rows *= shape[i];
+            bytes = bytes ? adacpp::fea::checked_product({*bytes, std::max<std::size_t>(shape[i], 1)}) : bytes;
+        }
     }
+    if (!bytes)
+        throw std::invalid_argument(name + ": the leading axes are too large for " + std::to_string(n_out) +
+                                    " components");
     return {shape, rows};
 }
 
@@ -61,7 +72,7 @@ template <class T> void def_shell_kernels(nb::module_ &m) {
     m.def(
         "shell_general_stress",
         [](const AnyIn<T> &basic) {
-            auto [shape, rows] = rows_of(basic, 3);
+            auto [shape, rows] = rows_of("shell_general_stress", basic, 3, 4);
             std::vector<double> out(rows * 4);
             {
                 nb::gil_scoped_release nogil;
@@ -79,7 +90,7 @@ template <class T> void def_shell_kernels(nb::module_ &m) {
             const std::size_t ncols = table.shape(table.ndim() - 1);
             if (cx >= ncols || cy >= ncols || ct >= ncols)
                 throw std::invalid_argument("shell_plane_principal: column out of range");
-            auto [shape, rows] = rows_of(table, ncols);
+            auto [shape, rows] = rows_of("shell_plane_principal", table, ncols, 2);
             std::vector<double> out(rows * 2);
             {
                 nb::gil_scoped_release nogil;
@@ -92,8 +103,8 @@ template <class T> void def_shell_kernels(nb::module_ &m) {
     m.def(
         "shell_decompose",
         [](const AnyIn<T> &bottom, const AnyIn<T> &top) {
-            auto [shape, rows] = rows_of(bottom, 3);
-            if (rows_of(top, 3).first != shape)
+            auto [shape, rows] = rows_of("shell_decompose", bottom, 3, 7);
+            if (rows_of("shell_decompose", top, 3, 7).first != shape)
                 throw std::invalid_argument("shell_decompose: bottom and top differ in shape");
             std::vector<double> out(rows * 7);
             {
@@ -154,7 +165,8 @@ void sin_module(nb::module_ &m) {
         },
         "buf"_a, "ptrs"_a,
         "(n_data int64, words float32) of the records at `ptrs` that iter_records would yield: each one's count "
-        "of data words, and all their data words back to back.");
+        "of data words, and all their data words back to back. A record that is not whole in the file (its pointer "
+        "outside it, or an NFIELD larger than the file, infinite or NaN) is skipped, and so is one without data.");
 
     m.def(
         "split_records",
@@ -178,6 +190,8 @@ void sin_module(nb::module_ &m) {
             const std::size_t rows = lengths.shape(0);
             if (heads.shape(0) != rows || is_complex.shape(0) != rows)
                 throw std::invalid_argument("present_complex: heads, lengths and is_complex differ in rows");
+            if (rows > 0 && heads.shape(1) == 0)
+                throw std::invalid_argument("present_complex: heads has no columns (NFIELD is column 0)");
             RaggedRows r;
             {
                 nb::gil_scoped_release nogil;
@@ -217,7 +231,8 @@ void sin_module(nb::module_ &m) {
         },
         "buf"_a, "ptrs"_a, "begin"_a, "end"_a, "where_first_word"_a = nb::none(), "where_second_word"_a = nb::none(),
         "iter_records' tuples (data words as floats) for ptrs[begin:end], with the same per-record checks, "
-        "filters and errors.");
+        "filters and errors. A record that is not whole in the file (its pointer outside it, or an NFIELD larger than "
+        "the file, infinite or NaN) is skipped, and so is one without data.");
 
     m.def(
         "field_stats",
@@ -237,17 +252,27 @@ void sin_module(nb::module_ &m) {
         "(max |a|, max |b|, max |b - a|, first row of the last) per column of two float64 tables of one shape, "
         "NaN skipped (NaN for a column without a value; row 0 then). Strided views are read in place.");
 
-    // derived_values.py's shell kernels: float32 or float64 in (float32 first, so a float32 array is not
-    // converted), float64 out, the same bits as its numpy expressions.
-    def_shell_kernels<float>(m);
+    // derived_values.py's shell kernels: float32 or float64 in, float64 out, the same bits as its numpy
+    // expressions. A C-contiguous array of either type is read in place, whichever comes first. What has to
+    // be converted (a view, integers, one array of each type) goes to the first: float64.
     def_shell_kernels<double>(m);
+    def_shell_kernels<float>(m);
     m.def(
         "shell_resultants",
         [](const AnyIn<double> &d, const nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> &t) {
-            auto [shape, rows] = rows_of(d, 7);
+            auto [shape, rows] = rows_of("shell_resultants", d, 7, 6);
             const std::size_t n_t = t.shape(0);
-            if (n_t == 0 || rows % n_t)
-                throw std::invalid_argument("shell_resultants: rows are not a whole number per thickness");
+            // One thickness per entry of the leading axis, of the leading two axes, ... or per row (or one for
+            // all): any other count would split the rows across an axis.
+            std::size_t entries = 1;
+            bool fits = n_t == 1;
+            for (std::size_t i = 0; i + 1 < shape.size(); ++i) {
+                entries *= shape[i];
+                fits |= n_t == entries;
+            }
+            if (n_t == 0 || !fits)
+                throw std::invalid_argument("shell_resultants: thickness must have one value per row or per entry of "
+                                            "the leading axes");
             std::vector<double> out(rows * 6);
             {
                 nb::gil_scoped_release nogil;
@@ -257,7 +282,8 @@ void sin_module(nb::module_ &m) {
             return to_numpy(std::move(out), shape);
         },
         "d"_a.noconvert(), "thickness"_a.noconvert(),
-        "R-STRESS from D-STRESS (..., 7) and one thickness per leading-axis entry (rows evenly split).");
+        "R-STRESS from D-STRESS (..., 7) and one thickness per entry of the leading axis (or axes), or "
+        "per row.");
 
 #ifdef ADACPP_HAVE_ZLIB
     // sin_index.h. `default_iref` (an int or None) replaces the open's default superelement in the index,
@@ -315,5 +341,8 @@ void sin_module(nb::module_ &m) {
             },
             "buf"_a, "word"_a,
             "Case `word` as a (rows, nfield) float64 table with NFIELD in column 0; (0, 0) when the block has "
-            "nothing to read; None when the case's records differ in width.");
+            "nothing to read; None when the case's records differ in width, or when the block's records "
+            "share no NFIELD (they differ, or it is NaN) and none is of this case. A record that is not whole in the "
+            "file is "
+            "left out: compare the rows with pointers(word). One whose pointer is outside the file is in neither.");
 }

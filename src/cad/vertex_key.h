@@ -1,5 +1,6 @@
 // The identity of a B-rep vertex while one solid is written: its coordinates, rounded to 1e-6 model
-// units. Shared by the IFC and STEP emitters, which write one VertexPoint per distinct corner.
+// units in the IFC emitter, which writes one IfcVertexPoint per distinct corner. The STEP emitter's
+// vertices have a tolerance relative to the solid (shell_topology.h), and look it up in cells.
 //
 // The map compares the coordinates. A hash of them alone is not an identity: XOR-ing the products is
 // the same for (x, y, z) and (-x, -y, z) at many sizes, which made opposite corners of a shape centred
@@ -20,6 +21,9 @@ struct VertexKey {
 
     explicit VertexKey(const ngeom::Vec3 &p)
         : x(std::llround(p.x * 1e6)), y(std::llround(p.y * 1e6)), z(std::llround(p.z * 1e6)) {}
+    // the cell of that size which the point is in
+    VertexKey(const ngeom::Vec3 &p, double cell)
+        : x(std::llround(p.x / cell)), y(std::llround(p.y / cell)), z(std::llround(p.z / cell)) {}
 
     bool operator==(const VertexKey &o) const {
         return x == o.x && y == o.y && z == o.z;
@@ -37,7 +41,7 @@ struct VertexKeyHash {
     }
 };
 
-// vertex -> the entity id of its IfcVertexPoint / VERTEX_POINT
+// vertex -> the entity id of its IfcVertexPoint
 using VertexIds = std::unordered_map<VertexKey, long, VertexKeyHash>;
 
 } // namespace adacpp::brep_emit
