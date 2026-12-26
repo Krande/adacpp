@@ -261,10 +261,10 @@ def test_records_match_struct_unpack_with_filters():
     assert sin.records(buf, ptrs, 10, 20) == ref()[10:20]
 
 
-def test_records_nan_nfield_raises_like_int():
-    buf = np.array([np.nan, 1.0, 2.0], np.float32).view(np.uint8).copy()
+def test_records_nan_word_under_a_filter_raises_like_int():
+    buf = np.array([3.0, np.nan, 2.0], np.float32).view(np.uint8).copy()
     with pytest.raises(ValueError):
-        sin.records(buf, np.array([1], np.int64), 0, 1)  # NFIELD (word 0) is NaN
+        sin.records(buf, np.array([1], np.int64), 0, 1, 5)
 
 
 # --- comparison statistics -----------------------------------------------------------------------------

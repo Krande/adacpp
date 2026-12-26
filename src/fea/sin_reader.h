@@ -26,6 +26,14 @@ struct Bytes {
     const uint8_t *data = nullptr;
     std::size_t size = 0;
 
+    // Whether the record at pointer `p` (the 1-based index of its NFIELD word) has that word in the file, and
+    // whether it has its `n_data` data words there as well.
+    bool holds(int64_t p) const {
+        return p >= 1 && p <= static_cast<int64_t>(size / 4);
+    }
+    bool holds(int64_t p, int64_t n_data) const {
+        return holds(p) && n_data <= static_cast<int64_t>(size / 4) - p;
+    }
     float f32(int64_t word) const {
         float v;
         std::memcpy(&v, data + static_cast<std::size_t>(word) * 4, 4);
@@ -58,6 +66,15 @@ inline int64_t py_int(float v) {
     if (v <= -lim)
         return -(int64_t{1} << 62);
     return static_cast<int64_t>(v);
+}
+
+// The data words a record with this NFIELD word declares, taken before the word becomes an integer: 0 for NaN,
+// a negative value and a record without data; more than any file holds for infinity and whatever int64 can't hold.
+inline int64_t data_words(float nfield) {
+    if (!(nfield >= 2.0f))
+        return 0;
+    constexpr float lim = 4.611686e18f; // 2^62
+    return nfield >= lim ? int64_t{1} << 62 : static_cast<int64_t>(nfield) - 1;
 }
 
 // Index of the first non-zero pointer whose NFIELD word lies outside the file or is not an integral float
@@ -113,8 +130,13 @@ public:
     std::vector<int64_t> pointers(int64_t word) const;
     std::vector<int64_t> words() const;
     std::size_t memory_bytes() const;
+    // Of the file it was built from: its pointers lie inside that many bytes.
+    std::size_t file_size() const {
+        return file_size_;
+    }
 
 private:
+    std::size_t file_size_ = 0;
     // 32-bit pointers while they fit (files under 16 GiB), otherwise 64-bit.
     std::vector<uint32_t> ptr32_;
     std::vector<int64_t> ptr64_;
@@ -123,8 +145,8 @@ private:
 };
 
 // sin_reader._gather_case: one case's fixed-width records as a (rows, nfield) float64 table, NFIELD in
-// column 0. `kind` says which of the caller's results it is: no table (the case is ragged), the empty
-// (0, 0) table, or rows x nfield (rows may be 0).
+// column 0. Throws when `b` is smaller than the file the index was built from. `kind` says which of the caller's
+// results it is: no table (the case is ragged), the empty (0, 0) table, or rows x nfield (rows may be 0).
 struct CaseTable {
     enum Kind { Ragged, Empty, Table } kind = Empty;
     std::size_t rows = 0, nfield = 0;
@@ -133,24 +155,18 @@ struct CaseTable {
 CaseTable gather_case(const Bytes &b, const CaseIndex &index, int64_t word);
 
 // iter_records' per-record loop over (pre-filtered) pointers [begin, end): calls `emit(first_word, n_data)`
-// for every record it would yield, with the same checks in the same order and the same errors.
+// for every record it would yield, with the same checks in the same order. An NFIELD of NaN or infinity is that of
+// a record outside the file, which is skipped; a NaN or infinite word under a filter raises, as int() does.
 template <class Emit>
 void for_each_record(const Bytes &b, const int64_t *ptrs, std::size_t begin, std::size_t end,
                      const std::optional<int64_t> &where_first_word, const std::vector<int64_t> *where_second_word,
                      Emit &&emit) {
-    const auto file_end = static_cast<int64_t>(b.size);
     for (std::size_t r = begin; r < end; ++r) {
         const int64_t wp = ptrs[r];
-        if (wp == 0)
+        if (!b.holds(wp))
             continue;
-        const int64_t nfield_byte = (wp - 1) * 4;
-        if (nfield_byte < 0 || nfield_byte + 4 > file_end)
-            continue;
-        const int64_t n_data = py_int(b.f32(wp - 1)) - 1;
-        if (n_data <= 0)
-            continue;
-        const int64_t data_byte = wp * 4;
-        if (data_byte > file_end || n_data > (file_end - data_byte) / 4)
+        const int64_t n_data = data_words(b.f32(wp - 1));
+        if (n_data <= 0 || !b.holds(wp, n_data))
             continue;
         if (where_first_word && py_int(b.f32(wp)) != *where_first_word)
             continue;

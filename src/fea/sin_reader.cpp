@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "checked_size.h"
+
 namespace adacpp::fea::sin {
 
 namespace {
@@ -10,8 +12,7 @@ constexpr int64_t SLOT_STRIDE = 8;
 
 // The NFIELD word of a non-zero pointer lies in the file and is an integral float in [1, 1024].
 bool valid_pointer(const Bytes &b, int64_t p) {
-    const int64_t nfield_byte = (p - 1) * 4;
-    if (nfield_byte < 0 || nfield_byte + 4 > static_cast<int64_t>(b.size))
+    if (!b.holds(p))
         return false;
     const float v = b.f32(p - 1);
     return v >= 1.0f && v <= 1024.0f && v == std::trunc(v);
@@ -28,10 +29,13 @@ std::size_t first_invalid(const Bytes &b, const int64_t *ptrs, std::size_t n) {
 
 std::vector<int64_t> read_pointer_table(const Bytes &b, int64_t offset, int64_t max_slots) {
     const auto file_end = static_cast<int64_t>(b.size);
-    const int64_t avail = offset <= file_end ? (file_end - offset) / SLOT_STRIDE : 0;
-    max_slots = std::min(max_slots, avail);
     std::vector<int64_t> out;
-    if (max_slots <= 0)
+    if (max_slots <= 0 || offset > file_end)
+        return out;
+    // Unsigned: a negative offset may be further from the end than int64 reaches.
+    const uint64_t avail = (static_cast<uint64_t>(file_end) - static_cast<uint64_t>(offset)) / SLOT_STRIDE;
+    max_slots = static_cast<int64_t>(std::min(static_cast<uint64_t>(max_slots), avail));
+    if (max_slots == 0)
         return out;
     if (offset < 0)
         throw std::invalid_argument("offset must be non-negative and no greater than buffer length");
@@ -45,18 +49,14 @@ std::vector<int64_t> read_pointer_table(const Bytes &b, int64_t offset, int64_t 
 }
 
 Ragged gather_ragged(const Bytes &b, const int64_t *ptrs, std::size_t n) {
-    const auto file_end = static_cast<int64_t>(b.size);
     Ragged out;
     std::vector<int64_t> kept;
     for (std::size_t r = 0; r < n; ++r) {
         const int64_t p = ptrs[r];
-        if (p < 1 || (p - 1) * 4 + 4 > file_end)
+        if (!b.holds(p))
             continue;
-        const int64_t nfield = np_int64(b.f32(p - 1));
-        if (nfield == std::numeric_limits<int64_t>::min())
-            continue;
-        const int64_t n_data = nfield - 1;
-        if (n_data <= 0 || p * 4 > file_end || n_data > (file_end - p * 4) / 4)
+        const int64_t n_data = data_words(b.f32(p - 1));
+        if (n_data <= 0 || !b.holds(p, n_data))
             continue;
         kept.push_back(p);
         out.n_data.push_back(n_data);
@@ -79,19 +79,19 @@ std::optional<RaggedRows> split_records(const int64_t *n_data, std::size_t n, co
     if (value_start < 1)
         throw std::invalid_argument("split_records: value_start must be at least 1 (NFIELD)");
     const std::size_t n_head = value_start - 1;
-    std::size_t total = 0;
-    for (std::size_t r = 0; r < n; ++r) {
-        if (n_data[r] + 1 < static_cast<int64_t>(value_start))
+    for (std::size_t r = 0; r < n; ++r)
+        if (n_data[r] < 0 || static_cast<uint64_t>(n_data[r]) < n_head)
             return std::nullopt;
-        total += static_cast<std::size_t>(n_data[r]);
-    }
-    if (total != n_words)
+    if (!adds_up_to(n_data, n, n_words))
         throw std::invalid_argument("split_records: words do not add up to the records' counts");
+    // Records bound value_start (above); without any, the shape (0, value_start) has to be one of an array still.
+    if (!checked_product({n, value_start, sizeof(double)}))
+        throw std::invalid_argument("split_records: value_start is too large");
     RaggedRows out;
     out.value_start = value_start;
     out.heads.resize(n * value_start);
     out.lengths.resize(n);
-    out.values.resize(total - n * n_head);
+    out.values.resize(n_words - n * n_head);
     const float *src = words;
     float *dst = out.values.data();
     for (std::size_t r = 0; r < n; ++r) {
@@ -112,25 +112,24 @@ RaggedRows present_complex(const double *heads, const int64_t *lengths, const fl
                            std::size_t n_values, std::size_t value_start, const uint8_t *is_complex, double phase) {
     const float c = static_cast<float>(1.0 * std::cos(phase));
     const float s = static_cast<float>(1.0 * std::sin(phase));
+    if (!adds_up_to(lengths, rows, n_values))
+        throw std::invalid_argument("present_complex: values do not add up to the rows' lengths");
     RaggedRows out;
     out.value_start = value_start;
     out.heads.assign(heads, heads + rows * value_start);
     out.lengths.resize(rows);
     std::size_t total = 0;
     for (std::size_t r = 0; r < rows; ++r) {
-        if (lengths[r] < 0 || (is_complex[r] && lengths[r] % 2))
+        if (is_complex[r] && lengths[r] % 2)
             throw std::invalid_argument("present_complex: a flagged row has an odd count of values");
         out.lengths[r] = is_complex[r] ? lengths[r] / 2 : lengths[r];
         total += static_cast<std::size_t>(out.lengths[r]);
     }
     out.values.resize(total);
     const float *src = values;
-    const float *end = values + n_values;
     float *dst = out.values.data();
     for (std::size_t r = 0; r < rows; ++r) {
         const auto len = static_cast<std::size_t>(lengths[r]);
-        if (src + len > end)
-            throw std::invalid_argument("present_complex: values shorter than the rows' lengths");
         if (!is_complex[r]) {
             std::memcpy(dst, src, len * 4);
             dst += len;
@@ -151,6 +150,7 @@ RaggedRows present_complex(const double *heads, const int64_t *lengths, const fl
 CaseIndex CaseIndex::build(const Bytes &b, const int64_t *ptrs, std::size_t n) {
     const auto file_end = static_cast<int64_t>(b.size);
     CaseIndex idx;
+    idx.file_size_ = b.size;
     std::vector<int64_t> nz;
     for (std::size_t i = 0; i < n; ++i)
         if (ptrs[i] >= 1 && ptrs[i] <= file_end / 4)
@@ -219,12 +219,13 @@ std::size_t CaseIndex::memory_bytes() const {
 }
 
 CaseTable gather_case(const Bytes &b, const CaseIndex &index, int64_t word) {
-    const auto file_end = static_cast<int64_t>(b.size);
+    if (b.size < index.file_size())
+        throw std::invalid_argument("gather: buf is smaller than the file the index was built from");
     CaseTable out;
     if (!index.min_pointer)
         return out;
     std::vector<int64_t> sel = index.pointers(word);
-    int64_t nfield;
+    float nfield_word;
     if (!index.nfield) {
         if (sel.empty()) {
             out.kind = CaseTable::Ragged;
@@ -232,18 +233,19 @@ CaseTable gather_case(const Bytes &b, const CaseIndex &index, int64_t word) {
         }
         const float nf0 = b.f32(sel[0] - 1);
         for (int64_t p : sel)
-            if (!(b.f32(p - 1) == nf0)) {
+            if (const float nf = b.f32(p - 1); nf != nf0 && !(std::isnan(nf) && std::isnan(nf0))) {
                 out.kind = CaseTable::Ragged;
                 return out;
             }
-        nfield = py_int(nf0);
+        nfield_word = nf0;
     } else {
-        nfield = py_int(static_cast<float>(*index.nfield));
+        nfield_word = static_cast<float>(*index.nfield);
     }
-    const int64_t n_data = nfield - 1;
+    const int64_t n_data = data_words(nfield_word);
     if (n_data <= 0)
         return out;
-    auto in_file = [&](int64_t p) { return p * 4 + n_data * 4 <= file_end; };
+    const int64_t nfield = n_data + 1;
+    auto in_file = [&](int64_t p) { return b.holds(p, n_data); };
     bool any_in_file = false;
     if (index.nfield) {
         any_in_file = in_file(*index.min_pointer);

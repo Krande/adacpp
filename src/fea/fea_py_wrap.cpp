@@ -49,6 +49,20 @@ std::vector<std::size_t> shape_of(const F32In &a) {
     return s;
 }
 
+// The data of `inputs`, which must all have the shape of the first.
+std::vector<const float *> same_shape_data(const std::string &name, const std::vector<F32In> &inputs) {
+    if (inputs.empty())
+        throw std::invalid_argument(name + ": need at least one input");
+    const auto shape = shape_of(inputs[0]);
+    std::vector<const float *> ptrs;
+    for (const auto &a : inputs) {
+        if (shape_of(a) != shape)
+            throw std::invalid_argument(name + ": inputs differ in shape");
+        ptrs.push_back(a.data());
+    }
+    return ptrs;
+}
+
 std::vector<float> to_f32(const std::vector<double> &v) {
     // Python floats are doubles: round each to float32 once, to nearest (np.float32(x)).
     return std::vector<float>(v.begin(), v.end());
@@ -84,17 +98,10 @@ void fea_module(nb::module_ &m) {
     m.def(
         "combine_strides",
         [](const std::vector<F32In> &inputs, const std::vector<double> &factors) {
-            if (inputs.empty())
-                throw std::invalid_argument("combine_strides: need at least one input");
+            const auto ptrs = same_shape_data("combine_strides", inputs);
             if (inputs.size() != factors.size())
                 throw std::invalid_argument("combine_strides: one factor per input");
             const std::size_t n = inputs[0].size();
-            std::vector<const float *> ptrs;
-            for (const auto &a : inputs) {
-                if (a.size() != n)
-                    throw std::invalid_argument("combine_strides: inputs differ in size");
-                ptrs.push_back(a.data());
-            }
             const std::vector<float> c = to_f32(factors);
             auto out = new_array<float>(shape_of(inputs[0]));
             {
@@ -120,15 +127,18 @@ void fea_module(nb::module_ &m) {
             float *dst = values.data();
             std::size_t out_nc = in_nc;
             if (out) {
+                bool same_rows = out->ndim() == values.ndim();
+                for (std::size_t i = 0; same_rows && i + 1 < values.ndim(); ++i)
+                    same_rows = out->shape(i) == values.shape(i);
+                if (!same_rows || out->shape(out->ndim() - 1) == 0)
+                    throw std::invalid_argument("derive: out must be (..., n_out) with the leading axes of values");
                 out_nc = out->shape(out->ndim() - 1);
-                if (out_nc == 0 || out->size() / out_nc != rows)
-                    throw std::invalid_argument("derive: out must have the same rows as values");
                 dst = out->data();
             }
             const double *th = nullptr;
             if (thickness) {
-                if (thickness_rows == 0 || thickness->size() * thickness_rows < rows)
-                    throw std::invalid_argument("derive: thickness too short for the rows");
+                if (thickness_rows == 0 || thickness->size() != rows / thickness_rows + (rows % thickness_rows != 0))
+                    throw std::invalid_argument("derive: thickness must have one value per thickness_rows rows");
                 th = thickness->data();
             }
             validate_derive(spec, in_nc, out_nc, th != nullptr);
@@ -149,15 +159,8 @@ void fea_module(nb::module_ &m) {
     m.def(
         "envelope",
         [](const std::vector<F32In> &inputs) {
-            if (inputs.empty())
-                throw std::invalid_argument("envelope: need at least one input");
+            const auto ptrs = same_shape_data("envelope", inputs);
             const std::size_t n = inputs[0].size();
-            std::vector<const float *> ptrs;
-            for (const auto &a : inputs) {
-                if (a.size() != n)
-                    throw std::invalid_argument("envelope: inputs differ in size");
-                ptrs.push_back(a.data());
-            }
             const auto shape = shape_of(inputs[0]);
             auto mx = new_array<float>(shape);
             auto mn = new_array<float>(shape);
