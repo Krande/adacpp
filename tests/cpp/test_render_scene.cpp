@@ -2598,23 +2598,44 @@ void test_cost(NativeDevice &dev) {
             }
             return best;
         };
-        s.draw();
-        frame_ms(); // warm
-        const double with = frame_ms();
-        InstanceDesc hidden = s.r.instance_desc(edges->instance);
+        const InstanceDesc shown = s.r.instance_desc(edges->instance);
+        InstanceDesc hidden = shown;
         hidden.flags |= kHidden;
-        s.r.set_instance(edges->instance, hidden);
-        s.draw();
-        const double without = frame_ms();
-        hidden.flags &= ~uint32_t(kHidden);
-        s.r.set_instance(edges->instance, hidden);
+        // Two frames after the switch that are not timed, then two that are.
+        auto run_ms = [&](const InstanceDesc &desc) {
+            s.r.set_instance(edges->instance, desc);
+            auto draw_two = [&] {
+                for (int f = 0; f < 2; ++f) {
+                    s.r.render(s.target.view(), Stage::kSize, Stage::kSize);
+                    dev.wait_idle();
+                }
+            };
+            draw_two();
+            const auto f0 = Clock::now();
+            draw_two();
+            return ms_since(f0) / 2;
+        };
+        // Runs with and without the edges take turns, so that whatever else the computer is doing meets both, and
+        // the best run of each counts. The first round warms up.
+        double with = 1e30, without = 1e30, lowest = 1e30, highest = 0;
+        for (int round = 0; round < 9; ++round) {
+            const double a = run_ms(shown), b = run_ms(hidden);
+            if (round == 0)
+                continue;
+            with = std::min(with, a);
+            without = std::min(without, b);
+            lowest = std::min(lowest, a / b);
+            highest = std::max(highest, a / b);
+        }
+        s.r.set_instance(edges->instance, shown);
         std::string name = dev.info().device + " " + dev.info().description;
         std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
         bool software = false;
         for (const char *word : {"llvmpipe", "lavapipe", "swiftshader", "softpipe", "warp", "basic render"})
             software |= name.find(word) != std::string::npos;
-        std::printf("cost: a frame takes %.2f ms with the edges, %.2f ms without (x%.2f)%s\n", with, without,
-                    with / without, software ? ", on a software adapter: not checked" : "");
+        std::printf(
+            "cost: a frame takes %.2f ms with the edges, %.2f ms without (x%.2f, single rounds x%.2f to x%.2f)%s\n",
+            with, without, with / without, lowest, highest, software ? ", on a software adapter: not checked" : "");
         if (!software)
             CHECK(with < without * 3.5); // about 2; over 5 with every edge a strip
         s.r.set_edge_lod(0);
