@@ -305,12 +305,12 @@ int main(int argc, char **argv) {
         look.realistic = true;
         r.set_appearance(look);
         OffscreenTarget t(dev, w, h);
-        const Camera fit = frame_bounds(r.bounds(), {1, -1, 0.3f}, {0, 0, 1}, 50.0f, float(w) / float(h));
 
         for (const View &v : views) {
             if (!wanted(v.name))
                 continue;
-            const Camera cam = look_at(v.eye.data(), v.target.data(), {0, 0, 1}, v.fov, float(w) / float(h), fit.proj);
+            const Camera cam =
+                look_at(v.eye.data(), v.target.data(), {0, 0, 1}, v.fov, float(w) / float(h), r.bounds());
             r.set_camera(cam.view.data(), cam.proj.data(), false);
             OceanDesc ocean;
             ocean.enabled = true;

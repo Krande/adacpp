@@ -1,4 +1,5 @@
-// CameraController (src/render/camera_controller.h): no GPU, so everything about it is checked here.
+// CameraController (src/render/camera_controller.h) and the cameras of glb_scene.h (look_at, frame_bounds): no GPU, so
+// everything about them is checked here.
 // Built and registered with ctest by src/render/CMakeLists.txt (pixi run -e render test-render).
 #include <algorithm>
 #include <array>
@@ -7,6 +8,7 @@
 #include <string>
 
 #include "camera_controller.h"
+#include "glb_scene.h"
 
 using namespace adacpp::render;
 
@@ -707,6 +709,132 @@ void test_reversed_z() {
     CHECK(float_depth(20.0f) > float_depth(20.0001f));
 }
 
+bool finite(const Mat4 &m) {
+    return std::all_of(m.begin(), m.end(), [](float x) { return std::isfinite(x); });
+}
+
+// Where `p` is between the near (-1) and the far plane (1) of a camera; outside that it is cut off.
+double clip_depth(const Camera &c, const Vec3 &p) {
+    const double z = c.view[2] * p[0] + c.view[6] * p[1] + c.view[10] * p[2] + c.view[14];
+    return (c.proj[10] * z + c.proj[14]) / -z;
+}
+
+// Bounds nothing was added to, as GlbLoadResult::bounds starts, and with infinities.
+const std::array<float, 6> kNoBounds[] = {{3.4e38f, 3.4e38f, 3.4e38f, -3.4e38f, -3.4e38f, -3.4e38f},
+                                          {INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY}};
+
+void test_look_at_depth() {
+    // The whole box is between near and far from any distance, in front of the eye or around it.
+    const std::array<float, 6> plate{-1000, -1000, -5, 1000, 1000, 5};
+    const float target[3] = {0, 0, 0};
+    for (const float distance : {10.0f, 1000.0f, 2500.0f, 5e4f, 1e6f}) {
+        const float eye[3] = {0, -0.6f * distance, 0.8f * distance};
+        const Camera c = look_at(eye, target, {0, 0, 1}, 60.0f, 1.0f, plate);
+        CHECK(finite(c.view) && finite(c.proj));
+        for (int corner = 0; corner < 8; ++corner) {
+            const Vec3 p{plate[(corner & 1) ? 3 : 0], plate[(corner & 2) ? 4 : 1], plate[(corner & 4) ? 5 : 2]};
+            const double z = c.view[2] * p[0] + c.view[6] * p[1] + c.view[10] * p[2] + c.view[14];
+            if (z < 0) // not behind the eye
+                CHECK(std::fabs(clip_depth(c, p)) < 1.0);
+        }
+        // What is drawn outside the bounds, close to the eye, stays too.
+        CHECK(std::fabs(clip_depth(c, {0, -0.6 * 0.99 * distance, 0.8 * 0.99 * distance})) < 1.0);
+    }
+    // The box off to the far side of what is looked at.
+    const float eye[3] = {0, -10, 0};
+    const std::array<float, 6> far_box{-10, 4990, -10, 10, 5010, 10};
+    const Camera beyond = look_at(eye, target, {0, 0, 1}, 60.0f, 1.0f, far_box);
+    CHECK(std::fabs(clip_depth(beyond, {0, 5010, 0})) < 1.0);
+    // Bounds that end within 2000 leave the planes at 0.05 and 2000 exactly, and so do none.
+    const float n = 0.05f, f = 2000.0f;
+    for (const auto &bounds : {kBox, kNoBounds[0]}) {
+        const Camera c = look_at(eye, target, {0, 0, 1}, 60.0f, 1.0f, bounds);
+        CHECK(c.proj[10] == (f + n) / (n - f) && c.proj[14] == 2.0f * f * n / (n - f));
+    }
+}
+
+void test_look_at_large_scene() {
+    // A ground of 1e4 to 1e6 units with a small cube on its middle. Whatever the scene's size and wherever the eye is,
+    // what is right in front of the eye is drawn, and so is the far end of the ground.
+    for (const float size : {1e4f, 1e5f, 1e6f}) {
+        const float half = 0.5f * size;
+        const std::array<float, 6> bounds{-half, -half, -50, half, half, 50.4f};
+        struct {
+            std::array<float, 3> eye, target;
+        } const views[] = {
+            {{1, -1.5f, 51}, {0, 0, 50.2f}},                       // beside the cube
+            {{0, 1 - half, 51}, {0, half, 51}},                    // along the ground from its one end
+            {{0, -5 * size, 3 * size}, {0, 0, 50}},                // far out
+            {{0, -5 * size, 3 * size}, {0, -10 * size, 3 * size}}, // far out, the scene behind the eye
+        };
+        for (const auto &view : views) {
+            const Camera c = look_at(view.eye.data(), view.target.data(), {0, 0, 1}, 60.0f, 1.5f, bounds);
+            CHECK(finite(c.view) && finite(c.proj));
+            // By distance along the view, as the renderer has it: depth reversed, near 1 and far 0, from floats.
+            const float a = float(0.5 * double(c.proj[11]) - 0.5 * double(c.proj[10])), b = -0.5f * c.proj[14];
+            auto depth = [&](float d) { return (a * -d + b) / d; };
+            auto drawn = [&](float d) { return depth(d) > 0.0f && depth(d) < 1.0f; };
+            auto distance = [&](const std::array<float, 3> &p) {
+                return -(c.view[2] * p[0] + c.view[6] * p[1] + c.view[10] * p[2] + c.view[14]);
+            };
+            CHECK(drawn(0.06f) && drawn(1.0f) && drawn(2.0f));
+            for (const float x : {-half, half})
+                for (const float y : {-half, half})
+                    if (const float d = distance({x, y, 50}); d > 0.0f)
+                        CHECK(drawn(d));
+            // What is drawn a millionth of its distance apart keeps its order.
+            for (int k = 0; k < 16; ++k) {
+                const float d = 0.1f * std::pow(3.0f, float(k)); // to 1.4e6
+                if (drawn(d * 1.000001f))
+                    CHECK(depth(d) > depth(d * 1.000001f));
+            }
+        }
+        const Camera beside = look_at(views[0].eye.data(), views[0].target.data(), {0, 0, 1}, 60.0f, 1.5f, bounds);
+        for (const Vec3 &p : {Vec3{0.2, -0.2, 50.4}, Vec3{0.5, -0.75, 50}, Vec3{0, half, 50}})
+            CHECK(std::fabs(clip_depth(beside, p)) < 1.0);
+    }
+}
+
+void test_empty_bounds() {
+    const std::array<float, 6> point{1, 2, 3, 1, 2, 3}, one_axis_swapped{-2, 4, 0, 6, -1, 3};
+    CHECK(!empty_bounds(kBox) && !empty_bounds(point) && !empty_bounds(one_axis_swapped));
+    CHECK(empty_bounds({1, 1, 1, 0, 0, 0}) && empty_bounds({0, 0, 0, NAN, 1, 1}));
+    for (const auto &none : kNoBounds) {
+        CHECK(empty_bounds(none));
+        const Camera c = frame_bounds(none, {-1, -1, 1}, {0, 0, 1}, 60.0f, 1.5f);
+        CHECK(finite(c.view) && finite(c.proj));
+
+        CameraController a = framed();
+        const CameraPose pose = a.pose();
+        const Mat4 view = a.view(), proj = a.projection(1.5);
+        a.fit(none);
+        CHECK(same_pose(a.pose(), pose, 0.0) && a.view() == view && a.projection(1.5) == proj);
+        a.fit(none, 1.0, 0.5);
+        CHECK(!a.moving() && same_pose(a.pose(), pose, 0.0));
+
+        // A transition under way and the orbit pivot are kept.
+        CameraController b = framed(), expected = framed();
+        for (CameraController *m : {&b, &expected}) {
+            m->set_view("top", 0.5);
+            m->update(0.2);
+            m->set_orbit_pivot({1, 0, 2});
+        }
+        b.fit(none);
+        for (CameraController *m : {&b, &expected}) {
+            m->update(0.1);
+            m->orbit(40, 25);
+        }
+        CHECK(same_pose(b.pose(), expected.pose(), 0.0));
+
+        // As scene bounds it is none: usable matrices, and the next fit sets them.
+        CameraController d = framed();
+        d.set_scene_bounds(none);
+        CHECK(finite(d.view()) && finite(d.projection(1.5)));
+        d.fit(kBox);
+        CHECK(d.clip_range() == framed().clip_range());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -725,6 +853,9 @@ int main() {
     test_depth_range();
     test_clip_range();
     test_reversed_z();
+    test_look_at_depth();
+    test_look_at_large_scene();
+    test_empty_bounds();
     std::printf("camera controller: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
