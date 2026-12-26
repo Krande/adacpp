@@ -194,13 +194,15 @@ struct Camera {
     std::array<float, 16> proj; // OpenGL convention, like three.js
 };
 
-// Perspective camera looking at `bounds` (min xyz, max xyz) from `direction` (towards the camera, world
-// space), fitted so the bounding sphere fills the view. `up` is the world up axis.
-// Perspective camera at `eye` looking at `target`; near/far are taken from `fit` (a frame_bounds()
-// projection) so depth precision matches the fitted view.
+// Perspective camera at `eye` looking at `target`. Near is 0.05, wherever the scene is, so what is close to the eye is
+// drawn in a scene of any size; far is 2000, or at infinity where `bounds` (min xyz, max xyz: the scene's) reach past
+// that. `up` is the world up axis.
 Camera look_at(const float eye[3], const float target[3], std::array<float, 3> up, float fov_y_deg, float aspect,
-               const std::array<float, 16> &fit);
+               const std::array<float, 6> &bounds);
 
+// Perspective camera looking at `bounds` (min xyz, max xyz) from `direction` (towards the camera, world
+// space), fitted so the bounding sphere fills the view. An empty box (empty_bounds()) is taken as a point at the
+// origin, which is what Renderer::bounds() gives for an empty scene.
 Camera frame_bounds(const std::array<float, 6> &bounds, std::array<float, 3> direction, std::array<float, 3> up,
                     float fov_y_deg, float aspect, float margin = 1.1f);
 
