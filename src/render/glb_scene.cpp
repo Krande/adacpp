@@ -445,7 +445,7 @@ std::array<double, 6> glb_bounds_bytes(const std::vector<unsigned char> &bytes, 
 }
 
 Camera look_at(const float eye[3], const float target[3], std::array<float, 3> up, float fov_y_deg, float aspect,
-               const std::array<float, 16> &fit) {
+               const std::array<float, 6> &bounds) {
     float zc[3] = {eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]};
     normalize(zc);
     float xc[3] = {up[1] * zc[2] - up[2] * zc[1], up[2] * zc[0] - up[0] * zc[2], up[0] * zc[1] - up[1] * zc[0]};
@@ -457,21 +457,39 @@ Camera look_at(const float eye[3], const float target[3], std::array<float, 3> u
     v[12] = -(xc[0] * eye[0] + xc[1] * eye[1] + xc[2] * eye[2]);
     v[13] = -(yc[0] * eye[0] + yc[1] * eye[1] + yc[2] * eye[2]);
     v[14] = -(zc[0] * eye[0] + zc[1] * eye[1] + zc[2] * eye[2]);
-    const float near_z = 0.05f, far_z = 2000.0f;
+    constexpr float near_z = 0.05f, far_z = 2000.0f;
+    bool beyond = false; // whether the bounding sphere (and half its radius) reaches past far_z
+    if (!empty_bounds(bounds)) {
+        const auto &b = bounds;
+        const float center[3] = {0.5f * (b[0] + b[3]), 0.5f * (b[1] + b[4]), 0.5f * (b[2] + b[5])};
+        const float radius = 0.5f * std::hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]);
+        // The view looks along -zc.
+        const float depth = zc[0] * (eye[0] - center[0]) + zc[1] * (eye[1] - center[1]) + zc[2] * (eye[2] - center[2]);
+        beyond = depth + 1.5f * radius > far_z;
+    }
     const float f = 1.0f / std::tan(fov_y_deg * 3.14159265f / 360.0f);
     auto &p = cam.proj;
     p = {};
     p[0] = f / aspect;
     p[5] = f;
-    p[10] = (far_z + near_z) / (near_z - far_z);
     p[11] = -1.0f;
-    p[14] = 2.0f * far_z * near_z / (near_z - far_z);
-    (void) fit;
+    if (beyond) {
+        // The limit of the terms below for a far plane at infinity. The depth buffer is a reversed float one, where
+        // depth goes as near / distance: surfaces 2e-7 of their distance apart are told apart whatever near / far is.
+        // A finite far would not hold: p[10] is -1 - 2 near / far, and a float near -1 rounds that to steps of 1.2e-7,
+        // so with near at 0.05 a far plane at 500000 lands at 419000 and cuts the scene.
+        p[10] = -1.0f;
+        p[14] = -2.0f * near_z;
+    } else {
+        p[10] = (far_z + near_z) / (near_z - far_z);
+        p[14] = 2.0f * far_z * near_z / (near_z - far_z);
+    }
     return cam;
 }
 
-Camera frame_bounds(const std::array<float, 6> &b, std::array<float, 3> direction, std::array<float, 3> up,
+Camera frame_bounds(const std::array<float, 6> &bounds, std::array<float, 3> direction, std::array<float, 3> up,
                     float fov_y_deg, float aspect, float margin) {
+    const std::array<float, 6> b = empty_bounds(bounds) ? std::array<float, 6>{} : bounds;
     float center[3] = {0.5f * (b[0] + b[3]), 0.5f * (b[1] + b[4]), 0.5f * (b[2] + b[5])};
     const float dx = b[3] - b[0], dy = b[4] - b[1], dz = b[5] - b[2];
     const float radius = std::max(0.5f * std::sqrt(dx * dx + dy * dy + dz * dz), 1e-3f);
