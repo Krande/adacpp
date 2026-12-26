@@ -6915,32 +6915,58 @@ static nb::ndarray<nb::numpy, T, nb::ndim<2>> vec_to_np2d(std::vector<T> &&v, si
     return nb::ndarray<nb::numpy, T, nb::ndim<2>>(heap->data(), 2, shape, owner);
 }
 
+// `ptr` points into `keep`. That is the caller's array, or the copy try_cast converted it into, which
+// nothing else holds: it has to be kept here, not the object that was passed in.
 template <typename T> struct Contig2D {
-    nb::object keep;
+    nb::ndarray<const T, nb::ndim<2>, nb::c_contig, nb::device::cpu> keep;
     const T *ptr = nullptr;
     size_t rows = 0;
     size_t cols = 0;
 };
 
 template <typename T> struct Contig1D {
-    nb::object keep;
+    nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cpu> keep;
     const T *ptr = nullptr;
     size_t len = 0;
 };
 
+// `obj`, or a ValueError when converting it to the integer type T would change a value: numpy and nanobind
+// wrap and truncate without a message. What holds T already isn't looked at. `err_msg` starts with
+// "function: argument must".
+template <typename T> static nb::object exact_integers(nb::object obj, const std::string &err_msg) {
+    nb::ndarray<const T, nb::device::cpu> same;
+    if (nb::try_cast(obj, same, false))
+        return obj;
+    nb::module_ np = nb::module_::import_("numpy");
+    nb::object given = np.attr("asarray")(obj);
+    if (nb::cast<size_t>(given.attr("size")) == 0)
+        return given;
+    // As Python numbers, which compare exactly whatever their types; false for nan.
+    auto number = [&](const char *which) { return np.attr("asarray")(given.attr(which)()).attr("tolist")(); };
+    bool exact = number("min") >= nb::int_(std::numeric_limits<T>::min()) &&
+                 number("max") <= nb::int_(std::numeric_limits<T>::max());
+    const std::string kind = nb::cast<std::string>(given.attr("dtype").attr("kind"));
+    if (exact && kind != "i" && kind != "u" && kind != "b") // trunc is faster, but raises for a nan object
+        exact = nb::cast<bool>(
+            np.attr("array_equal")(given, kind == "f" ? np.attr("trunc")(given) : np.attr("floor_divide")(given, 1)));
+    if (!exact)
+        throw std::invalid_argument(err_msg.substr(0, err_msg.find(" must")) + " has a value that is not a whole " +
+                                    "number the type of the argument can hold");
+    return given;
+}
+
 template <typename T>
 static Contig2D<T> coerce_contig_2d(nb::object obj, size_t expected_cols, const char *dtype_name,
                                     const std::string &err_msg) {
-    using Arr2 = nb::ndarray<const T, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
     Contig2D<T> out;
-    out.keep = std::move(obj);
-    Arr2 arr;
-    if (!nb::try_cast(out.keep, arr)) {
+    if constexpr (std::is_integral_v<T>)
+        obj = exact_integers<T>(std::move(obj), err_msg);
+    if (!nb::try_cast(obj, out.keep)) {
         nb::module_ np = nb::module_::import_("numpy");
-        out.keep = np.attr("ascontiguousarray")(out.keep, "dtype"_a = np.attr(dtype_name));
-        if (!nb::try_cast(out.keep, arr)) {
+        obj = np.attr("ascontiguousarray")(obj, "dtype"_a = np.attr(dtype_name));
+        if (!nb::try_cast(obj, out.keep)) {
             nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cpu> arr1;
-            if (expected_cols > 0 && nb::try_cast(out.keep, arr1) && arr1.shape(0) == 0) {
+            if (expected_cols > 0 && nb::try_cast(obj, arr1) && arr1.shape(0) == 0) {
                 out.rows = 0;
                 out.cols = expected_cols;
                 out.ptr = nullptr;
@@ -6949,28 +6975,27 @@ static Contig2D<T> coerce_contig_2d(nb::object obj, size_t expected_cols, const 
             throw std::invalid_argument(err_msg);
         }
     }
-    if (expected_cols > 0 && arr.shape(1) != expected_cols)
+    if (expected_cols > 0 && out.keep.shape(1) != expected_cols)
         throw std::invalid_argument(err_msg);
-    out.rows = arr.shape(0);
-    out.cols = arr.shape(1);
-    out.ptr = arr.data();
+    out.rows = out.keep.shape(0);
+    out.cols = out.keep.shape(1);
+    out.ptr = out.keep.data();
     return out;
 }
 
 template <typename T>
 static Contig1D<T> coerce_contig_1d(nb::object obj, const char *dtype_name, const std::string &err_msg) {
-    using Arr1 = nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
     Contig1D<T> out;
-    out.keep = std::move(obj);
-    Arr1 arr;
-    if (!nb::try_cast(out.keep, arr)) {
+    if constexpr (std::is_integral_v<T>)
+        obj = exact_integers<T>(std::move(obj), err_msg);
+    if (!nb::try_cast(obj, out.keep)) {
         nb::module_ np = nb::module_::import_("numpy");
-        out.keep = np.attr("ascontiguousarray")(out.keep, "dtype"_a = np.attr(dtype_name));
-        if (!nb::try_cast(out.keep, arr))
+        obj = np.attr("ascontiguousarray")(obj, "dtype"_a = np.attr(dtype_name));
+        if (!nb::try_cast(obj, out.keep))
             throw std::invalid_argument(err_msg);
     }
-    out.len = arr.shape(0);
-    out.ptr = arr.data();
+    out.len = out.keep.shape(0);
+    out.ptr = out.keep.data();
     return out;
 }
 
@@ -7126,8 +7151,9 @@ void cad_module(nb::module_ &m) {
             [](Mesh &self, double aspect_min, double outlier_k) {
                 // Crows-nest tessellation-spike scan (same detector as the viewer's client-side
                 // meshStats.ts) — usable from Python for audits/CI without the browser.
-                adacpp::geom::SpikeStats s =
-                    adacpp::geom::mesh_spike_stats(self.positions, self.indices, aspect_min, outlier_k);
+                adacpp::geom::SpikeStats s; // a mesh of lines or points has no triangles
+                if (self.mesh_type == MeshType::TRIANGLES)
+                    s = adacpp::geom::mesh_spike_stats(self.positions, self.indices, aspect_min, outlier_k);
                 nb::dict d;
                 d["max_spike"] = s.max_spike;
                 d["spike_tris"] = s.spike_tris;
@@ -7145,10 +7171,12 @@ void cad_module(nb::module_ &m) {
     // as Mesh.spike_stats and the viewer's client-side meshStats.ts.
     m.def(
         "mesh_spike_stats",
-        [](nb::ndarray<const float, nb::ndim<1>> positions, nb::ndarray<const uint32_t, nb::ndim<1>> indices,
+        [](nb::ndarray<const float, nb::ndim<1>, nb::c_contig, nb::device::cpu> positions, nb::object indices,
            double aspect_min, double outlier_k) {
+            auto idx =
+                coerce_contig_1d<uint32_t>(std::move(indices), "uint32", "mesh_spike_stats: indices must be 1D uint32");
             std::vector<float> p(positions.data(), positions.data() + positions.size());
-            std::vector<uint32_t> ix(indices.data(), indices.data() + indices.size());
+            std::vector<uint32_t> ix(idx.ptr, idx.ptr + idx.len);
             adacpp::geom::SpikeStats s = adacpp::geom::mesh_spike_stats(p, ix, aspect_min, outlier_k);
             nb::dict d;
             d["max_spike"] = s.max_spike;
