@@ -3333,7 +3333,13 @@ void tessellate_sweep(const SweepN &sw, const TessParams &tp, Mesh &mesh) {
     for (const std::vector<Vec3> &ring : loops.rings)
         emit_walls(mesh, ring, ns, [&](size_t j, const Vec3 &p) { return P(j, p.x, p.y); });
 
-    Tess2Out cap = cap_triangulation(loops.uv);
+    // A path whose last section is its first has no ends.
+    auto same = [](const Vec3 &a, const Vec3 &b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+    const bool closed = ns > 3 && same(sw.origin.front(), sw.origin.back()) &&
+                        same(sw.dir_x.front(), sw.dir_x.back()) && same(sw.dir_y.front(), sw.dir_y.back());
+    Tess2Out cap;
+    if (!closed)
+        cap = cap_triangulation(loops.uv);
     if (cap.ok) {
         for (const Tri &t : cap.tris) {
             const Uv &u0 = cap.verts[t[0]], &u1 = cap.verts[t[1]], &u2 = cap.verts[t[2]];
