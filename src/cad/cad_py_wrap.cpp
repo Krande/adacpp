@@ -1344,11 +1344,14 @@ gp_Trsf trsf_from_affine12(const std::array<double, 12> &m, const char *who) {
 // Recursively collect simple shapes from an OCAF label tree, applying assembly
 // component locations and reading each label's name + color. Port of adapy's
 // read_step_file_with_names_colors traversal (assembly → components → simple
-// shapes + their sub-shapes).
+// shapes + their sub-shapes). A coloured solid inside a part therefore comes twice: in
+// the part and as a sub-shape of it. With `each_solid_once` a part whose solids have
+// colours of their own is listed as those solids instead, see list_part_once.
 void collect_step_shapes(const Handle(XCAFDoc_ShapeTool) & st, const Handle(XCAFDoc_ColorTool) & ct,
-                         const TDF_Label &lab, const TopLoc_Location &loc, std::vector<StepShapeData> &out) {
-    auto read_one = [&](const TDF_Label &shape_lab, const TopoDS_Shape &raw) {
-        const TopoDS_Shape shape = loc.IsIdentity() ? raw : BRepBuilderAPI_Transform(raw, loc.Transformation()).Shape();
+                         const TDF_Label &lab, const TopLoc_Location &loc, bool each_solid_once,
+                         std::vector<StepShapeData> &out) {
+    // Name and colour of a label; the shape is `raw`, which add() places.
+    auto describe = [&](const TDF_Label &shape_lab, const TopoDS_Shape &raw) {
         std::string name;
         Handle(TDataStd_Name) nm;
         if (shape_lab.FindAttribute(TDataStd_Name::GetID(), nm)) {
@@ -1363,7 +1366,57 @@ void collect_step_shapes(const Handle(XCAFDoc_ShapeTool) & st, const Handle(XCAF
             color = {c.Red(), c.Green(), c.Blue()};
             has_color = true;
         }
-        out.push_back(StepShapeData{ShapeHandle(shape), name, color, has_color});
+        return StepShapeData{ShapeHandle(raw), name, color, has_color};
+    };
+    auto add = [&](StepShapeData d) {
+        if (!loc.IsIdentity())
+            d.shape = ShapeHandle(BRepBuilderAPI_Transform(d.shape.topods(), loc.Transformation()).Shape());
+        out.push_back(std::move(d));
+    };
+    auto list_part_once = [&](const StepShapeData &part, const TDF_LabelSequence &subs) {
+        TopTools_IndexedMapOfShape solids; // the solids with a label, and what it says
+        std::vector<StepShapeData> labelled;
+        bool own_color = false;
+        for (int i = 1; i <= subs.Length(); ++i) {
+            const TopoDS_Shape raw = st->GetShape(subs.Value(i));
+            if (raw.IsNull() || raw.ShapeType() != TopAbs_SOLID || solids.Contains(raw))
+                continue;
+            solids.Add(raw);
+            labelled.push_back(describe(subs.Value(i), raw));
+            own_color = own_color || labelled.back().has_color;
+        }
+        if (!own_color) {
+            add(part);
+            return;
+        }
+        // Loose shells, faces and wires beside the solids (a surface model in the same
+        // representation) go into one more entry after them.
+        TopoDS_Compound rest;
+        BRep_Builder().MakeCompound(rest);
+        bool has_rest = false;
+        const std::function<void(const TopoDS_Shape &)> walk = [&](const TopoDS_Shape &shape) {
+            if (shape.ShapeType() < TopAbs_SOLID) {
+                for (TopoDS_Iterator it(shape); it.More(); it.Next())
+                    walk(it.Value());
+            } else if (shape.ShapeType() == TopAbs_SOLID) {
+                const int at = solids.FindIndex(shape);
+                StepShapeData d = at ? labelled[at - 1] : part;
+                if (d.name.empty())
+                    d.name = part.name;
+                if (!d.has_color) {
+                    d.color = part.color;
+                    d.has_color = part.has_color;
+                }
+                d.shape = ShapeHandle(shape);
+                add(std::move(d));
+            } else {
+                BRep_Builder().Add(rest, shape);
+                has_rest = true;
+            }
+        };
+        walk(part.shape.topods());
+        if (has_rest)
+            add(StepShapeData{ShapeHandle(rest), part.name, part.color, part.has_color});
     };
 
     if (st->IsAssembly(lab)) {
@@ -1374,16 +1427,21 @@ void collect_step_shapes(const Handle(XCAFDoc_ShapeTool) & st, const Handle(XCAF
             if (st->IsReference(comp)) {
                 TDF_Label ref;
                 st->GetReferredShape(comp, ref);
-                collect_step_shapes(st, ct, ref, loc * st->GetLocation(comp), out);
+                collect_step_shapes(st, ct, ref, loc * st->GetLocation(comp), each_solid_once, out);
             }
         }
     } else if (st->IsSimpleShape(lab)) {
-        read_one(lab, st->GetShape(lab));
+        const StepShapeData part = describe(lab, st->GetShape(lab));
         TDF_LabelSequence subs;
         st->GetSubShapes(lab, subs);
+        if (each_solid_once) {
+            list_part_once(part, subs);
+            return;
+        }
+        add(part);
         for (int i = 1; i <= subs.Length(); ++i) {
             const TDF_Label sub = subs.Value(i);
-            read_one(sub, st->GetShape(sub));
+            add(describe(sub, st->GetShape(sub)));
         }
     }
 }
@@ -1398,7 +1456,8 @@ void collect_step_shapes(const Handle(XCAFDoc_ShapeTool) & st, const Handle(XCAF
 // Same convention as transform_impl: the top 3 rows of a 4x4 affine, row-major.
 // Rigid and uniform-scale only; gp_Trsf cannot hold anything else.
 std::vector<StepShapeData> read_step_shapes_impl(nb::bytes data, const std::string &unit,
-                                                 const std::optional<std::array<double, 12>> &matrix) {
+                                                 const std::optional<std::array<double, 12>> &matrix,
+                                                 bool each_solid_once) {
     // Validate before reading the file: a bad matrix is caller error, not a bad STEP.
     const gp_Trsf user_trsf = matrix ? trsf_from_affine12(*matrix, "read_step_shapes") : gp_Trsf();
 
@@ -1434,7 +1493,7 @@ std::vector<StepShapeData> read_step_shapes_impl(nb::bytes data, const std::stri
     st->GetFreeShapes(free_shapes);
     std::vector<StepShapeData> out;
     for (int i = 1; i <= free_shapes.Length(); ++i) {
-        collect_step_shapes(st, ct, free_shapes.Value(i), TopLoc_Location(), out);
+        collect_step_shapes(st, ct, free_shapes.Value(i), TopLoc_Location(), each_solid_once, out);
     }
     if (matrix) {
         // copy=true: a scaled gp_Trsf cannot live in a TopLoc_Location, so the geometry
@@ -8012,12 +8071,20 @@ void cad_module(nb::module_ &m) {
           "Parse a STEP file from a bytes buffer into a ShapeHandle.");
 
     m.def("read_step_shapes", &read_step_shapes_impl, "data"_a, "unit"_a = "M", "matrix"_a = nb::none(),
+          "each_solid_once"_a = false,
           "Read a STEP file (bytes) via OCAF into a list of StepShapeData (shape + "
           "label name + color), converting the file's length unit to `unit` (default M). "
           "`matrix` (optional) is applied to every shape after its assembly locations, in `unit`: the "
           "top 3 rows of a 4x4 affine, 12 row-major doubles, as for `transform`; rigid or "
-          "uniform-scale only (ValueError otherwise). Backs adapy's StepStore under the "
-          "adacpp doc backend.");
+          "uniform-scale only (ValueError otherwise). "
+          "By default a part is listed whole and then every solid, face or other sub-shape in it with a "
+          "colour of its own again, so a coloured solid in a part of several is listed twice: do not sum "
+          "volumes or count solids over that list. With `each_solid_once=True` every solid is there once "
+          "for each use of its part: a part in which a solid has a colour of its own is listed as its "
+          "solids, each with its own colour, else the part's, and its own name, else the part's; loose "
+          "shells, faces and wires beside them follow as one compound with the part's name and colour. "
+          "Any other part is one entry. Colours of single faces, edges and shells are left out then. "
+          "Backs adapy's StepStore under the adacpp doc backend.");
 
     m.def("write_glb_bytes", &write_glb_bytes_impl, "shape"_a, "linear_deflection"_a = 0.1,
           "Tessellate a ShapeHandle and write a binary glTF (.glb) into "
