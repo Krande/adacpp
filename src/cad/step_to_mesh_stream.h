@@ -100,7 +100,7 @@ struct MeshLane {
         if (buf.size() >= (1 << 20))
             flush();
     }
-    // STL per-facet (3 unshared verts). OBJ uses add_instance() instead.
+    // STL per-facet (3 unshared verts).
     void facet(const float v0[3], const float v1[3], const float v2[3]) {
         float n[3] = {(v1[1] - v0[1]) * (v2[2] - v0[2]) - (v1[2] - v0[2]) * (v2[1] - v0[1]),
                       (v1[2] - v0[2]) * (v2[0] - v0[0]) - (v1[0] - v0[0]) * (v2[2] - v0[2]),
@@ -121,9 +121,20 @@ struct MeshLane {
         put(rec, 50);
         ++tris;
     }
-    // OBJ welded instance: bake + write each unique vertex once, faces as lane-local indices.
+    // One placed mesh. STL: its facets. OBJ, welded: bake + write each unique vertex once, faces as lane-local
+    // indices. Under a mirror the triangles are turned round, so that they still face outwards.
     void add_instance(const std::vector<float> &positions, const std::vector<uint32_t> &indices,
                       const std::array<float, 16> &M, float usc) {
+        const bool turn = ngeom::mirrors(M.data());
+        if (fmt == MeshFormat::STL) {
+            for (size_t e = 0; e + 2 < indices.size(); e += 3) {
+                float w[3][3];
+                for (size_t c = 0; c < 3; ++c)
+                    bake(M, usc, &positions[3 * indices[ngeom::turned_corner(e + c, turn)]], w[c]);
+                facet(w[0], w[1], w[2]);
+            }
+            return;
+        }
         size_t nv = positions.size() / 3;
         char line[96];
         for (size_t j = 0; j < nv; ++j) {
@@ -134,9 +145,8 @@ struct MeshLane {
                 put(line, (size_t) n);
         }
         for (size_t e = 0; e + 2 < indices.size(); e += 3) {
-            fbuf.push_back((uint32_t) (vcount + indices[e]));
-            fbuf.push_back((uint32_t) (vcount + indices[e + 1]));
-            fbuf.push_back((uint32_t) (vcount + indices[e + 2]));
+            for (size_t c = 0; c < 3; ++c)
+                fbuf.push_back((uint32_t) (vcount + indices[ngeom::turned_corner(e + c, turn)]));
             ++tris;
             if (fbuf.size() >= (1u << 18)) {
                 std::fwrite(fbuf.data(), sizeof(uint32_t), fbuf.size(), ffp);
@@ -313,17 +323,7 @@ inline long stream_step_to_mesh(const std::string &in_path, const std::string &o
         size_t ninst = tfs.empty() ? 1 : tfs.size();
         for (size_t k = 0; k < ninst; ++k) {
             const std::array<float, 16> &M = tfs.empty() ? kIdentity : tfs[k];
-            if (fmt == MeshFormat::OBJ) {
-                lane.add_instance(tm.positions, tm.indices, M, usc); // welded
-            } else {
-                for (size_t e = 0; e + 2 < tm.indices.size(); e += 3) {
-                    float w0[3], w1[3], w2[3];
-                    meshwrite::bake(M, usc, &tm.positions[3 * tm.indices[e]], w0);
-                    meshwrite::bake(M, usc, &tm.positions[3 * tm.indices[e + 1]], w1);
-                    meshwrite::bake(M, usc, &tm.positions[3 * tm.indices[e + 2]], w2);
-                    lane.facet(w0, w1, w2);
-                }
-            }
+            lane.add_instance(tm.positions, tm.indices, M, usc);
         }
     };
 
