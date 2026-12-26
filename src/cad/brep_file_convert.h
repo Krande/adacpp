@@ -33,6 +33,7 @@
 #include "scope_guards.h"
 #include "ifc_emit.h"
 #include "ifc_reader.h"
+#include "ifc_transform.h"
 #include "step_emit.h"
 
 namespace adacpp::brep_convert {
@@ -42,17 +43,20 @@ namespace adacpp::brep_convert {
 // by both writers. Flat solids (transforms empty) -> one IfcBuildingElementProxy; instanced solids ->
 // one IfcRepresentationMap + one IfcMappedItem+IfcCartesianTransformationOperator3D+proxy per world
 // placement (geometry shared). Appends every proxy id to `proxies`. guid_solid must be unique per
-// solid (guid_number: a flat solid has its id 0, placement k its id 1 + k).
+// solid (guid_number: a flat solid has its id 0, placement k its id 1 + k). Returns how many placements are left out
+// because no operator holds them (sheared or flattened): the caller reports them.
 using IfcPath = std::vector<std::pair<int, std::string>>; // root-first (rep_id, product_name) levels
+// The drop reason emit_solid_ifc's callers count its refused placements under.
+inline constexpr const char *IFC_PLACEMENT_REFUSED = "placement:sheared-or-flattened";
 
-inline void emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, const adacpp::ngeom::NgeomRoot &root,
+inline long emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, const adacpp::ngeom::NgeomRoot &root,
                            long sid, uint64_t guid_solid, std::vector<long> &proxies,
                            std::vector<IfcPath> *proxy_paths) {
     using namespace adacpp::ifc_emit;
     std::string rep_type = "AdvancedBrep";
     long solid = em.emit_solid(buf, root, rep_type); // brep for face sets, else the analytic IFC solid
     if (!solid)
-        return;
+        return 0;
     // Presentation colour: style the shared solid item so it colours every (mapped) instance. The
     // NgeomRoot already carries the colour resolved by the STEP/IFC reader (has_color/cr/cg/cb/ca) —
     // emit it as IfcStyledItem -> IfcSurfaceStyle -> IfcColourRgb (was dropped; the viewer fell back
@@ -64,7 +68,7 @@ inline void emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
         long ss = em.emit_entity(buf, "IfcSurfaceStyle($,.BOTH.,(#" + std::to_string(sh) + "))");
         em.emit_entity(buf, "IfcStyledItem(#" + std::to_string(solid) + ",(#" + std::to_string(ss) + "),$)");
     }
-    std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : ifc_str(root.id);
+    std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : spf::text(root.id);
     auto record = [&](long proxy, size_t k) {
         proxies.push_back(proxy);
         if (proxy_paths)
@@ -77,7 +81,7 @@ inline void emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
         if (k < root.instance_paths.size() && !root.instance_paths[k].empty()) {
             const std::string &ln = root.instance_paths[k].back().second;
             if (!ln.empty())
-                return ifc_str(ln);
+                return spf::text(ln);
         }
         return nm;
     };
@@ -88,27 +92,25 @@ inline void emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
         long proxy = em.emit_entity(buf, "IfcBuildingElementProxy('" + ifc_guid(guid_number(guid_solid, 0)) + "',$,'" +
                                              leaf_name(0) + "',$,$,#11,#" + std::to_string(pds) + ",$,$)");
         record(proxy, 0);
-        return;
+        return 0;
     }
     long repmap = em.emit_entity(buf, "IfcRepresentationMap(#4,#" + std::to_string(mrep) + ")");
     int k = 0;
+    long refused = 0;
     for (const auto &T : root.transforms) {
-        auto R = [](float v) { return ifc_real(v); };
-        auto D = [&](float a, float b, float cc) {
-            return em.emit_entity(buf, "IfcDirection((" + R(a) + "," + R(b) + "," + R(cc) + "))");
-        };
-        // A uniform scale in the matrix (a reader folding a file's length unit into it) is the
-        // operator's Scale: IFC directions are normalised, so scaled axes alone would lose it.
-        float sc = std::sqrt(T[0] * T[0] + T[1] * T[1] + T[2] * T[2]);
-        if (!(sc > 0.0f))
-            sc = 1.0f;
-        long axx = D(T[0] / sc, T[1] / sc, T[2] / sc), axy = D(T[4] / sc, T[5] / sc, T[6] / sc),
-             axz = D(T[8] / sc, T[9] / sc, T[10] / sc);
-        long org = em.emit_entity(buf, "IfcCartesianPoint((" + R(T[12]) + "," + R(T[13]) + "," + R(T[14]) + "))");
-        const std::string scale = std::fabs(sc - 1.0f) < 1e-6f ? std::string("1.") : R(sc);
-        long op = em.emit_entity(buf, "IfcCartesianTransformationOperator3D(#" + std::to_string(axx) + ",#" +
-                                          std::to_string(axy) + ",#" + std::to_string(org) + "," + scale + ",#" +
-                                          std::to_string(axz) + ")");
+        // A scale in the matrix (a reader folding a file's length unit into it, say) is the operator's Scale: IFC
+        // directions are normalised, so scaled axes alone would lose it.
+        adacpp::ifc_transform::Operator<float> to;
+        if (!adacpp::ifc_transform::operator_of(T, to)) {
+            ++refused;
+            ++k;
+            continue;
+        }
+        if (to.uniform && std::fabs(to.scales[0] - 1.0f) < 1e-6f)
+            to.scales[0] = 1.0f;
+        long op =
+            adacpp::ifc_transform::write_operator([&](const std::string &body) { return em.emit_entity(buf, body); },
+                                                  [](float v) { return ifc_real(v); }, to);
         long mi = em.emit_entity(buf, "IfcMappedItem(#" + std::to_string(repmap) + ",#" + std::to_string(op) + ")");
         long sr = em.emit_entity(buf, "IfcShapeRepresentation(#6,'Body','MappedRepresentation',(#" +
                                           std::to_string(mi) + "))");
@@ -119,6 +121,7 @@ inline void emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
         record(proxy, k);
         ++k;
     }
+    return refused;
 }
 
 // Emit the nested IfcElementAssembly tree from per-proxy assembly paths, aligned with the STEP->GLB
@@ -130,7 +133,6 @@ inline void emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
 inline void emit_spatial_tree(std::string &out, const std::function<long()> &next_id, const std::vector<long> &proxies,
                               const std::vector<IfcPath> &paths) {
     using adacpp::ifc_emit::ifc_guid;
-    using adacpp::ifc_emit::ifc_str;
     // Generic, domain-neutral spatial hierarchy: each assembly-path level is an IfcSpatialZone (not a
     // building-specific IfcBuildingStorey / element-grouping IfcElementAssembly). Zones nest under the
     // root zone (#12) via IfcRelAggregates; the leaf elements are contained in their deepest zone via
@@ -154,7 +156,7 @@ inline void emit_spatial_tree(std::string &out, const std::function<long()> &nex
                 zid = next_id();
                 zone_id[prefix] = zid;
                 std::string zn =
-                    path[d].second.empty() ? ("zone_" + std::to_string(path[d].first)) : ifc_str(path[d].second);
+                    path[d].second.empty() ? ("zone_" + std::to_string(path[d].first)) : spf::text(path[d].second);
                 out += "#" + std::to_string(zid) + "=IFCSPATIALZONE('" + ifc_guid(aguid++) + "',$,'" + zn +
                        "',$,$,#11,$,$,.NOTDEFINED.);\n";
                 agg_children[parent_zone].push_back(zid);
@@ -268,6 +270,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
     BrepEmitter em(100, nullptr, deflection, angular_deg);
     std::vector<long> proxies;
     std::vector<IfcPath> proxy_paths;
+    long refused = 0;
     for (long sid : idx.lists.roots) {
         if (max_solids > 0 && fs.solids_in >= max_solids)
             break;
@@ -275,7 +278,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
         ++fs.solids_in;
         prof.solid(root.faces.size());
         size_t before = proxies.size();
-        emit_solid_ifc(em, buf, root, sid, (uint64_t) fs.solids_in, proxies, &proxy_paths);
+        refused += emit_solid_ifc(em, buf, root, sid, (uint64_t) fs.solids_in, proxies, &proxy_paths);
         if (proxies.size() > before)
             ++fs.solids_out;
         r.clear_geom_cache();
@@ -289,6 +292,8 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
     fp = nullptr;
     prof.phase("spatial_tree+write");
     fs.geom = em.stats();
+    if (refused)
+        fs.geom.drop_reasons[IFC_PLACEMENT_REFUSED] += refused;
     return fs;
 }
 
@@ -323,23 +328,6 @@ inline std::string step_header_block(double unit_scale) {
     return b;
 }
 
-// Why emit_solid_step has nothing for `root`, where its emitter gave no reason of its own.
-inline const char *step_skip_reason(const adacpp::ngeom::NgeomRoot &root) {
-    if (root.extrusion)
-        return "extrusion:degenerate-profile";
-    if (root.revolve)
-        return "revolve:degenerate-profile";
-    if (root.boolean)
-        return "boolean:operand-not-written";
-    if (!root.faces.empty())
-        return "brep:no-faces-written";
-    if (root.trimesh)
-        return "trimesh:no-step-form";
-    if (!root.polylines.empty())
-        return "curves:not-a-solid";
-    return "root:no-geometry";
-}
-
 // Emit one solid instance (geometry baked by `em`'s transform) as a self-contained AP242 part:
 // MANIFOLD_SOLID_BREP / EXTRUDED_AREA_SOLID -> (ADVANCED_BREP_)SHAPE_REPRESENTATION (placement #13,
 // context #9) -> PRODUCT chain -> SHAPE_DEFINITION_REPRESENTATION. Returns true if a solid was emitted.
@@ -351,7 +339,7 @@ inline const char *step_skip_reason(const adacpp::ngeom::NgeomRoot &root) {
 inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string &buf,
                             const adacpp::ngeom::NgeomRoot &root, long sid, long *rep_out = nullptr,
                             long *solid_out = nullptr) {
-    std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : adacpp::ifc_emit::ifc_str(root.id);
+    std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : spf::text(root.id);
     const size_t before = buf.size();
     long solid = 0;
     const char *rep_kw = "ADVANCED_BREP_SHAPE_REPRESENTATION";
@@ -366,7 +354,7 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
     } else if (root.revolve) { // a mirror or a scale goes into the definition, a shear is skipped
         solid = em.emit_revolve(buf, *root.revolve, nm);
         rep_kw = "SHAPE_REPRESENTATION";
-    } else if (root.sweep) { // disk/annulus -> SWEPT_DISK_SOLID, any other section -> a B-rep
+    } else if (root.sweep) { // disk/annulus of arcs -> SWEPT_DISK_SOLID, any other section -> a B-rep
         bool brep = false;
         solid = em.emit_sweep(buf, *root.sweep, nm, &brep);
         if (!brep)
@@ -385,7 +373,7 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
         // caller goes on numbering from where this solid began, so those records would share their ids with
         // the next solid's.
         buf.resize(before);
-        em.solid_skipped(step_skip_reason(root));
+        em.solid_skipped(adacpp::brep_emit::skip_reason(root));
         return 0;
     }
     if (solid_out)
@@ -587,14 +575,13 @@ private:
 template <class Flush>
 void emit_step_assembly_tree(adacpp::step_emit::StepBrepEmitter &em, std::string &buf, const StepAssemblyLeaves &tree,
                              Flush &&flush, long identity_axis_id = 13) {
-    using adacpp::ifc_emit::ifc_str;
     auto ref = [](long id) { return "#" + std::to_string(id); };
     struct AsmNode {
         long pd = 0, rep = 0;
     };
     std::vector<AsmNode> nodes(tree.levels().size()); // written when the first leaf below needs them
     auto write_node = [&](const StepAssemblyLeaves::Level &level) -> AsmNode {
-        std::string nm = level.name.empty() ? ("asm_" + std::to_string(level.id)) : ifc_str(level.name);
+        std::string nm = level.name.empty() ? ("asm_" + std::to_string(level.id)) : spf::text(level.name);
         AsmNode n;
         n.rep = em.emit_entity(buf, "SHAPE_REPRESENTATION('" + nm + "',(" + ref(identity_axis_id) + "),#9)");
         long product = em.emit_entity(buf, "PRODUCT('" + nm + "','" + nm + "','',(#3))");
@@ -608,7 +595,7 @@ void emit_step_assembly_tree(adacpp::step_emit::StepBrepEmitter &em, std::string
     // Full occurrence link (identity placement): NAUO + PDS + IDT + complex-RR + CDSR. A child
     // with no representation id (defensive; shouldn't happen) gets the bare NAUO only.
     auto nauo = [&](const AsmNode &parent, long child_pd, long child_rep, const std::string &nm) {
-        long id = em.emit_entity(buf, "NEXT_ASSEMBLY_USAGE_OCCURRENCE('','" + nm + "','',#" +
+        long id = em.emit_entity(buf, "NEXT_ASSEMBLY_USAGE_OCCURRENCE('','" + spf::text(nm) + "','',#" +
                                           std::to_string(parent.pd) + "," + ref(child_pd) + ",$)");
         if (!child_rep)
             return;

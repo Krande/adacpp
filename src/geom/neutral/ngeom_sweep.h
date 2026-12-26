@@ -1,7 +1,7 @@
 // Shared swept-disk builder: a disk/annulus swept along a directrix polyline -> ng::SweepN with
 // rotation-minimising (parallel-transport) per-station frames, so the circular profile doesn't twist.
-// Used by BOTH the IFC reader (IfcSweptDiskSolid) and the STEP reader (SWEPT_DISK_SOLID) so the two
-// resolve identical geometry — and so an IFC->STEP->IFC round-trip of a rebar recovers the same sweep.
+// Used by the STEP reader (SWEPT_DISK_SOLID); the IFC reader's mk_swept_disk (IfcSweptDiskSolid) resolves
+// identical geometry.
 #pragma once
 
 #include <algorithm>
@@ -97,6 +97,8 @@ inline std::shared_ptr<SweepN> make_swept_disk(const std::vector<Vec3> &pts, dou
     if (inner > 1e-9)
         holes.push_back(sweep_circle_poly(inner));
     sw->profile = sweep_make_profile(sweep_circle_poly(radius), holes);
+    sw->disk_radius = radius;
+    sw->disk_inner = holes.empty() ? 0.0 : inner;
     return sw->profile ? sw : nullptr;
 }
 

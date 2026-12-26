@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <numbers>
 #include <queue>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #include <clipper2/clipper.h>
@@ -160,10 +162,7 @@ void collect(const PolyPath64 &node, std::vector<Paths64> &out) {
     }
 }
 
-Polygons from_tree(const PolyTree64 &tree, const Grid &g) {
-    std::vector<Paths64> polys;
-    collect(tree, polys);
-    std::sort(polys.begin(), polys.end(), less_poly);
+Polygons to_polygons(const std::vector<Paths64> &polys, const Grid &g) {
     Polygons out;
     out.reserve(polys.size());
     for (const Paths64 &poly : polys) {
@@ -195,7 +194,8 @@ Clipper2Lib::ClipType clip_type(BoolOp op) {
     throw std::invalid_argument("geom2d: unknown boolean op");
 }
 
-Polygons run(Clipper2Lib::ClipType ct, const Paths64 &a, const Paths64 *b, const Grid &g) {
+// The canonical polygons of a boolean, still on the grid.
+std::vector<Paths64> run_on_grid(Clipper2Lib::ClipType ct, const Paths64 &a, const Paths64 *b) {
     Clipper2Lib::Clipper64 c;
     c.AddSubject(a);
     if (b)
@@ -205,10 +205,33 @@ Polygons run(Clipper2Lib::ClipType ct, const Paths64 &a, const Paths64 *b, const
     // holes wind round it -- the union of the operand's polygons, whatever their overlaps.
     if (!c.Execute(ct, Clipper2Lib::FillRule::Positive, tree))
         throw std::runtime_error("geom2d: Clipper2 failed");
-    return from_tree(tree, g);
+    std::vector<Paths64> polys;
+    collect(tree, polys);
+    std::sort(polys.begin(), polys.end(), less_poly);
+    return polys;
+}
+
+Polygons run(Clipper2Lib::ClipType ct, const Paths64 &a, const Paths64 *b, const Grid &g) {
+    return to_polygons(run_on_grid(ct, a, b), g);
+}
+
+// The rings of the region the paths cover: no two of them overlap or share an edge. An outer ring comes
+// before its holes, which Clipper2's offset relies on: it takes the orientation of all the rings from
+// the lowest one, the first of them when two touch there.
+Paths64 joined(const Paths64 &paths) {
+    Paths64 out;
+    for (Paths64 &poly : run_on_grid(Clipper2Lib::ClipType::Union, paths, nullptr))
+        std::move(poly.begin(), poly.end(), std::back_inserter(out));
+    return out;
 }
 
 // ---- double-precision helpers --------------------------------------------------------------------
+
+void require_finite(const std::vector<Point> &points, const char *function) {
+    for (const Point &p : points)
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]))
+            throw std::invalid_argument(std::string("geom2d: ") + function + " point is not finite");
+}
 
 // The ring without a repeated closing vertex.
 size_t ring_size(const Ring &r) {
@@ -291,9 +314,13 @@ Polygons offset(const Polygons &polys, double delta, Join join, double miter_lim
     const Grid g = make_grid(precision);
     if (!std::isfinite(delta))
         throw std::invalid_argument("geom2d: offset delta is not finite");
-    const Paths64 paths = to_paths(polys, g);
+    Paths64 paths = to_paths(polys, g);
     if (delta == 0.0)
         return run(Clipper2Lib::ClipType::Union, paths, nullptr, g);
+    // Clipper2 moves every ring by itself. Growing rings still cover the grown region, but shrinking ones
+    // would open a gap along each edge two polygons share, so shrink the rings of the joined region.
+    if (delta < 0.0)
+        paths = joined(paths);
     if (arc_tolerance <= 0.0)
         arc_tolerance = default_arc_tolerance(delta);
     Clipper2Lib::JoinType jt = Clipper2Lib::JoinType::Round;
@@ -371,13 +398,8 @@ Polygon orient(const Polygon &poly, bool ccw) {
 }
 
 Ring convex_hull(const std::vector<Point> &points) {
-    std::vector<Point> pts;
-    pts.reserve(points.size());
-    for (const Point &p : points) {
-        if (!std::isfinite(p[0]) || !std::isfinite(p[1]))
-            throw std::invalid_argument("geom2d: convex_hull point is not finite");
-        pts.push_back(p);
-    }
+    require_finite(points, "convex_hull");
+    std::vector<Point> pts = points;
     std::sort(pts.begin(), pts.end());
     pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
     if (pts.size() < 3)
@@ -436,6 +458,8 @@ Pole pole_of_inaccessibility(const Polygon &poly, double tolerance, size_t max_c
         throw std::invalid_argument("geom2d: pole_of_inaccessibility tolerance must be > 0");
     if (poly.empty() || poly[0].empty())
         throw std::invalid_argument("geom2d: pole_of_inaccessibility of an empty polygon");
+    for (const Ring &r : poly)
+        require_finite(r, "pole_of_inaccessibility");
     const Polygon p = orient(poly, true);
     if (area(p) <= 0.0)
         return {p[0][0], 0.0, true};
