@@ -25,6 +25,7 @@
 #include "step_emit.h"           // native AP242 STEP advanced-B-rep emitter (native STEP->STEP writer)
 #include "brep_file_convert.h"   // shared STEP<->IFC file writers (also compiled into the wasm writer)
 #include "ifc_reader.h"          // native IFC advanced-B-rep reader -> ng:: (native IFC->STEP path)
+#include "edge_record.h"         // the length each kind of edge record has to have, checked before it is read
 #include "face_decompose.h"      // any face -> surface + ordered wires of 3D curves and pcurves
 
 #ifndef __EMSCRIPTEN__
@@ -1087,13 +1088,24 @@ int stream_ifc_to_glb_impl(const std::string &in_path, const std::string &out_pa
     return n;
 }
 
+// The mesh file format `fmt` names; none for anything but "obj" and "stl" (either in capitals too).
+static std::optional<adacpp::MeshFormat> parse_mesh_format(const std::string &fmt) {
+    if (fmt == "obj" || fmt == "OBJ")
+        return adacpp::MeshFormat::OBJ;
+    if (fmt == "stl" || fmt == "STL")
+        return adacpp::MeshFormat::STL;
+    return std::nullopt;
+}
+
 // Threaded OCC-free STEP -> STL / OBJ (same reader + parallel tessellation as the GLB core, but bakes
 // world placements and streams triangles to a binary STL or Wavefront OBJ). Returns the triangle
 // count, or -1 on error. `fmt` is "stl" or "obj".
 long stream_step_to_mesh_impl(const std::string &in_path, const std::string &out_path, const std::string &fmt,
                               double deflection, double angular_deg, int num_threads, double model_scale) {
-    adacpp::MeshFormat mf = (fmt == "obj" || fmt == "OBJ") ? adacpp::MeshFormat::OBJ : adacpp::MeshFormat::STL;
-    const long n = adacpp::stream_step_to_mesh(in_path, out_path, mf, deflection, angular_deg, num_threads,
+    const std::optional<adacpp::MeshFormat> mf = parse_mesh_format(fmt);
+    if (!mf)
+        throw std::invalid_argument("stream_step_to_mesh: fmt must be 'obj' or 'stl', got '" + fmt + "'");
+    const long n = adacpp::stream_step_to_mesh(in_path, out_path, *mf, deflection, angular_deg, num_threads,
                                                /*spill_dir=*/"", model_scale);
     if (n < 0)
         throw_convert_failure("stream_step_to_mesh", in_path, out_path);
@@ -2808,6 +2820,8 @@ ShapeHandle build_cone_impl(std::array<double, 3> loc, std::array<double, 3> axi
     return ShapeHandle(BRepPrimAPI_MakeCone(ax2, bottom_radius, 0.0, height).Shape());
 }
 
+using RecordAt = adacpp::edge_record::At; // where a record stands in the arguments, for the error message
+
 // A profile curve is a list of "edge records" (each a flat list of doubles),
 // the first element a kind tag (mirrors ada.geom curve segments):
 //   line   = [0, x1,y1,z1, x2,y2,z2]
@@ -2839,8 +2853,8 @@ static double circle_radius_or_throw(double r) {
     return a;
 }
 
-TopoDS_Edge edge_from_record(const std::vector<double> &e) {
-    const int kind = static_cast<int>(std::lround(e[0]));
+TopoDS_Edge edge_from_record(const std::vector<double> &e, const RecordAt &at) {
+    const int kind = adacpp::edge_record::check(e, at, adacpp::edge_record::Use::Edge);
     if (kind == 0) {
         return BRepBuilderAPI_MakeEdge(gp_Pnt(e[1], e[2], e[3]), gp_Pnt(e[4], e[5], e[6])).Edge();
     }
@@ -2929,8 +2943,8 @@ TopoDS_Edge edge_from_record(const std::vector<double> &e) {
 // (the face bounds, not the curve, trim the surface). Handles the curve kinds a
 // generatrix realistically takes: B-spline (kind 3, the STEP case), line (kind 0,
 // returned as a finite trimmed segment) and full circle (kind 2).
-Handle(Geom_Curve) geom_curve_from_record(const std::vector<double> &e) {
-    const int kind = static_cast<int>(std::lround(e[0]));
+Handle(Geom_Curve) geom_curve_from_record(const std::vector<double> &e, const RecordAt &at) {
+    const int kind = adacpp::edge_record::check(e, at, adacpp::edge_record::Use::Generatrix);
     if (kind == 0) {
         const gp_Pnt a(e[1], e[2], e[3]), b(e[4], e[5], e[6]);
         Handle(Geom_Line) ln = new Geom_Line(a, gp_Dir(gp_Vec(a, b)));
@@ -2968,23 +2982,24 @@ Handle(Geom_Curve) geom_curve_from_record(const std::vector<double> &e) {
     throw std::runtime_error("geom_curve_from_record: unsupported generatrix kind " + std::to_string(kind));
 }
 
-TopoDS_Wire wire_from_edges(const std::vector<std::vector<double>> &edges) {
+// `arg` (and `bound`, for a list of curves) names the edges in an error message.
+TopoDS_Wire wire_from_edges(const std::vector<std::vector<double>> &edges, const char *arg, long bound = -1) {
     BRepBuilderAPI_MakeWire wm;
-    for (const auto &e : edges) {
-        wm.Add(edge_from_record(e));
+    for (std::size_t i = 0; i < edges.size(); ++i) {
+        wm.Add(edge_from_record(edges[i], {arg, bound, static_cast<long>(i)}));
     }
     wm.Build();
     return wm.Wire();
 }
 
-TopoDS_Shape face_from_edges(const std::vector<std::vector<double>> &edges) {
-    return BRepBuilderAPI_MakeFace(wire_from_edges(edges)).Shape();
+TopoDS_Shape face_from_edges(const std::vector<std::vector<double>> &edges, const char *arg, long bound = -1) {
+    return BRepBuilderAPI_MakeFace(wire_from_edges(edges, arg, bound)).Shape();
 }
 
 // Build a wire (open or closed) from a list of edge records. Backs adapy's
 // make_wire_from_edge_loop for the active backend.
 ShapeHandle build_wire_impl(const std::vector<std::vector<double>> &edges) {
-    return ShapeHandle(wire_from_edges(edges));
+    return ShapeHandle(wire_from_edges(edges, "edges"));
 }
 
 // Wire-filled face (WireFilledFace): interpolate a smooth surface through the
@@ -2994,8 +3009,8 @@ ShapeHandle build_filled_face_impl(const std::vector<std::vector<double>> &edges
     if (edges.size() < 3)
         throw std::runtime_error("build_filled_face: need >= 3 boundary edges");
     BRepOffsetAPI_MakeFilling filler;
-    for (const auto &e : edges)
-        filler.Add(edge_from_record(e), GeomAbs_C0);
+    for (std::size_t i = 0; i < edges.size(); ++i)
+        filler.Add(edge_from_record(edges[i], {"edges", -1, static_cast<long>(i)}), GeomAbs_C0);
     filler.Build();
     if (!filler.IsDone())
         throw std::runtime_error("build_filled_face: MakeFilling failed");
@@ -3067,9 +3082,9 @@ ShapeHandle build_planar_face_impl(const std::vector<std::vector<double>> &outer
                                    const std::vector<std::vector<std::vector<double>>> &inners,
                                    std::array<double, 3> loc, std::array<double, 3> axis,
                                    std::array<double, 3> ref_dir) {
-    TopoDS_Shape face = face_from_edges(outer);
-    for (const auto &inner : inners) {
-        face = BRepAlgoAPI_Cut(face, face_from_edges(inner)).Shape();
+    TopoDS_Shape face = face_from_edges(outer, "outer");
+    for (std::size_t i = 0; i < inners.size(); ++i) {
+        face = BRepAlgoAPI_Cut(face, face_from_edges(inners[i], "inners", static_cast<long>(i))).Shape();
     }
     return ShapeHandle(place_at(face, loc, axis, ref_dir));
 }
@@ -3091,13 +3106,24 @@ Handle(Geom_BSplineSurface) make_bspline_surface(int u_degree, int v_degree,
     if (num_u == 0)
         throw std::runtime_error("make_bspline_surface: empty control point grid");
     const int num_v = static_cast<int>(control_points[0].size());
+    adacpp::edge_record::check_grid("control_points", control_points, num_u, num_v);
+    if (!weights.empty())
+        adacpp::edge_record::check_grid("weights", weights, num_u, num_v);
+    adacpp::edge_record::check_finite("u_knots", u_knots);
+    adacpp::edge_record::check_finite("v_knots", v_knots);
 
     TColgp_Array2OfPnt poles(1, num_u, 1, num_v);
+    // A row's sum is finite only when its values are: one look at each value would cost measurable time on a large
+    // grid.
     for (int u = 0; u < num_u; ++u) {
+        double sum = 0.0;
         for (int v = 0; v < num_v; ++v) {
             const auto &p = control_points[u][v];
             poles.SetValue(u + 1, v + 1, gp_Pnt(p[0], p[1], p[2]));
+            sum += p[0] + p[1] + p[2];
         }
+        if (!std::isfinite(sum))
+            adacpp::edge_record::check_finite("control_points[" + std::to_string(u) + "]", control_points[u]);
     }
     TColStd_Array1OfReal knots_u(1, static_cast<int>(u_knots.size()));
     for (std::size_t i = 0; i < u_knots.size(); ++i)
@@ -3114,9 +3140,15 @@ Handle(Geom_BSplineSurface) make_bspline_surface(int u_degree, int v_degree,
 
     if (!weights.empty()) {
         TColStd_Array2OfReal w(1, num_u, 1, num_v);
-        for (int u = 0; u < num_u; ++u)
-            for (int v = 0; v < num_v; ++v)
+        for (int u = 0; u < num_u; ++u) {
+            double sum = 0.0;
+            for (int v = 0; v < num_v; ++v) {
                 w.SetValue(u + 1, v + 1, weights[u][v]);
+                sum += weights[u][v];
+            }
+            if (!std::isfinite(sum))
+                adacpp::edge_record::check_finite("weights[" + std::to_string(u) + "]", weights[u]);
+        }
         return new Geom_BSplineSurface(poles, w, knots_u, knots_v, mults_u, mults_v, u_degree, v_degree, Standard_False,
                                        Standard_False);
     }
@@ -3139,7 +3171,8 @@ Handle(Geom_BSplineSurface) make_bspline_surface(int u_degree, int v_degree,
 // reversed-sense edge stores its params as (-b, -a) of the true range [a, b]);
 // note an ACIS bs2 pcurve is a fit approximation with its own parameterization,
 // so curve-params can land slightly off (cm-scale) — hence the projection path.
-TopoDS_Edge edge_from_pcurve(const std::vector<double> &e, const Handle(Geom_Surface) & surf) {
+TopoDS_Edge edge_from_pcurve(const std::vector<double> &e, const Handle(Geom_Surface) & surf, const RecordAt &at) {
+    adacpp::edge_record::check(e, at, adacpp::edge_record::Use::Pcurve);
     const int degree = static_cast<int>(std::lround(e[1]));
     const bool rational = std::lround(e[2]) != 0;
     const bool closed = std::lround(e[3]) != 0;
@@ -3239,14 +3272,15 @@ ShapeHandle build_advanced_face_bspline_impl(int u_degree, int v_degree,
         make_bspline_surface(u_degree, v_degree, control_points, u_knots, v_knots, u_mults, v_mults, weights);
 
     bool has_3d_edge = false;
-    auto wire_of = [&](const std::vector<std::vector<double>> &edges) -> TopoDS_Wire {
+    auto wire_of = [&](std::size_t bound) -> TopoDS_Wire {
         BRepBuilderAPI_MakeWire wm;
-        for (const auto &rec : edges) {
-            const int kind = static_cast<int>(std::lround(rec[0]));
-            if (kind == 6) {
-                wm.Add(edge_from_pcurve(rec, surf));
+        for (std::size_t i = 0; i < bounds[bound].size(); ++i) {
+            const std::vector<double> &rec = bounds[bound][i];
+            const RecordAt at{"bounds", static_cast<long>(bound), static_cast<long>(i)};
+            if (adacpp::edge_record::is_pcurve(rec)) {
+                wm.Add(edge_from_pcurve(rec, surf, at));
             } else {
-                wm.Add(edge_from_record(rec));
+                wm.Add(edge_from_record(rec, at));
                 has_3d_edge = true;
             }
         }
@@ -3256,9 +3290,9 @@ ShapeHandle build_advanced_face_bspline_impl(int u_degree, int v_degree,
         return wm.Wire();
     };
 
-    BRepBuilderAPI_MakeFace fm(surf, wire_of(bounds[0]));
+    BRepBuilderAPI_MakeFace fm(surf, wire_of(0));
     for (std::size_t b = 1; b < bounds.size(); ++b)
-        fm.Add(wire_of(bounds[b]));
+        fm.Add(wire_of(b));
     if (!fm.IsDone())
         throw std::runtime_error("build_advanced_face: MakeFace failed");
     TopoDS_Face face = fm.Face();
@@ -3313,10 +3347,10 @@ ShapeHandle build_advanced_face_planar_impl(std::array<double, 3> loc, std::arra
     if (bounds.empty())
         throw std::runtime_error("build_advanced_face_planar: no bounds");
 
-    auto wire_of = [&](const std::vector<std::vector<double>> &edges) -> TopoDS_Wire {
+    auto wire_of = [&](std::size_t bound) -> TopoDS_Wire {
         BRepBuilderAPI_MakeWire wm;
-        for (const auto &rec : edges)
-            wm.Add(edge_from_record(rec));
+        for (std::size_t i = 0; i < bounds[bound].size(); ++i)
+            wm.Add(edge_from_record(bounds[bound][i], {"bounds", static_cast<long>(bound), static_cast<long>(i)}));
         wm.Build();
         if (!wm.IsDone())
             throw std::runtime_error("build_advanced_face_planar: wire build failed");
@@ -3338,9 +3372,9 @@ ShapeHandle build_advanced_face_planar_impl(std::array<double, 3> loc, std::arra
             return;
         try {
             const gp_Pln pln(gp_Pnt(loc[0], loc[1], loc[2]), gp_Dir(axis[0], axis[1], axis[2]));
-            BRepBuilderAPI_MakeFace fm(pln, wire_of(bounds[0]), Standard_True);
+            BRepBuilderAPI_MakeFace fm(pln, wire_of(0), Standard_True);
             for (std::size_t b = 1; b < bounds.size(); ++b)
-                fm.Add(wire_of(bounds[b]));
+                fm.Add(wire_of(b));
             if (fm.IsDone()) {
                 face = fm.Face();
                 done = true;
@@ -3361,9 +3395,9 @@ ShapeHandle build_advanced_face_planar_impl(std::array<double, 3> loc, std::arra
     // Primary (single boundary, or no declared axis): infer the plane from the wire — this also builds
     // each edge's 2D p-curve (incl. a B-spline boundary edge), so a curved-boundary flat plate meshes.
     if (!done) {
-        BRepBuilderAPI_MakeFace fm(wire_of(bounds[0]), Standard_True);
+        BRepBuilderAPI_MakeFace fm(wire_of(0), Standard_True);
         for (std::size_t b = 1; b < bounds.size(); ++b)
-            fm.Add(wire_of(bounds[b]));
+            fm.Add(wire_of(b));
         if (fm.IsDone()) {
             face = fm.Face();
             done = true;
@@ -3397,14 +3431,16 @@ static ShapeHandle bounds_trimmed_analytic_face(const Handle(Geom_Surface) & sur
     // joint cut, whose edges are chords/helices) is put ON the surface so BRepMesh tessellates it
     // curved; without pcurves such a face meshed flat/degenerate. Mirrors build_advanced_face_bspline.
     bool has_pcurve = false;
-    auto wire_of = [&](const std::vector<std::vector<double>> &edges) -> TopoDS_Wire {
+    auto wire_of = [&](std::size_t bound) -> TopoDS_Wire {
         BRepBuilderAPI_MakeWire wm;
-        for (const auto &rec : edges) {
-            if (!rec.empty() && std::lround(rec[0]) == 6) {
-                wm.Add(edge_from_pcurve(rec, surf));
+        for (std::size_t i = 0; i < bounds[bound].size(); ++i) {
+            const std::vector<double> &rec = bounds[bound][i];
+            const RecordAt at{"bounds", static_cast<long>(bound), static_cast<long>(i)};
+            if (adacpp::edge_record::is_pcurve(rec)) {
+                wm.Add(edge_from_pcurve(rec, surf, at));
                 has_pcurve = true;
             } else {
-                wm.Add(edge_from_record(rec));
+                wm.Add(edge_from_record(rec, at));
             }
         }
         wm.Build();
@@ -3413,9 +3449,9 @@ static ShapeHandle bounds_trimmed_analytic_face(const Handle(Geom_Surface) & sur
         return wm.Wire();
     };
 
-    BRepBuilderAPI_MakeFace fm(surf, wire_of(bounds[0]), Standard_True);
+    BRepBuilderAPI_MakeFace fm(surf, wire_of(0), Standard_True);
     for (std::size_t b = 1; b < bounds.size(); ++b)
-        fm.Add(wire_of(bounds[b]));
+        fm.Add(wire_of(b));
     if (!fm.IsDone())
         throw std::runtime_error(std::string(who) + ": MakeFace failed");
     TopoDS_Face face = fm.Face();
@@ -3478,7 +3514,7 @@ build_advanced_face_surface_of_revolution_impl(std::array<double, 3> axis_loc, s
                                                const std::vector<double> &generatrix,
                                                const std::vector<std::vector<std::vector<double>>> &bounds) {
     try {
-        Handle(Geom_Curve) gen = geom_curve_from_record(generatrix);
+        Handle(Geom_Curve) gen = geom_curve_from_record(generatrix, {"generatrix"});
         Handle(Geom_SurfaceOfRevolution) surf = new Geom_SurfaceOfRevolution(
             gen, gp_Ax1(gp_Pnt(axis_loc[0], axis_loc[1], axis_loc[2]), gp_Dir(axis_dir[0], axis_dir[1], axis_dir[2])));
         return bounds_trimmed_analytic_face(surf, bounds, "build_advanced_face_surface_of_revolution");
@@ -3501,7 +3537,7 @@ build_advanced_face_surface_of_linear_extrusion_impl(std::array<double, 3> direc
     // surface; SameParameter / explicit p-curve projection were also tried). Caught + reported
     // cleanly; libtess2 (SURF_LIN_EXTRUSION, OCC-free) is the working path for this surface today.
     try {
-        Handle(Geom_Curve) gen = geom_curve_from_record(swept);
+        Handle(Geom_Curve) gen = geom_curve_from_record(swept, {"swept"});
         Handle(Geom_SurfaceOfLinearExtrusion) surf =
             new Geom_SurfaceOfLinearExtrusion(gen, gp_Dir(direction[0], direction[1], direction[2]));
         return bounds_trimmed_analytic_face(surf, bounds, "build_advanced_face_surface_of_linear_extrusion");
@@ -3646,11 +3682,11 @@ ShapeHandle extrude_face_along_normal_impl(const ShapeHandle &sh, double thickne
 TopoDS_Shape swept_profile(const std::vector<std::vector<double>> &outer,
                            const std::vector<std::vector<std::vector<double>>> &inners, bool is_area) {
     if (!is_area) {
-        return wire_from_edges(outer);
+        return wire_from_edges(outer, "outer");
     }
-    TopoDS_Shape profile = face_from_edges(outer);
-    for (const auto &inner : inners) {
-        profile = BRepAlgoAPI_Cut(profile, face_from_edges(inner)).Shape();
+    TopoDS_Shape profile = face_from_edges(outer, "outer");
+    for (std::size_t i = 0; i < inners.size(); ++i) {
+        profile = BRepAlgoAPI_Cut(profile, face_from_edges(inners[i], "inners", static_cast<long>(i))).Shape();
     }
     return profile;
 }
@@ -3701,8 +3737,8 @@ ShapeHandle build_extruded_area_solid_tapered_impl(const std::vector<std::vector
     const std::array<double, 3> offset = {extruded_dir[0] / dlen * depth, extruded_dir[1] / dlen * depth,
                                           extruded_dir[2] / dlen * depth};
 
-    const TopoDS_Wire wire1 = wire_from_edges(outer_start);
-    TopoDS_Wire wire2 = wire_from_edges(outer_end);
+    const TopoDS_Wire wire1 = wire_from_edges(outer_start, "outer_start");
+    TopoDS_Wire wire2 = wire_from_edges(outer_end, "outer_end");
     wire2 = TopoDS::Wire(place_at(wire2, offset, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}));
 
     BRepOffsetAPI_ThruSections ts(Standard_True); // is_solid
@@ -3945,8 +3981,8 @@ ShapeHandle build_revolved_area_solid_impl(const std::vector<std::vector<double>
 ShapeHandle build_fixed_reference_swept_area_solid_impl(const std::vector<std::vector<double>> &directrix,
                                                         const std::vector<std::vector<double>> &profile_outer,
                                                         std::array<double, 3> loc) {
-    const TopoDS_Wire spine = wire_from_edges(directrix);
-    const TopoDS_Wire profile_wire = wire_from_edges(profile_outer);
+    const TopoDS_Wire spine = wire_from_edges(directrix, "directrix");
+    const TopoDS_Wire profile_wire = wire_from_edges(profile_outer, "profile_outer");
 
     BRepOffsetAPI_MakePipeShell mps(spine);
     mps.SetTransitionMode(BRepBuilderAPI_RoundCorner);
@@ -3968,7 +4004,7 @@ ShapeHandle build_fixed_reference_swept_area_solid_impl(const std::vector<std::v
 // kind adapy can encode — line/arc/composite — works uniformly).
 ShapeHandle build_swept_disk_solid_impl(const std::vector<std::vector<double>> &directrix, double radius,
                                         double inner_radius) {
-    const TopoDS_Wire spine = wire_from_edges(directrix);
+    const TopoDS_Wire spine = wire_from_edges(directrix, "directrix");
 
     // Start point + tangent of the spine (a circle is rotationally symmetric, so
     // the tangent sign is irrelevant — only the plane it defines matters).
@@ -5266,6 +5302,17 @@ inline me::Material material(const nb::handle &h) {
         }
     return mat;
 }
+// 16 numbers, column-major; `what` names the placement in the error for a shorter one.
+inline std::array<double, 16> placement(const nb::handle &h, const std::string &what) {
+    std::array<double, 16> m{};
+    std::size_t n = 0;
+    for (nb::handle v : nb::cast<nb::sequence>(h))
+        if (n < 16)
+            m[n++] = nb::cast<double>(v);
+    if (n != 16)
+        throw std::invalid_argument(what + " has " + std::to_string(n) + " numbers, needs 16 (column-major 4x4)");
+    return m;
+}
 inline me::Member member(const nb::handle &h) {
     me::Member m;
     nb::dict d = nb::cast<nb::dict>(h);
@@ -5275,12 +5322,8 @@ inline me::Member member(const nb::handle &h) {
     m.description = str_or(get(d, "description"), m.has_description);
     m.object_type = str_or(get(d, "object_type"), m.has_object_type);
     nb::object pl = get(d, "placement");
-    if (!pl.is_none()) {
-        size_t i = 0;
-        for (nb::handle v : nb::cast<nb::sequence>(pl))
-            if (i < 16)
-                m.placement[i++] = nb::cast<double>(v);
-    }
+    if (!pl.is_none())
+        m.placement = placement(pl, "the placement of member '" + m.guid + "'");
     nb::object axis = get(d, "axis");
     if (!axis.is_none()) {
         nb::sequence s = nb::cast<nb::sequence>(axis);
@@ -5856,8 +5899,10 @@ static int emit_member_openings(adacpp::ifc_emit::BrepEmitter &em, adacpp::ifc_m
         return 0;
     int dropped = 0;
     uint64_t k = 0;
+    long index = -1;
     for (nb::handle oh : nb::cast<nb::sequence>(d["openings"])) {
         ++dropped; // until it is written
+        ++index;
         nb::dict od = nb::cast<nb::dict>(oh);
         nb::bytes blob = nb::cast<nb::bytes>(od["blob"]);
         adacpp::ngeom::NgeomDoc doc =
@@ -5865,12 +5910,9 @@ static int emit_member_openings(adacpp::ifc_emit::BrepEmitter &em, adacpp::ifc_m
         if (doc.roots.empty())
             continue;
         std::array<double, 16> M{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-        if (od.contains("placement") && !od["placement"].is_none()) {
-            size_t i = 0;
-            for (nb::handle v : nb::cast<nb::sequence>(od["placement"]))
-                if (i < 16)
-                    M[i++] = nb::cast<double>(v);
-        }
+        if (od.contains("placement") && !od["placement"].is_none())
+            M = member_parse::placement(od["placement"], "the placement of opening " + std::to_string(index) +
+                                                             " of member '" + nb::cast<std::string>(d["guid"]) + "'");
         const adacpp::ifc_transform::Split place = adacpp::ifc_transform::split(M);
         if (!place.holds_body())
             continue;
@@ -5921,6 +5963,7 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_ifc_impl(nb::iterable records
     std::FILE *fp = std::fopen(out_path.c_str(), "wb");
     if (!fp)
         return fs;
+    const adacpp::OutputFileGuard fp_guard(fp, out_path); // when an error leaves here
     std::string buf;
     buf.reserve(1 << 22);
     auto flush = [&](bool force) {
@@ -5999,6 +6042,7 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_ifc_impl(nb::iterable records
     buf += "ENDSEC;\nEND-ISO-10303-21;\n";
     flush(true);
     std::fclose(fp);
+    fp = nullptr;
     fs.geom = em.stats();
     if (refused)
         fs.geom.drop_reasons[IFC_PLACEMENT_REFUSED] += refused;
@@ -6020,14 +6064,15 @@ stream_ngeom_to_ifc_model_impl(nb::iterable records, const std::string &out_path
     FileStats fs;
     fs.unit_scale = unit_scale;
     pe::ModelWriter W(schema, unit_scale, model_parse::model(model_obj));
-    std::unique_ptr<std::FILE, int (*)(std::FILE *)> fp(std::fopen(out_path.c_str(), "wb"), &std::fclose);
+    std::FILE *fp = std::fopen(out_path.c_str(), "wb");
     if (!fp)
         throw std::runtime_error("stream_ngeom_to_ifc: cannot open '" + out_path + "' for writing");
+    const adacpp::OutputFileGuard fp_guard(fp, out_path); // when an error leaves here
     std::string buf;
     buf.reserve(1 << 22);
     auto flush = [&](bool force) {
         if (buf.size() >= (4u << 20) || force) {
-            std::fwrite(buf.data(), 1, buf.size(), fp.get());
+            std::fwrite(buf.data(), 1, buf.size(), fp);
             buf.clear();
         }
     };
@@ -6077,6 +6122,8 @@ stream_ngeom_to_ifc_model_impl(nb::iterable records, const std::string &out_path
     W.finish(buf);
     buf += "ENDSEC;\nEND-ISO-10303-21;\n";
     flush(true);
+    std::fclose(fp);
+    fp = nullptr;
     fs.geom = em.stats();
     issues = W.issues();
     return fs;
@@ -6433,13 +6480,10 @@ static nb::dict stream_ngeom_to_glb_impl(nb::iterable records, const std::string
 static nb::dict stream_ngeom_to_mesh_impl(nb::iterable records, const std::string &out_path, const std::string &fmt_s,
                                           double deflection, double angular_deg, int num_threads, double model_scale,
                                           const std::string &pipeline, bool pin_boundary, double unit_scale) {
-    adacpp::MeshFormat fmt;
-    if (fmt_s == "obj" || fmt_s == "OBJ")
-        fmt = adacpp::MeshFormat::OBJ;
-    else if (fmt_s == "stl" || fmt_s == "STL")
-        fmt = adacpp::MeshFormat::STL;
-    else
+    const std::optional<adacpp::MeshFormat> parsed = parse_mesh_format(fmt_s);
+    if (!parsed)
         throw std::runtime_error("stream_ngeom_to_mesh: fmt must be 'obj' or 'stl', got '" + fmt_s + "'");
+    const adacpp::MeshFormat fmt = *parsed;
     static const std::array<float, 16> kIdentity = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     adacpp::prof::StepProfiler prof("stream_ngeom_to_mesh");
     adacpp::tune_malloc_for_streaming();
@@ -7831,7 +7875,8 @@ void cad_module(nb::module_ &m) {
           "Native STEP -> STL/OBJ file: the SAME native reader + parallel tessellation as "
           "stream_step_to_glb, but bakes each instance's world placement and streams triangles straight "
           "to a binary STL (fmt='stl') or Wavefront OBJ (fmt='obj'). Bounded memory; no Python round-trip. "
-          "Returns the triangle count (raises RuntimeError on an I/O error). angular_deg in degrees.");
+          "Returns the triangle count (raises RuntimeError on an I/O error, ValueError for another fmt). "
+          "angular_deg in degrees.");
 
 #ifndef __EMSCRIPTEN__
     m.def("glb_diff", &glb_diff_impl, "scene_path"_a, "ref_path"_a, "mode"_a = "nameThenCentroid", "tol"_a = 1e-3,
@@ -8039,6 +8084,9 @@ void cad_module(nb::module_ &m) {
     m.def(
         "fill_and_recut",
         [](const std::string &body, const std::vector<double> &region, double tol) {
+            if (!region.empty() && region.size() != 6)
+                throw std::invalid_argument("region has " + std::to_string(region.size()) +
+                                            " values, needs 6 (or none: the whole body)");
             TopoDS_Shape s = adacpp::sweepcut::read_brep(body);
             Bnd_Box box;
             if (region.size() == 6)
@@ -8721,7 +8769,9 @@ void cad_module(nb::module_ &m) {
     m.def("sew_faces", &sew_faces_impl, "faces"_a, "tolerance"_a = 1e-6,
           "Sew faces into one connected shell (BRepBuilderAPI_Sewing). For OPEN "
           "surface models (IfcShellBasedSurfaceModel / open shell) that don't "
-          "bound a volume, where make_volumes_from_faces would yield nothing.");
+          "bound a volume, where make_volumes_from_faces would yield nothing. More "
+          "than 1000 faces are NOT sewn: they come back unconnected, as a compound. "
+          "The environment variable ADACPP_SEW_MAX_FACES sets another limit.");
 
     m.def("replace_face_plane", &replace_face_plane_impl, "shape"_a, "faces"_a, "plane_origin"_a, "plane_normal"_a,
           "tol"_a = 1e-6, "max_tol"_a = 0.0,
