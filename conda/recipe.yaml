@@ -15,6 +15,11 @@ source:
 build:
   number: ${{ build }}
   string: py${{ python | replace('.', '') }}_h${{ hash }}_${{ build }}
+  # A compiler cache for CI (.github/workflows/pr-tests.yaml), off unless both are set. It changes no flag.
+  script:
+    env:
+      ADACPP_CCACHE: ${{ env.get("ADACPP_CCACHE", default="") }}
+      CCACHE_DIR: ${{ env.get("CCACHE_DIR", default="") }}
 
 requirements:
   build:

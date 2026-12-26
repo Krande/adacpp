@@ -4,7 +4,13 @@ name: ci-wasm-tests
 on:
   workflow_dispatch:
 
+  pull_request:
+    branches:
+      - main
+
   push:
+    branches:
+      - main
 
 # Use concurrency to ensure that only one instance of this workflow is running at a time
 concurrency:
@@ -28,29 +34,70 @@ jobs:
     defaults:
       run:
         shell: bash -l {0}
+    env:
+      # emscripten hands every compile, those of its own system libraries too, to ccache with the clang it runs and the full
+      # flags (-fwasm-exceptions among them). ccache hashes these, and every source and header it reads: no `sloppiness`
+      # leaves any out, so a change compiles again. pixi.lock is in the key for the libraries clang itself loads.
+      # Main writes the cache, pull requests only read it.
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 100M
+      EM_COMPILER_WRAPPER: ${{ github.workspace }}/.pixi/envs/ccache/bin/ccache
     steps:
+      # For a pull request this is its merge with main, as the workflow itself is: the two must fit together.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          fetch-depth: 0  # the merge base, for the changed files
+          filter: blob:none
+
+      # On main, for a tag and by hand everything runs. Anything but a plain "false" runs it too.
+      - name: Can what has changed matter here?
+        id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 tools/ci_changes.py main --base "$BASE"
 
       # Install OpenGL dependencies
       - name: Install OpenGL dependencies
+        if: steps.changes.outputs.run != 'false'
         run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev
 
       - uses: prefix-dev/setup-pixi@v0.11.3
+        if: steps.changes.outputs.run != 'false'
         with:
           pixi-version: v0.68.0
           # The wasm tasks live in the `wasm` feature. This said `conda`, so pixi solved and
           # installed the wasm env at run time on every run, uncached.
           environments: wasm
           cache: true
+          cache-write: ${{ github.ref == 'refs/heads/main' }}  # one copy, which every pull request reads
+
+      # Not in the list above: the list is in the key of that cache, which the release workflow reads too.
+      - name: install ccache
+        if: steps.changes.outputs.run != 'false'
+        run: pixi install --locked -e ccache
+
+      - name: restore the compiler cache
+        id: ccache
+        if: steps.changes.outputs.run != 'false'
+        uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: ccache-wasm-${{ hashFiles('pixi.lock') }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'src/**', '!src/render/**', 'third_party/**') }}
+          restore-keys: ccache-wasm-${{ hashFiles('pixi.lock') }}-
 
       - name: Use prebuilt OCCT-wasm base (if available)
+        if: steps.changes.outputs.run != 'false'
         # Point cmake at the reusable OCCT base via WASM_OCCT_PREBUILT_DIR so the wasm-pyodide
         # configure skips the ~30-min OCCT compile.
         # Falls back to building OCCT from source when the base isn't published.
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
         run: |
-          echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+          set -euo pipefail
+          # The images are public: without a login, as a pull request from a fork may be, they can be pulled too.
+          printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin || echo "not logged in to ghcr.io"
           repo=$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
           base="ghcr.io/${repo}-occt-wasm-base:latest"
           if docker pull "$base" >/dev/null 2>&1; then
@@ -74,13 +121,16 @@ jobs:
       #
       # Build the artifact the browser actually loads, and import it.
       - name: install the pyodide cross-build env
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm xbuildenv-install
 
       # The wheel carries gmsh (wasm-pyodide preset, ADACPP_WITH_GMSH). As with OCCT above, the
       # published libgmsh.a is used when its key matches this build (cmake/wasm_gmsh.cmake checks);
       # otherwise gmsh builds from source -- a PR that changes gmsh's inputs builds it inline.
       - name: Use prebuilt gmsh-wasm base (if available)
+        if: steps.changes.outputs.run != 'false'
         run: |
+          set -euo pipefail
           repo=$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
           base="ghcr.io/${repo}-gmsh-wasm-base:latest"
           if docker pull "$base" >/dev/null 2>&1; then
@@ -99,40 +149,66 @@ jobs:
       # installs the wheel under node-pyodide and asserts against it (tools/test_wheel_pyodide.js),
       # then meshes the gmsh cases against the native counts (tools/test_gmsh_pyodide.js).
       - name: build + test the pyodide wheel
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm test-wheel-pyodide
+
+      # Every embind module the steps below test, each in its own build directory. One alone keeps a single processor busy
+      # for most of its time. The steps below find theirs built.
+      - name: build the embind modules, side by side
+        if: steps.changes.outputs.run != 'false'
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: 2
+        run: >-
+          bash tools/side_by_side.sh -j 4
+          "pixi run -e wasm wbuild-clash"
+          "pixi run -e wasm wbuild-stepglb"
+          "pixi run -e wasm wbuild-ifcglb"
+          "pixi run -e wasm wbuild-fea"
+          "pixi run -e wasm wbuild-glbdiff"
+          "pixi run -e wasm wbuild-geom2d"
+          "pixi run -e wasm wbuild-extrude"
+          "pixi run -e wasm wbuild-meshq"
+          "pixi run -e wasm wbuild-sin"
 
       # The OCC-free embind module the browser uses for STEP->GLB. Cheap (~1-2 min, no OCCT) and it
       # runs a real conversion, so there is no reason it was never wired up.
       - name: build + smoke-test the STEP->GLB embind module
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm test-stepglb-wasm
 
       # The IFC module's SEMANTIC verb: the member scan a browser clash check and take-off read,
       # written as JSONL. Builds the same module the ->GLB verb ships in, so wiring this up costs
       # one node run on top of a build CI would otherwise do only for the geometry half.
       - name: build + smoke-test the IFC member scan (JSONL) embind module
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm test-ifc-member-scan-wasm
 
       # The browser's clash check: the same compiled beam-to-beam pass adapy calls through
       # nanobind, reached through embind instead. Reuses the module built just above.
       - name: build + smoke-test the in-browser clash check
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm test-ifc-clash-wasm
 
       # The expander the browser uses to replay prepared section tables. Header-only core, so this
       # is the cheapest module in the set to build and there is no excuse for it to go untested.
       - name: build + smoke-test the extrusion expander embind module
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm test-extrude-wasm
 
       # The per-element mesh quality module (adacpp_meshq): every element type against the mesher's numpy
       # reference fixture, element by element, plus the error contract. Standalone from Pyodide.
       - name: build + test the mesh quality embind module
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm test-meshq-wasm
 
       # The 2D polygon module (adacpp_geom2d, Clipper2): the embind surface against hand-worked answers,
       # then the full known-answer suite compiled to wasm and run under node.
       - name: build + test the 2D polygon embind module
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm test-geom2d-wasm
 
       - name: upload the adacpp_meshq module (for the viewer's mesh inspector)
+        if: steps.changes.outputs.run != 'false'
         uses: actions/upload-artifact@v7
         with:
           name: adacpp_meshq-wasm
@@ -146,36 +222,55 @@ jobs:
       # every output byte against an exact JS reference, and the same C++ compiled to wasm+SIMD runs
       # the native unit tests too -- the browser engine must agree with the server to the bit.
       - name: build + test the FEA kernels embind module
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm test-fea-wasm
 
       # Convex-contact clash detection (coal compiled from source). Checked against the contacts
       # coal's own Python bindings report for the same meshes -- the fixture tests/py/test_clash.py
       # holds the nanobind module to as well.
       - name: build + test the convex-contact clash embind module
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm test-clash-wasm
 
       # The GLB reader the diff and clash modules share: malformed, truncated and unsupported GLBs
       # must come back from both as an error with the reason, never a trap or an empty result.
       - name: build the GLB diff embind module + test the GLB reader's failures (diff and clash)
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm test-glb-reader-wasm
 
       # The SIN record index the browser builds from its local copy of a result file. Checked byte for
       # byte against the index adapy's own build_index wrote for the committed fixture deck.
       - name: build + test the SIN record index embind module
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm test-sin-wasm
 
       # The OPFS mount the browser workers stream through. node has no OPFS, so this runs the backend
       # against an in-memory stand-in with the same synchronous handle API.
       - name: test the OPFS sync-access-handle backend (STEP->GLB + FEA modules)
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm test-opfs-sync-wasm
 
       # The browser's multi-core conversion: one STEP/IFC->GLB split across N module instances, each
       # with its own memory, through the files a shared OPFS directory would hold. Reuses the STEP and
       # IFC modules built above.
       - name: test the sharded STEP/IFC->GLB verbs (N workers, face split, no memory growth)
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm test-glb-shards-wasm
 
       - name: FEA kernel unit tests compiled to wasm (SIMD)
+        if: steps.changes.outputs.run != 'false'
         # --wasm, not CXX=em++: the wasm env's compiler activation resets CXX to the conda g++, so
         # that form ran the native build under this step's name.
         run: pixi run -e wasm bash tests/fea/run.sh --wasm
+
+      - name: what the compiler cache did
+        if: steps.changes.outputs.run != 'false'
+        run: pixi run -e ccache ccache --evict-older-than 7d --cleanup --show-stats --zero-stats
+
+      # Only for sources that have none yet: a release, or a change of tests or text, would store a copy of what is there.
+      - name: save the compiler cache
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
