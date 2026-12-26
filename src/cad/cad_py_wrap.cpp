@@ -6466,19 +6466,7 @@ static nb::dict stream_ngeom_to_mesh_impl(nb::iterable records, const std::strin
                     const size_t ninst = part.transforms.empty() ? 1 : part.transforms.size();
                     for (size_t k = 0; k < ninst; ++k) {
                         const std::array<float, 16> &M = part.transforms.empty() ? kIdentity : part.transforms[k];
-                        if (fmt == adacpp::MeshFormat::OBJ) {
-                            lane.add_instance(part.positions, part.indices, M, /*usc=*/1.0f); // welded, pre-scaled
-                        } else {
-                            const std::vector<float> &P = part.positions;
-                            const std::vector<uint32_t> &I = part.indices;
-                            for (size_t e = 0; e + 2 < I.size(); e += 3) {
-                                float w0[3], w1[3], w2[3];
-                                adacpp::meshwrite::bake(M, 1.0f, &P[3 * I[e]], w0);
-                                adacpp::meshwrite::bake(M, 1.0f, &P[3 * I[e + 1]], w1);
-                                adacpp::meshwrite::bake(M, 1.0f, &P[3 * I[e + 2]], w2);
-                                lane.facet(w0, w1, w2);
-                            }
-                        }
+                        lane.add_instance(part.positions, part.indices, M, /*usc=*/1.0f); // pre-scaled
                     }
                 }
             });
