@@ -15,3 +15,11 @@ g++ -std=c++20 -O1 -g -Wall -Wno-deprecated-declarations "$@" -I "$P/include/ope
 # the B-rep of a swept profile: plain geometry, no OCCT
 g++ -std=c++20 -O1 -g -Wall "$@" -I src/cad tests/cad/test_sweep_brep.cpp -o "$obj/sweep"
 "$obj/sweep"
+
+# the layer between the project and the CAD kernels, with OCCT and without a kernel
+dir="${KERNEL_BUILD_DIR:-build-kernel-tests}"
+cmake -S tests/cad -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE=-O1 -DFLAGS="$*" \
+    -DCMAKE_PREFIX_PATH="$P"
+cmake --build "$dir" -j "${JOBS:-2}"
+"$dir/test_kernel"
+"$dir/test_kernel_none"
