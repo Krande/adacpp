@@ -4,7 +4,13 @@ name: ci-tests
 on:
   workflow_dispatch:
 
+  pull_request:
+    branches:
+      - main
+
   push:
+    branches:
+      - main
 
 # Use concurrency to ensure that only one instance of this workflow is running at a time
 concurrency:
@@ -30,47 +36,95 @@ jobs:
     defaults:
       run:
         shell: bash -l {0}
+    env:
+      # ccache hashes the compiler, the programs behind it (CCACHE_EXTRAFILES, set below), the flags and every source and
+      # header it reads, and no `sloppiness` leaves any out, so a change of these compiles again. pixi.lock is in the key
+      # besides, for the libraries the compiler loads. Main writes the cache, pull requests only read it.
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 100M
+      CMAKE_C_COMPILER_LAUNCHER: ${{ github.workspace }}/.pixi/envs/ccache/bin/ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ${{ github.workspace }}/.pixi/envs/ccache/bin/ccache
     steps:
+      # For a pull request this is its merge with main, as the workflow itself is: the two must fit together.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          fetch-depth: 0  # the merge base, for the changed files
+          filter: blob:none
+
+      # On main, for a tag and by hand everything runs. Anything but a plain "false" runs it too.
+      - name: Can what has changed matter here?
+        id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 tools/ci_changes.py main --base "$BASE"
 
       # Install OpenGL dependencies
       - name: Install OpenGL dependencies
+        if: steps.changes.outputs.run != 'false'
         run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev
 
       - uses: prefix-dev/setup-pixi@v0.11.3
+        if: steps.changes.outputs.run != 'false'
         with:
           pixi-version: latest
-          environments: ${{ matrix.env }}
+          environments: ${{ matrix.env }} ccache
           cache: true
+          cache-write: ${{ github.ref == 'refs/heads/main' }}  # one copy, which every pull request reads
+
+      - name: restore the compiler cache
+        id: ccache
+        if: steps.changes.outputs.run != 'false'
+        uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.env }}-${{ hashFiles('pixi.lock') }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'src/**', '!src/render/**', 'third_party/**') }}
+          restore-keys: ccache-${{ matrix.env }}-${{ hashFiles('pixi.lock') }}-
+
+      # What ccache is given is GCC's driver: cc1plus compiles, and as writes the object. One that is missing fails here.
+      - name: name the programs behind the compiler to ccache
+        if: steps.changes.outputs.run != 'false'
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2016  # $CXX is the environment's
+          files=$(pixi run -e ${{ matrix.env }} bash -euo pipefail -c '
+            for name in cc1 cc1plus as; do realpath -e "$($CXX -print-prog-name=$name)"; done')
+          echo "CCACHE_EXTRAFILES=$(paste -sd: <<<"$files")" >> "$GITHUB_ENV"
 
       - name: install package
+        if: steps.changes.outputs.run != 'false'
         run: |
           pixi run -e ${{ matrix.env }} install
 
+      - name: what the compiler cache did
+        if: steps.changes.outputs.run != 'false'
+        run: pixi run -e ccache ccache --evict-older-than 7d --cleanup --show-stats --zero-stats
+
+      # Only for sources that have none yet: a release, or a change of tests or text, would store a copy of what is there.
+      - name: save the compiler cache
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
       - name: run tests
+        if: steps.changes.outputs.run != 'false'
         run: |
           pixi run -e ${{ matrix.env }} test
 
-      # The FEA kernels' native unit tests: standalone C++, built with the env's compiler ($CXX).
-      - name: FEA kernel unit tests (C++)
-        run: |
-          pixi run -e ${{ matrix.env }} bash tests/fea/run.sh
-
-      # The 2D polygon library's known-answer tests: only Clipper2 and adacpp_geom2d are compiled.
-      - name: geom2d unit tests (C++)
-        run: |
-          pixi run -e ${{ matrix.env }} bash tests/geom2d/run.sh
-
-      # Face decomposition (surface, ordered wires, 3D curves with their parameter ranges, pcurve
-      # senses) against OCCT, evaluated back from the returned data, under ASan + UBSan.
-      - name: face decomposition unit tests (C++, ASan + UBSan)
-        run: |
-          pixi run -e ${{ matrix.env }} bash tests/cad/run.sh -fsanitize=address,undefined
-
-      # The GLB reader the diff and the clash check share, and the diff core: hand-built valid,
-      # malformed, truncated and unsupported GLBs, under the address and undefined-behaviour sanitizers.
-      - name: GLB reader + diff unit tests (C++, ASan + UBSan)
-        run: |
-          pixi run -e ${{ matrix.env }} bash tests/diff/run.sh -fsanitize=address,undefined
+      # Standalone C++, built with this env's compiler: another GCC than the other env has.
+      #   fea     the FEA kernels
+      #   geom2d  the 2D polygon library's known answers: only Clipper2 and adacpp_geom2d are compiled
+      #   cad     face decomposition (surface, ordered wires, 3D curves with their parameter ranges, pcurve senses)
+      #           against OCCT, evaluated back from the returned data
+      #   diff    the GLB reader the diff and the clash check share, and the diff core: hand-built valid, malformed,
+      #           truncated and unsupported GLBs
+      - name: C++ unit tests (FEA kernels, geom2d, face decomposition, GLB reader + diff)
+        if: steps.changes.outputs.run != 'false'
+        run: >-
+          pixi run -e ${{ matrix.env }} bash tools/side_by_side.sh
+          "bash tests/diff/run.sh -fsanitize=address,undefined"
+          "bash tests/cad/run.sh -fsanitize=address,undefined"
+          "bash tests/geom2d/run.sh"
+          "bash tests/fea/run.sh"

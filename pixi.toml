@@ -21,6 +21,12 @@ stp2glb = { features = ["stp2glb"], no-default-feature = true }
 # emscripten >= 4.0.10's emdawnwebgpu port, which conda-forge's emscripten 4.0.9 lacks, so the wasm
 # side builds in the emscripten/emsdk image instead (tools/build_render_wasm.sh).
 render = { features = ["render"], no-default-feature = true }
+# The compiler cache of the CI builds, apart from the environments that build: it can't share zstd with ifcopenshell, and
+# they stay as they are without it. The workflows name its ccache as the compiler launcher; nothing else uses it.
+ccache = { features = ["ccache"], no-default-feature = true }
+
+[feature.ccache.dependencies]
+ccache = "==4.14.4"
 
 [feature.ifc085.dependencies]
 ifcopenshell = "0.8.5.*"
