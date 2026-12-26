@@ -493,9 +493,14 @@ struct SweepN {
     std::vector<Vec3> origin;              // per-station directrix point (local)
     std::vector<Vec3> dir_x;               // per-station profile local-x axis in 3D (fixed-ref "up")
     std::vector<Vec3> dir_y;               // per-station profile local-y axis in 3D (lateral)
+    // Set when the section stands for a disk (inner 0) or an annulus of these radii about the path, read
+    // from a file's swept disk: the profile is then a polygon to mesh. 0: the profile is the section.
+    // Which writers use them: swept_disk (solid_form.h).
+    double disk_radius = 0, disk_inner = 0;
 };
 
 struct BooleanN; // fwd (recursive)
+struct SphereN;
 
 // One operand of a boolean (or a root): any of the supported solids.
 struct SolidItemN {
@@ -503,6 +508,7 @@ struct SolidItemN {
     std::shared_ptr<RevolveN> revolve;
     std::shared_ptr<SweepN> sweep;
     std::shared_ptr<BooleanN> boolean;
+    std::shared_ptr<SphereN> sphere;
     std::vector<std::shared_ptr<FaceSurfaceN>> faces; // shell operand
 };
 

@@ -31,8 +31,8 @@ done
 g++ -std=c++20 -O2 -Wall $INC -I third_party/meshoptimizer/src tests/ngeom/test_ngeom_glb.cpp "$obj/mo"/*.o \
     -o "$obj/test_ngeom_glb"
 "$obj/test_ngeom_glb"
-# STEP Part-21 tokenizer — header-only, no OCC/libtess2
-for t in test_step_part21; do
+# STEP Part-21 tokenizer and strings — header-only, no OCC/libtess2
+for t in test_spf_text test_step_part21; do
     g++ -std=c++20 -O2 -Wall -I src/cadit/step "tests/step/$t.cpp" -o "$obj/$t"
     "$obj/$t"
 done
