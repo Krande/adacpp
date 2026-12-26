@@ -7,6 +7,7 @@
 #include <memory>
 #include <stdexcept>
 
+#include "checked_size.h"
 #include "envelope.h"
 #include "superpose.h"
 
@@ -42,6 +43,20 @@ private:
     std::map<std::string, std::unique_ptr<BlobReader>> readers_;
 };
 
+// Opens the blob of every term and returns the shape they share. Each file must hold the step asked for, so
+// what is sized by this header is no larger than a file that is there.
+BlobHeader open_terms(ReaderPool &pool, const std::vector<StrideRef> &terms) {
+    const BlobHeader h = pool.get(terms[0].path).header();
+    if (h.n_components == 0 && h.rows() > 0)
+        throw std::invalid_argument(terms[0].path + ": blob without components (n_components is 0)");
+    for (const StrideRef &t : terms) {
+        BlobReader &reader = pool.get(t.path);
+        check_same_shape(h, reader.header(), t.path);
+        reader.require_step(t.step);
+    }
+    return h;
+}
+
 } // namespace
 
 FieldOpResult combine_field_files(const std::vector<StrideRef> &terms, const std::vector<float> &factors,
@@ -54,21 +69,25 @@ FieldOpResult combine_field_files(const std::vector<StrideRef> &terms, const std
     FieldOpResult res;
     ReaderPool pool;
     auto t0 = Clock::now();
-    BlobReader &first = pool.get(terms[0].path);
-    const BlobHeader in_h = first.header();
-    for (const StrideRef &t : terms)
-        check_same_shape(in_h, pool.get(t.path).header(), t.path);
+    const BlobHeader in_h = open_terms(pool, terms);
     res.ms_read += ms_since(t0);
 
     const std::size_t n = static_cast<std::size_t>(in_h.floats_per_step());
     const std::size_t rows = static_cast<std::size_t>(in_h.rows());
     const std::size_t in_nc = static_cast<std::size_t>(in_h.n_components);
+    if (!checked_product({rows, opts.n_components, sizeof(float)}))
+        throw std::invalid_argument("combine: n_components is too large for the blob's rows");
+    const std::size_t out_nc = opts.n_components > 0 ? static_cast<std::size_t>(opts.n_components) : in_nc;
+    // Before anything is sized by it.
+    BlobHeader out_h = in_h.with_steps(1).with_components(out_nc);
+    if (!opts.name.empty())
+        out_h.name = opts.name;
     std::vector<float> acc(n);
     std::vector<float> tmp(terms.size() > 1 ? n : 0);
 
     // out = c0 * x0, read straight into the accumulator and scaled in place.
     t0 = Clock::now();
-    first.read_step(terms[0].step, acc.data());
+    pool.get(terms[0].path).read_step(terms[0].step, acc.data());
     res.ms_read += ms_since(t0);
     t0 = Clock::now();
     scale_into(acc.data(), acc.data(), factors[0], n);
@@ -84,7 +103,6 @@ FieldOpResult combine_field_files(const std::vector<StrideRef> &terms, const std
 
     // Derivation: in place, or into a new layout.
     t0 = Clock::now();
-    const std::size_t out_nc = opts.n_components > 0 ? static_cast<std::size_t>(opts.n_components) : in_nc;
     std::vector<float> relaid;
     float *out = acc.data();
     if (opts.n_components > 0) {
@@ -96,9 +114,6 @@ FieldOpResult combine_field_files(const std::vector<StrideRef> &terms, const std
     res.ms_derive += ms_since(t0);
 
     t0 = Clock::now();
-    BlobHeader out_h = in_h.with_steps(1).with_components(out_nc);
-    if (!opts.name.empty())
-        out_h.name = opts.name;
     res.stats.push_back(compute_step_stats(out, rows, out_nc));
     BlobWriter w(out_path, out_h);
     w.write_step(out);
@@ -115,14 +130,13 @@ FieldOpResult envelope_field_files(const std::vector<StrideRef> &cases, const st
     FieldOpResult res;
     ReaderPool pool;
     auto t0 = Clock::now();
-    const BlobHeader in_h = pool.get(cases[0].path).header();
-    for (const StrideRef &c : cases)
-        check_same_shape(in_h, pool.get(c.path).header(), c.path);
+    const BlobHeader in_h = open_terms(pool, cases);
     res.ms_read += ms_since(t0);
 
     const std::size_t n = static_cast<std::size_t>(in_h.floats_per_step());
     const std::size_t rows = static_cast<std::size_t>(in_h.rows());
     const std::size_t nc = static_cast<std::size_t>(in_h.n_components);
+    const BlobHeader out_h = in_h.with_steps(2);
     EnvelopeAccumulator env(n);
     std::vector<float> buf(n);
     for (const StrideRef &c : cases) {
@@ -135,7 +149,6 @@ FieldOpResult envelope_field_files(const std::vector<StrideRef> &cases, const st
     }
 
     t0 = Clock::now();
-    const BlobHeader out_h = in_h.with_steps(2);
     res.stats.push_back(compute_step_stats(env.max().data(), rows, nc));
     res.stats.push_back(compute_step_stats(env.min().data(), rows, nc));
     {
