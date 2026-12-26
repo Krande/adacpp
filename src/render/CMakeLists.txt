@@ -250,7 +250,7 @@ else()
         )
     endif()
 
-    # The camera controller has no GPU in it, so its test runs anywhere: ctest --test-dir <build dir>
+    # The cameras have no GPU in them, so their test runs anywhere: ctest --test-dir <build dir>
     # (pixi run -e render test-render). Skipped where the tests are not shipped with the sources.
     option(ADACPP_RENDER_TESTS "Build the renderer's tests" ON)
     set(ADACPP_RENDER_CAMERA_TEST
@@ -258,15 +258,21 @@ else()
     )
     if(ADACPP_RENDER_TESTS AND EXISTS ${ADACPP_RENDER_CAMERA_TEST})
         enable_testing()
-        add_executable(
+        add_executable(adacpp_render_camera_test ${ADACPP_RENDER_CAMERA_TEST})
+        target_link_libraries(
             adacpp_render_camera_test
-            ${ADACPP_RENDER_CAMERA_TEST}
-            camera_controller.cpp
+            PRIVATE adacpp_render_headless
         )
-        target_include_directories(
-            adacpp_render_camera_test
-            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
-        )
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(
+                adacpp_render_camera_test
+                PRIVATE dl pthread m
+            )
+            set_target_properties(
+                adacpp_render_camera_test
+                PROPERTIES BUILD_RPATH "$ENV{CONDA_PREFIX}/lib"
+            )
+        endif()
         add_test(NAME camera_controller COMMAND adacpp_render_camera_test)
     endif()
 
