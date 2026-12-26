@@ -1,5 +1,8 @@
+import struct
+
 import numpy as np
 import pytest
+from ngeom_blob import Ngeom
 
 import adacpp.cad as C
 
@@ -42,3 +45,21 @@ def test_mesh_spike_stats_matches_mesh_method_on_stream(files_dir):
         break
     else:
         pytest.fail("no product in the fixture tessellated")
+
+
+@pytest.mark.parametrize("points", [2, 3, 4])
+def test_mesh_of_lines_has_no_spikes(points):
+    # A curve-only body gives index pairs, not triangles, whatever their number is a multiple of.
+    g = Ngeom()
+    curve_set = 67
+    line = b"".join(struct.pack("<3d", i, i % 2, 0) for i in range(points))
+    root = g.add(curve_set, struct.pack("<ii", 1, points) + line)
+    m = C.tessellate_stream(g.blob(root), "libtess2", 0.0, 10.0, {}, 1, 0.0)
+    assert m.mesh_type == C.MeshType.LINES and len(m.indices) == 2 * (points - 1)
+    assert m.spike_stats() == {"max_spike": 0.0, "spike_tris": 0, "triangles": 0}
+
+
+def test_empty_mesh_has_no_spikes():
+    m = C.tessellate_stream(b"", "libtess2", 0.0, 10.0, {}, 1, 0.0)
+    assert not len(m.positions) and not len(m.indices)
+    assert m.spike_stats() == {"max_spike": 0.0, "spike_tris": 0, "triangles": 0}
