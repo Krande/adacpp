@@ -1,12 +1,20 @@
 // adacpp._render: the WebGPU renderer for Python, headless (wgpu-native). adapy wraps it
 // (ada.visit.rendering.adacpp_offscreen) with camera presets and the GLB -> image entry points.
+#include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <type_traits>
+#include <utility>
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
@@ -610,13 +618,116 @@ private:
     std::unique_ptr<Overlay> overlay_;
 };
 
+// A recursive mutex that serves threads in the order they came. With std::recursive_mutex a loop of long calls takes
+// it again before a waiting thread has woken up, and that thread can wait for seconds.
+class CallMutex {
+public:
+    bool try_lock() {
+        const std::lock_guard state(state_);
+        if (owner_ != std::this_thread::get_id()) {
+            if (next_ != serving_)
+                return false;
+            ++next_;
+            owner_ = std::this_thread::get_id();
+        }
+        ++depth_;
+        return true;
+    }
+    void lock() {
+        std::unique_lock state(state_);
+        if (owner_ != std::this_thread::get_id()) {
+            const uint64_t ticket = next_++;
+            turn_.wait(state, [&] { return ticket == serving_; });
+            owner_ = std::this_thread::get_id();
+        }
+        ++depth_;
+    }
+    void unlock() {
+        const std::lock_guard state(state_);
+        if (--depth_ > 0)
+            return;
+        owner_ = std::thread::id();
+        if (++serving_ != next_)
+            turn_.notify_all();
+    }
+
+private:
+    std::mutex state_; // of the members below; held for a few instructions only, never while waiting
+    std::condition_variable turn_;
+    uint64_t next_ = 0, serving_ = 0; // tickets: equal when nobody holds or waits for the mutex
+    std::thread::id owner_;
+    uint32_t depth_ = 0;
+};
+
+// Holds the mutex of one call from Python (none: no lock). Several methods release the GIL while they hold it, so
+// a thread must never wait for it with the GIL: the holder needs the GIL to finish. Recursive, because Python code
+// that runs inside a call (a finalizer, when the garbage collector starts there) may call the same renderer.
+class CallGuard {
+public:
+    explicit CallGuard(CallMutex *mutex) {
+        if (!mutex)
+            return;
+        lock_ = std::unique_lock(*mutex, std::try_to_lock);
+        if (!lock_.owns_lock()) {
+            nb::gil_scoped_release release;
+            lock_.lock();
+        }
+    }
+
+private:
+    std::unique_lock<CallMutex> lock_;
+};
+
+// What Python holds: the object with the mutex its calls take. The classes are bound to these and not to the objects
+// themselves, so a method bound without guarded() does not compile, and a function that takes the object refuses it.
+struct CameraHost {
+    CameraHost() : own(std::make_unique<CameraController>()), object(*own) {}
+    CameraHost(CameraController &camera, CallMutex &renderer_mutex) : object(camera), mutex(&renderer_mutex) {}
+
+    std::unique_ptr<CameraController> own; // null for a renderer's camera
+    CameraController &object;
+    CallMutex *mutex = nullptr; // none for a camera of its own: its methods keep the GIL
+};
+struct RendererHost {
+    RendererHost(uint32_t width, uint32_t height, const std::string &backend)
+        : object(width, height, backend), camera(object.camera(), call_mutex) {}
+
+    CallMutex call_mutex;
+    OffscreenRenderer object;
+    CallMutex *mutex = &call_mutex;
+    CameraHost camera;
+};
+template <class T>
+using HostOf = std::conditional_t<std::is_same_v<std::remove_const_t<T>, CameraController>, CameraHost, RendererHost>;
+
+// The method (or a function that takes the object first) as Python calls it: under the object's mutex from start to
+// end. The result is a copy, never a reference to what the mutex protects.
+template <class T, class R, class... Args, class F> auto guarded_call(F f) {
+    return [f](HostOf<T> &host, Args... args) -> std::decay_t<R> {
+        const CallGuard guard(host.mutex);
+        return std::invoke(f, host.object, std::forward<Args>(args)...);
+    };
+}
+template <class T, class R, class... Args> auto guarded(R (T::*f)(Args...)) {
+    return guarded_call<T, R, Args...>(f);
+}
+template <class T, class R, class... Args> auto guarded(R (T::*f)(Args...) const) {
+    return guarded_call<T, R, Args...>(f);
+}
+template <class T, class R, class... Args> auto guarded(R (*f)(T &, Args...)) {
+    return guarded_call<T, R, Args...>(f);
+}
+
 } // namespace
 } // namespace adacpp::render
 
 NB_MODULE(_render, m) {
     using adacpp::render::CameraController;
+    using adacpp::render::CameraHost;
     using adacpp::render::CameraPose;
+    using adacpp::render::guarded;
     using adacpp::render::OffscreenRenderer;
+    using adacpp::render::RendererHost;
     using adacpp::render::UpAxis;
     m.doc() = "adacpp WebGPU renderer, headless (wgpu-native)";
     m.def(
@@ -629,53 +740,52 @@ NB_MODULE(_render, m) {
         "World box (min xyz, max xyz) of a GLB's bytes, in double, as load_glb places it with no offset, "
         "without loading it; min > max when nothing is drawable.");
     // camera_controller.h, method for method: angles in degrees, pixels x right / y down from the top-left.
-    nb::class_<CameraController>(m, "CameraController")
+    nb::class_<CameraHost>(m, "CameraController")
         .def(nb::init<>())
-        .def("set_viewport", &CameraController::set_viewport, "width"_a, "height"_a)
-        .def_prop_ro("aspect", &CameraController::aspect)
-        .def_prop_rw(
-            "up_axis", [](const CameraController &c) { return c.up_axis() == UpAxis::Y ? "y" : "z"; },
-            [](CameraController &c, const std::string &axis) {
-                if (axis != "z" && axis != "y")
-                    throw std::invalid_argument("up_axis must be 'z' or 'y'");
-                c.set_up_axis(axis == "y" ? UpAxis::Y : UpAxis::Z);
-            })
-        .def_prop_rw("fov", &CameraController::fov, &CameraController::set_fov)
-        .def_prop_rw("orthographic", &CameraController::orthographic, &CameraController::set_orthographic)
-        .def("set_scene_bounds", &CameraController::set_scene_bounds, "bounds"_a)
-        .def("set_clip_range", &CameraController::set_clip_range, "near"_a, "far"_a,
+        .def("set_viewport", guarded(&CameraController::set_viewport), "width"_a, "height"_a)
+        .def_prop_ro("aspect", guarded(&CameraController::aspect))
+        .def_prop_rw("up_axis",
+                     guarded(+[](const CameraController &c) { return c.up_axis() == UpAxis::Y ? "y" : "z"; }),
+                     guarded(+[](CameraController &c, const std::string &axis) {
+                         if (axis != "z" && axis != "y")
+                             throw std::invalid_argument("up_axis must be 'z' or 'y'");
+                         c.set_up_axis(axis == "y" ? UpAxis::Y : UpAxis::Z);
+                     }))
+        .def_prop_rw("fov", guarded(&CameraController::fov), guarded(&CameraController::set_fov))
+        .def_prop_rw("orthographic", guarded(&CameraController::orthographic),
+                     guarded(&CameraController::set_orthographic))
+        .def("set_scene_bounds", guarded(&CameraController::set_scene_bounds), "bounds"_a)
+        .def("set_clip_range", guarded(&CameraController::set_clip_range), "near"_a, "far"_a,
              "Near and far planes for the projection to use as they are; (0, 0) = the automatic ones (the default).")
-        .def_prop_ro("clip_range", &CameraController::clip_range, "(near, far) the projection uses now.")
-        .def("orbit", &CameraController::orbit, "dx"_a, "dy"_a)
-        .def("pan", &CameraController::pan, "dx"_a, "dy"_a)
-        .def("zoom", &CameraController::zoom, "factor"_a, "Below 1 moves in, above 1 moves out.")
-        .def("zoom_at", &CameraController::zoom_at, "factor"_a, "x"_a, "y"_a)
-        .def("roll", &CameraController::roll, "angle_deg"_a)
-        .def(
-            "fit",
-            [](CameraController &c, const std::array<float, 6> &bounds, double margin, double seconds,
-               std::optional<double> aspect) {
-                if (aspect)
-                    c.fit_aspect(bounds, *aspect, margin, seconds);
-                else
-                    c.fit(bounds, margin, seconds);
-            },
-            "bounds"_a, "margin"_a = CameraController::kDefaultFitMargin, "seconds"_a = 0.0, "aspect"_a = nb::none(),
-            "Frame the box (min xyz, max xyz) for the viewport's aspect, or the one given.")
-        .def("set_view", &CameraController::set_view, "name"_a, "seconds"_a = 0.0,
+        .def_prop_ro("clip_range", guarded(&CameraController::clip_range), "(near, far) the projection uses now.")
+        .def("orbit", guarded(&CameraController::orbit), "dx"_a, "dy"_a)
+        .def("pan", guarded(&CameraController::pan), "dx"_a, "dy"_a)
+        .def("zoom", guarded(&CameraController::zoom), "factor"_a, "Below 1 moves in, above 1 moves out.")
+        .def("zoom_at", guarded(&CameraController::zoom_at), "factor"_a, "x"_a, "y"_a)
+        .def("roll", guarded(&CameraController::roll), "angle_deg"_a)
+        .def("fit",
+             guarded(+[](CameraController &c, const std::array<float, 6> &bounds, double margin, double seconds,
+                         std::optional<double> aspect) {
+                 if (aspect)
+                     c.fit_aspect(bounds, *aspect, margin, seconds);
+                 else
+                     c.fit(bounds, margin, seconds);
+             }),
+             "bounds"_a, "margin"_a = CameraController::kDefaultFitMargin, "seconds"_a = 0.0, "aspect"_a = nb::none(),
+             "Frame the box (min xyz, max xyz) for the viewport's aspect, or the one given.")
+        .def("set_view", guarded(&CameraController::set_view), "name"_a, "seconds"_a = 0.0,
              "'top', 'bottom', 'front', 'back', 'left', 'right' or 'iso'; False for any other name.")
-        .def("set_orientation", &CameraController::set_orientation, "azimuth_deg"_a, "elevation_deg"_a,
+        .def("set_orientation", guarded(&CameraController::set_orientation), "azimuth_deg"_a, "elevation_deg"_a,
              "roll_deg"_a = 0.0, "seconds"_a = 0.0)
-        .def(
-            "set_pose",
-            [](CameraController &c, std::array<double, 3> eye, std::array<double, 3> target, std::array<double, 3> up,
-               double fov_deg, bool orthographic, double ortho_height, double seconds) {
-                c.set_pose(CameraPose{eye, target, up, fov_deg, orthographic, ortho_height}, seconds);
-            },
-            "eye"_a, "target"_a, "up"_a = std::array<double, 3>{0, 0, 1}, "fov_deg"_a = 45.0, "orthographic"_a = false,
-            "ortho_height"_a = 0.0, "seconds"_a = 0.0)
-        .def("pose",
-             [](const CameraController &c) {
+        .def("set_pose",
+             guarded(+[](CameraController &c, std::array<double, 3> eye, std::array<double, 3> target,
+                         std::array<double, 3> up, double fov_deg, bool orthographic, double ortho_height,
+                         double seconds) {
+                 c.set_pose(CameraPose{eye, target, up, fov_deg, orthographic, ortho_height}, seconds);
+             }),
+             "eye"_a, "target"_a, "up"_a = std::array<double, 3>{0, 0, 1}, "fov_deg"_a = 45.0, "orthographic"_a = false,
+             "ortho_height"_a = 0.0, "seconds"_a = 0.0)
+        .def("pose", guarded(+[](const CameraController &c) {
                  const CameraPose p = c.pose();
                  nb::dict d;
                  d["eye"] = p.eye;
@@ -685,113 +795,120 @@ NB_MODULE(_render, m) {
                  d["orthographic"] = p.orthographic;
                  d["ortho_height"] = p.ortho_height;
                  return d;
-             })
-        .def("set_orbit_pivot", &CameraController::set_orbit_pivot, "point"_a)
-        .def("clear_orbit_pivot", &CameraController::clear_orbit_pivot)
-        .def("set_damping", &CameraController::set_damping, "inertia"_a)
-        .def("update", &CameraController::update, "dt"_a,
+             }))
+        .def("set_orbit_pivot", guarded(&CameraController::set_orbit_pivot), "point"_a)
+        .def("clear_orbit_pivot", guarded(&CameraController::clear_orbit_pivot))
+        .def("set_damping", guarded(&CameraController::set_damping), "inertia"_a)
+        .def("update", guarded(&CameraController::update), "dt"_a,
              "Advance a transition and the damping by dt seconds; True while the camera is still moving.")
-        .def_prop_ro("moving", &CameraController::moving)
-        .def("view", &CameraController::view, "Column-major 4x4 as 16 floats.")
-        .def("projection", &CameraController::projection, "aspect"_a,
+        .def_prop_ro("moving", guarded(&CameraController::moving))
+        .def("view", guarded(&CameraController::view), "Column-major 4x4 as 16 floats.")
+        .def("projection", guarded(&CameraController::projection), "aspect"_a,
              "Column-major 4x4 as 16 floats, OpenGL clip space (what set_camera takes).")
-        .def_prop_ro("target", &CameraController::target)
-        .def_prop_ro("azimuth", &CameraController::azimuth)
-        .def_prop_ro("elevation", &CameraController::elevation)
-        .def_prop_ro("roll_angle", &CameraController::roll_angle)
-        .def_prop_ro("distance", &CameraController::distance)
-        .def_prop_ro("ortho_height", &CameraController::ortho_height);
-    nb::class_<OffscreenRenderer>(m, "OffscreenRenderer")
+        .def_prop_ro("target", guarded(&CameraController::target))
+        .def_prop_ro("azimuth", guarded(&CameraController::azimuth))
+        .def_prop_ro("elevation", guarded(&CameraController::elevation))
+        .def_prop_ro("roll_angle", guarded(&CameraController::roll_angle))
+        .def_prop_ro("distance", guarded(&CameraController::distance))
+        .def_prop_ro("ortho_height", guarded(&CameraController::ortho_height));
+    nb::class_<RendererHost>(
+        m, "OffscreenRenderer",
+        "Draws a scene into an image, headless. Several threads may use one renderer: its calls, and those "
+        "on its `camera`, run one after another. A sequence of calls is not one step: another "
+        "thread's calls can come between them. Different renderers draw at the same time.")
         .def(nb::init<uint32_t, uint32_t, const std::string &>(), "width"_a, "height"_a, "backend"_a = "auto")
-        .def_prop_ro("adapter", &OffscreenRenderer::adapter)
-        .def_prop_ro("size", &OffscreenRenderer::size)
-        .def("resize", &OffscreenRenderer::resize, "width"_a, "height"_a)
-        .def("load_glb", &OffscreenRenderer::load_glb, "path"_a, "y_up"_a = false, "line_width"_a = 1.0f,
+        .def_prop_ro("adapter", guarded(&OffscreenRenderer::adapter))
+        .def_prop_ro("size", guarded(&OffscreenRenderer::size))
+        .def("resize", guarded(&OffscreenRenderer::resize), "width"_a, "height"_a)
+        .def("load_glb", guarded(&OffscreenRenderer::load_glb), "path"_a, "y_up"_a = false, "line_width"_a = 1.0f,
              "member_width"_a = 1.0f, "point_size"_a = 1.0f, "line_color"_a = nb::none(), "double_sided"_a = false,
              "feature_edge_angle_deg"_a = 0.0f, "section_caps"_a = false, "animations"_a = false,
              "offset"_a = std::array<double, 3>{0, 0, 0}, "effects"_a = false, "effects_look"_a = false,
              "offset: added to every world position in double before it is a float (after y_up, so z-up); "
              "bounds, positions and matrices include it. effects: add the GLB's \"ada_effects\" scene extras "
              "(point lights, emitters, emissive ramps; see apply_effects), effects_look: and its post / environment.")
-        .def("apply_effects", &OffscreenRenderer::apply_effects, "spec_json"_a, "apply_look"_a = true,
+        .def("apply_effects", guarded(&OffscreenRenderer::apply_effects), "spec_json"_a, "apply_look"_a = true,
              "Add an effects description (JSON text: lights, emitters, emissive ramps on the last GLB's object ids, "
              "post, environment). Returns {set, lights, emitters, ramps, unresolved}; remove_effects(set) undoes it.")
-        .def("remove_effects", &OffscreenRenderer::remove_effects, "set"_a)
-        .def("set_post", &OffscreenRenderer::set_post, "settings_json"_a,
+        .def("remove_effects", guarded(&OffscreenRenderer::remove_effects), "set"_a)
+        .def("set_post", guarded(&OffscreenRenderer::set_post), "settings_json"_a,
              "HDR target, tone mapping, exposure and bloom: {hdr, toneMapping, exposure, bloom, bloomThreshold, "
              "bloomKnee, bloomStrength, bloomRadius}; {} is everything off.")
-        .def("set_environment", &OffscreenRenderer::set_environment, "settings_json"_a,
+        .def("set_environment", guarded(&OffscreenRenderer::set_environment), "settings_json"_a,
              "Image-based lighting: {enabled, intensity, rotation, up}.")
-        .def("set_environment_hdr", &OffscreenRenderer::set_environment_hdr, "path"_a,
+        .def("set_environment_hdr", guarded(&OffscreenRenderer::set_environment_hdr), "path"_a,
              "An equirectangular Radiance .hdr image to light with (else the procedural studio).")
-        .def("reset_environment_map", &OffscreenRenderer::reset_environment_map)
-        .def("set_time", &OffscreenRenderer::set_time, "seconds"_a,
+        .def("reset_environment_map", guarded(&OffscreenRenderer::reset_environment_map))
+        .def("set_time", guarded(&OffscreenRenderer::set_time), "seconds"_a,
              "The clock of flicker, emissive ramps and particles.")
-        .def("animating", &OffscreenRenderer::animating)
-        .def("set_animation_time", &OffscreenRenderer::set_animation_time, "animation_set"_a, "animation"_a.none(),
-             "time"_a,
+        .def("animating", guarded(&OffscreenRenderer::animating))
+        .def("set_animation_time", guarded(&OffscreenRenderer::set_animation_time), "animation_set"_a,
+             "animation"_a.none(), "time"_a,
              "Pose what load_glb(animations=True) kept apart: animation index (None = the rest pose) at time "
              "seconds, held at the first / last keyframe outside the animation. `animation_set` is the load's.")
-        .def("animation_node_matrices", &OffscreenRenderer::animation_node_matrices, "animation_set"_a,
+        .def("animation_node_matrices", guarded(&OffscreenRenderer::animation_node_matrices), "animation_set"_a,
              "(N, 16) world matrices (column-major) of the load's animated_nodes, as last posed.")
-        .def("add_mesh", &OffscreenRenderer::add_mesh, "positions"_a, "indices"_a = nb::none(),
+        .def("add_mesh", guarded(&OffscreenRenderer::add_mesh), "positions"_a, "indices"_a = nb::none(),
              "normals"_a = nb::none(), "colors"_a = nb::none(), "morph"_a = nb::none(), "segments"_a = nb::none(),
              "topology"_a = "triangles", "color"_a = std::array<float, 4>{1, 1, 1, 1}, "metalness"_a = 0.0f,
              "roughness"_a = 1.0f, "specular"_a = true, "double_sided"_a = false, "unlit"_a = false,
              "line_width"_a = 1.0f, "morph_influence"_a = 0.0f, "morph_relative"_a = true, "model"_a = nb::none(),
              "depth_offset"_a = false, "distances"_a = nb::none(), "dash"_a = 0.0f, "gap"_a = 0.0f, "capped"_a = false,
              "on_top"_a = false)
-        .def("set_morph_influence", &OffscreenRenderer::set_morph_influence, "instance"_a, "influence"_a)
-        .def("set_visible", &OffscreenRenderer::set_visible, "instance"_a, "visible"_a)
-        .def("update_colors", &OffscreenRenderer::update_colors, "instance"_a, "colors"_a)
-        .def("update_morph", &OffscreenRenderer::update_morph, "instance"_a, "morph"_a)
-        .def("remove", &OffscreenRenderer::remove, "instance"_a)
-        .def("clear", &OffscreenRenderer::clear)
-        .def("set_camera", &OffscreenRenderer::set_camera, "view"_a, "proj"_a, "orthographic"_a = false)
-        .def_prop_ro("camera", &OffscreenRenderer::camera, nb::rv_policy::reference_internal,
-                     "The renderer's own CameraController.")
-        .def("set_camera_controlled", &OffscreenRenderer::set_camera_controlled, "controlled"_a,
+        .def("set_morph_influence", guarded(&OffscreenRenderer::set_morph_influence), "instance"_a, "influence"_a)
+        .def("set_visible", guarded(&OffscreenRenderer::set_visible), "instance"_a, "visible"_a)
+        .def("update_colors", guarded(&OffscreenRenderer::update_colors), "instance"_a, "colors"_a)
+        .def("update_morph", guarded(&OffscreenRenderer::update_morph), "instance"_a, "morph"_a)
+        .def("remove", guarded(&OffscreenRenderer::remove), "instance"_a)
+        .def("clear", guarded(&OffscreenRenderer::clear))
+        .def("set_camera", guarded(&OffscreenRenderer::set_camera), "view"_a, "proj"_a, "orthographic"_a = false)
+        .def_prop_ro(
+            "camera", [](RendererHost &r) -> CameraHost & { return r.camera; }, nb::rv_policy::reference_internal,
+            "The renderer's own CameraController.")
+        .def("set_camera_controlled", guarded(&OffscreenRenderer::set_camera_controlled), "controlled"_a,
              "Draw and pick from `camera` instead of set_camera()'s matrices.")
-        .def("set_overlay", &OffscreenRenderer::set_overlay, "spec_json"_a.none(),
+        .def("set_overlay", guarded(&OffscreenRenderer::set_overlay), "spec_json"_a.none(),
              "Gizmo / colour legend drawn over every render: a JSON spec (see adacpp src/render/overlay_json.h), "
              "or None.")
-        .def("set_background", &OffscreenRenderer::set_background, "r"_a, "g"_a, "b"_a, "a"_a = 1.0f)
-        .def("set_lighting", &OffscreenRenderer::set_lighting, "ambient"_a, "headlight"_a)
-        .def("set_culling", &OffscreenRenderer::set_culling, "frustum"_a = true, "cone"_a = true, "occlusion"_a = true)
-        .def("set_edge_lod", &OffscreenRenderer::set_edge_lod, "far_radius_px"_a,
+        .def("set_background", guarded(&OffscreenRenderer::set_background), "r"_a, "g"_a, "b"_a, "a"_a = 1.0f)
+        .def("set_lighting", guarded(&OffscreenRenderer::set_lighting), "ambient"_a, "headlight"_a)
+        .def("set_culling", guarded(&OffscreenRenderer::set_culling), "frustum"_a = true, "cone"_a = true,
+             "occlusion"_a = true)
+        .def("set_edge_lod", guarded(&OffscreenRenderer::set_edge_lod), "far_radius_px"_a,
              "Feature edges in chunks under this radius in pixels are drawn as plain lines (0: never).")
-        .def("set_edge_min_face", &OffscreenRenderer::set_edge_min_face, "min_face_px"_a,
+        .def("set_edge_min_face", guarded(&OffscreenRenderer::set_edge_min_face), "min_face_px"_a,
              "Feature edges whose faces are under this many pixels wide are left out (0: all are drawn).")
-        .def("set_clip_planes", &OffscreenRenderer::set_clip_planes, "planes"_a)
-        .def("set_section_caps", &OffscreenRenderer::set_section_caps, "enabled"_a,
+        .def("set_clip_planes", guarded(&OffscreenRenderer::set_clip_planes), "planes"_a)
+        .def("set_section_caps", guarded(&OffscreenRenderer::set_section_caps), "enabled"_a,
              "Fill the cut through meshes added with capped=True (closed solids) on every clip plane.")
-        .def("set_section_cap_color", &OffscreenRenderer::set_section_cap_color, "r"_a, "g"_a, "b"_a, "a"_a = 1.0f,
-             "One linear RGB colour for every cap; a = 0 gives each cap its mesh's base colour.")
-        .def("add_texture", &OffscreenRenderer::add_texture, "rgba"_a, "mipmaps"_a = true,
+        .def("set_section_cap_color", guarded(&OffscreenRenderer::set_section_cap_color), "r"_a, "g"_a, "b"_a,
+             "a"_a = 1.0f, "One linear RGB colour for every cap; a = 0 gives each cap its mesh's base colour.")
+        .def("add_texture", guarded(&OffscreenRenderer::add_texture), "rgba"_a, "mipmaps"_a = true,
              "A texture for sprites and quads from (H, W, 4) uint8: sRGB-encoded, straight alpha, top row first. "
              "mipmaps=False keeps one level: for an image that is replaced often.")
-        .def("update_texture", &OffscreenRenderer::update_texture, "texture"_a, "rgba"_a,
+        .def("update_texture", guarded(&OffscreenRenderer::update_texture), "texture"_a, "rgba"_a,
              "New pixels for a texture; written in place when the size is unchanged.")
-        .def("remove_texture", &OffscreenRenderer::remove_texture, "texture"_a)
-        .def("add_quad", &OffscreenRenderer::add_quad, "texture"_a = nb::none(), "model"_a = nb::none(),
+        .def("remove_texture", guarded(&OffscreenRenderer::remove_texture), "texture"_a)
+        .def("add_quad", guarded(&OffscreenRenderer::add_quad), "texture"_a = nb::none(), "model"_a = nb::none(),
              "color"_a = std::array<float, 4>{1, 1, 1, 1}, "depth_test"_a = true, "clipped"_a = false,
              "nearest"_a = false, "depth_offset"_a = false, "visible"_a = true, "render_order"_a = 0.0f,
              "A textured quad in the world, unlit and never picked: the unit square (x, y in [-0.5, 0.5], z = 0) "
              "placed by `model` (16 floats, column-major), the texture's top row at y = +0.5. `color` tints it "
              "(linear rgb, alpha = opacity); depth_test=False draws it over the model. Returns the quad id.")
-        .def("set_quad", &OffscreenRenderer::set_quad, "quad"_a, "texture"_a = nb::none(), "model"_a = nb::none(),
-             "color"_a = std::array<float, 4>{1, 1, 1, 1}, "depth_test"_a = true, "clipped"_a = false,
-             "nearest"_a = false, "depth_offset"_a = false, "visible"_a = true, "render_order"_a = 0.0f)
-        .def("remove_quad", &OffscreenRenderer::remove_quad, "quad"_a)
-        .def("add_sprite", &OffscreenRenderer::add_sprite, "texture"_a = nb::none(),
+        .def("set_quad", guarded(&OffscreenRenderer::set_quad), "quad"_a, "texture"_a = nb::none(),
+             "model"_a = nb::none(), "color"_a = std::array<float, 4>{1, 1, 1, 1}, "depth_test"_a = true,
+             "clipped"_a = false, "nearest"_a = false, "depth_offset"_a = false, "visible"_a = true,
+             "render_order"_a = 0.0f)
+        .def("remove_quad", guarded(&OffscreenRenderer::remove_quad), "quad"_a)
+        .def("add_sprite", guarded(&OffscreenRenderer::add_sprite), "texture"_a = nb::none(),
              "position"_a = std::array<float, 3>{0, 0, 0}, "scale"_a = std::array<float, 2>{1, 1},
              "center"_a = std::array<float, 2>{0.5f, 0.5f}, "rotation"_a = 0.0f,
              "color"_a = std::array<float, 4>{1, 1, 1, 1}, "size_attenuation"_a = true, "depth_test"_a = true,
              "clipped"_a = false, "render_order"_a = 0.0f)
-        .def("remove_sprite", &OffscreenRenderer::remove_sprite, "sprite"_a)
-        .def("bounds", &OffscreenRenderer::bounds)
-        .def("render", &OffscreenRenderer::render)
-        .def("render_png", &OffscreenRenderer::render_png)
-        .def("pick", &OffscreenRenderer::pick, "x"_a, "y"_a)
-        .def("stats", &OffscreenRenderer::stats);
+        .def("remove_sprite", guarded(&OffscreenRenderer::remove_sprite), "sprite"_a)
+        .def("bounds", guarded(&OffscreenRenderer::bounds))
+        .def("render", guarded(&OffscreenRenderer::render))
+        .def("render_png", guarded(&OffscreenRenderer::render_png))
+        .def("pick", guarded(&OffscreenRenderer::pick), "x"_a, "y"_a)
+        .def("stats", guarded(&OffscreenRenderer::stats));
 }
