@@ -2100,8 +2100,7 @@ private:
         if (!in)
             return nullptr;
         // IfcAdvancedFace / IfcFaceSurface (Bounds, FaceSurface, SameSense) carry an analytic surface;
-        // a plain IfcFace (Bounds) is a bare polygon — placeholder plane, the tessellator fits the
-        // real plane from the poly loop (face-based surface models, shells).
+        // a plain IfcFace (Bounds) is a bare polygon, which states no plane: it gets its loop's.
         bool analytic = iequals(in->type, "IFCADVANCEDFACE") || iequals(in->type, "IFCFACESURFACE");
         bool plain = iequals(in->type, "IFCFACE");
         if (!analytic && !plain)
@@ -2117,9 +2116,7 @@ private:
             fc->same_sense =
                 !(in->args.size() > 2 && in->args[2].kind == adacpp::step::Kind::Enum && in->args[2].s == "F");
         } else {
-            fc->surface = std::make_shared<PlaneSurface>(Frame{});
             fc->same_sense = true;
-            fc->fit_plane_from_loop = true; // plain IfcFace: fit the real 3D plane from the boundary
         }
         if (in->args.empty() || !in->args[0].is_list())
             return nullptr;
@@ -2142,7 +2139,29 @@ private:
             else
                 fc->bounds.push_back(fb);
         }
-        return fc->bounds.empty() ? nullptr : fc;
+        if (fc->bounds.empty())
+            return nullptr;
+        if (plain)
+            set_plane_from_loop(*fc);
+        return fc;
+    }
+    // Put a flat face that states no plane on the plane of its outer loop, the normal on the side the
+    // loop runs counter-clockwise about. Corners on one line leave the plane open: it gets one that holds them.
+    static void set_plane_from_loop(FaceSurfaceN &f) {
+        const FaceBoundN &outer = f.bounds.front();
+        std::vector<Vec3> pts = outer.loop->discretize(0.0, 0.35);
+        if (!outer.orientation)
+            std::reverse(pts.begin(), pts.end());
+        f.surface = plane_of_polygon(pts);
+        if (!f.surface) {
+            const Vec3 o = pts.empty() ? Vec3{} : pts[0];
+            Vec3 line{0, 0, 0};
+            for (const Vec3 &p : pts)
+                if ((p - o).norm() > line.norm())
+                    line = p - o;
+            const Vec3 across = Frame::from_axis_ref(o, line, Vec3{0, 0, 1}).x;
+            f.surface = std::make_shared<PlaneSurface>(Frame::from_axis_ref(o, across, Vec3{1, 0, 0}));
+        }
     }
     // An IfcProfileDef -> a planar profile FaceSurfaceN (local XY, z=0, poly loop) for an extrusion's
     // SweptArea. Supports IfcRectangleProfileDef + IfcArbitraryClosedProfileDef (polygonal OuterCurve);
@@ -2727,7 +2746,7 @@ private:
                 if (!whole || poly.size() < 3)
                     lose(fid, "a corner of a polygonal face");
                 if (auto f = make_profile(poly)) {
-                    f->fit_plane_from_loop = true; // 3D face: fit its real plane, not z=0
+                    set_plane_from_loop(*f);
                     out.faces.push_back(f);
                 }
             });
@@ -2745,7 +2764,7 @@ private:
                             lose(id, "a corner of a triangle");
                         if (poly.size() >= 3)
                             if (auto f = make_profile(poly)) {
-                                f->fit_plane_from_loop = true; // 3D triangle: fit its real plane
+                                set_plane_from_loop(*f);
                                 out.faces.push_back(f);
                             }
                     }
