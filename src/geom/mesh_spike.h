@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <unordered_set>
 #include <vector>
 
@@ -25,11 +26,16 @@ struct SpikeStats {
 };
 
 // positions: flat xyz (3 floats per vertex). indices: flat (3 per triangle) into the vertices.
+// Throws std::invalid_argument when either isn't whole triples or an index has no vertex.
 inline SpikeStats mesh_spike_stats(const std::vector<float> &pos, const std::vector<uint32_t> &idx,
                                    double aspect_min = 8.0, double outlier_k = 4.0) {
+    if (pos.size() % 3 != 0 || idx.size() % 3 != 0)
+        throw std::invalid_argument("mesh_spike_stats: positions and indices must each have a multiple of 3 values");
+    if (!idx.empty() && *std::max_element(idx.begin(), idx.end()) >= pos.size() / 3)
+        throw std::invalid_argument("mesh_spike_stats: index out of range of the positions");
     SpikeStats s;
     s.triangles = static_cast<long>(idx.size() / 3);
-    if (idx.size() < 3 || pos.empty())
+    if (idx.empty())
         return s;
 
     std::unordered_set<uint32_t> seen;
