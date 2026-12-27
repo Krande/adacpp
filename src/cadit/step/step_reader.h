@@ -1107,7 +1107,7 @@ public:
     void clear_geom_cache() {
         parse_cache_.clear();
         surf_cache_.clear();
-        undirected_surfaces_.clear();
+        unusable_.clear();
         curve_cache_.clear();
         face_cache_.clear();
     }
@@ -1177,7 +1177,9 @@ private:
     double unit_scale_ = 1.0;
     double angle_scale_ = 1.0; // radians per the file's plane-angle unit (1.0 = radians; ~0.01745 = degrees)
     std::unordered_map<long, std::shared_ptr<ng::Surface>> surf_cache_;
-    std::unordered_set<long> undirected_surfaces_; // SURFACE_OF_LINEAR_EXTRUSION without a readable direction
+    // Surfaces that are given but can't be used: a B-spline whose numbers don't fit together, a surface swept
+    // along no readable direction or from such a B-spline. And those B-spline curves.
+    std::unordered_set<long> unusable_;
     std::unordered_map<long, std::shared_ptr<ng::Curve>> curve_cache_;
     std::unordered_map<long, std::shared_ptr<ng::FaceSurfaceN>> face_cache_;
 
@@ -1452,12 +1454,25 @@ private:
         }
         return r;
     }
-    static std::vector<int> ints(const Value &v) {
-        std::vector<int> r;
+    static std::vector<long> ints(const Value &v) {
+        std::vector<long> r;
         if (v.kind == Kind::List) {
             r.reserve(v.items.size());
             for (const Value &x : v.items)
-                r.push_back((int) x.i);
+                r.push_back(x.i);
+        }
+        return r;
+    }
+    // The control points of a list; none when an entry isn't a reference, as the others would move up.
+    std::vector<ng::Vec3> control_points(const Value &v) {
+        std::vector<ng::Vec3> r;
+        if (v.kind == Kind::List) {
+            r.reserve(v.items.size());
+            for (const Value &x : v.items) {
+                if (!x.is_ref())
+                    return {};
+                r.push_back(point(x.i));
+            }
         }
         return r;
     }
@@ -1469,62 +1484,50 @@ private:
         return nullptr;
     }
 
-    // Build a BSplineCurve from raw Part-21 args. closed is forced false to match ngeom_decode.h
+    // Build a BSplineCurve from raw Part-21 args; null, and in unusable_, when it is refused (see
+    // make_bspline_curve). closed is forced false to match ngeom_decode.h
     // (the decoder reads B_SPLINE_CURVE.closed_curve but ignores it for evaluation).
-    std::shared_ptr<ng::Curve> build_bspline_curve(long deg, const Value &cp, const Value &mults, const Value &knots,
-                                                   const Value *weights) {
-        std::vector<ng::Vec3> control;
-        if (cp.kind == Kind::List) {
-            control.reserve(cp.items.size());
-            for (const Value &r : cp.items)
-                if (r.is_ref())
-                    control.push_back(point(r.i));
-        }
-        std::vector<double> w = weights ? reals(*weights) : std::vector<double>{};
-        return std::make_shared<ng::BSplineCurve>((int) deg, std::move(control), reals(knots), ints(mults),
-                                                  std::move(w), false);
+    std::shared_ptr<ng::Curve> build_bspline_curve(long id, long deg, const Value &cp, const Value &mults,
+                                                   const Value &knots, const Value *weights) {
+        std::vector<double> w;
+        if (weights)
+            w = reals(*weights);
+        auto c =
+            ng::make_bspline_curve(deg, control_points(cp), reals(knots), ints(mults), weights ? &w : nullptr, false);
+        if (!c)
+            unusable_.insert(id);
+        return c;
     }
 
-    // Build a BSplineSurface from raw Part-21 args (grid = list of u-rows of control-point refs;
-    // optional weights = same-shaped grid of reals). u_closed/v_closed (the B_SPLINE_SURFACE Part-21
-    // enum flags) MUST be honoured: a closed/periodic surface (e.g. a hose, whose u knot vector is
-    // non-clamped with end multiplicity < degree+1) covers a full u/v period, so the tessellator has
-    // to unwrap the seam. Dropping them routes the face through the generic (non-periodic) path, which
-    // tears the tube at the u=umin/umax seam. See ngeom_bspline.h BSplineSurface::point (period wrap).
-    std::shared_ptr<ng::Surface> build_bspline_surface(long u_deg, long v_deg, const Value &grid, const Value &u_mults,
-                                                       const Value &v_mults, const Value &u_knots, const Value &v_knots,
-                                                       const Value *weights, bool u_closed = false,
-                                                       bool v_closed = false) {
-        auto s = std::make_shared<ng::BSplineSurface>();
-        s->u_degree = (int) u_deg;
-        s->v_degree = (int) v_deg;
-        s->u_closed = u_closed;
-        s->v_closed = v_closed;
-        if (grid.kind != Kind::List || grid.items.empty())
-            return s;
-        s->nu = (int) grid.items.size();
-        s->nv = grid.items[0].kind == Kind::List ? (int) grid.items[0].items.size() : 0;
-        s->ctrl.resize((size_t) s->nu * s->nv);
-        for (int iu = 0; iu < s->nu; ++iu) {
-            const Value &row = grid.items[iu];
-            if (row.kind != Kind::List)
-                continue;
-            for (int iv = 0; iv < s->nv && iv < (int) row.items.size(); ++iv)
-                if (row.items[iv].is_ref())
-                    s->ctrl[(size_t) iu * s->nv + iv] = point(row.items[iv].i);
+    // Build a BSplineSurface from raw Part-21 args, or null, and in unusable_, when it is refused (grid = list of
+    // u-rows of control-point refs; optional weights = same-shaped grid of reals). u_closed/v_closed (the
+    // B_SPLINE_SURFACE Part-21 enum flags) MUST be honoured: a closed/periodic surface (e.g. a hose, whose u knot
+    // vector is non-clamped with end multiplicity < degree+1) covers a full u/v period, so the tessellator has to
+    // unwrap the seam. Dropping them routes the face through the generic (non-periodic) path, which tears the tube at
+    // the u=umin/umax seam. See ngeom_bspline.h BSplineSurface::point (period wrap).
+    std::shared_ptr<ng::Surface> build_bspline_surface(long id, long u_deg, long v_deg, const Value &grid,
+                                                       const Value &u_mults, const Value &v_mults, const Value &u_knots,
+                                                       const Value &v_knots, const Value *weights,
+                                                       bool u_closed = false, bool v_closed = false) {
+        std::vector<std::vector<ng::Vec3>> ctrl;
+        if (grid.kind == Kind::List) {
+            ctrl.reserve(grid.items.size());
+            for (const Value &row : grid.items)
+                ctrl.push_back(control_points(row));
         }
-        s->Uu = ng::bspline_detail::expand_knots(reals(u_knots), ints(u_mults));
-        s->Uv = ng::bspline_detail::expand_knots(reals(v_knots), ints(v_mults));
+        std::vector<std::vector<double>> w;
         if (weights && weights->kind == Kind::List) {
-            s->weights.resize((size_t) s->nu * s->nv);
-            for (int iu = 0; iu < s->nu && iu < (int) weights->items.size(); ++iu) {
-                const Value &row = weights->items[iu];
-                if (row.kind != Kind::List)
-                    continue;
-                for (int iv = 0; iv < s->nv && iv < (int) row.items.size(); ++iv)
-                    s->weights[(size_t) iu * s->nv + iv] = row.items[iv].as_double();
+            // By row and column: weights beyond the control points belong to none and are left out.
+            for (size_t iu = 0; iu < ctrl.size() && iu < weights->items.size(); ++iu) {
+                w.push_back(reals(weights->items[iu]));
+                if (w[iu].size() > ctrl[iu].size())
+                    w[iu].resize(ctrl[iu].size());
             }
         }
+        auto s = ng::make_bspline_surface(u_deg, v_deg, ctrl, reals(u_knots), ints(u_mults), reals(v_knots),
+                                          ints(v_mults), weights ? &w : nullptr, u_closed, v_closed);
+        if (!s)
+            unusable_.insert(id);
         return s;
     }
 
@@ -1541,7 +1544,7 @@ private:
         // 4=u_closed,5=v_closed,6=self_intersect.
         bool u_closed = bs->size() > 4 && enum_flag_true((*bs)[4]);
         bool v_closed = bs->size() > 5 && enum_flag_true((*bs)[5]);
-        return build_bspline_surface((*bs)[0].i, (*bs)[1].i, (*bs)[2], (*bk)[0], (*bk)[1], (*bk)[2], (*bk)[3],
+        return build_bspline_surface(in->id, (*bs)[0].i, (*bs)[1].i, (*bs)[2], (*bk)[0], (*bk)[1], (*bk)[2], (*bk)[3],
                                      (rat && !rat->empty()) ? &(*rat)[0] : nullptr, u_closed, v_closed);
     }
     std::shared_ptr<ng::Curve> bspline_curve_complex(const Instance *in) {
@@ -1550,7 +1553,7 @@ private:
         const auto *rat = sub(in, "RATIONAL_B_SPLINE_CURVE");
         if (!bc || !bk || bc->size() < 2 || bk->size() < 2)
             return nullptr;
-        return build_bspline_curve((*bc)[0].i, (*bc)[1], (*bk)[0], (*bk)[1],
+        return build_bspline_curve(in->id, (*bc)[0].i, (*bc)[1], (*bk)[0], (*bk)[1],
                                    (rat && !rat->empty()) ? &(*rat)[0] : nullptr);
     }
 
@@ -1588,7 +1591,7 @@ private:
             if (t == "B_SPLINE_SURFACE_WITH_KNOTS" && in->args.size() >= 12)
                 // args: 0=name,1=u_deg,2=v_deg,3=grid,4=form,5=u_closed,6=v_closed,7=self_int,
                 // 8=u_mults,9=v_mults,10=u_knots,11=v_knots.
-                s = build_bspline_surface(in->args[1].i, in->args[2].i, in->args[3], in->args[8], in->args[9],
+                s = build_bspline_surface(id, in->args[1].i, in->args[2].i, in->args[3], in->args[8], in->args[9],
                                           in->args[10], in->args[11], nullptr, enum_flag_true(in->args[5]),
                                           enum_flag_true(in->args[6]));
             else if (t == "SURFACE_OF_LINEAR_EXTRUSION" && in->args.size() >= 3 && in->args[1].is_ref() &&
@@ -1605,10 +1608,11 @@ private:
                 } else if (vec && vec->type == "DIRECTION") {
                     dir = point(in->args[2].i);
                 }
-                if (!(dir.norm() > 0.0))
-                    undirected_surfaces_.insert(id); // no surface, and no guess at one (see face())
-                else if (prof)
+                const bool directed = dir.norm() > 0.0;
+                if (directed && prof)
                     s = std::make_shared<ng::LinearExtrusionSurface>(prof, dir, depth);
+                else if (!directed || unusable_.count(in->args[1].i))
+                    unusable_.insert(id); // no surface, and no guess at one (see face())
             } else if (t == "SURFACE_OF_REVOLUTION" && in->args.size() >= 3 && in->args[1].is_ref() &&
                        in->args[2].is_ref()) {
                 // SURFACE_OF_REVOLUTION('',#swept_curve,#AXIS1_PLACEMENT('',#loc,#axis))
@@ -1621,6 +1625,8 @@ private:
                     adir = point(ax->args[2].i);
                 if (prof)
                     s = std::make_shared<ng::RevolutionSurface>(prof, loc, adir);
+                else if (unusable_.count(in->args[1].i))
+                    unusable_.insert(id);
             } else if (in->args.size() >= 2 && in->args[1].is_ref()) {
                 ng::Frame fr = placement(in->args[1].i);
                 if (t == "PLANE")
@@ -1655,14 +1661,16 @@ private:
         } else if (in) {
             std::string_view t = in->type;
             if (t == "B_SPLINE_CURVE_WITH_KNOTS" && in->args.size() >= 8)
-                cv = build_bspline_curve(in->args[1].i, in->args[2], in->args[6], in->args[7], nullptr);
+                cv = build_bspline_curve(id, in->args[1].i, in->args[2], in->args[6], in->args[7], nullptr);
             else if ((t == "SURFACE_CURVE" || t == "SEAM_CURVE" || t == "INTERSECTION_CURVE") && in->args.size() >= 2 &&
-                     in->args[1].is_ref())
+                     in->args[1].is_ref()) {
                 // Curve-on-surface wrapper: ('',#curve_3d,(#pcurve,...),master). Unwrap to the 3D
                 // curve (arg1). Exporters like OCC wrap CIRCLE/LINE in these; without unwrapping the
                 // edge geometry is null and a closed (full-circle) edge collapses to a point.
                 cv = curve(in->args[1].i);
-            else if (in->args.size() >= 2 && in->args[1].is_ref()) {
+                if (unusable_.count(in->args[1].i))
+                    unusable_.insert(id);
+            } else if (in->args.size() >= 2 && in->args[1].is_ref()) {
                 ng::Frame fr = placement(in->args[1].i);
                 if (t == "CIRCLE" && in->args.size() >= 3)
                     cv = std::make_shared<ng::CircleCurve>(fr, in->args[2].as_double());
@@ -1795,10 +1803,10 @@ private:
             if (in->args[2].is_ref())
                 f->surface = surface(in->args[2].i);
             f->same_sense = enum_true(in->args[3]);
-            // An extruded surface whose direction can't be read stays null, which the consumers count as a
-            // dropped face: neither +Z nor the plane through its outline is that surface.
-            const bool undirected = in->args[2].is_ref() && undirected_surfaces_.count(in->args[2].i) > 0;
-            if (!f->surface && !undirected && !f->bounds.empty() && f->bounds[0].loop) {
+            // A surface that can't be used stays null, which the consumers count as a dropped face: neither
+            // +Z for a direction nor the plane through its outline is that surface.
+            const bool unusable = in->args[2].is_ref() && unusable_.count(in->args[2].i) > 0;
+            if (!f->surface && !unusable && !f->bounds.empty() && f->bounds[0].loop) {
                 f->surface = plane_from_loop(*f->bounds[0].loop);
                 if (!f->surface) {
                     ++degenerate_faces_skipped_;

@@ -51,6 +51,12 @@ g++ -std=c++20 -O2 -Wall -pthread $INC -I src/cadit/step tests/step/test_step_re
     -o "$obj/test_step_reader"
 "$obj/test_step_reader"
 
+# What the STEP and IFC readers make of B-splines, damaged ones too: under the sanitizers, since an
+# index past the end of a vector often gives a number and no crash.
+g++ -std=c++20 -O1 -g -Wall -pthread -fsanitize=address,undefined -fno-sanitize-recover=undefined $INC \
+    -I src/cadit/step tests/ngeom/test_bspline_files.cpp $TESS_LINK "$obj"/*.o -o "$obj/test_bspline_files"
+"$obj/test_bspline_files"
+
 # prismatic extrusion: the section builder links the tessellator (it triangulates caps through
 # libtess2); the expander it tests is header-only.
 g++ -std=c++20 -O2 -Wall -pthread $INC tests/ngeom/test_extrude.cpp src/geom/neutral/ngeom_extrude.cpp \

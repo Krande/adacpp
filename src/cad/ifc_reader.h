@@ -1896,11 +1896,11 @@ private:
                 v.push_back(e.as_double());
         return v;
     }
-    static std::vector<int> ints(const Value &list) {
-        std::vector<int> v;
+    static std::vector<long> ints(const Value &list) {
+        std::vector<long> v;
         if (list.is_list())
             for (const Value &e : list.items)
-                v.push_back((int) e.i);
+                v.push_back(e.i);
         return v;
     }
     std::vector<Vec3> point_list(const Value &list) {
@@ -1910,6 +1910,12 @@ private:
                 if (e.is_ref())
                     v.push_back(point(e.i));
         return v;
+    }
+
+    // The control points of a list; none when an entry isn't a reference, as the others would move up.
+    std::vector<Vec3> control_points(const Value &list) {
+        std::vector<Vec3> v = point_list(list);
+        return v.size() == list.items.size() ? v : std::vector<Vec3>{};
     }
 
     std::shared_ptr<Curve> curve(long id) {
@@ -1937,17 +1943,18 @@ private:
         return nullptr;
     }
     // IfcBSplineCurveWithKnots(Degree,CPs,Form,Closed,SelfIntersect,Mults,Knots,Spec[,Weights]).
+    // Null when its numbers don't fit together (see make_bspline_curve).
     std::shared_ptr<Curve> bspline_curve(const Instance &in) {
-        int deg = in.args.size() > 0 ? (int) in.args[0].i : 1;
-        std::vector<Vec3> cps = point_list(in.args.size() > 1 ? in.args[1] : Value{});
-        std::vector<int> mult = ints(in.args.size() > 5 ? in.args[5] : Value{});
+        long deg = in.args.empty() ? 1 : in.args[0].i;
+        std::vector<long> mult = ints(in.args.size() > 5 ? in.args[5] : Value{});
         std::vector<double> knots = reals(in.args.size() > 6 ? in.args[6] : Value{});
+        const bool rational = iequals(in.type, "IFCRATIONALBSPLINECURVEWITHKNOTS");
         std::vector<double> w;
-        if (iequals(in.type, "IFCRATIONALBSPLINECURVEWITHKNOTS") && in.args.size() > 8)
+        if (rational && in.args.size() > 8)
             w = reals(in.args[8]);
         bool closed = in.args.size() > 3 && !(in.args[3].kind == adacpp::step::Kind::Enum && in.args[3].s == "F");
-        return std::make_shared<BSplineCurve>(deg, std::move(cps), std::move(knots), std::move(mult), std::move(w),
-                                              closed);
+        return make_bspline_curve(deg, control_points(in.args.size() > 1 ? in.args[1] : Value{}), knots, mult,
+                                  rational ? &w : nullptr, closed);
     }
 
     std::shared_ptr<Surface> surface(long id) {
@@ -2008,41 +2015,28 @@ private:
         return curve(profile_id);
     }
     // IfcBSplineSurfaceWithKnots(UDeg,VDeg,CPgrid,Form,UClosed,VClosed,SI,UMult,VMult,UKnots,VKnots,Spec[,Weights]).
+    // Null when its numbers don't fit together (see make_bspline_surface).
     std::shared_ptr<Surface> bspline_surface(const Instance &in) {
-        int ud = in.args.size() > 0 ? (int) in.args[0].i : 1;
-        int vd = in.args.size() > 1 ? (int) in.args[1].i : 1;
+        long ud = in.args.empty() ? 1 : in.args[0].i;
+        long vd = in.args.size() > 1 ? in.args[1].i : 1;
         std::vector<std::vector<Vec3>> grid;
         if (in.args.size() > 2 && in.args[2].is_list())
             for (const Value &row : in.args[2].items)
-                grid.push_back(point_list(row));
-        int nu = (int) grid.size(), nv = nu ? (int) grid[0].size() : 0;
-        std::vector<Vec3> cps;
-        cps.reserve(nu * nv);
-        for (auto &row : grid)
-            for (auto &p : row)
-                cps.push_back(p);
-        std::vector<int> um = ints(in.args.size() > 7 ? in.args[7] : Value{});
-        std::vector<int> vm = ints(in.args.size() > 8 ? in.args[8] : Value{});
+                grid.push_back(control_points(row));
+        std::vector<long> um = ints(in.args.size() > 7 ? in.args[7] : Value{});
+        std::vector<long> vm = ints(in.args.size() > 8 ? in.args[8] : Value{});
         std::vector<double> uk = reals(in.args.size() > 9 ? in.args[9] : Value{});
         std::vector<double> vk = reals(in.args.size() > 10 ? in.args[10] : Value{});
-        std::vector<double> w; // flatten the rational weight grid (nu x nv) row-major
-        if (iequals(in.type, "IFCRATIONALBSPLINESURFACEWITHKNOTS") && in.args.size() > 11 && in.args[11].is_list())
-            for (const Value &row : in.args[11].items)
-                if (row.is_list())
-                    for (const Value &e : row.items)
-                        w.push_back(e.as_double());
-        auto s = std::make_shared<BSplineSurface>();
-        s->u_degree = ud;
-        s->v_degree = vd;
-        s->nu = nu;
-        s->nv = nv;
-        s->ctrl = std::move(cps);
-        s->Uu = bspline_detail::expand_knots(uk, um); // compact (knots,mults) -> flat
-        s->Uv = bspline_detail::expand_knots(vk, vm);
-        s->weights = std::move(w);
-        s->u_closed = in.args.size() > 4 && !(in.args[4].kind == adacpp::step::Kind::Enum && in.args[4].s == "F");
-        s->v_closed = in.args.size() > 5 && !(in.args[5].kind == adacpp::step::Kind::Enum && in.args[5].s == "F");
-        return s;
+        const bool rational = iequals(in.type, "IFCRATIONALBSPLINESURFACEWITHKNOTS");
+        std::vector<std::vector<double>> w;
+        if (rational && in.args.size() > 12 && in.args[12].is_list())
+            for (const Value &row : in.args[12].items)
+                w.push_back(reals(row));
+        const bool u_closed =
+            in.args.size() > 4 && !(in.args[4].kind == adacpp::step::Kind::Enum && in.args[4].s == "F");
+        const bool v_closed =
+            in.args.size() > 5 && !(in.args[5].kind == adacpp::step::Kind::Enum && in.args[5].s == "F");
+        return make_bspline_surface(ud, vd, grid, uk, um, vk, vm, rational ? &w : nullptr, u_closed, v_closed);
     }
 
     OrientedEdgeN oriented_edge(long id) {
