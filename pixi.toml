@@ -57,11 +57,10 @@ rattler-build = "*"
 # 3.13 to match pyodide 0.29.x's host interpreter (its xbuildenv install
 # requires a 3.13 host); also adacpp's target Python under the new ABI.
 python = "==3.13"
-# 8.0.1 exactly, matching what conda-forge builds ada-cpp against since the occt 8.0.1
-# migration (ada-cpp-feedstock#65). A dev env on 8.0.0 links a DIFFERENT OCCT than the
-# shipped package, and adapy hands gmsh a raw TopoDS_Shape* across that boundary.
-# The old `<8.0.1` note was about ifcopenshell 0.8.5 build _4; _8 co-solves with 8.0.1.
-occt = { version = "==8.0.1", build = "*novtk*" }
+# `test` resolves 8.0.2, the version conda/recipe.yaml builds against: a dev env on another one links
+# a DIFFERENT OCCT than the shipped package, and adapy hands gmsh a raw TopoDS_Shape* across that
+# boundary. The range reaches down to 8.0.1 for `test-ifc085`: ifcopenshell 0.8.5 has no build for 8.0.2.
+occt = { version = ">=8.0.1,<8.0.3", build = "*novtk*" }
 # Both 0.8.5 (static libIfcParse.a/libIfcGeom.a) and 0.9 (shared libs + CMake package) are
 # supported while 0.9 is new -- see cmake/deps_ifc.cmake and src/cadit/ifc/ifcopenshell_version.h.
 # `test` resolves the newest; `test-ifc085` pins 0.8.5. 0.8.5 is the first ifcopenshell built
@@ -85,7 +84,9 @@ nanobind = "==3.0.1"
 # compatibility CMake 4 removed. Note for the wasm path only: rapidjson, fetched
 # by cmake/wasm_occt.cmake, declares a pre-3.5 minimum and needs
 # CMAKE_POLICY_VERSION_MINIMUM if that path is ever built with CMake 4.
-cmake = "==4.4.3"
+# A range: 4.4.3 is built for zstd 1.5 only, and ifcopenshell 0.9.0post1 build 4 needs zstd 1.6, which
+# cmake has from 4.5.1 build 1.
+cmake = ">=4.4.3,<4.6"
 numpy = "*"
 # 6.2.* (NOT ==6.2, which pins exactly 6.2.0): the ifcopenshell 0.8.5 builds linked
 # against occt 8.0.1 want cgal-cpp 6.2.1, and ==6.2 excluded it -- which showed up as an
@@ -119,7 +120,7 @@ libxext-conda-x86_64 = "*"
 pytest = "==8.3.2"
 # ada-py-core, NOT the ada-py metapackage: ada-py pulls pythonocc-core, which
 # conda-forge still builds only against occt 7.9.3 (`occt ==7.9.3 *novtk*`), so
-# it cannot co-solve with the occt 8.0.1 pin above. The core split carries the
+# it cannot co-solve with the occt 8 range above. The core split carries the
 # importable `ada` package without the OCC binding. Consequence: the OCC parity
 # cross-checks in tests/py (test_ada_integration.py, and the pythonocc arms of
 # test_basic.py) self-skip on the missing `OCC` import — they are guarded by
