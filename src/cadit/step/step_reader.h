@@ -1811,15 +1811,32 @@ private:
         return f;
     }
 
-    // CLOSED_SHELL / OPEN_SHELL('',(#face,...)) -> append its faces. ORIENTED_CLOSED_SHELL('',*,
-    // #base_shell,orient) (BREP_WITH_VOIDS void shells) -> dereference to its base shell.
-    void shell_into(long id, std::vector<std::shared_ptr<ng::FaceSurfaceN>> &out) {
+    // Append face `id`, looking the other way if `turned`. A loop runs counter-clockwise about the normal of
+    // its FACE (the surface's, flipped by same_sense), so a turned face has its sense and every bound the other
+    // way. It is a copy: face_cache_ and other uses of the shell share the face itself.
+    void face_into(long id, bool turned, std::vector<std::shared_ptr<ng::FaceSurfaceN>> &out) {
+        std::shared_ptr<ng::FaceSurfaceN> f = face(id);
+        if (!f)
+            return;
+        if (turned) {
+            f = std::make_shared<ng::FaceSurfaceN>(*f);
+            f->same_sense = !f->same_sense;
+            for (ng::FaceBoundN &b : f->bounds)
+                b.orientation = !b.orientation;
+        }
+        out.push_back(std::move(f));
+    }
+
+    // CLOSED_SHELL / OPEN_SHELL('',(#face,...)) -> append its faces, turned if `turned`.
+    // ORIENTED_CLOSED_SHELL('',*,#base_shell,orient) (BREP_WITH_VOIDS void shells) -> its base shell, whose
+    // faces .F. turns: a cavity's shell may look out of the cavity by itself, into the material.
+    void shell_into(long id, std::vector<std::shared_ptr<ng::FaceSurfaceN>> &out, bool turned = false) {
         const Instance *in = inst(id);
         if (!in)
             return;
         if (in->type == "ORIENTED_CLOSED_SHELL") {
             if (in->args.size() > 2 && in->args[2].is_ref())
-                shell_into(in->args[2].i, out); // orientation flag ignored for tessellation
+                shell_into(in->args[2].i, out, turned != (in->args.size() > 3 && !enum_true(in->args[3])));
             return;
         }
         if (in->type != "CLOSED_SHELL" && in->type != "OPEN_SHELL")
@@ -1834,8 +1851,7 @@ private:
                 for (long fid : face_ids) {
                     const size_t k = face_seen_++;
                     if (k >= face_lo_ && k < face_hi_)
-                        if (auto fp = face(fid))
-                            out.push_back(fp);
+                        face_into(fid, turned, out);
                 }
                 return;
             }
@@ -1844,8 +1860,7 @@ private:
                 // Default (incl. the multi-threaded mesh/glb path): unchanged.
                 for (const Value &fr : in->args[1].items)
                     if (fr.is_ref())
-                        if (auto fp = face(fr.i))
-                            out.push_back(fp);
+                        face_into(fr.i, turned, out);
                 return;
             }
             // Single-threaded bounded path (StepNgeomStream): copy the face refs out first (clearing
@@ -1857,8 +1872,7 @@ private:
                 if (fr.is_ref())
                     face_ids.push_back(fr.i);
             for (size_t i = 0; i < face_ids.size(); ++i) {
-                if (auto fp = face(face_ids[i]))
-                    out.push_back(fp);
+                face_into(face_ids[i], turned, out);
                 if ((i & 1023u) == 1023u)
                     parse_cache_.clear();
             }
