@@ -6453,6 +6453,10 @@ static nb::dict stream_ngeom_to_mesh_impl(nb::iterable records, const std::strin
     if (!dir)
         throw std::runtime_error("stream_ngeom_to_mesh: cannot create spill dir");
     const std::string spill = dir;
+    // OBJ: the unit goes to the lane, which places the corners in double, as in stream_step_to_mesh. STL holds 32-bit
+    // floats, and is scaled by the pump in those before the placement, as GLB is.
+    const bool obj = fmt == adacpp::MeshFormat::OBJ;
+    const double pump_scale = obj ? 1.0 : unit_scale, lane_scale = obj ? unit_scale : 1.0;
     long total = -1;
     NgeomTessStats st;
     try {
@@ -6460,13 +6464,13 @@ static nb::dict stream_ngeom_to_mesh_impl(nb::iterable records, const std::strin
         lanes.emplace_back(spill, 0, fmt);
         adacpp::meshwrite::MeshLane &lane = lanes.front();
         st = stream_ngeom_tess_pump(
-            records, tp, nthreads, unit_scale, /*split_by_face_colour=*/false,
+            records, tp, nthreads, pump_scale, /*split_by_face_colour=*/false,
             [&](std::vector<adacpp::glb::GlbSolid> &parts) {
                 for (adacpp::glb::GlbSolid &part : parts) {
                     const size_t ninst = part.transforms.empty() ? 1 : part.transforms.size();
                     for (size_t k = 0; k < ninst; ++k) {
                         const std::array<float, 16> &M = part.transforms.empty() ? kIdentity : part.transforms[k];
-                        lane.add_instance(part.positions, part.indices, M, /*usc=*/1.0f); // pre-scaled
+                        lane.add_instance(part.positions, part.indices, M, lane_scale); // see above
                     }
                 }
             });
@@ -7616,7 +7620,13 @@ void cad_module(nb::module_ &m) {
           "bakes each instance's world placement straight into the mesh file — no Python scene, no "
           "whole-model buffer. unit_scale = metres per model unit (output is always metres). "
           "Deterministic: output bytes depend only on the records and knobs, never on thread count. "
-          "Returns the same audit dict as stream_ngeom_to_glb.");
+          "Returns the same audit dict as stream_ngeom_to_glb. "
+          "Digits: OBJ corners are placed in double and written with at least 10 significant digits and at least 6 "
+          "decimals (at most 15), never with an exponent; a corner that is not a finite number raises RuntimeError. "
+          "Limits: points far away in the record itself, not by their placement, are meshed in 32-bit floats "
+          "(corners off by up to 0.5 mm at 10 km, 4 mm at 100 km); placements are stored in 32-bit floats "
+          "too, so a body as a whole may be moved by up to 4 mm at 100 km and 31 mm at 1,000 km; binary STL holds "
+          "32-bit floats by its format.");
 
     m.def(
         "ngeom_to_ifc_body_spf",
@@ -7819,7 +7829,13 @@ void cad_module(nb::module_ &m) {
           "Native STEP -> STL/OBJ file: the SAME native reader + parallel tessellation as "
           "stream_step_to_glb, but bakes each instance's world placement and streams triangles straight "
           "to a binary STL (fmt='stl') or Wavefront OBJ (fmt='obj'). Bounded memory; no Python round-trip. "
-          "Returns the triangle count (raises RuntimeError on an I/O error). angular_deg in degrees.");
+          "Returns the triangle count (raises RuntimeError on an I/O error). angular_deg in degrees. "
+          "Digits: OBJ corners are placed in double and written with at least 10 significant digits and at least 6 "
+          "decimals (at most 15), never with an exponent; a corner that is not a finite number raises RuntimeError. "
+          "Limits: points far away in the file itself, not by their placement, are meshed in 32-bit floats "
+          "(corners off by up to 0.5 mm at 10 km, 4 mm at 100 km); placements are stored in 32-bit floats "
+          "too, so a body as a whole may be moved by up to 4 mm at 100 km and 31 mm at 1,000 km; binary STL holds "
+          "32-bit floats by its format.");
 
 #ifndef __EMSCRIPTEN__
     m.def("glb_diff", &glb_diff_impl, "scene_path"_a, "ref_path"_a, "mode"_a = "nameThenCentroid", "tol"_a = 1e-3,
