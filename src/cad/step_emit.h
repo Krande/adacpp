@@ -837,28 +837,11 @@ private:
         }
         return 0;
     }
-    // The plane of a face that has only a placeholder for one: through its outer loop, whose sense is the normal's.
-    static PlaneSurface plane_through(const FaceSurfaceN &fc) {
-        std::vector<Vec3> p;
-        if (!fc.bounds.empty() && fc.bounds[0].loop)
-            p = fc.bounds[0].loop->discretize(0.0, 0.35);
-        if (p.size() < 3)
-            return PlaneSurface(Frame{});
-        const Vec3 n = brep_emit::sweep_detail::newell(p);
-        return PlaneSurface(
-            Frame::from_axis_ref(p[0], fc.bounds[0].orientation == fc.same_sense ? n : opposite(n), p[1] - p[0]));
-    }
     // The face `f` of `topology`; 0, with the reason counted, if it can't be written.
     long face(std::string &out, const FaceSurfaceN &fc, size_t f, const brep_emit::ShellTopology &topology,
               Written &written) {
         ++stats_.faces_in;
-        long surf = 0;
-        if (fc.fit_plane_from_loop) {
-            const PlaneSurface fitted = plane_through(fc);
-            surf = surface(out, &fitted);
-        } else if (fc.surface) {
-            surf = surface(out, fc.surface.get());
-        }
+        const long surf = fc.surface ? surface(out, fc.surface.get()) : 0;
         if (!surf) {
             stats_.drop(fc.surface ? "surface:unrepresentable" : "surface:null");
             return 0;
