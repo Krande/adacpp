@@ -702,19 +702,51 @@ private:
 // file, because adapy has them already and from sources this module cannot read (Sesam XML, a FEM,
 // a compiled procedural model) -- the geometry is the same question whatever produced it.
 static nb::list find_beam_joints_py(const nb::sequence &members, double out_of_plane_tol, double point_tol) {
+    // The `n` items of any sequence (tuple, list, numpy row).
+    auto items = [](nb::handle h, Py_ssize_t n, const std::string &what, const char *expected) {
+        const Py_ssize_t size = PySequence_Check(h.ptr()) ? PySequence_Size(h.ptr()) : -1;
+        if (size != n) {
+            PyErr_Clear(); // a 0-d array is a sequence whose length raises
+            throw std::invalid_argument(what +
+                                        (size < 0 ? " is not a sequence" : " has length " + std::to_string(size)) +
+                                        ", expected " + expected);
+        }
+        std::vector<nb::object> out;
+        for (Py_ssize_t k = 0; k < n; ++k) {
+            out.push_back(nb::steal(PySequence_GetItem(h.ptr(), k)));
+            if (!out.back().is_valid())
+                throw nb::python_error();
+        }
+        return out;
+    };
+    auto number = [](const nb::object &o, const std::string &what) {
+        double v = 0.0;
+        if (!nb::try_cast<double>(o, v))
+            throw std::invalid_argument(what + " is not a number");
+        return v;
+    };
+    auto text = [](const nb::object &o, const std::string &what) {
+        std::string v;
+        if (!nb::try_cast<std::string>(o, v))
+            throw std::invalid_argument(what + " is not a string");
+        return v;
+    };
+    auto point = [&](const nb::object &o, const std::string &what) {
+        const std::vector<nb::object> xyz = items(o, 3, what, "3 (x, y, z)");
+        return std::array<double, 3>{number(xyz[0], what + "[0]"), number(xyz[1], what + "[1]"),
+                                     number(xyz[2], what + "[2]")};
+    };
     std::vector<adacpp::clash::Member> ms;
     for (nb::handle h : members) {
-        nb::tuple row = nb::cast<nb::tuple>(h);
+        const std::string what = "member " + std::to_string(ms.size());
+        const std::vector<nb::object> row = items(h, 6, what, "6 (name, guid, p1, p2, reach, section)");
         adacpp::clash::Member m;
-        m.name = nb::cast<std::string>(row[0]);
-        m.guid = nb::cast<std::string>(row[1]);
-        nb::tuple p1 = nb::cast<nb::tuple>(row[2]), p2 = nb::cast<nb::tuple>(row[3]);
-        for (int k = 0; k < 3; ++k) {
-            m.p1[k] = nb::cast<double>(p1[k]);
-            m.p2[k] = nb::cast<double>(p2[k]);
-        }
-        m.reach = nb::cast<double>(row[4]);
-        m.section = nb::cast<std::string>(row[5]);
+        m.name = text(row[0], what + ": name");
+        m.guid = text(row[1], what + ": guid");
+        m.p1 = point(row[2], what + ": p1");
+        m.p2 = point(row[3], what + ": p2");
+        m.reach = number(row[4], what + ": reach");
+        m.section = text(row[5], what + ": section");
         ms.push_back(std::move(m));
     }
     const std::vector<adacpp::clash::Joint> joints = adacpp::clash::find_beam_joints(ms, out_of_plane_tol, point_tol);
