@@ -1070,7 +1070,7 @@ public:
         }
         // Compose the product's world placement (IfcLocalPlacement chain) onto every instance — the
         // geometry rep is in the element's local frame; ObjectPlacement positions it in the world.
-        if (!root.faces.empty() || root.extrusion || root.revolve || root.boolean) {
+        if (!root.faces.empty() || root.extrusion || root.revolve || root.boolean || root.sweep) {
             p = inst(pid); // the openings above may have dropped cache_
             if (!p)
                 return root;
@@ -2207,31 +2207,16 @@ private:
             auto base = profile_face(ref_arg(*in, 2));
             if (!base || base->bounds.empty())
                 return nullptr;
-            double c = 1, s = 0, ox = 0, oy = 0, sc = 1;
-            const Instance *op = inst(ref_arg(*in, 3));
-            if (op) {
-                if (!op->args.empty() && op->args[0].is_ref()) {
-                    Vec3 a = dir(op->args[0].i);
-                    double nn = std::hypot(a.x, a.y);
-                    if (nn > 1e-12) {
-                        c = a.x / nn;
-                        s = a.y / nn;
-                    }
-                }
-                if (op->args.size() > 2 && op->args[2].is_ref()) {
-                    Vec3 o = point(op->args[2].i);
-                    ox = o.x;
-                    oy = o.y;
-                }
-                if (op->args.size() > 3 && numeric(op->args[3]))
-                    sc = op->args[3].as_double();
+            const long op = ref_arg(*in, 3);
+            const Mat4 m = op_matrix(op);
+            if (flattens(narrow(m))) {
+                lose(op, "a profile flattened by its operator");
+                return nullptr;
             }
             for (auto &b : base->bounds)
                 if (b.loop && b.loop->is_poly)
-                    for (Vec3 &p : b.loop->polygon) {
-                        double x = p.x * sc, y = p.y * sc;
-                        p = {ox + c * x - s * y, oy + s * x + c * y, 0};
-                    }
+                    for (Vec3 &p : b.loop->polygon)
+                        p = solid_transform::point(m, p);
             return base;
         } else if (iequals(in->type, "IFCARBITRARYCLOSEDPROFILEDEF")) {
             poly = curve_points2d(ref_arg(*in, 2)); // (ProfileType, ProfileName, OuterCurve)
@@ -3409,7 +3394,7 @@ private:
             // (MappingSource=IfcRepresentationMap, MappingTarget=IfcCartesianTransformationOperator3D)
             // Read everything needed from `in` / the map first: resolving an item may drop cache_ mid-shell
             // (enable_cache_bounding), which frees them.
-            const long target = ref_arg(*in, 1);
+            const std::array<float, 16> placed = item_matrix(*in);
             std::vector<long> items;
             const Instance *rm = inst(ref_arg(*in, 0));
             if (rm && rm->args.size() > 1) {
@@ -3428,7 +3413,7 @@ private:
             for (long iid : items)
                 resolve_item(iid, root); // appends the brep faces (shared geometry)
             mapped_path_.pop_back();
-            place_uses(op_matrix(target), first);
+            place_uses(placed, first);
             return;
         }
         // Curve-only body (alignment axis / reference curve / a bare curve rep item) -> a polyline
@@ -3522,47 +3507,101 @@ private:
                 return true;
         return false;
     }
-    // IfcCartesianTransformationOperator3D(Axis1,Axis2,LocalOrigin,Scale,Axis3[,Scale2,Scale3])
-    // -> column-major glTF M. Scale (arg3, default 1) scales all axes; the 3DNonUniform subtype adds
-    // Scale2(arg5), Scale3(arg6) so the axes scale independently, each Scale where it isn't given.
-    std::array<float, 16> op_matrix(long id) {
-        std::array<float, 16> M = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    using Mat4 = ifc_transform::Mat4;
+    // Where a mapped item puts the items of its map. IfcRepresentationMap.MappingOrigin is the coordinate system they
+    // are stated in, and the MappingTarget is applied to what that gives: target * origin. In double precision, as a
+    // far origin and a target that takes it back cancel out.
+    std::array<float, 16> item_matrix(const Instance &item) {
+        Mat4 m = op_matrix(ref_arg(item, 1));
+        const Instance *rm = inst(ref_arg(item, 0));
+        const long origin = rm ? ref_arg(*rm, 0) : 0;
+        if (const Instance *at = inst(origin)) {
+            Frame f;
+            if (iequals(at->type, "IFCAXIS2PLACEMENT2D")) // (Location, RefDirection)
+                f = Frame::from_axis_ref(at->args.empty() ? Vec3{} : point(ref_arg(*at, 0)), {0, 0, 1},
+                                         ref_arg(*at, 1) ? dir(ref_arg(*at, 1)) : Vec3{1, 0, 0});
+            else
+                f = axis2(origin);
+            const Mat4 o = {f.x.x, f.x.y, f.x.z, 0, f.y.x, f.y.y, f.y.z, 0,
+                            f.z.x, f.z.y, f.z.z, 0, f.o.x, f.o.y, f.o.z, 1};
+            if (o != solid_transform::widen(IDENTITY))
+                m = solid_transform::multiply(m, o);
+        } else if (origin) {
+            lose_unreadable(origin);
+        }
+        return narrow(m);
+    }
+    static std::array<float, 16> narrow(const Mat4 &m) {
+        std::array<float, 16> r{};
+        for (int k = 0; k < 16; ++k)
+            r[k] = (float) m[k];
+        return r;
+    }
+    // IfcBaseAxis, with IfcFirstProjAxis and IfcSecondProjAxis: square unit axes from those an operator gives (null:
+    // left out). Axis3 is kept, Axis1 made square to it, and Axis2 only says to which side y points. A given axis that
+    // lies in the others leaves an axis without length, which flattens. The schema leaves a default open that does so:
+    // y completes a right-handed system then.
+    static std::array<Vec3, 3> base_axes(const Vec3 *axis1, const Vec3 *axis2, const Vec3 *axis3, bool flat) {
+        const auto unit = [](const Vec3 &v, double least = 1e-12) {
+            const double n = v.norm();
+            return n > least ? Vec3{v.x / n, v.y / n, v.z / n} : Vec3{};
+        };
+        constexpr double BESIDE = 1e-9; // the sine below which ifc_transform::split() calls two axes one
+        const auto across = [](const Vec3 &v, const Vec3 &axis) { return v - axis * axis.dot(v); };
+        const Vec3 X{1, 0, 0}, Y{0, 1, 0}, Z{0, 0, 1};
+        if (flat && !axis1 && axis2) {
+            const Vec3 y = unit(across(*axis2, Z));
+            return {y.cross(Z), y, Z};
+        }
+        const Vec3 z = axis3 && !flat ? unit(*axis3) : Z;
+        Vec3 x = axis1 ? unit(across(unit(*axis1), z), BESIDE) : unit(across(X, z), ifc_transform::TOLERANCE);
+        if (!axis1 && x.norm() == 0)
+            x = unit(across(Y, z));
+        const Vec3 right = z.cross(x);
+        if (flat)
+            return {x, axis2 && axis2->dot(right) < 0 ? right * -1.0 : right, z};
+        if (axis2)
+            return {x, unit(across(across(unit(*axis2), z), x), BESIDE), z};
+        const Vec3 y = unit(across(across(Y, z), x), ifc_transform::TOLERANCE);
+        return {x, y.norm() > 0 ? y : right, z};
+    }
+    // IfcCartesianTransformationOperator3D(Axis1,Axis2,LocalOrigin,Scale,Axis3[,Scale2,Scale3]), or
+    // ...2D(Axis1,Axis2,LocalOrigin,Scale[,Scale2]) -> column-major. Scale (default 1) scales all axes; the NonUniform
+    // subtypes add the others, each Scale where it isn't given.
+    Mat4 op_matrix(long id) {
         const Instance *in = inst(id);
-        if (!in)
-            return M;
-        auto unit = [](Vec3 v) {
-            double n = v.norm();
-            return n > 1e-12 ? Vec3{v.x / n, v.y / n, v.z / n} : v;
+        if (!in) {
+            if (id)
+                lose_unreadable(id);
+            return solid_transform::widen(IDENTITY);
+        }
+        const bool flat = iequals(in->type, "IFCCARTESIANTRANSFORMATIONOPERATOR2D") ||
+                          iequals(in->type, "IFCCARTESIANTRANSFORMATIONOPERATOR2DNONUNIFORM");
+        Vec3 given[3];
+        const auto axis = [&](int k, size_t arg) -> const Vec3 * {
+            const long ref = ref_arg(*in, arg);
+            if (!ref)
+                return nullptr;
+            given[k] = dir(ref);
+            return &given[k];
         };
-        // The transform operator's axes are DIRECTIONs (orientation only) — normalize before scaling,
-        // else a non-unit ratio like (1,1,0) leaks an extra |.|=sqrt(2) into the scale.
-        Vec3 ax{1, 0, 0}, ay{0, 1, 0}, az{0, 0, 1}, o{0, 0, 0};
-        if (in->args.size() > 0 && in->args[0].is_ref())
-            ax = unit(dir(in->args[0].i));
-        if (in->args.size() > 1 && in->args[1].is_ref())
-            ay = unit(dir(in->args[1].i));
-        if (in->args.size() > 2 && in->args[2].is_ref())
-            o = point(in->args[2].i);
-        if (in->args.size() > 4 && in->args[4].is_ref())
-            az = unit(dir(in->args[4].i));
-        auto scale_at = [&](size_t i, double dflt) {
-            return (i < in->args.size() &&
-                    (in->args[i].kind == adacpp::step::Kind::Real || in->args[i].kind == adacpp::step::Kind::Int))
-                       ? in->args[i].as_double()
-                       : dflt;
+        auto [ax, ay, az] = base_axes(axis(0, 0), axis(1, 1), axis(2, 4), flat);
+        const Vec3 o = ref_arg(*in, 2) ? point(ref_arg(*in, 2)) : Vec3{};
+        const auto scale_at = [&](size_t i, double dflt) {
+            return i < in->args.size() && numeric(in->args[i]) ? in->args[i].as_double() : dflt;
         };
-        double s1 = scale_at(3, 1.0), s2 = s1, s3 = s1;
+        const double s1 = scale_at(3, 1.0);
+        double s2 = s1, s3 = s1;
         if (iequals(in->type, "IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM")) {
             s2 = scale_at(5, s1);
             s3 = scale_at(6, s1);
+        } else if (flat) {
+            s2 = scale_at(4, s1); // only the NonUniform one has it
         }
         ax = ax * s1;
         ay = ay * s2;
         az = az * s3;
-        // column-major glTF: col0=ax, col1=ay, col2=az, col3=origin
-        M = {(float) ax.x, (float) ax.y, (float) ax.z, 0.0f, (float) ay.x, (float) ay.y, (float) ay.z, 0.0f,
-             (float) az.x, (float) az.y, (float) az.z, 0.0f, (float) o.x,  (float) o.y,  (float) o.z,  1.0f};
-        return M;
+        return {ax.x, ax.y, ax.z, 0, ay.x, ay.y, ay.z, 0, az.x, az.y, az.z, 0, o.x, o.y, o.z, 1};
     }
     // 4x4 column-major (glTF) multiply R = A*B.
     static std::array<float, 16> mat_mul(const std::array<float, 16> &A, const std::array<float, 16> &B) {
@@ -3632,7 +3671,6 @@ private:
             return xform_solid_item(it.boolean->a, M) && xform_solid_item(it.boolean->b, M);
         return false; // face-set operand — no single frame; skip this cut
     }
-    using Mat4 = ifc_transform::Mat4;
     static constexpr std::array<float, 16> IDENTITY = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     static constexpr size_t MAX_MAPPED_DEPTH = 64;
     // Of one product. Items that hold two others each double at every level, so a small file can ask for any number.
@@ -3842,7 +3880,7 @@ private:
         }
         if (!enter_mapped(id, out.size() >= MAX_NESTED_CUTTERS))
             return;
-        const Mat4 placed = solid_transform::multiply(m, solid_transform::widen(op_matrix(ref_arg(*in, 1))));
+        const Mat4 placed = solid_transform::multiply(m, solid_transform::widen(item_matrix(*in)));
         for (const Value &it : sr->args[3].items)
             if (it.is_ref())
                 place_items(it.i, placed, out);
