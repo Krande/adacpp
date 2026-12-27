@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 
 #include "json.hpp"
@@ -17,7 +19,13 @@ using Mat = std::array<double, 16>;
 
 template <typename T> T num(const json &o, const char *key, T fallback) {
     const auto it = o.find(key);
-    return it != o.end() && it->is_number() ? it->get<T>() : fallback;
+    if (it == o.end() || !it->is_number())
+        return fallback;
+    if constexpr (std::is_integral_v<T>)
+        if (it->is_number_float()) // one outside T's range has no value as a T
+            return T(std::clamp(it->get<double>(), double(std::numeric_limits<T>::min()),
+                                double(std::numeric_limits<T>::max())));
+    return it->get<T>();
 }
 
 bool flag(const json &o, const char *key, bool fallback) {
