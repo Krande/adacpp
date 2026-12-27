@@ -25,7 +25,7 @@
 7 src/cadit/occt/occt_py_wrap.cpp
 1 src/cadit/occt/static_param_guard.h
 9 src/cadit/occt/step_to_glb.cpp
-22 src/cadit/occt/step_writer.cpp
+27 src/cadit/occt/step_writer.cpp
 2 src/cadit/occt/step_writer.h
 0 src/cadit/tinygltf/tiny_helpers.cpp
 1 src/clash/coal_support_set_hull.cpp
