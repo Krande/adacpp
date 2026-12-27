@@ -5,10 +5,11 @@
 // A point of one shell is inside another if that one goes round it: if the solid angles of its faces, seen from
 // the point, add up to a full sphere and not to nothing. Those two cases are so far apart that a coarse form of
 // the faces is enough: a plane face as a fan over each of its loops, a curved one as strips over its surface, cut
-// off where the outline crosses them. A fan also covers the holes and the hollows of its face, but once in each
-// direction, which adds up to nothing. The point asked about is one deep in the space that the shell encloses, and
-// not one on the shell, which can be closer to the other shell than the coarse form is to the exact one: a thin
-// wall. Only shells whose boxes contain each other are looked at.
+// off where the outline crosses them. An edge that a face uses once in each direction is a seam, where the surface
+// meets itself: it bounds nothing, and a face with no other edges is all of its surface. A fan also covers the holes
+// and the hollows of its face, but once in each direction, which adds up to nothing. The point asked about is one deep
+// in the space that the shell encloses, and not one on the shell, which can be closer to the other shell than the
+// coarse form is to the exact one: a thin wall. Only shells whose boxes contain each other are looked at.
 #pragma once
 
 #include <algorithm>
@@ -42,25 +43,89 @@ namespace nesting_detail {
 using ngeom::Vec3;
 using Triangle = std::array<Vec3, 3>;
 
-// A curved face as strips along v, one for each step in u.
+// The parameters of a surface, with a period also where it closes on itself without saying so, as a closed curve does
+// that is swept or revolved.
+class Parameters {
+public:
+    struct Direction {
+        double lo = 0, hi = 0; // of the surface; the same if it has no end or doesn't tell
+        double period = 0;     // 0: open
+        bool wrap = false;     // the surface can't be asked beyond its ends
+
+        double inside(double x) const {
+            return wrap && std::isfinite(x) ? x - period * std::floor((x - lo) / period) : x;
+        }
+    };
+    Direction u, v;
+
+    explicit Parameters(const ngeom::Surface &s) : s_(s) {
+        bool u_periodic, v_periodic;
+        s.periods(u_periodic, u.period, v_periodic, v.period);
+        if (!u_periodic)
+            u.period = 0;
+        if (!v_periodic)
+            v.period = 0;
+        if (const auto *b = dynamic_cast<const ngeom::BSplineSurface *>(&s)) {
+            b->domain(u.lo, u.hi, v.lo, v.hi);
+        } else if (const auto *r = dynamic_cast<const ngeom::RevolutionSurface *>(&s)) {
+            r->domain(u.lo, u.hi, v.lo, v.hi);
+        } else if (const auto *e = dynamic_cast<const ngeom::LinearExtrusionSurface *>(&s)) {
+            e->domain(u.lo, u.hi, v.lo, v.hi);
+            v = {}; // goes on beyond its depth
+        }
+        const auto closes = [&](Direction &d, const Direction &other, auto point) {
+            if (d.period > 0 || !(d.hi > d.lo) || !std::isfinite(d.hi - d.lo))
+                return;
+            const Vec3 middle = point(0.5 * (d.lo + d.hi), other.lo);
+            for (const double t : {0.0, 0.37, 0.71}) {
+                const double at = other.lo + t * (other.hi - other.lo);
+                const Vec3 p = point(d.lo, at);
+                if ((p - point(d.hi, at)).norm() > 1e-6 * (p - middle).norm())
+                    return;
+            }
+            d.period = d.hi - d.lo;
+            d.wrap = true;
+        };
+        closes(u, v, [&](double a, double b) { return s_.point(a, b); });
+        closes(v, u, [&](double a, double b) { return s_.point(b, a); });
+    }
+    Vec3 point(double a, double b) const {
+        return s_.point(u.inside(a), v.inside(b));
+    }
+    Vec3 normal(double a, double b) const {
+        return s_.normal(u.inside(a), v.inside(b));
+    }
+    bool of(const Vec3 &p, double u_near, double v_near, double &a, double &b) const {
+        return s_.uv(p, u.inside(u_near), v.inside(v_near), a, b);
+    }
+
+private:
+    const ngeom::Surface &s_;
+};
+
+// A curved face, the one with index `f` in the topology, as strips along v, one for each step in u.
 class Strips {
 public:
-    Strips(const ngeom::FaceSurfaceN &face, std::vector<Triangle> &out)
-        : s_(*face.surface), sense_(face.same_sense ? 1.0 : -1.0), out_(out) {
-        s_.periods(u_periodic_, pu_, v_periodic_, pv_);
-        for (const ngeom::FaceBoundN &b : face.bounds)
-            if (b.loop)
-                add_outline(*b.loop, b.orientation);
+    Strips(const ngeom::FaceSurfaceN &face, size_t f, const ShellTopology &topology, std::vector<Triangle> &out)
+        : s_(*face.surface), at_(s_), sense_(face.same_sense ? 1.0 : -1.0), out_(out) {
+        std::vector<std::pair<int, bool>> uses; // edge, along it
+        for (size_t b = 0; b < face.bounds.size(); ++b)
+            for (auto [use, end] = topology.loop(f, b); use != end; ++use)
+                uses.push_back({use->edge, use->forward == face.bounds[b].orientation});
+        std::sort(uses.begin(), uses.end());
+        for (size_t b = 0; b < face.bounds.size(); ++b)
+            add_outline(topology, topology.loop(f, b), face.bounds[b].orientation, uses);
         find_range();
-        if (!(u1_ > u0_) || !(v1_ > v0_))
+        if (lost_ || !(u1_ > u0_) || !(v1_ > v0_))
             return;
         // An outline has what it bounds to its left, seen against the face's normal. In the (u, v) plane that is the
         // right side where the parameters run the other way about the surface's normal, or the face has the opposite
         // one.
         const double u = 0.5 * (u0_ + u1_), v = v0_ + 0.37 * (v1_ - v0_), du = 1e-4 * (u1_ - u0_),
                      dv = 1e-4 * (v1_ - v0_);
-        const Vec3 cross = (s_.point(u + du, v) - s_.point(u - du, v)).cross(s_.point(u, v + dv) - s_.point(u, v - dv));
-        turn_ = cross.dot(s_.normal(u, v)) < 0.0 ? -1.0 : 1.0;
+        const Vec3 cross =
+            (at_.point(u + du, v) - at_.point(u - du, v)).cross(at_.point(u, v + dv) - at_.point(u, v - dv));
+        turn_ = cross.dot(at_.normal(u, v)) < 0.0 ? -1.0 : 1.0;
         for (int i = 0; i < COLUMNS; ++i)
             column(i);
     }
@@ -75,57 +140,71 @@ private:
         bool above; // the face is on the side of the larger parameter
     };
     const ngeom::Surface &s_;
+    const Parameters at_;
     double sense_, turn_ = 1.0;
     std::vector<Triangle> &out_;
-    bool u_periodic_ = false, v_periodic_ = false;
-    double pu_ = 0, pv_ = 0;
-    double u0_ = 0, u1_ = 0, v0_ = 0, v1_ = 0;
+    double u0_ = std::numeric_limits<double>::max(), u1_ = std::numeric_limits<double>::lowest();
+    double v0_ = std::numeric_limits<double>::max(), v1_ = std::numeric_limits<double>::lowest();
+    bool lost_ = false; // an edge isn't on the surface
     std::vector<std::pair<Uv, Uv>> outline_;
 
     static double closest(double x, double hint, double period) {
         return x + period * std::round((hint - x) / period);
     }
-    void add_outline(const ngeom::LoopN &loop, bool along) {
-        std::vector<Vec3> p = loop.discretize(0.0, 0.35);
-        if (p.size() < 2)
-            return;
-        if (!along)
-            std::reverse(p.begin(), p.end());
+    // `uses`: all of the face's, sorted.
+    void add_outline(const ShellTopology &topology,
+                     std::pair<const ShellTopology::Use *, const ShellTopology::Use *> loop, bool along,
+                     const std::vector<std::pair<int, bool>> &uses) {
+        const auto n = loop.second - loop.first;
         Uv last{NAN, NAN};
-        for (size_t i = 0; i <= p.size(); ++i) {
-            Uv q{0, 0};
-            if (!s_.uv(p[i % p.size()], last.u, last.v, q.u, q.v))
-                continue;
-            if (s_.degenerate_at(q.u, q.v) && i > 0) // a pole has any u
-                q.u = last.u;
-            if (!std::isnan(last.u)) {
-                if (u_periodic_)
-                    q.u = closest(q.u, last.u, pu_);
-                if (v_periodic_)
-                    q.v = closest(q.v, last.v, pv_);
-                outline_.push_back({last, q});
+        for (auto k = 0 * n; k < n; ++k) {
+            const ShellTopology::Use &use = along ? loop.first[k] : loop.first[n - 1 - k];
+            const bool forward = use.forward == along;
+            const auto times = [&](bool way) {
+                const auto [from, to] = std::equal_range(uses.begin(), uses.end(), std::pair{use.edge, way});
+                return to - from;
+            };
+            const bool seam = times(true) == 1 && times(false) == 1;
+            const size_t before = outline_.size();
+            bool first = true;
+            for (const Vec3 &p : topology.points(use.edge, forward)) {
+                Uv q{0, 0};
+                if (!at_.of(p, last.u, last.v, q.u, q.v))
+                    continue;
+                if (!std::isnan(last.u)) {
+                    if (s_.degenerate_at(q.u, q.v)) // a pole has any u
+                        q.u = last.u;
+                    if (at_.u.period > 0)
+                        q.u = closest(q.u, last.u, at_.u.period);
+                    if (at_.v.period > 0)
+                        q.v = closest(q.v, last.v, at_.v.period);
+                }
+                u0_ = std::min(u0_, q.u);
+                u1_ = std::max(u1_, q.u);
+                v0_ = std::min(v0_, q.v);
+                v1_ = std::max(v1_, q.v);
+                if (!first && !seam)
+                    outline_.push_back({last, q});
+                first = false;
+                last = q;
             }
-            last = q;
+            lost_ |= !seam && outline_.size() == before;
         }
     }
     void find_range() {
-        u0_ = v0_ = std::numeric_limits<double>::max();
-        u1_ = v1_ = std::numeric_limits<double>::lowest();
-        for (const auto &[a, b] : outline_) {
-            u0_ = std::min({u0_, a.u, b.u});
-            u1_ = std::max({u1_, a.u, b.u});
-            v0_ = std::min({v0_, a.v, b.v});
-            v1_ = std::max({v1_, a.v, b.v});
-        }
-        if (outline_.empty()) {
-            u0_ = v0_ = 0.0;
-            if (const auto *b = dynamic_cast<const ngeom::BSplineSurface *>(&s_))
-                b->domain(u0_, u1_, v0_, v1_);
-        }
-        if (u_periodic_)
-            u1_ = u0_ + pu_;
-        if (v_periodic_)
-            v1_ = v0_ + pv_;
+        const auto range = [&](double &lo, double &hi, const Parameters::Direction &d) {
+            // the seams reach the ends of the surface at the most, and an outline may leave a pole out
+            if (d.hi > d.lo && (outline_.empty() || !(hi - lo > 1e-9 * (d.hi - d.lo)))) {
+                lo = d.lo;
+                hi = d.hi;
+            }
+            if (lo > hi)
+                lo = hi = 0.0;
+            if (d.period > 0)
+                hi = lo + d.period;
+        };
+        range(u0_, u1_, at_.u);
+        range(v0_, v1_, at_.v);
         if (const auto caps = s_.v_caps()) {
             if (std::isfinite(caps->first))
                 v0_ = caps->first;
@@ -136,17 +215,17 @@ private:
     // Where the outline crosses the line u = at (or v = at, for `rows`), in order.
     std::vector<Crossing> crossings(double at, bool rows) const {
         std::vector<Crossing> c;
-        const bool wraps = rows ? v_periodic_ : u_periodic_, folds = rows ? u_periodic_ : v_periodic_;
-        const double period = rows ? pv_ : pu_, fold = rows ? pu_ : pv_, from = rows ? u0_ : v0_;
+        const double period = rows ? at_.v.period : at_.u.period, fold = rows ? at_.u.period : at_.v.period,
+                     from = rows ? u0_ : v0_;
         for (const auto &[p, q] : outline_) {
             const double a = rows ? p.v : p.u, b = rows ? q.v : q.u, ya = rows ? p.u : p.v, yb = rows ? q.u : q.v;
             const double lo = std::min(a, b), hi = std::max(a, b);
             // a step is at most half a period long (add_outline), so it crosses the line once or not at all
-            const double x = wraps ? at + period * std::ceil((lo - at) / period) : at;
+            const double x = period > 0 ? at + period * std::ceil((lo - at) / period) : at;
             if (!(x >= lo && x < hi))
                 continue;
             double y = ya + (yb - ya) * (x - a) / (b - a);
-            if (folds)
+            if (fold > 0)
                 y -= fold * std::floor((y - from) / fold);
             c.push_back({y, ((b > a) != rows) == (turn_ * sense_ > 0)});
         }
@@ -194,7 +273,7 @@ private:
             return;
         for (int j = 0; j < ROWS; ++j) {
             const double v = va + (vb - va) * j / ROWS, w = va + (vb - va) * (j + 1) / ROWS;
-            const Vec3 p = s_.point(ua, v), q = s_.point(ub, v), r = s_.point(ub, w), t = s_.point(ua, w);
+            const Vec3 p = at_.point(ua, v), q = at_.point(ub, v), r = at_.point(ub, w), t = at_.point(ua, w);
             if (sense_ * turn_ > 0) {
                 out_.push_back({p, q, r});
                 out_.push_back({p, r, t});
@@ -206,14 +285,16 @@ private:
     }
 };
 
-inline void add_triangles(const ngeom::FaceSurfaceN &f, bool turned, std::vector<Triangle> &out) {
+// False if a curved face gives none.
+inline bool add_triangles(const ngeom::FaceSurfaceN &f, size_t index, const ShellTopology &topology, bool turned,
+                          std::vector<Triangle> &out) {
     const size_t begin = out.size();
     if (!dynamic_cast<const ngeom::PlaneSurface *>(f.surface.get())) {
-        Strips(f, out);
+        Strips(f, index, topology, out);
         if (turned)
             for (size_t i = begin; i < out.size(); ++i)
                 std::swap(out[i][1], out[i][2]);
-        return;
+        return out.size() > begin;
     }
     for (const ngeom::FaceBoundN &b : f.bounds) {
         if (!b.loop)
@@ -222,6 +303,7 @@ inline void add_triangles(const ngeom::FaceSurfaceN &f, bool turned, std::vector
         for (size_t i = 1; i + 1 < p.size(); ++i)
             out.push_back(b.orientation != turned ? Triangle{p[0], p[i], p[i + 1]} : Triangle{p[0], p[i + 1], p[i]});
     }
+    return true;
 }
 
 // How often the triangles go round the point: about 1 or -1 inside a closed surface, about 0 outside.
@@ -297,10 +379,11 @@ inline std::optional<Vec3> point_within(const std::vector<Triangle> &triangles) 
 struct Nesting {
     int cavity_of = -1;   // the shell that this one is a cavity of; -1: a solid of its own
     bool outwards = true; // the faces look away from the space that the shell encloses
+    bool unknown = false; // another shell is close enough to matter, and the faces don't tell which one is inside
 };
 
-// `shells`: ones that close, of `faces`.
-inline std::vector<Nesting> nest(const ShellTopology::Faces &faces,
+// `shells`: ones that close, of `faces`, whose topology it is.
+inline std::vector<Nesting> nest(const ShellTopology::Faces &faces, const ShellTopology &topology,
                                  const std::vector<const ShellTopology::Shell *> &shells) {
     using namespace nesting_detail;
     const size_t n = shells.size();
@@ -308,10 +391,20 @@ inline std::vector<Nesting> nest(const ShellTopology::Faces &faces,
     std::vector<std::vector<Triangle>> triangles(n);
     std::vector<Box> box(n), reach(n); // reach: the box and what the coarse form can fall short of it
     std::vector<double> volume(n, 0.0);
-    std::vector<size_t> by_box, by_reach;
+    std::vector<size_t> by_box, by_reach, incomplete;
     for (size_t s = 0; s < n; ++s) {
-        for (size_t i = 0; i < shells[s]->faces.size(); ++i)
-            add_triangles(*faces[shells[s]->faces[i]], shells[s]->turned[i], triangles[s]);
+        bool complete = true;
+        for (size_t i = 0; i < shells[s]->faces.size(); ++i) {
+            const int f = shells[s]->faces[i];
+            complete &= add_triangles(*faces[f], f, topology, shells[s]->turned[i], triangles[s]);
+        }
+        if (!complete) {
+            incomplete.push_back(s);
+            for (const int f : shells[s]->faces)
+                for (size_t b = 0; b < faces[f]->bounds.size(); ++b)
+                    for (auto [use, end] = topology.loop(f, b); use != end; ++use)
+                        box[s].add(topology.vertices()[topology.edges()[use->edge].v0]);
+        }
         if (triangles[s].empty())
             continue;
         const Vec3 o = triangles[s][0][0];
@@ -347,10 +440,18 @@ inline std::vector<Nesting> nest(const ShellTopology::Faces &faces,
         // Without a point nothing says that it is a cavity, and it stays a solid of its own: a solid too many can be
         // seen, a cavity that is none takes material away.
         const auto p = point_within(triangles[s]);
+        out[s].unknown = !p;
         a.erase(std::remove_if(a.begin(), a.end(),
-                               [&](size_t b) { return !p || std::abs(winding(triangles[b], *p)) < 0.5; }),
+                               [&](size_t b) {
+                                   const double w = p ? std::abs(winding(triangles[b], *p)) : 0.0;
+                                   out[s].unknown |= w > 0.25 && w < 0.75;
+                                   return w < 0.5;
+                               }),
                 a.end());
     }
+    for (const size_t s : incomplete)
+        for (size_t b = 0; b < n; ++b)
+            out[s].unknown |= b != s && box[s].meets(box[b]);
     for (size_t s = 0; s < n; ++s)
         if (around[s].size() % 2)
             out[s].cavity_of =

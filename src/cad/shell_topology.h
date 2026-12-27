@@ -46,6 +46,9 @@ struct Box {
     double diagonal() const {
         return empty() ? 0.0 : (hi - lo).norm();
     }
+    bool meets(const Box &b) const {
+        return lo.x <= b.hi.x && lo.y <= b.hi.y && lo.z <= b.hi.z && hi.x >= b.lo.x && hi.y >= b.lo.y && hi.z >= b.lo.z;
+    }
     bool contains(const Box &b) const {
         return lo.x <= b.lo.x && lo.y <= b.lo.y && lo.z <= b.lo.z && hi.x >= b.hi.x && hi.y >= b.hi.y && hi.z >= b.hi.z;
     }
@@ -88,6 +91,15 @@ public:
     }
     const std::vector<Edge> &edges() const {
         return edges_;
+    }
+    // Points along an edge, from v0 to v1 if `forward`.
+    std::vector<Vec3> points(int edge, bool forward) const {
+        const Edge &e = edges_[edge];
+        std::vector<Vec3> p =
+            e.source ? along(*e.source).discretize(0.0, 0.35) : std::vector<Vec3>{vertices_[e.v0], vertices_[e.v1]};
+        if (!forward)
+            std::reverse(p.begin(), p.end());
+        return p;
     }
     // The edges of loop `b` of face `f` in order; none if the loop bounds nothing.
     std::pair<const Use *, const Use *> loop(size_t f, size_t b) const {
@@ -316,15 +328,18 @@ private:
     static bool straight(const ngeom::OrientedEdgeN *e) {
         return !e || !e->geometry || dynamic_cast<const ngeom::LineCurve *>(e->geometry.get());
     }
+    static ngeom::OrientedEdgeN along(ngeom::OrientedEdgeN e) { // from e_start to e_end
+        e.orientation = true;
+        e.start = e.e_start;
+        e.end = e.e_end;
+        return e;
+    }
     // Points along the edge from e_start to e_end, a function of its shape alone: the same ones, the other way
     // round, for an edge given in the opposite direction. Just the ends if it is straight.
     std::vector<Vec3> path_of(const ngeom::OrientedEdgeN *source) const {
         if (straight(source))
             return {};
-        ngeom::OrientedEdgeN e = *source;
-        e.orientation = true;
-        e.start = e.e_start;
-        e.end = e.e_end;
+        const ngeom::OrientedEdgeN e = along(*source);
         std::vector<Vec3> p = e.discretize(0.0, 0.35);
         const Vec3 chord = e.e_end - e.e_start;
         if (chord.norm() <= tol_)

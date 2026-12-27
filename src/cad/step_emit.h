@@ -33,6 +33,8 @@ using adacpp::ifc_emit::EmitStats;
 using adacpp::ifc_emit::ifc_bool; // STEP .T./.F. is identical
 using adacpp::ifc_emit::ifc_real; // STEP real format is identical
 
+// Records are written in the order of the calls that write them, so no two of those stand in one expression: compilers
+// evaluate its operands in different orders, and would number the records differently.
 class StepBrepEmitter {
 public:
     // `tf` = optional row-major 4x4 baked into every point/dir (instance world placement); null =
@@ -54,6 +56,10 @@ public:
         if (stats_.drop_reasons.empty())
             stats_.skip(why);
     }
+    // The faces written by emit_faces_breps that have a colour of their own: their ids in the file.
+    const std::vector<std::pair<long, const FaceSurfaceN *>> &styled_faces() const {
+        return styled_faces_;
+    }
     long emit_entity(std::string &out, const std::string &body) {
         return emit(out, body);
     }
@@ -63,8 +69,8 @@ public:
 
     // Emit faces as B-reps whose faces share their edges (shell_topology.h), and return their ids; none if no face
     // can be written. Each closed shell is a MANIFOLD_SOLID_BREP, or a BREP_WITH_VOIDS if there are others in it.
-    // Shells that don't close go into one MANIFOLD_SOLID_BREP together, counted in EmitStats::shell_notes. `name` is
-    // the SPF name of the breps.
+    // Shells that don't close go into one MANIFOLD_SOLID_BREP together, counted in EmitStats::shell_notes, as is a
+    // solid whose cavities can't be told from separate pieces. `name` is the SPF name of the breps.
     std::vector<long> emit_faces_breps(std::string &out, const std::vector<std::shared_ptr<FaceSurfaceN>> &faces,
                                        const std::string &name = "") {
         using brep_emit::ShellTopology;
@@ -85,6 +91,8 @@ public:
         for (size_t f = 0; f < faces.size(); ++f) {
             ids[f] = faces[f] ? face(out, *faces[f], f, topology, written) : 0;
             kept[f] = ids[f] != 0;
+            if (kept[f] && faces[f]->has_color)
+                styled_faces_.emplace_back(ids[f], faces[f].get());
         }
         const std::vector<Shell> shells = topology.shells(kept);
         std::vector<const Shell *> closed;
@@ -105,7 +113,9 @@ public:
         const bool some_open = !open_faces.empty();
         std::vector<brep_emit::Nesting> nesting(closed.size());
         if (shells.size() > 1)
-            nesting = brep_emit::nest(faces, closed);
+            nesting = brep_emit::nest(faces, topology, closed);
+        if (std::any_of(nesting.begin(), nesting.end(), [](const auto &s) { return s.unknown; }))
+            ++stats_.shell_notes["shell:nesting-unknown"]; // it may be a cavity, and is written as a solid
         std::vector<std::vector<size_t>> cavities(closed.size());
         for (size_t s = 0; s < closed.size(); ++s)
             if (nesting[s].cavity_of >= 0)
@@ -186,8 +196,8 @@ public:
         const long pos = position(out, rv.frame);
         // A mirror turns the sense of a rotation, which an axis pointing the other way turns back.
         const Vec3 axis = placement_.mirrored ? opposite(local_dir(rv.axis_dir)) : rv.axis_dir;
-        long ax = emit(out, "AXIS1_PLACEMENT('',#" + std::to_string(pt_raw(out, local_pt(rv.axis_origin))) + ",#" +
-                                std::to_string(dir_raw(out, axis)) + ")"); // local to Position
+        const long along = dir_raw(out, axis), from = pt_raw(out, local_pt(rv.axis_origin)); // local to Position
+        const long ax = emit(out, "AXIS1_PLACEMENT('',#" + std::to_string(from) + ",#" + std::to_string(along) + ")");
         return emit(out, "REVOLVED_AREA_SOLID('" + name + "',#" + std::to_string(prof) + ",#" + std::to_string(pos) +
                              ",#" + std::to_string(ax) + "," + ifc_real(brep_emit::revolve_angle(rv)) + ")");
     }
@@ -304,6 +314,7 @@ private:
     double deflection_, angular_;
     Placement placement_;
     EmitStats stats_;
+    std::vector<std::pair<long, const FaceSurfaceN *>> styled_faces_;
 
     // The ids of what one solid's faces share, by its index in the ShellTopology; 0: not written yet.
     struct Written {
@@ -373,8 +384,9 @@ private:
     }
     long position(std::string &out, const Frame &f) {
         const Vec3 wo = tp(f.o), wz = td(f.z), wx = td(f.x);
-        return emit(out, "AXIS2_PLACEMENT_3D('',#" + std::to_string(pt_raw(out, wo)) + ",#" +
-                             std::to_string(dir_raw(out, wz)) + ",#" + std::to_string(dir_raw(out, wx)) + ")");
+        const long x = dir_raw(out, wx), z = dir_raw(out, wz), o = pt_raw(out, wo);
+        return emit(out, "AXIS2_PLACEMENT_3D('',#" + std::to_string(o) + ",#" + std::to_string(z) + ",#" +
+                             std::to_string(x) + ")");
     }
     // A profile's outlines as polygons, the outer one first. Empty if the outer one has no area to bound, or
     // if a void has no polygon: the solid would come out without that hole, so that is a reason to skip it.
@@ -611,8 +623,8 @@ private:
                              std::to_string(rf) + ")");
     }
     long axis1(std::string &out, const Vec3 &loc, const Vec3 &axis) {
-        return emit(out, "AXIS1_PLACEMENT('',#" + std::to_string(pt(out, loc)) + ",#" + std::to_string(dir(out, axis)) +
-                             ")");
+        const long z = dir(out, axis), o = pt(out, loc);
+        return emit(out, "AXIS1_PLACEMENT('',#" + std::to_string(o) + ",#" + std::to_string(z) + ")");
     }
     static std::string refs(const std::vector<long> &ids) {
         std::string s = "(";
