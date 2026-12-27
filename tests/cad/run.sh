@@ -15,3 +15,7 @@ g++ -std=c++20 -O1 -g -Wall -Wno-deprecated-declarations "$@" -I "$P/include/ope
 # the B-rep of a swept profile: plain geometry, no OCCT
 g++ -std=c++20 -O1 -g -Wall "$@" -I src/cad tests/cad/test_sweep_brep.cpp -o "$obj/sweep"
 "$obj/sweep"
+
+# the numbers IFC GlobalIds are made from: no OCCT
+g++ -std=c++20 -O1 -g -Wall "$@" -I src/cad tests/cad/test_ifc_guid.cpp -o "$obj/guid"
+"$obj/guid"

@@ -208,7 +208,7 @@ private:
 
 inline void add_triangles(const ngeom::FaceSurfaceN &f, bool turned, std::vector<Triangle> &out) {
     const size_t begin = out.size();
-    if (!f.fit_plane_from_loop && !dynamic_cast<const ngeom::PlaneSurface *>(f.surface.get())) {
+    if (!dynamic_cast<const ngeom::PlaneSurface *>(f.surface.get())) {
         Strips(f, out);
         if (turned)
             for (size_t i = begin; i < out.size(); ++i)
