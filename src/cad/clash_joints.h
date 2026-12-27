@@ -29,6 +29,8 @@
 #include <string>
 #include <vector>
 
+#include "../clash/input_checks.h"
+
 namespace adacpp::clash {
 
 //: adapy's `Config().general_point_tol`, the default both `is_parallel` and the node merge take.
@@ -106,6 +108,9 @@ inline bool intersect_calc(const std::array<double, 3> &a, const std::array<doub
  *  One joint per CONTACT POINT, not per pair: three beams meeting at a node are one joint with
  *  three members, which is what a person sees and what a connection spec is written against.
  *  Points within `point_tol` of each other are the same point.
+ *
+ *  Throws std::invalid_argument, naming the member, for an end point that is not finite and for a reach
+ *  that is not finite or negative; also for such a tolerance.
  */
 inline std::vector<Joint> find_beam_joints(const std::vector<Member> &members,
                                            double out_of_plane_tol = DEFAULT_OUT_OF_PLANE_TOL,
@@ -113,6 +118,17 @@ inline std::vector<Joint> find_beam_joints(const std::vector<Member> &members,
     using namespace detail;
     std::vector<Joint> joints;
     const size_t n = members.size();
+    checks::require_not_negative(out_of_plane_tol, "out_of_plane_tol");
+    checks::require_not_negative(point_tol, "point_tol");
+    for (size_t i = 0; i < n; ++i) {
+        const Member &m = members[i];
+        const std::string what = "member " + std::to_string(i) + " (" + m.name + "): ";
+        if (!checks::finite3(m.p1.data()))
+            checks::throw_not_finite3(m.p1.data(), what + "p1");
+        if (!checks::finite3(m.p2.data()))
+            checks::throw_not_finite3(m.p2.data(), what + "p2");
+        checks::require_not_negative(m.reach, what + "reach");
+    }
     if (n < 2)
         return joints;
 

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv> // integers only, see write_obj_coord
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -39,7 +41,45 @@ enum class MeshFormat { STL, OBJ };
 
 namespace meshwrite {
 
-inline void bake(const std::array<float, 16> &M, float usc, const float p[3], float out[3]); // fwd
+// world = unit_scale * (M_colmajor * local), computed in T. M is column-major 4x4 (translation in M[12..14]).
+template <class T> void bake(const std::array<float, 16> &M, T usc, const float p[3], T out[3]) {
+    for (int k = 0; k < 3; ++k)
+        out[k] = usc * (T(M[k]) * T(p[0]) + T(M[4 + k]) * T(p[1]) + T(M[8 + k]) * T(p[2]) + T(M[12 + k]));
+}
+
+constexpr size_t OBJ_COORD_MAX = 320; // the longest text of write_obj_coord: DBL_MAX has 309 digits
+
+// Write one OBJ coordinate to `out` and return the end of the text. It is rounded to at least 10 significant digits and
+// at least 6 decimals, so that a detail far from the origin stays as exact as one near it, and to at most 15 decimals.
+// Trailing zeros are left out, and there is never an exponent or a "-0": below 5e-16 it is "0". A nan or infinity
+// throws. Not the floating-point std::to_chars: libc++ has it from macOS 13.4 on only, and the build targets 11.0.
+// printf writes the decimal separator of the locale, and is slower.
+inline char *write_obj_coord(char *out, double v) {
+    static constexpr double POW10[] = {1e0, 1e1, 1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                       1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15};
+    if (!std::isfinite(v))
+        throw std::runtime_error("OBJ: a corner of the mesh is not a finite number");
+    const double a = std::fabs(v);
+    if (a >= 1e12) // a double has no 6 decimals here, and the digits below would not fit 64 bits
+        return out + std::snprintf(out, OBJ_COORD_MAX, "%.0f", v);
+    int decimals = 6;
+    while (decimals < 15 && a * POW10[decimals] < 1e9)
+        ++decimals;
+    uint64_t digits = (uint64_t) std::llround(a * POW10[decimals]);
+    if (digits != 0 && v < 0)
+        *out++ = '-';
+    const uint64_t one = (uint64_t) POW10[decimals];
+    out = std::to_chars(out, out + 20, digits / one).ptr;
+    digits %= one;
+    if (digits == 0)
+        return out;
+    for (; digits % 10 == 0; digits /= 10)
+        --decimals;
+    *out = '.';
+    for (int k = decimals; k > 0; --k, digits /= 10)
+        out[k] = (char) ('0' + digits % 10);
+    return out + decimals + 1;
+}
 
 // One worker lane: buffers geometry to a temp file, tracks its triangle count.
 //  STL: raw 50-byte little-endian facets (no header), 3 unshared verts/facet — STL has no vertex
@@ -122,27 +162,33 @@ struct MeshLane {
         ++tris;
     }
     // One placed mesh. STL: its facets. OBJ, welded: bake + write each unique vertex once, faces as lane-local
-    // indices. Under a mirror the triangles are turned round, so that they still face outwards.
+    // indices. Under a mirror the triangles are turned round, so that they still face outwards. STL holds 32-bit
+    // floats; for OBJ the corners are placed in double, as a float far from the origin has no room for the details of
+    // the mesh.
     void add_instance(const std::vector<float> &positions, const std::vector<uint32_t> &indices,
-                      const std::array<float, 16> &M, float usc) {
+                      const std::array<float, 16> &M, double usc) {
         const bool turn = ngeom::mirrors(M.data());
         if (fmt == MeshFormat::STL) {
             for (size_t e = 0; e + 2 < indices.size(); e += 3) {
                 float w[3][3];
                 for (size_t c = 0; c < 3; ++c)
-                    bake(M, usc, &positions[3 * indices[ngeom::turned_corner(e + c, turn)]], w[c]);
+                    bake(M, (float) usc, &positions[3 * indices[ngeom::turned_corner(e + c, turn)]], w[c]);
                 facet(w[0], w[1], w[2]);
             }
             return;
         }
         size_t nv = positions.size() / 3;
-        char line[96];
+        char line[3 * (OBJ_COORD_MAX + 1) + 2] = "v";
         for (size_t j = 0; j < nv; ++j) {
-            float w[3];
+            double w[3];
             bake(M, usc, &positions[3 * j], w);
-            int n = std::snprintf(line, sizeof line, "v %.6g %.6g %.6g\n", w[0], w[1], w[2]);
-            if (n > 0)
-                put(line, (size_t) n);
+            char *end = line + 1;
+            for (double x : w) {
+                *end++ = ' ';
+                end = write_obj_coord(end, x);
+            }
+            *end++ = '\n';
+            put(line, (size_t) (end - line));
         }
         for (size_t e = 0; e + 2 < indices.size(); e += 3) {
             for (size_t c = 0; c < 3; ++c)
@@ -156,13 +202,6 @@ struct MeshLane {
         vcount += nv;
     }
 };
-
-// world = unit_scale * (M_colmajor * local). M is column-major 4x4 (translation in M[12..14]).
-inline void bake(const std::array<float, 16> &M, float usc, const float p[3], float out[3]) {
-    out[0] = usc * (M[0] * p[0] + M[4] * p[1] + M[8] * p[2] + M[12]);
-    out[1] = usc * (M[1] * p[0] + M[5] * p[1] + M[9] * p[2] + M[13]);
-    out[2] = usc * (M[2] * p[0] + M[6] * p[1] + M[10] * p[2] + M[14]);
-}
 
 // Assemble the final STL/OBJ file from the lane temp files. STL: 80-byte header + facet count +
 // each lane's raw 50-byte facets. OBJ: every lane's welded 'v' file in lane order, then each lane's
@@ -318,7 +357,7 @@ inline long stream_step_to_mesh(const std::string &in_path, const std::string &o
         if (tm.indices.empty())
             return;
         const NgeomRoot &rr = one.roots[0];
-        const float usc = (float) r.unit_scale();
+        const double usc = r.unit_scale();
         const std::vector<std::array<float, 16>> &tfs = rr.transforms;
         size_t ninst = tfs.empty() ? 1 : tfs.size();
         for (size_t k = 0; k < ninst; ++k) {
