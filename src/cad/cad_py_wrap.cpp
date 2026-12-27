@@ -24,6 +24,7 @@
 #include "ifc_product_emit.h"    // the full model writer (any class, spatial structure, groups, relations)
 #include "step_emit.h"           // native AP242 STEP advanced-B-rep emitter (native STEP->STEP writer)
 #include "brep_file_convert.h"   // shared STEP<->IFC file writers (also compiled into the wasm writer)
+#include "step_to_step.h"        // STEP->STEP file writer (parallel, streaming)
 #include "ifc_reader.h"          // native IFC advanced-B-rep reader -> ng:: (native IFC->STEP path)
 #include "edge_record.h"         // the length each kind of edge record has to have, checked before it is read
 #include "face_decompose.h"      // any face -> surface + ordered wires of 3D curves and pcurves
@@ -4481,50 +4482,6 @@ blobs_to_ifc_impl(const std::vector<nb::bytes> &blobs, const std::vector<std::ar
     return fs;
 }
 
-// Append `src` to `out`, adding `offset` to every entity id (#N defs + refs) WHOSE id > `keep_below`
-// — so references to the shared header block (#1..#keep_below, e.g. #4/#6/#11/#12) are left intact
-// while the solid's local ids are shifted to its reserved global block. Skips '#' inside
-// single-quoted SPF strings so a '#' in a name/GUID isn't mangled ('' is an escaped quote).
-static void renumber_into(std::string &out, const std::string &src, long offset, long keep_below) {
-    out.reserve(out.size() + src.size() + src.size() / 8);
-    bool in_str = false;
-    size_t i = 0, nsz = src.size();
-    while (i < nsz) {
-        char ch = src[i];
-        if (in_str) {
-            out += ch;
-            if (ch == '\'') {
-                if (i + 1 < nsz && src[i + 1] == '\'') {
-                    out += '\'';
-                    i += 2;
-                    continue;
-                }
-                in_str = false;
-            }
-            ++i;
-            continue;
-        }
-        if (ch == '\'') {
-            in_str = true;
-            out += ch;
-            ++i;
-            continue;
-        }
-        if (ch == '#' && i + 1 < nsz && src[i + 1] >= '0' && src[i + 1] <= '9') {
-            size_t j = i + 1;
-            long v = 0;
-            while (j < nsz && src[j] >= '0' && src[j] <= '9')
-                v = v * 10 + (src[j++] - '0');
-            out += '#';
-            out += std::to_string(v > keep_below ? v + offset : v);
-            i = j;
-            continue;
-        }
-        out += ch;
-        ++i;
-    }
-}
-
 // Phase 3: PARALLEL STEP->IFC. Mirrors the mesh/glb harness — one shared StreamIndex, per-worker
 // Resolver (copy_metadata_from), LPT scheduling, per-worker temp lanes. IFC's single global id space
 // is handled by giving solid at LPT-index i a DISJOINT id block [K + i*STRIDE, K + (i+1)*STRIDE)
@@ -4703,242 +4660,6 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
     return fs;
 }
 
-// Native parallel STEP->STEP (AP242). Mirrors the parallel IFC writer: shared StreamIndex, per-worker
-// Resolver, LPT, per-worker lanes, local ids -> atomic-reserve -> renumber. Multi-instance B-rep
-// solids with rigid placements are emitted ONCE as a shared prototype + per-placement NAUO/CDSR/
-// ITEM_DEFINED_TRANSFORMATION references (the AP242 assembly-instancing pattern both native stream
-// readers and OCC consume — see emit_step_mapped_instances); everything else keeps the baked form
-// (per-instance transform applied to the geometry). ADACPP_STEP_BAKE_INSTANCES=1 forces all-baked.
-// nth=1 = serial. NO parse_cache_ bounding (per-worker clear_geom_cache per solid).
-// Round-trip-lossless.
-static adacpp::ifc_emit::FileStats write_step_file_impl(const std::string &in_path, const std::string &out_path,
-                                                        double deflection, double angular_deg, int num_threads,
-                                                        long max_solids) {
-    using adacpp::ngeom::NgeomRoot;
-    using adacpp::step_emit::StepBrepEmitter;
-    adacpp::ifc_emit::FileStats fs;
-    adacpp::prof::StepProfiler prof("stream_step_to_step");
-    adacpp::tune_malloc_for_streaming();
-    auto idx = adacpp::step::StreamIndex::from_file(in_path);
-    prof.phase("scan_index");
-    adacpp::step::Resolver master(idx);
-    master.build_metadata(idx.lists);
-    fs.unit_scale = master.unit_scale();
-    prof.phase("metadata");
-    std::vector<long> roots(idx.lists.roots.begin(), idx.lists.roots.end());
-    if (max_solids > 0 && (long) roots.size() > max_solids)
-        roots.resize(max_solids);
-    {
-        std::vector<std::pair<size_t, long>> cost;
-        cost.reserve(roots.size());
-        for (long sid : roots)
-            cost.emplace_back(master.solid_cost_estimate(sid), sid);
-        master.clear_geom_cache();
-        std::sort(cost.begin(), cost.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
-        for (size_t i = 0; i < cost.size(); ++i)
-            roots[i] = cost[i].second;
-    }
-    prof.phase("lpt_order");
-    // Mapped instancing needs a shared assembly-root block: #14..#17 = root PRODUCT chain, #18 =
-    // the world SHAPE_REPRESENTATION (its item list is only known after all lanes ran, so the
-    // record itself is written at assemble time — forward references are legal SPF). Ids <= K are
-    // protected from renumbering, so reserve them only when instancing can actually occur; a flat
-    // source keeps the old K=13 layout byte-for-byte. A conversion-based length unit has ids of its own
-    // above that block (step_header_last_id).
-    const bool mapped_on = !step_bake_instances_forced() && master.any_multi_instance();
-    const long K = step_header_last_id(fs.unit_scale, mapped_on);
-    const long ROOT_PD = 16, WORLD_REP = 18, IDENTITY_AXIS = 13;
-    std::atomic<long> id_counter{K + 1};
-    int nth = num_threads > 0 ? num_threads : (int) adacpp::effective_concurrency();
-    if (nth > (int) roots.size())
-        nth = std::max(1, (int) roots.size());
-    std::string tmpl = adacpp::temp_template("adacpp_stp");
-    char *dir = ::mkdtemp(tmpl.data());
-    if (!dir)
-        return fs;
-    std::string tdir = dir;
-    const adacpp::TempDirGuard tdir_guard(tdir); // when a worker's error leaves here
-    struct Lane {
-        ~Lane() {
-            if (fp)
-                std::fclose(fp);
-        }
-        std::FILE *fp = nullptr;
-        std::string path, buf;
-        adacpp::ifc_emit::EmitStats stats;
-        long solids_out = 0;
-        long instances_out = 0;
-        std::vector<long> world_axes; // global ids of per-instance AXIS2s -> the world rep's items
-    };
-    std::vector<Lane> lanes(nth);
-    for (int t = 0; t < nth; ++t) {
-        lanes[t].path = tdir + "/lane_" + std::to_string(t) + ".stp";
-        lanes[t].fp = std::fopen(lanes[t].path.c_str(), "wb");
-        lanes[t].buf.reserve(1 << 22);
-    }
-    std::atomic<size_t> next{0};
-    std::atomic<long> solids_in{0};
-    auto worker = [&](int t) {
-        // All profiling costs vanish when ADACPP_STEP_PROFILE is unset: prof.solid()
-        // early-returns on one bool, and the per-thread timestamps are guarded here.
-        const bool prof_on = prof.on();
-        auto w0 = prof_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        size_t w_solids = 0;
-        adacpp::step::Resolver r(idx);
-        r.copy_metadata_from(master);
-        Lane &L = lanes[t];
-        std::string sb;
-        auto flush = [&](bool force) {
-            if (L.buf.size() >= (4u << 20) || force) {
-                std::fwrite(L.buf.data(), 1, L.buf.size(), L.fp);
-                L.buf.clear();
-            }
-        };
-        int local = 0;
-        for (;;) {
-            size_t i = next.fetch_add(1, std::memory_order_relaxed);
-            if (i >= roots.size())
-                break;
-            NgeomRoot root = r.resolve_root(roots[i]);
-            solids_in.fetch_add(1, std::memory_order_relaxed);
-            prof.solid(root.faces.size());
-            ++w_solids;
-            bool any = false;
-            if (mapped_on && step_mapped_eligible(root)) {
-                // Shared prototype ONCE (identity frame) + one NAUO/CDSR/IDT reference per placement.
-                sb.clear();
-                StepBrepEmitter em(K, nullptr, deflection, angular_deg);
-                long rep_id = 0;
-                long pd = emit_solid_step(em, sb, root, roots[i], &rep_id);
-                if (pd) {
-                    std::string nm =
-                        root.id.empty() ? ("solid_" + std::to_string(roots[i])) : adacpp::spf::text(root.id);
-                    std::vector<long> axes_local;
-                    emit_step_mapped_instances(em, sb, rep_id, pd, nm, roots[i], root.transforms, ROOT_PD, WORLD_REP,
-                                               IDENTITY_AXIS, axes_local);
-                    long n = em.current_id() - K;
-                    long gbase = id_counter.fetch_add(n, std::memory_order_relaxed);
-                    long offset = gbase - (K + 1);
-                    renumber_into(L.buf, sb, offset, K);
-                    for (long a : axes_local)
-                        L.world_axes.push_back(a + offset);
-                    any = true;
-                    L.instances_out += (long) root.transforms.size();
-                }
-                // also of a solid that isn't written: they have the reason
-                L.stats.add(em.stats());
-            } else {
-                // One baked part per instance (or one identity part when flat).
-                size_t ninst = root.transforms.empty() ? 1 : root.transforms.size();
-                bool skipped = false;
-                for (size_t k = 0; k < ninst; ++k) {
-                    double tf[16];
-                    const double *tfp = nullptr;
-                    if (!root.transforms.empty()) {
-                        // ng:: transforms are column-major glTF; StepBrepEmitter wants row-major.
-                        const std::array<float, 16> &M = root.transforms[k];
-                        tf[0] = M[0];
-                        tf[1] = M[4];
-                        tf[2] = M[8];
-                        tf[3] = M[12];
-                        tf[4] = M[1];
-                        tf[5] = M[5];
-                        tf[6] = M[9];
-                        tf[7] = M[13];
-                        tf[8] = M[2];
-                        tf[9] = M[6];
-                        tf[10] = M[10];
-                        tf[11] = M[14];
-                        tfp = tf;
-                    }
-                    sb.clear();
-                    StepBrepEmitter em(K, tfp, deflection, angular_deg);
-                    bool ok = emit_solid_step(em, sb, root, roots[i]);
-                    long n = em.current_id() - K;
-                    if (ok) {
-                        long gbase = id_counter.fetch_add(n, std::memory_order_relaxed);
-                        renumber_into(L.buf, sb, gbase - (K + 1), K);
-                        any = true;
-                        ++L.instances_out;
-                    }
-                    if (ok || !skipped) { // a skipped solid's reason once, however many placements it has
-                        skipped = skipped || !ok;
-                        L.stats.add(em.stats());
-                    }
-                }
-            }
-            if (any)
-                ++L.solids_out;
-            r.clear_geom_cache();
-            if (++local % 128 == 0)
-                adacpp::mem_trim();
-            flush(false);
-        }
-        if (r.degenerate_faces_skipped_ > 0)
-            L.stats.drop_reasons["face:degenerate-skipped(read)"] += r.degenerate_faces_skipped_;
-        flush(true);
-        std::fclose(L.fp);
-        L.fp = nullptr;
-        if (prof_on)
-            prof.thread_done(
-                t, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count(), w_solids);
-    };
-    adacpp::run_workers(nth, next, worker);
-    prof.phase("emit_lanes(parallel)");
-    std::FILE *out_fp = std::fopen(out_path.c_str(), "wb");
-    if (!out_fp) {
-        std::filesystem::remove_all(tdir);
-        return fs;
-    }
-    std::string hdr = step_header_block(master.unit_scale());
-    std::fwrite(hdr.data(), 1, hdr.size(), out_fp);
-    // Shared assembly-root block for mapped instances: root PRODUCT chain (#14..#17) + the world
-    // SHAPE_REPRESENTATION #18 listing every instance AXIS2 among its items (deferred until now
-    // because the item list spans all lanes; statement order is irrelevant in SPF). Skipped when no
-    // solid actually took the mapped path — the unused reserved ids are legal gaps.
-    if (mapped_on) {
-        std::vector<long> all_axes;
-        for (int t = 0; t < nth; ++t)
-            all_axes.insert(all_axes.end(), lanes[t].world_axes.begin(), lanes[t].world_axes.end());
-        if (!all_axes.empty()) {
-            std::string rb;
-            rb += "#14=PRODUCT('model','model','',(#3));\n";
-            rb += "#15=PRODUCT_DEFINITION_FORMATION('','',#14);\n";
-            rb += "#16=PRODUCT_DEFINITION('design','',#15,#4);\n";
-            rb += "#17=PRODUCT_DEFINITION_SHAPE('','',#16);\n";
-            rb += "#18=SHAPE_REPRESENTATION('model',(#13";
-            for (long a : all_axes) {
-                rb += ",#";
-                rb += std::to_string(a);
-            }
-            rb += "),#9);\n";
-            long sdr_id = id_counter.fetch_add(1, std::memory_order_relaxed);
-            rb += "#" + std::to_string(sdr_id) + "=SHAPE_DEFINITION_REPRESENTATION(#17,#18);\n";
-            std::fwrite(rb.data(), 1, rb.size(), out_fp);
-        }
-    }
-    std::vector<char> io(1 << 20);
-    for (int t = 0; t < nth; ++t) {
-        Lane &L = lanes[t];
-        if (std::FILE *lf = std::fopen(L.path.c_str(), "rb")) {
-            size_t n;
-            while ((n = std::fread(io.data(), 1, io.size(), lf)) > 0)
-                std::fwrite(io.data(), 1, n, out_fp);
-            std::fclose(lf);
-        }
-        fs.solids_out += L.solids_out;
-        fs.instances_out += L.instances_out;
-        fs.geom.add(L.stats);
-    }
-    fs.solids_in = solids_in.load();
-    const char *foot = "ENDSEC;\nEND-ISO-10303-21;\n";
-    std::fwrite(foot, 1, std::strlen(foot), out_fp);
-    std::fclose(out_fp);
-    std::filesystem::remove_all(tdir);
-    prof.phase("assemble+write");
-    return fs;
-}
-
 // Cross-format parity in ONE native parse: resolve every root a single time and run BOTH the
 // STEP->IFC and STEP->STEP emitters over it, tallying each format's losslessness (solids/faces
 // in-vs-out + drop reasons + placed-instance count) WITHOUT writing any output file. This is the
@@ -5015,16 +4736,15 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
             LI.instances += (long) proxies.size();
             LI.geom.add(emi.stats());
 
-            // ── STEP: mirror write_step_file_impl — shared prototype + per-placement references
-            // for mapped-eligible solids (geometry counted ONCE, instances = placements), else one
+            // ── STEP: mirror write_step_file_impl — geometry once, instances = placements, or one
             // baked part per instance ──
             bool any = false;
-            if (!bake_forced && step_mapped_eligible(root)) {
+            if (!bake_forced) {
                 sb.clear();
                 StepBrepEmitter ems(13, nullptr, deflection, angular_deg);
                 if (emit_solid_step(ems, sb, root, roots[i])) {
                     any = true;
-                    LS.instances += (long) root.transforms.size();
+                    LS.instances += (long) std::max<size_t>(1, root.transforms.size());
                 }
                 LS.geom.add(ems.stats());
             } else {
@@ -7606,7 +7326,8 @@ void cad_module(nb::module_ &m) {
         "(solids_in/out, instances_out, solids_skipped, faces_in/out/dropped, drop_reasons, shell_notes). drop_reasons "
         "counts what is missing from the file; shell_notes, face sets that are written but whose shells do not "
         "close, as {'shell:open' | 'shell:edge-of-more-than-two-faces' | 'shell:faces-turned-against-each-other': "
-        "count}. Both are empty for a clean run.");
+        "count}, and as 'shell:nesting-unknown' solids of which a shell may be a cavity, but its faces don't tell, so "
+        "that it is written as a solid of its own. Both are empty for a clean run.");
 
     m.def(
         "stream_ngeom_to_ifc",
@@ -7788,7 +7509,7 @@ void cad_module(nb::module_ &m) {
         "stream_step_to_step",
         [](const std::string &in_path, const std::string &out_path, double deflection, double angular_deg,
            long max_solids, int num_threads) -> nb::dict {
-            adacpp::ifc_emit::FileStats fs =
+            const StepToStepStats fs =
                 write_step_file_impl(in_path, out_path, deflection, angular_deg, num_threads, max_solids);
             nb::dict d;
             d["solids_in"] = fs.solids_in;
@@ -7806,16 +7527,32 @@ void cad_module(nb::module_ &m) {
                 reasons[k.c_str()] = v;
             d["drop_reasons"] = reasons;
             d["shell_notes"] = shell_notes_dict(fs.geom);
+            nb::dict not_kept;
+            for (const auto &[type, n] : fs.not_kept)
+                not_kept[type.c_str()] = n;
+            d["not_kept"] = not_kept;
             return d;
         },
         "in_path"_a, "out_path"_a, "deflection"_a = 2.0, "angular_deg"_a = 20.0, "max_solids"_a = 0,
         "num_threads"_a = 0,
-        "Native parallel STEP->STEP (AP242): re-export each solid's analytic B-rep as a "
-        "MANIFOLD_SOLID_BREP part, no OCC. Multi-instance B-rep solids with rigid placements are "
-        "written once as a shared prototype + per-placement NAUO/CDSR references (AP242 assembly "
-        "instancing); other solids are baked per instance. ADACPP_STEP_BAKE_INSTANCES=1 forces the "
-        "all-baked form. Returns the losslessness audit dict (instances_out = placed occurrences; "
-        "shell_notes as in stream_ngeom_to_step).");
+        "Native parallel STEP->STEP (AP242), no OCC: each solid's analytic B-rep is written once, in the coordinates "
+        "of its product, with the products, links and placements of the source above it: a part or an assembly that is "
+        "used several times stays shared. Kept: the id, name and description of a product, those and the reference "
+        "designator of a link, the name of a solid, and the surface colour and transparency of a solid and of a "
+        "single face. A solid in no product gets one of its own, with its name, or its record number if it has "
+        "none.\n\n"
+        "Returns the losslessness audit dict (instances_out = placed occurrences). drop_reasons counts geometry of the "
+        "solids that is missing; shell_notes is as in stream_ngeom_to_step; not_kept counts what else the source has "
+        "and the file hasn't, by entity type: PRODUCT and NEXT_ASSEMBLY_USAGE_OCCURRENCE (no solid below them, or a "
+        "link in a circle), STYLED_ITEM (on anything but a written solid or face, without a colour, or a second style "
+        "of the same item), geometry that isn't read as a solid (MAPPED_ITEM, FACETED_BREP, tessellated and "
+        "curve sets, ...), layers, invisibility, colours of a single occurrence, properties, dimensions, tolerances, "
+        "annotations, documents, approvals. A type that only occurs in a complex record isn't counted.\n"
+        "Never kept, and not counted: the header of the file (author, time, ...), the names of faces, edges and "
+        "surfaces, versions and categories of products, the units (the file has one length unit, that of the first "
+        "representation, and radians) and the stated uncertainty.\n\n"
+        "ADACPP_STEP_BAKE_INSTANCES=1 writes a solid for each placement instead, in world coordinates, with its "
+        "colours and without the products.");
 
     // Cross-format parity in ONE parse (the fan-out of stream_step_to_ifc + stream_step_to_step):
     // resolve each root once, run both emitters, count what each format preserves — no file output.
@@ -7864,7 +7601,7 @@ void cad_module(nb::module_ &m) {
         "stream_ifc_to_step",
         [](const std::string &in_path, const std::string &out_path, double deflection, double angular_deg,
            long max_solids) -> nb::dict {
-            adacpp::ifc_emit::FileStats fs =
+            const adacpp::brep_convert::IfcToStepStats fs =
                 write_ifc_to_step_impl(in_path, out_path, deflection, angular_deg, max_solids);
             nb::dict d;
             d["solids_in"] = fs.solids_in;
@@ -7883,12 +7620,23 @@ void cad_module(nb::module_ &m) {
                 reasons[k.c_str()] = v;
             d["drop_reasons"] = reasons;
             d["shell_notes"] = shell_notes_dict(fs.geom);
+            nb::dict not_brep, not_kept;
+            for (const auto &[type, n] : fs.not_brep)
+                not_brep[type.c_str()] = n;
+            for (const auto &[type, n] : fs.not_kept)
+                not_kept[type.c_str()] = n;
+            d["not_brep"] = not_brep;
+            d["not_kept"] = not_kept;
             return d;
         },
         "in_path"_a, "out_path"_a, "deflection"_a = 2.0, "angular_deg"_a = 20.0, "max_solids"_a = 0,
         "Native IFC->STEP (AP242): read an IFC advanced-B-rep file (IfcAdvancedBrep + analytic "
-        "surfaces/curves + IfcMappedItem instancing) and re-export as STEP MANIFOLD_SOLID_BREP parts, "
-        "no OCC. Returns the losslessness audit dict (shell_notes as in stream_ngeom_to_step).");
+        "surfaces/curves + IfcMappedItem instancing) and re-export as STEP MANIFOLD_SOLID_BREP parts with their "
+        "colours, no OCC. An extrusion whose outlines are straight lines becomes a B-rep too, other solids keep their "
+        "definition. Returns the losslessness audit dict (shell_notes as in stream_ngeom_to_step). not_brep counts the "
+        "solids that are written as a definition, by its type, e.g. {'EXTRUDED_AREA_SOLID': 1}: they are complete, "
+        "but many readers open B-reps only. not_kept counts what isn't geometry and is missing, by type, e.g. "
+        "{'IFCSTYLEDITEM': 1} for a second colour in one product.");
 
     m.def("stream_step_to_meshes", &stream_step_to_meshes_impl, "path"_a, "pipeline"_a = "libtess2",
           "deflection"_a = 0.0, "angular_deg"_a = 20.0,

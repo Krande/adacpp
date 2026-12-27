@@ -79,7 +79,8 @@ struct EmitStats {
     std::unordered_map<std::string, long> drop_reasons;
     // STEP: face sets that are written but whose shells don't close, by what is wrong: "shell:open",
     // "shell:edge-of-more-than-two-faces", "shell:faces-turned-against-each-other". Each one counts once, under
-    // the worst of them. No loss by itself: a face that is missing is in drop_reasons.
+    // the worst of them. No loss by itself: a face that is missing is in drop_reasons. And "shell:nesting-unknown",
+    // once for a solid with a shell that may be a cavity of it, but is written as a solid of its own.
     std::unordered_map<std::string, long> shell_notes;
     void drop(const std::string &why) {
         ++faces_dropped;
