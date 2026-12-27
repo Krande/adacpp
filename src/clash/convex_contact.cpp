@@ -21,6 +21,8 @@
 #include <coal/shape/convex.h>
 #include <manifold/manifold.h>
 
+#include "input_checks.h"
+
 namespace adacpp::clash {
 
 namespace {
@@ -111,6 +113,10 @@ bool qhull_calls_flat(const std::vector<Vec2> &proj) {
 }
 
 std::shared_ptr<coal::Convex<coal::Triangle>> to_coal_convex(const MeshView &m, std::size_t idx) {
+    // coal finds a larger mesh's support points along its triangles: without any it misses contacts.
+    if (m.n_triangles == 0)
+        throw std::invalid_argument("mesh " + std::to_string(idx) + " has " + std::to_string(m.n_vertices) +
+                                    " vertices and no triangles, which only a mesh to be hulled may lack");
     auto points = std::make_shared<std::vector<coal::Vec3s>>(m.n_vertices);
     for (std::size_t v = 0; v < m.n_vertices; ++v)
         (*points)[v] = coal::Vec3s(m.vertices[3 * v], m.vertices[3 * v + 1], m.vertices[3 * v + 2]);
@@ -135,8 +141,13 @@ std::array<double, 3> arr3(const coal::Vec3s &v) {
 std::vector<std::pair<std::size_t, std::size_t>> candidate_pairs(const std::vector<std::array<double, 3>> &lo,
                                                                  const std::vector<std::array<double, 3>> &hi,
                                                                  double security_margin) {
+    checks::require_finite(security_margin, "security_margin");
     std::vector<std::pair<std::size_t, std::size_t>> pairs;
     const std::size_t n = std::min(lo.size(), hi.size());
+    for (std::size_t i = 0; i < n; ++i)
+        for (int k = 0; k < 3; ++k)
+            if (std::isnan(lo[i][k]) || std::isnan(hi[i][k]))
+                throw std::invalid_argument("box " + std::to_string(i) + " has a NaN coordinate");
     if (n < 2)
         return pairs;
 
@@ -183,7 +194,13 @@ std::vector<std::pair<std::size_t, std::size_t>> candidate_pairs(const std::vect
 
 double patch_area(const std::vector<std::array<double, 3>> &points, const std::array<double, 3> &normal_in,
                   double line_contact_thickness) {
+    checks::require_not_negative(line_contact_thickness, "line_contact_thickness");
     const std::size_t n = points.size();
+    for (std::size_t k = 0; k < n; ++k)
+        if (!checks::finite3(points[k].data()))
+            checks::throw_not_finite3(points[k].data(), "patch point " + std::to_string(k));
+    if (!checks::finite3(normal_in.data()))
+        checks::throw_not_finite3(normal_in.data(), "the patch normal");
     if (n < 2)
         return 0.0;
     if (n == 2) {
@@ -191,6 +208,12 @@ double patch_area(const std::vector<std::array<double, 3>> &points, const std::a
                                          points[1][2] - points[0][2]};
         return std::sqrt(dot3(d, d)) * line_contact_thickness;
     }
+
+    // Neither zero nor so small or large that its square leaves the range of a double.
+    const double normal_sq = dot3(normal_in, normal_in);
+    if (!(normal_sq > 0.0) || !std::isfinite(normal_sq))
+        throw std::invalid_argument("the patch normal has length " + checks::text(std::sqrt(normal_sq)) +
+                                    ", which gives no direction");
 
     // An in-plane basis: any axis not near the normal, crossed with it.
     const std::array<double, 3> normal = normalized(normal_in);
@@ -255,7 +278,14 @@ double patch_area(const std::vector<std::array<double, 3>> &points, const std::a
     return std::max(w0, w1) * line_contact_thickness;
 }
 
+void check_vertices(const MeshView &mesh, const std::string &what) {
+    for (std::size_t v = 0; v < mesh.n_vertices; ++v)
+        if (!checks::finite3(mesh.vertices + 3 * v))
+            checks::throw_not_finite3(mesh.vertices + 3 * v, what + ": vertex " + std::to_string(v));
+}
+
 ConvexMesh convex_hull(const double *points, std::size_t n_points) {
+    check_vertices({points, n_points, nullptr, 0}, "points");
     ConvexMesh out;
     if (n_points < 4)
         return out;
@@ -309,8 +339,15 @@ ConvexMesh convex_hull(const double *points, std::size_t n_points) {
 }
 
 ConvexContactResult find_convex_contacts(const std::vector<MeshView> &input, const ConvexContactOptions &options) {
+    // A negative margin is a real question (only overlaps deeper than it), a negative area or width is not.
+    checks::require_finite(options.security_margin, "security_margin");
+    checks::require_not_negative(options.min_contact_area, "min_contact_area");
+    checks::require_not_negative(options.line_contact_thickness, "line_contact_thickness");
     ConvexContactResult result;
     const std::size_t n = input.size();
+    // Every coordinate, not the box: std::min and std::max pass over a NaN that is not the first value.
+    for (std::size_t idx = 0; idx < n; ++idx)
+        check_vertices(input[idx], "mesh " + std::to_string(idx));
 
     // The hulls, when asked for: owned here, viewed below exactly like a caller's own convex meshes.
     std::vector<ConvexMesh> hulls;

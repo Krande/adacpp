@@ -33,7 +33,8 @@ constexpr double DEFAULT_MIN_CONTACT_AREA = 1e-6;
 constexpr double DEFAULT_LINE_CONTACT_THICKNESS = 1e-3;
 
 struct ConvexContactOptions {
-    //! Shapes closer than this count as touching (coal's `CollisionRequest::security_margin`).
+    //! Shapes closer than this count as touching (coal's `CollisionRequest::security_margin`). Negative:
+    //! only shapes that overlap by at least that much.
     double security_margin = DEFAULT_SECURITY_MARGIN;
     //! Contacts with a smaller patch area are dropped (a corner grazing a face).
     double min_contact_area = DEFAULT_MIN_CONTACT_AREA;
@@ -95,6 +96,9 @@ struct ConvexContactResult {
     std::vector<std::size_t> degenerate;
 };
 
+/** Throws std::invalid_argument, "<what>: vertex <index> is ...", for a NaN or infinite coordinate. */
+void check_vertices(const MeshView &mesh, const std::string &what);
+
 /** An owned convex mesh: xyz triples and outward-wound index triples into them. */
 struct ConvexMesh {
     std::vector<double> vertices;
@@ -103,15 +107,16 @@ struct ConvexMesh {
 
 /** The convex hull of `n_points` xyz triples (Manifold's QuickHull), its vertices in the order they
  *  appear in the input. Empty when the points span no volume -- fewer than four, or all on one
- *  plane. */
+ *  plane. Throws std::invalid_argument for a NaN or infinite coordinate. */
 ConvexMesh convex_hull(const double *points, std::size_t n_points);
 
 /** Index pairs (i, j), i < j, whose boxes come within `security_margin` on every axis, sorted.
  *
  *  Sweep-and-prune on x, with y and z tested per box. Conservative -- the gap
  *  between two convex shapes is at least their largest per-axis box gap, so a pair dropped here is
- *  farther apart than the margin and coal would not report it. A box with a non-finite coordinate
- *  (an empty mesh) takes part in no pair. A negative margin counts as zero. */
+ *  farther apart than the margin and coal would not report it. A box with an infinite coordinate
+ *  (an empty mesh) takes part in no pair. A negative margin counts as zero. Throws
+ *  std::invalid_argument for a NaN in a box and for a margin that is not finite. */
 std::vector<std::pair<std::size_t, std::size_t>> candidate_pairs(const std::vector<std::array<double, 3>> &lo,
                                                                  const std::vector<std::array<double, 3>> &hi,
                                                                  double security_margin);
@@ -122,12 +127,14 @@ std::vector<std::pair<std::size_t, std::size_t>> candidate_pairs(const std::vect
  *  convex hull in the patch plane -- except where qhull (scipy's ConvexHull, which the reference asks
  *  about near-flat patches) would refuse the points as flat; then the largest in-plane extent *
  *  `line_contact_thickness`.
- *  Fewer than 2 points have no area. */
+ *  Fewer than 2 points have no area. Throws std::invalid_argument for a coordinate or a thickness that
+ *  is not finite, a negative thickness and, for 3+ points, a normal without a direction. */
 double patch_area(const std::vector<std::array<double, 3>> &points, const std::array<double, 3> &normal,
                   double line_contact_thickness = DEFAULT_LINE_CONTACT_THICKNESS);
 
-/** Every touching / overlapping pair among `meshes`. Throws std::invalid_argument for a mesh whose
- *  triangles index past its vertices. */
+/** Every touching / overlapping pair among `meshes`. Throws std::invalid_argument, naming the mesh, for
+ *  a NaN or infinite vertex and, without `ConvexContactOptions::hull`, for triangles that are missing or
+ *  index past the vertices; also for an option that is not finite, a negative area or thickness. */
 ConvexContactResult find_convex_contacts(const std::vector<MeshView> &meshes, const ConvexContactOptions &options = {});
 
 } // namespace adacpp::clash
