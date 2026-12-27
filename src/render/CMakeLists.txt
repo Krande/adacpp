@@ -487,6 +487,7 @@ else()
         )
         add_test(NAME presentation_mode COMMAND adacpp_render_presentation_test)
         set_tests_properties(presentation_mode PROPERTIES SKIP_RETURN_CODE 77)
+        include(${ADACPP_ROOT}/tests/cpp/render_frame.cmake)
     endif()
 
     # adacpp._render, the Python module (nanobind). Its own small extension, so headless rendering does not
