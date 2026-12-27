@@ -2199,21 +2199,10 @@ bool surface_is_planar(const Surface &s) {
 }
 
 std::shared_ptr<PlaneSurface> fit_plane(const std::vector<Loop3> &loops) {
-    if (loops.empty() || loops[0].pts.size() < 3)
+    auto plane = loops.empty() ? nullptr : plane_of_polygon(loops[0].pts);
+    if (!plane)
         return nullptr;
-    const auto &outer = loops[0].pts;
-    Vec3 n{0, 0, 0}, c{0, 0, 0};
-    size_t m = outer.size();
-    for (size_t i = 0; i < m; ++i) {
-        Vec3 a = outer[i];
-        Vec3 b = outer[(i + 1) % m];
-        n = n + Vec3{(a.y - b.y) * (a.z + b.z), (a.z - b.z) * (a.x + b.x), (a.x - b.x) * (a.y + b.y)};
-        c = c + a;
-    }
-    if (n.norm() < 1e-12)
-        return nullptr;
-    n = n.normalized();
-    c = c * (1.0 / m);
+    const Vec3 c = plane->f.o, n = plane->f.z;
     double span = 0, dev = 0;
     for (const Loop3 &l : loops)
         for (const Vec3 &p : l.pts) {
@@ -2222,7 +2211,7 @@ std::shared_ptr<PlaneSurface> fit_plane(const std::vector<Loop3> &loops) {
         }
     if (dev > 1e-3 * std::max(span, 1e-9) + 1e-6)
         return nullptr;
-    return std::make_shared<PlaneSurface>(Frame::from_axis_ref(c, n, Vec3{1, 0, 0}));
+    return plane;
 }
 
 // ---- face mesher (face_to_mesh) -----------------------------------------------------
@@ -2838,7 +2827,7 @@ bool tessellate_face_impl(const FaceSurfaceN &face, const TessParams &tp, TessMe
         return false;
     Mesh mesh(outm);
     const Surface &surf = *face.surface;
-    bool same_sense = face.same_sense;
+    const bool same_sense = face.same_sense;
 
     std::vector<Loop3> loops3d = build_loops3d(face, tp);
     // A face WITH bounds whose loops all discretized to <3 points: chord-simplification of a
@@ -2862,20 +2851,8 @@ bool tessellate_face_impl(const FaceSurfaceN &face, const TessParams &tp, TessMe
         return false;
     }
 
-    // Placeholder-plane face (plain IfcFace / explicit face-set polygon): the declared surface is the
-    // z=0 identity plane, so fit the REAL plane from the 3D loop up front. Without this the 3D poly
-    // projects validly onto z=0 (face_to_mesh succeeds, so the on-failure re-fit below never runs) and
-    // the whole face-set collapses flat.
-    std::shared_ptr<PlaneSurface> refit;
-    if (face.fit_plane_from_loop) {
-        refit = fit_plane(loops3d);
-        if (refit)
-            same_sense = true; // fitted normal follows the loop winding
-    }
-    const Surface &use_surf = refit ? *refit : surf;
-
     auto cp = mesh.checkpoint();
-    const char *reason = face_to_mesh(use_surf, loops3d, tp, same_sense, mesh);
+    const char *reason = face_to_mesh(surf, loops3d, tp, same_sense, mesh);
     auto produced = [&]() { return mesh.checkpoint()[1] > cp[1]; };
     if (!reason && produced())
         return true;
@@ -2899,7 +2876,7 @@ bool tessellate_face_impl(const FaceSurfaceN &face, const TessParams &tp, TessMe
             if (fl.empty())
                 continue;
             auto cp2 = mesh.checkpoint();
-            if (!face_to_mesh(use_surf, fl, fine, same_sense, mesh) && mesh.checkpoint()[1] > cp2[1])
+            if (!face_to_mesh(surf, fl, fine, same_sense, mesh) && mesh.checkpoint()[1] > cp2[1])
                 return true;
             mesh.rollback(cp2);
         }

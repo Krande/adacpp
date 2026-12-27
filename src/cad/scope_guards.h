@@ -26,6 +26,7 @@ struct TempDirGuard {
 
 // An output file that is written while the input is still being read: closed and removed when the scope
 // ends before the writer has closed it itself and set `fp` to null, so an error leaves no half file.
+// Only a regular file is removed: not a pipe or a device, nor a link such as /dev/stdout.
 struct OutputFileGuard {
     std::FILE *&fp;
     std::string path;
@@ -37,7 +38,8 @@ struct OutputFileGuard {
             return;
         std::fclose(fp);
         std::error_code ec;
-        std::filesystem::remove(path, ec);
+        if (std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec)))
+            std::filesystem::remove(path, ec);
     }
 };
 
