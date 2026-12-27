@@ -50,6 +50,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -686,10 +687,34 @@ inline TopologyResult extract_cell_topology(const std::vector<TopoDS_Shape> &sha
         const double dz = cell_rec.bbox[5] - cell_rec.bbox[2];
         const double eps = probe_rel * std::sqrt(dx * dx + dy * dy + dz * dz);
 
-        BRepClass3d_SolidClassifier clf;
-        clf.Load(shapes[ci]);
+        // The classifier calls a point within the tolerance of a face ON it, which counts as inside below.
+        // A small step needs a smaller tolerance, or both probes land on the face. (A face's own
+        // tolerance plays no part; only those of the vertices and edges do.)
         constexpr double kTol = 1e-7;
+        double reach = 0.0;
+        for (const double x : cell_rec.bbox)
+            reach = std::max(reach, std::abs(x));
+        // A centroid is rounded at the size of its coordinates, so a step of a few such errors has no side.
+        const bool step_is_real = std::abs(eps) > 10.0 * std::numeric_limits<double>::epsilon() * reach;
+        const bool small_step = step_is_real && 0.1 * std::abs(eps) < kTol;
+
+        // Small steps are classified about the cell's own centre: intersecting a line with a cylinder or
+        // cone far from the origin loses more digits than such a step has.
+        gp_Vec to_origin(0.0, 0.0, 0.0);
+        TopoDS_Shape centred = shapes[ci];
+        if (small_step) {
+            to_origin =
+                gp_Vec(-(cell_rec.bbox[0] + 0.5 * dx), -(cell_rec.bbox[1] + 0.5 * dy), -(cell_rec.bbox[2] + 0.5 * dz));
+            gp_Trsf shift;
+            shift.SetTranslation(to_origin);
+            centred.Move(TopLoc_Location(shift));
+        }
+
+        BRepClass3d_SolidClassifier clf;
+        bool loaded_centred = false;
         for (size_t j = 0; j < nf; ++j) {
+            // A face without a normal (none could be sampled) is classified at its centroid only, so
+            // its two values are equal; the missing normal in its record tells it from a probed one.
             const FaceRecord &fr = out.faces[static_cast<size_t>(cell_rec.faces[j])];
             std::array<double, 3> n0 = fr.has_normal ? fr.normal : std::array<double, 3>{0.0, 0.0, 0.0};
             const double nlen = std::sqrt(n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2]);
@@ -698,13 +723,21 @@ inline TopologyResult extract_cell_topology(const std::vector<TopoDS_Shape> &sha
                 n0[1] /= nlen;
                 n0[2] /= nlen;
             }
-            const auto &c0 = fr.centroid;
+            // Loaded anew when the kind changes: the classifier starts from the line of its last point.
+            const bool small = small_step && fr.has_normal;
+            if (j == 0 || small != loaded_centred)
+                clf.Load(small ? centred : shapes[ci]);
+            loaded_centred = small;
+            const double tol = small ? 0.1 * std::abs(eps) : kTol;
+            std::array<double, 3> c0 = fr.centroid;
+            if (small)
+                c0 = {c0[0] + to_origin.X(), c0[1] + to_origin.Y(), c0[2] + to_origin.Z()};
 
-            clf.Perform(gp_Pnt(c0[0] + eps * n0[0], c0[1] + eps * n0[1], c0[2] + eps * n0[2]), kTol);
+            clf.Perform(gp_Pnt(c0[0] + eps * n0[0], c0[1] + eps * n0[1], c0[2] + eps * n0[2]), tol);
             const TopAbs_State s_plus = clf.State();
             const bool in_plus = (s_plus == TopAbs_IN || s_plus == TopAbs_ON);
 
-            clf.Perform(gp_Pnt(c0[0] - eps * n0[0], c0[1] - eps * n0[1], c0[2] - eps * n0[2]), kTol);
+            clf.Perform(gp_Pnt(c0[0] - eps * n0[0], c0[1] - eps * n0[1], c0[2] - eps * n0[2]), tol);
             const TopAbs_State s_minus = clf.State();
             const bool in_minus = (s_minus == TopAbs_IN || s_minus == TopAbs_ON);
 
