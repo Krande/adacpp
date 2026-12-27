@@ -1,0 +1,950 @@
+# What the things in a recorded frame are for, in plain words: the text of the page that make_page.py writes.
+#
+# Only purpose and meaning belong here. Numbers, states and the order of things come from the recording; a sentence
+# that would become wrong with another scene or another size does not belong here either.
+#
+# Keys are labels as the renderer gives them (pass, pipeline, buffer, texture, bind group layout), the entry points of
+# its shaders, and the names of the calls. Where several shaders use one name for an entry point, the key is the
+# shader's label, a slash and the name. A label or entry point without a text stops make_page.py.
+
+[scene.small]
+title = "A small model, culled on the CPU"
+text = """
+Boxes with their edges, a thin sheet and a ground grid. One of the boxes stands behind the camera: it is left out \
+before anything is drawn."""
+
+[scene.large]
+title = "A large model, culled on the GPU"
+text = """
+Rows of finely divided shapes behind a wall, with edges and lines. From a certain number of \
+triangles on, the GPU does the culling, in two passes. The camera moves between the frames: some of what the wall hid \
+before comes into view."""
+
+[scene.mixed]
+title = "See-through parts, cut faces and overlays"
+text = """
+One object of nearly every kind that the renderer draws: solid, see-through and cut open by a section plane, lines \
+and points, particles, pictures lying in the scene, marks on top of everything, and sprites."""
+
+[scene.sea]
+title = "A model standing in the sea"
+text = """
+A deck on piles in moving water. The frame works out the waves, looks at the model from the sun, from \
+above and mirrored in the water, draws the model, and then draws the water over it. One box moves, so that everything \
+is worked out anew."""
+
+# ---- the way of the data between the passes of one scene ------------------------------------------------------------
+
+[story.large]
+title = "How the two culling passes work together"
+intro = """
+To know what is hidden, the GPU needs the depth of what hides it. That depth only exists once something is drawn. The \
+renderer gets out of this with a guess: what could be seen in the last frame can most likely be seen in this one. It \
+draws that first, and then tests all clusters against the result."""
+outro = """
+Why the second pass is needed: the guess is only a guess. When the camera or an object moves, clusters come into view \
+that were hidden or outside before. The first pass does not draw them. The second one finds them and draws them in the \
+same frame, so nothing is missing. If nothing moves, there are hardly any faces left for it."""
+parts = [
+    { of = "adacpp.cull_history", text = "One number for each cluster: 1 if it was visible in the last frame. The first culling pass only looks at clusters with a 1. The second one writes the numbers anew, for the next frame." },
+    { of = "adacpp.args_early", text = "The counts for the first pass's draws. The CPU writes them with no vertices in them. For each cluster that is to be drawn, the culling shader adds that cluster's vertices to the draw of its object." },
+    { of = "adacpp.visible_early", text = "Which clusters those are. The culling shader fills it, the vertex shader reads it. The faces of this list are drawn into the picture and into the depth." },
+    { of = "adacpp.depth", text = "The depth after the first pass. It holds the faces that were visible in the last frame, and the lines under the model." },
+    { of = "adacpp.hzb", text = "The depth pyramid: smaller and smaller copies of that depth. Each point holds the farthest depth of the area it stands for. If a cluster's nearest point is farther away than that, the whole cluster is hidden, and it takes four readings at most to find out." },
+    { of = "adacpp.args_late", text = "The counts for the second pass's draws, filled by the second culling pass. It tests every cluster against the pyramid. A cluster that is visible and was not drawn in the first pass is added here. Lines and edges are added here too, whether they were visible before or not." },
+    { of = "adacpp.visible_late", text = "Which clusters and which pieces of lines those are." },
+    { of = "adacpp.cull_counters", text = "How many clusters, triangles and lines were kept. Nothing in the frame depends on it: it is there for the statistics." },
+]
+
+# ---- calls -------------------------------------------------------------------------------------------------------
+
+[call.prepare]
+title = "Prepare the frame"
+text = """
+The renderer works out what this frame needs. When a model is loaded, its triangles are sorted into clusters: small \
+groups of triangles that lie close together. For each frame, the renderer drops the clusters that are outside the view, \
+and those whose triangles all face away. This is called culling. In this scene the CPU does it. Data of the model is \
+sent again only if it has changed since the last frame. The camera's values and the list of clusters to draw are sent \
+every time. This work is not a call to the GPU, so it is not in the recording. It goes on in between the first calls \
+below."""
+gpu = """
+The renderer works out what this frame needs. When a model is loaded, its triangles are sorted into clusters: small \
+groups of triangles that lie close together. Clusters that cannot be seen need not be drawn. In this scene the CPU only \
+leaves out whole objects that are outside the view. The GPU goes through the clusters itself, so the CPU never learns \
+which ones are drawn. This work is not a call to the GPU, so it is not in the recording. It goes on in between the \
+first calls below."""
+
+[call.writeBuffer]
+title = "Upload"
+text = "The CPU hands over bytes for a buffer on the GPU."
+order = """
+All uploads of the frame stand here, before the list of commands, because that is when they take effect. The renderer \
+makes some of the calls while it writes the list. That changes nothing: the list only runs once it is submitted, and by \
+then every upload is done. Each step says where among the calls it was made."""
+
+[call.createCommandEncoder]
+title = "Start a list of commands"
+text = """
+A command encoder collects commands for the GPU. Nothing is drawn yet: the calls that follow only write the list."""
+
+[call.beginRenderPass]
+title = "Begin the pass"
+text = """
+A render pass is a run of draws into the same pictures, called its attachments. The start says which these are, and \
+whether their old content is loaded or cleared."""
+
+[call.end]
+title = "End the pass"
+text = "The end of the pass decides what is kept of its attachments."
+
+[call.finish]
+title = "Close the list"
+text = "The list of commands is complete and becomes a command buffer. It cannot be changed any more."
+
+[call.submit]
+title = "Submit"
+text = """
+The command buffer goes to the queue, the GPU's line of waiting work. Only now may the GPU start on the commands. The \
+CPU does not wait for it: the renderer returns, and the drawing is done later."""
+
+[call.dispatch]
+title = "Compute"
+text = "A compute shader runs, without drawing anything. It reads and writes buffers and textures directly."
+
+[call.draws]
+title = "Draws that belong together"
+text = "These draws follow one another and serve one purpose. The table lists every one of them."
+
+# ---- passes ------------------------------------------------------------------------------------------------------
+
+[pass."adacpp.main"]
+line = "Draws the model."
+text = """
+The pass that draws the model."""
+order = true
+
+[pass."adacpp.cull_early"]
+line = "Picks the clusters that were visible in the last frame."
+text = """
+The first of two culling passes. Of the clusters that were visible in the last frame, it keeps those that are still in \
+the view and do not face away. It leaves out see-through objects, which hide nothing."""
+
+[pass.early]
+line = "Draws what was visible in the last frame, to get a first depth."
+text = """
+The first half of the picture: the lines that lie under the model, then the clusters that the first culling pass kept. \
+The colour and the depth are stored, because the second half goes on from them."""
+
+[pass."adacpp.hzb_cull_late"]
+line = "Makes the depth pyramid and tests every cluster against it."
+text = """
+First it makes smaller copies of the depth, each half as wide and half as high as the one before. Then it tests every \
+cluster of the scene, whether it was drawn already or not. It keeps what is visible and not drawn yet, and notes what \
+is visible for the next frame."""
+
+[pass.late]
+line = "Draws what has come into view, then lines and edges."
+text = """
+The second half of the picture goes on where the first one stopped: the old colour and depth are loaded. It draws the \
+clusters that are visible but were not in the last frame, and then the lines and edges."""
+order = true
+
+[pass."adacpp.ocean_evolve"]
+line = "Moves the waves on to this moment."
+text = """
+The sea is a sum of many regular waves. This pass works out how far each of them has come at the time of this frame. \
+The result says how strong each wave is, not yet how high the water stands anywhere."""
+
+[pass."adacpp.ocean_fft_rows"]
+line = "Adds up the waves, along the rows."
+text = """
+A Fourier transform turns the strengths of the waves into heights at the points of a grid. It is done along the rows \
+first."""
+
+[pass."adacpp.ocean_fft_cols"]
+line = "Adds up the waves, along the columns."
+text = """
+The second half of the Fourier transform. It writes textures that say, for each point of the water, how far it is \
+moved and how steep the surface is there."""
+
+[pass."adacpp.ocean_foot (render)"]
+line = "Looks at a thin slice of the model at the seabed."
+text = """
+It draws the model as seen from above, but only a thin slice at the height of the seabed, and only its depth. So the \
+renderer learns where something stands in the sand. The view leans a little to each of four sides, one after the other, \
+so that upright walls cover something too. All this is only done when the model or the seabed has changed."""
+
+[pass."adacpp.ocean_foot (compute)"]
+line = "Spreads the slice out into marks on the seabed."
+text = """
+It reads the slice and writes a small picture of how much stands close by, for each point of the seabed. The seabed is \
+drawn darker and hollowed out there."""
+
+[pass."adacpp.ocean_shadow"]
+line = "The model as the sun sees it, for shadows in the water."
+text = """
+It draws the model from where the sun stands and keeps only the depth. A point of the water that lies farther from the \
+sun than this depth is in the shadow of the model. The picture is kept until something changes."""
+
+[pass."adacpp.shadow_cast"]
+line = "The model as the sun sees it, for shadows on the model."
+text = """
+As for the water, but for shadows that fall on the model itself. The view is cut into stretches by distance, and each \
+stretch has a depth picture of its own. So shadows near the camera are sharper than those far away. This is one of \
+these pictures."""
+
+[pass."adacpp.ocean_reflection"]
+line = "The model as it is mirrored in the water."
+text = """
+It draws the model upside down, mirrored at the level of the still water, into a small picture. The water takes its \
+reflection of the model from it. A small picture is enough, because the waves blur it."""
+
+[pass."adacpp.ocean"]
+line = "Draws the water over the finished model."
+text = """
+The water is drawn after the solid model, because it shows what is behind it. It reads the colour of the model from a \
+copy, and its depth from the very texture that also serves its depth test. That is allowed because the pass does not \
+write depth."""
+
+[pass.after_ocean]
+line = "What belongs in front of the water, and the final picture."
+text = """
+See-through objects, overlays and sprites are drawn here, after the water. At its end, the samples of each pixel \
+become the finished picture."""
+empty = "This scene has none of them, so the pass draws nothing. It is needed all the same, for the finished picture."
+
+# ---- the order of the draws, as in the second diagram of docs/render_frame.md -----------------------------------------
+
+[order.draws]
+title = "The order of the draws"
+text = """
+The renderer always keeps this order. A frame has only those that its scene needs."""
+parts = [
+    { of = ["adacpp.ocean_sky_pipeline"], text = "The sky, with a sea" },
+    { of = ["adacpp.lines", "adacpp.wide"], text = "Lines that lie under the model, such as a ground grid" },
+    { of = ["adacpp.tri_single", "adacpp.tri_double", "adacpp.tri_single_back", "adacpp.tri_single_front"], text = "Solid faces" },
+    { of = ["adacpp.edge", "adacpp.edge_line_culled", "adacpp.edge_far_culled", "adacpp.edge_culled", "adacpp.wide", "adacpp.wide_culled", "adacpp.lines", "adacpp.lines_culled", "adacpp.points"], text = "Edges, other lines and points: after the faces, so that an edge on a face wins over it" },
+    { of = ["adacpp.cap_count", "adacpp.cap_fill", "adacpp.cap_reset"], text = "Cut faces, where a section plane cuts a solid open" },
+    { of = ["adacpp.ocean_seabed"], text = "The seabed, with a sea" },
+    { of = ["adacpp.ocean_surface", "adacpp.ocean_volume"], text = "The water, in a pass of its own" },
+    { of = ["adacpp.tri_blend_inner", "adacpp.tri_blend_cull", "adacpp.wide_blend", "adacpp.lines_blend"], text = "See-through parts, mixed with what is behind them" },
+    { of = ["fs_alpha", "fs_additive"], text = "Smoke and sparks" },
+    { of = ["adacpp.quad_tested", "adacpp.quad_front"], text = "Pictures lying in the scene" },
+    { of = ["adacpp.top_single", "adacpp.top_double", "adacpp.top_wide", "adacpp.top_lines", "adacpp.top_points", "adacpp.top_blend_inner", "adacpp.top_blend_cull", "adacpp.top_wide_blend", "adacpp.top_lines_blend"], text = "What is drawn on top of everything" },
+    { of = ["adacpp.quad_untested"], text = "Pictures on top of everything" },
+    { of = ["adacpp.sprite_tested", "adacpp.sprite_untested"], text = "Sprites: small pictures that always face the camera" },
+]
+
+# ---- pipelines: what a draw is for -------------------------------------------------------------------------------
+
+[pipeline."adacpp.lines"]
+title = "Lines"
+text = "Draws lines one pixel wide from a list of end points."
+before_faces = """
+These lines come before the faces, so they are lines that lie under the model, such as a ground grid. The shader moves \
+them a hair away from the camera. A face in the same plane then covers them."""
+
+[pipeline."adacpp.tri_single"]
+title = "Faces, one side"
+text = "Draws solid triangles and leaves out those that show the camera their back."
+
+[pipeline."adacpp.tri_double"]
+title = "Faces, both sides"
+text = "Draws solid triangles, whichever side they show the camera. Objects marked as double-sided use it."
+
+[pipeline."adacpp.edge"]
+title = "Edges"
+text = """
+Draws the lines where two faces meet. Each edge is made of two thin strips, one to each side of it. A strip takes its \
+depth from the face on its side, so the edge lies on the model instead of sinking into it. Edges of faces that are very \
+small on screen fade out, which is why these draws are blended."""
+
+[pipeline.cs_early]
+title = "First culling pass"
+text = """
+It goes through all clusters and stops at once at those that were not visible in the last frame. It tests the others \
+against the view and drops those that face away. What is left goes into the first list."""
+
+[pipeline.hzb_init]
+title = "Widest level of the depth pyramid"
+text = "It takes the farthest of each pixel's depth samples."
+
+[pipeline.hzb_reduce]
+title = "Next levels of the depth pyramid"
+text = """
+Each level is made from the one before. A point takes the farthest depth of the points it stands for: four, or a \
+few more at an odd edge. Each level reads what the last one wrote, so they cannot run at the same time."""
+
+[pipeline.cs_late]
+title = "Second culling pass"
+text = """
+It goes through all clusters again and tests them against the view, their direction and the depth pyramid. What is \
+visible and was not visible in the last frame goes into the second list. Pieces of lines and edges are tested here as \
+well."""
+
+[pipeline."adacpp.edge_line_culled"]
+title = "Edges near by"
+group = "edges"
+text = """
+Draws the lines where two faces meet, as plain lines. The fragment shader works out the depth of each sample from the \
+two faces, so that the line lies on the model instead of sinking into it."""
+
+[pipeline."adacpp.edge_far_culled"]
+title = "Edges far away"
+group = "edges"
+text = """
+Draws edges that are small on screen as plain lines with a simple shift towards the camera. Here the fragment shader \
+need not run for every sample."""
+
+[pipeline."adacpp.edge_culled"]
+title = "Wide edges"
+group = "edges"
+text = "Draws edges wider than a pixel as thin strips, one to each side of the edge."
+
+[pipeline."adacpp.wide_culled"]
+title = "Wide lines"
+text = "Draws lines wider than a pixel. The GPU's own lines are one pixel wide, so each is a strip of two triangles."
+
+[pipeline."adacpp.lines_culled"]
+title = "Lines, culled on the GPU"
+text = "Draws lines one pixel wide, only those pieces that the second culling pass kept."
+
+[pipeline."adacpp.tri_single_back"]
+title = "Faces, moved back"
+text = """
+Draws solid triangles with their depth shifted a little away from the camera. Lines that lie in the same plane then \
+win over them."""
+
+[pipeline."adacpp.tri_single_front"]
+title = "Faces, moved forward"
+text = """
+Draws solid triangles with their depth shifted a little towards the camera. They then win over faces that lie in the \
+same plane."""
+
+[pipeline."adacpp.wide"]
+title = "Wide lines and large points"
+text = """
+The GPU's own lines and points are one pixel wide. So a wider line is drawn as a strip of two triangles that always \
+faces the camera, and a large point as a square."""
+
+[pipeline."adacpp.points"]
+title = "Points"
+text = "Draws points one pixel large."
+
+[pipeline."adacpp.cap_count"]
+title = "Cut face: count"
+text = """
+A section plane cuts a solid open. Its cut face is not part of the model, so it has to be made. This draw goes through \
+all faces of the solid and draws no colour. It only counts, in the stencil: up for a face seen from the back, down for \
+one seen from the front. Where the count does not end at zero, the camera looks through the cut into the solid. The \
+stencil is a small number kept for each sample beside its depth."""
+
+[pipeline."adacpp.cap_fill"]
+title = "Cut face: fill"
+text = """
+Draws a large rectangle in the section plane. The stencil lets it through only where the count is not zero, and that is \
+the cut face. Whatever it touches is set back to zero."""
+
+[pipeline."adacpp.cap_reset"]
+title = "Cut face: clear the count"
+text = """
+Sets the count of the whole picture to zero before the next solid. The fill has already done so where it was drawn. \
+This is for solids that are not closed, whose count can be left over beside it."""
+
+[pipeline."adacpp.wide_blend"]
+title = "See-through wide lines"
+text = "Draws wide lines and lets what is behind them show through. It writes no depth."
+
+[pipeline."adacpp.lines_blend"]
+title = "See-through lines"
+text = "Draws lines one pixel wide and lets what is behind them show through. It writes no depth."
+
+[pipeline."adacpp.tri_blend_inner"]
+title = "See-through faces, far side"
+text = """
+The far side of a see-through object: only the triangles that show their back. It comes first, so that the near side is \
+mixed over it. It writes no depth, so what lies behind stays visible."""
+
+[pipeline."adacpp.tri_blend_cull"]
+title = "See-through faces, near side"
+text = """
+The triangles of a see-through object that show their front, mixed over what is there already. See-through objects are \
+drawn from the farthest to the nearest, unless the program asks for another order, because mixing gives another \
+result in another order."""
+
+[pipeline.fs_alpha]
+title = "Smoke"
+text = """
+Draws particles as small soft discs that cover part of what is behind them. Nothing is stored for each particle: the \
+shader works out from the time where each one is."""
+
+[pipeline.fs_additive]
+title = "Sparks"
+text = """
+Draws particles whose light is added to what is behind them. With adding, the order makes no difference."""
+
+[pipeline."adacpp.quad_tested"]
+title = "Picture lying in the scene"
+text = "Draws a picture on a rectangle in the scene. The model can hide it."
+
+[pipeline."adacpp.quad_front"]
+title = "Picture lying in the scene, moved forward"
+text = "The same, with the depth shifted a little towards the camera, for a picture that lies on a face."
+
+[pipeline."adacpp.quad_untested"]
+title = "Picture on top"
+text = "Draws a picture on a rectangle in the scene, over everything. There is no depth test."
+
+[pipeline."adacpp.top_wide"]
+title = "Wide lines on top"
+text = "Draws wide lines over everything, for example handles to move an object with. There is no depth test."
+
+[pipeline."adacpp.top_lines"]
+title = "Lines on top"
+text = "Draws lines over everything. There is no depth test."
+
+[pipeline."adacpp.top_single"]
+title = "Faces on top"
+text = "Draws solid triangles over everything. There is no depth test."
+
+[pipeline."adacpp.top_blend_inner"]
+title = "See-through faces on top, far side"
+text = "The far side of a see-through object that is drawn over everything."
+
+[pipeline."adacpp.top_blend_cull"]
+title = "See-through faces on top, near side"
+text = "The near side of a see-through object that is drawn over everything."
+
+[pipeline."adacpp.sprite_untested"]
+title = "Sprite on top"
+text = "Draws a small picture that always faces the camera, over everything."
+
+[pipeline."adacpp.sprite_tested"]
+title = "Sprite in the scene"
+text = "Draws a small picture that always faces the camera. The model can hide it."
+
+[pipeline."adacpp.ocean_evolve_pipeline"]
+title = "Waves at this moment"
+text = "For each wave, it turns the strength it started with by the time that has passed."
+
+[pipeline."adacpp.ocean_rows_pipeline"]
+title = "Fourier transform, rows"
+text = "Each workgroup takes one row of the grid."
+
+[pipeline."adacpp.ocean_cols_pipeline"]
+title = "Fourier transform, columns"
+text = "Each workgroup takes one column of the grid and writes the finished points into textures."
+
+[pipeline."adacpp.ocean_foot_pipeline"]
+title = "Marks on the seabed"
+text = "For each point of the seabed, it looks at many points of the slice around it and notes how many are covered."
+
+[pipeline."adacpp.shadow_cast"]
+title = "Depth only"
+text = """
+Draws the triangles of the model for their depth alone. There is no fragment shader, so no colour has to be worked \
+out."""
+
+[pipeline."adacpp.ocean_sky_pipeline"]
+title = "Sky"
+text = """
+One large triangle that covers the whole picture. It is drawn first, does not test depth and does not write it, so \
+everything else is drawn over it."""
+
+[pipeline."adacpp.ocean_seabed"]
+title = "Seabed"
+text = """
+One large triangle that covers the whole picture. For each pixel, the shader works out where the line of sight meets \
+the seabed, and writes that depth itself."""
+
+[pipeline."adacpp.ocean_surface"]
+title = "Water surface"
+text = """
+A grid of points around the camera, close together near it and far apart at the horizon. The shader lifts each point by \
+the waves. The colour is made of the mirrored sky and model, the sun's glitter, foam, and what shows through from \
+below."""
+
+[pipeline."adacpp.ocean_volume"]
+title = "Water seen from inside"
+text = """
+Draws the water as a body: for a camera under the surface, and for the side of the water where it is cut open. With \
+the camera above the surface and no cut, its shape lies outside the view."""
+
+# ---- shader entry points -----------------------------------------------------------------------------------------
+
+[entry.vs_tri]
+item = "cluster"
+text = """
+It gets only a number, counting up from the draw's first vertex. From it, it works out a place in the list of visible \
+clusters, reads there which object and which cluster to draw, and looks up the corner of the triangle. Every cluster is \
+drawn with the same number of vertices. Those that a cluster has no triangle for collapse to a point outside the view."""
+
+[entry.vs_list]
+instance = "object"
+text = """
+It gets the number of the vertex and that of the object. It looks up the end point in the geometry's list and moves it \
+to where the object stands."""
+
+[entry.vs_edge]
+item = "edge"
+instance = "object"
+text = """
+It gets a number and works out from it which edge, and which corner of the edge's strips. It then looks up both ends of \
+the edge and the directions into its faces, and places the corner."""
+
+[entry.fs_main]
+text = """
+It gives a fragment its colour: the colour of the surface, lit evenly and by a light that shines the way the camera \
+looks. Lines are not lit. It throws a fragment away where a section plane cuts it off, and in the gaps of a dashed \
+line."""
+
+[entry.cs_early]
+text = "One run looks at one cluster."
+
+[entry.hzb_init]
+text = "One run makes one point of the pyramid's widest level."
+
+[entry.hzb_reduce]
+text = "One run makes one point of a level."
+
+[entry.cs_late]
+text = "One run looks at one cluster, or at one piece of lines."
+
+[entry.vs_edge_line_culled]
+item = "edge"
+text = """
+It gets a number. It looks up in the list which piece of lines that belongs to, and then the edge. It hands the \
+fragment shader what it needs to work out the depth from the edge's two faces."""
+
+[entry.vs_edge_far_culled]
+item = "edge"
+text = "It finds its edge through the list, places one end of it and shifts it towards the camera."
+
+[entry.vs_edge_culled]
+item = "edge"
+text = "It finds its edge through the list and places one corner of its strips."
+
+[entry.vs_wide_culled]
+item = "line"
+text = "It finds its line through the list and places one corner of its strip."
+
+[entry.vs_list_culled]
+item = "line"
+text = "It finds its line through the list and places one end of it."
+
+[entry.fs_edge]
+text = """
+It gives an edge its colour, and works out the depth of each sample from the planes of the edge's two faces."""
+
+[entry.vs_shadow]
+item = "cluster"
+text = "It finds its triangle as for a visible face, but gives back its position and nothing else."
+
+[entry.vs_wide]
+item = "strip"
+instance = "object"
+text = "It works out from its number which line or point it belongs to, and which corner of the strip it is."
+
+[entry.vs_cap]
+instance = "object"
+text = "It places the corners of a rectangle in the section plane, large enough for the cut through one object."
+
+[entry.vs_reset]
+text = "It places the corners of one large triangle that covers the whole picture."
+
+[entry.fs_stencil]
+text = "It gives no useful colour. It only throws away what the section plane cuts off."
+
+[entry.vs_particle]
+instance = "particle"
+text = "It works out from the time where its particle is, how large it is and how much of its life is left."
+
+[entry.fs_alpha]
+text = "It makes a soft disc: it covers most in the middle and nothing at the rim."
+
+[entry.fs_additive]
+text = "It makes a soft spot of light, brightest in the middle."
+
+[entry.vs_quad]
+instance = "picture"
+text = "It places the corners of a rectangle in the scene."
+
+[entry.fs_quad]
+text = "It reads the colour from the picture. It throws away what a section plane cuts off."
+
+[entry.vs_sprite]
+instance = "sprite"
+text = "It places the corners of a square around one point in the scene, turned to the camera."
+
+[entry.fs_sprite]
+text = "It reads the colour from the picture. It throws away what a section plane cuts off."
+
+[entry."adacpp.ocean_sim_evolve/main"]
+text = "One run works out one wave."
+
+[entry."adacpp.ocean_fft_rows/main"]
+text = "The runs of a workgroup share the adding up of one row."
+
+[entry."adacpp.ocean_fft_cols/main"]
+text = "The runs of a workgroup share the adding up of one column."
+
+[entry."adacpp.ocean_foot_shader/main"]
+text = "One run makes one point of the marks."
+
+[entry."adacpp.ocean_sky/vs"]
+text = "It places the corners of the large triangle, and works out which way the camera looks at each."
+
+[entry."adacpp.ocean_sky/fs"]
+text = "It reads the colour of the surroundings in the direction it looks."
+
+[entry."adacpp.ocean_seabed/vs"]
+text = "It places the corners of the large triangle."
+
+[entry."adacpp.ocean_seabed/fs"]
+text = "It follows the line of sight down to the seabed and gives that point its colour, its shadow and its depth."
+
+[entry."adacpp.ocean_surface/vs"]
+text = "It moves a point of the grid sideways and up as the waves say."
+
+[entry."adacpp.ocean_surface/fs"]
+text = """
+It adds up the light that the water mirrors and the light that comes through it. For the second, it follows the line \
+of sight to what lies behind the water, with the copied colour and the depth of the model."""
+
+[entry."adacpp.ocean_volume/vs"]
+text = """
+It places the large triangle. With the camera above the water and no cut, it places it outside the view."""
+
+[entry."adacpp.ocean_volume/fs"]
+text = "It dims what lies behind by the length of the way through the water, and adds the water's own light."
+
+# ---- buffers -----------------------------------------------------------------------------------------------------
+
+[buffer."adacpp.frame"]
+text = "What is the same for the whole frame: the camera, the light, the size of the picture, the section planes."
+
+[buffer."adacpp.visible"]
+stands_out = true
+text = """
+The list of visible clusters: for each, the number of its object and its own. It is the result of culling. The vertex \
+shader reads from it what to draw, so this list, and not the draw call, says which triangles are drawn."""
+
+[buffer."adacpp.instances"]
+text = "One record for each object: where it stands, its colour, how it reflects light, and its switches."
+
+[buffer."adacpp.segstate"]
+text = "For each part of an object: whether it is hidden, and a colour to use instead of its own."
+
+[buffer."adacpp.ramps"]
+text = "How the light that glowing parts give off changes over time."
+
+[buffer."adacpp.vtx"]
+text = """
+The points of one geometry, each with a position and a normal, the direction its surface faces. For edges, the \
+direction into a face takes the normal's place."""
+
+[buffer."adacpp.prim"]
+text = """
+How the points of one geometry are joined. For faces: its clusters, their points and their triangles. For lines: the \
+end points in order."""
+
+[buffer."adacpp.dummy"]
+text = """
+A small stand-in. A bind group must fill every place its layout has. A geometry without colours of its own, or \
+without a second shape to change into, puts this buffer there."""
+
+[buffer."adacpp.cull_frame"]
+text = "What the culling shaders need to know: the camera, the planes that bound the view, and which tests are on."
+
+[buffer."adacpp.cull_items"]
+text = """
+One record for each cluster of the scene and each piece of lines: the ball that encloses it, the directions its \
+triangles face, and the object it belongs to."""
+
+[buffer."adacpp.cull_history"]
+stands_out = true
+text = "For each cluster, whether it was visible in the last frame. It is the memory from one frame to the next."
+
+[buffer."adacpp.args_early"]
+stands_out = true
+text = """
+The counts of the first pass's draws, four numbers for each. The CPU writes the draws into the list without knowing \
+their size. The culling shader fills in the number of vertices."""
+
+[buffer."adacpp.args_late"]
+stands_out = true
+text = "The same for the second pass."
+
+[buffer."adacpp.visible_early"]
+stands_out = true
+text = "The clusters that the first culling pass kept: for each, the number of its object and its own."
+
+[buffer."adacpp.visible_late"]
+stands_out = true
+text = """
+What the second culling pass kept. Each object has a stretch of its own: clusters and pieces of lines are filled in \
+from its start, pieces of far edges from its end."""
+
+[buffer."adacpp.cull_counters"]
+text = "How many clusters, triangles and pieces of lines the culling kept. The renderer reads it for its statistics."
+
+[buffer."adacpp.cap_frame"]
+text = """
+A copy of the frame's values for one section plane: it says which plane is being filled, so that this plane does not \
+cut its own cut face away."""
+
+[buffer."adacpp.emitters"]
+text = "One record for each source of particles: where it is, how fast and how many particles it gives off."
+
+[buffer."adacpp.particle_frame"]
+text = "The camera and the time, for the particles."
+
+[buffer."adacpp.quads"]
+text = "One record for each picture lying in the scene: where it lies and its colour."
+
+[buffer."adacpp.sprites"]
+text = "One record for each sprite: its place, size, turn and colour."
+
+[buffer."adacpp.sprite_frame"]
+text = "The camera and the section planes, for pictures and sprites."
+
+[buffer."adacpp.steel_materials"]
+text = "A table of surfaces, such as paint or bare steel, that parts of the model can use."
+
+[buffer."adacpp.ocean_sim_u"]
+text = "The state of the sea for the wave shaders: the wind, the time and the size of the grids."
+
+[buffer."adacpp.ocean_h0"]
+text = "How strong each wave is at the start. It is worked out when the sea is set up or changed, not in every frame."
+
+[buffer."adacpp.ocean_specA"]
+text = "The waves at this moment, first half: how far they move the water, sideways and up."
+
+[buffer."adacpp.ocean_specB"]
+text = "The waves at this moment, second half: how steep they are, and how much they squeeze the surface together."
+
+[buffer."adacpp.ocean_rowA"]
+text = "The first half after the rows are added up. The columns are still to come."
+
+[buffer."adacpp.ocean_rowB"]
+text = "The second half after the rows are added up."
+
+[buffer."adacpp.ocean_u"]
+text = """
+What every ocean shader needs: the level of the water, its colour, the sun, the shadow and the place of the marks on \
+the seabed."""
+twice = """
+This is no mistake. The first write is the whole buffer. The square of the seabed that the marks cover is only known \
+when the slice for them is drawn, so a second, small write fills it in. Both writes are done before the list runs, so \
+every pass sees the final values."""
+
+[buffer."adacpp.ocean_foot_frame"]
+text = "The view from above onto the slice at the seabed. There is one for each side that the view leans to."
+
+[buffer."adacpp.visible_foot"]
+text = "The clusters that reach into the slice at the seabed."
+
+[buffer."adacpp.ocean_foot_u"]
+text = "How large a point of the slice is, in metres."
+
+[buffer."adacpp.ocean_shadow_u"]
+text = "The view from the sun, for the shadow in the water."
+
+[buffer."adacpp.visible_water_shadow"]
+text = "The clusters that the sun sees, for the shadow in the water."
+
+[buffer."adacpp.shadow_cast_frame"]
+text = "The view from the sun for one of the stretches of distance."
+
+[buffer."adacpp.visible_shadow"]
+text = "The clusters that can throw a shadow into one of the stretches of distance."
+
+[buffer."adacpp.shadow_sample"]
+text = "The views of all the shadow pictures, and where one stretch of distance ends and the next begins."
+
+[buffer."adacpp.frame_reflect"]
+text = "A copy of the frame's values with the camera mirrored at the water."
+
+[buffer."adacpp.visible_reflect"]
+text = "The clusters that the mirrored camera sees."
+
+[buffer."adacpp.ocean_sky_u"]
+text = "Which way the camera looks, for the sky."
+
+[buffer."adacpp.ocean_vb"]
+text = "The points of the water's grid."
+
+[buffer."adacpp.ocean_ib"]
+text = "Which three points of the water's grid make up each triangle."
+
+# ---- textures ----------------------------------------------------------------------------------------------------
+
+[texture."adacpp.msaa"]
+text = """
+The picture while it is being drawn. It keeps several samples for each pixel, so slanted outlines come out smooth."""
+
+[texture."adacpp.depth"]
+text = """
+For each sample, how near the nearest surface so far is. A draw compares itself with it, so near things hide far ones \
+in whatever order they come. The scale is turned round: near is a large number, and the farthest is zero."""
+
+[texture."adacpp.offscreen"]
+text = "The finished picture. It belongs to the program that asks for the frame, not to the renderer."
+
+[texture."adacpp.env_dummy"]
+text = """
+A stand-in for a picture of the surroundings to reflect. It is bound while the scene has no surroundings set, because \
+the place in the bind group must be filled."""
+
+[texture."adacpp.hzb"]
+stands_out = true
+text = """
+The depth pyramid. Each level is half as wide and high as the one before, and each point holds the farthest depth of \
+the area it stands for."""
+
+[texture."adacpp.sprite_texture"]
+text = "The picture on a sprite or on a rectangle in the scene."
+
+[texture."adacpp.ocean_disp"]
+text = "How far each point of the water is moved, sideways and up. One layer for each size of waves."
+
+[texture."adacpp.ocean_deriv"]
+text = "How steep the water is at each point, and how much it is squeezed together there. Foam appears where that is a lot."
+
+[texture."adacpp.ocean_mom"]
+text = "The squares of the steepness. From them the shader knows how rough the water is where a pixel covers many waves."
+
+[texture."adacpp.ocean_foam_tex"]
+text = "A pattern that breaks up the foam. It is made once."
+
+[texture."adacpp.ocean_foot_slice"]
+text = "The depth of the thin slice at the seabed. A point that nothing covers keeps the value it was cleared to."
+
+[texture."adacpp.ocean_foot"]
+text = "The marks around what stands on the seabed."
+
+[texture."adacpp.ocean_shadow"]
+text = "How far from the sun the nearest part of the model is, for the shadow in the water."
+
+[texture."adacpp.shadow_cascade"]
+text = "How far from the sun the nearest part of the model is, for one stretch of distance from the camera."
+
+[texture."adacpp.reflect_msaa"]
+text = "The mirrored model while it is being drawn, with several samples for each pixel."
+
+[texture."adacpp.reflect_depth"]
+text = "The depth of the mirrored model. The water reads it to see how far away the mirrored thing is."
+
+[texture."adacpp.reflect_resolve"]
+text = "The finished picture of the mirrored model."
+
+[texture."adacpp.scene_copy"]
+text = "The model without the water, one colour for each pixel. The water shows it through its surface."
+
+[texture."adacpp.env_radiance"]
+text = "The surroundings as they are mirrored. It has several sizes: the rougher a surface, the smaller the one it uses."
+
+[texture."adacpp.env_irradiance"]
+text = "How much light comes from the surroundings for each direction that a surface can face."
+
+[texture."adacpp.env_brdf"]
+text = "A table that says how strongly a surface mirrors, by its roughness and the angle it is seen at."
+
+# ---- bind groups, by their layout --------------------------------------------------------------------------------
+
+[layout."adacpp.frame_layout"]
+text = "Frame and objects"
+
+[layout."adacpp.geometry_layout"]
+text = "One geometry"
+
+[layout."adacpp.env_layout"]
+text = "Surroundings to reflect"
+
+[layout."adacpp.cull_layout"]
+text = "What the culling needs"
+
+[layout."adacpp.hzb_init_layout"]
+text = "The depth, and the pyramid's widest level"
+
+[layout."adacpp.hzb_reduce_layout"]
+text = "One level, and the next"
+
+[layout."adacpp.particle_layout"]
+text = "Particles"
+
+[layout."adacpp.sprite_frame_layout"]
+text = "Pictures and sprites"
+
+[layout."adacpp.sprite_texture_layout"]
+text = "One picture"
+
+[layout."adacpp.presentation_frame_layout"]
+text = "Frame, objects and surfaces"
+
+[layout."adacpp.shadow_layout"]
+text = "Shadow pictures"
+
+[layout."adacpp.ocean_sky_layout"]
+text = "Sky"
+
+[layout."adacpp.ocean_layout"]
+text = "Waves and water"
+
+[layout."adacpp.ocean_scene_layout"]
+text = "What the water shows"
+
+[layout."of adacpp.ocean_evolve_pipeline"]
+text = "Waves in, waves out"
+
+[layout."of adacpp.ocean_rows_pipeline"]
+text = "Waves in, rows out"
+
+[layout."of adacpp.ocean_cols_pipeline"]
+text = "Rows in, textures out"
+
+[layout."of adacpp.ocean_foot_pipeline"]
+text = "Slice in, marks out"
+
+# ---- without an explanation ----------------------------------------------------------------------------------------
+# Every label and shader entry point in src/render has a text above or stands here. tests/py/test_explain_pages.py
+# fails on one that does neither, and on one that is gone from the source.
+
+[[unexplained]]
+why = "Shader modules, samplers, pipeline layouts and bind groups: the pages name the things made of them, or in them."
+labels = [
+    "adacpp.cull_shader", "adacpp.cull_shader_ss", "adacpp.env_sampler", "adacpp.env_shader",
+    "adacpp.geometry", "adacpp.nearest_sampler", "adacpp.ocean_foam_shader", "adacpp.ocean_foot_shader",
+    "adacpp.ocean_pipeline_layout", "adacpp.ocean_sampler", "adacpp.ocean_scene_sampler",
+    "adacpp.ocean_seabed_pipeline_layout", "adacpp.ocean_shadow_sampler", "adacpp.ocean_sky_pipeline_layout",
+    "adacpp.particle_shader", "adacpp.pipeline_layout", "adacpp.post_sampler", "adacpp.post_shader",
+    "adacpp.presentation_pipeline_layout", "adacpp.presentation_shader", "adacpp.quad_shader",
+    "adacpp.shader", "adacpp.shadow_cast_pipeline_layout", "adacpp.shadow_sampler",
+    "adacpp.sprite_pipeline_layout", "adacpp.sprite_sampler", "adacpp.sprite_shader",
+]
+
+[[unexplained]]
+why = "No page has a scene that uses it yet."
+labels = [
+    "adacpp.bloom", "adacpp.colors", "adacpp.cull_late", "adacpp.cull_readback", "adacpp.env", "adacpp.env_pass",
+    "adacpp.env_src", "adacpp.frame_early", "adacpp.frame_late", "adacpp.gpu_timing", "adacpp.gpu_timing_readback",
+    "adacpp.gpu_timing_resolve", "adacpp.hdr", "adacpp.hzb_init", "adacpp.hzb_init_ss_layout", "adacpp.morph",
+    "adacpp.ocean_bind", "adacpp.ocean_cols_bind", "adacpp.ocean_evolve_bind", "adacpp.ocean_foam",
+    "adacpp.ocean_foam_layout", "adacpp.ocean_foam_pipeline", "adacpp.ocean_foot_bind", "adacpp.ocean_init",
+    "adacpp.ocean_init_bind", "adacpp.ocean_init_pipeline", "adacpp.ocean_reflect_dummy",
+    "adacpp.ocean_reflect_dummy_depth", "adacpp.ocean_rows_bind", "adacpp.ocean_scene_bind",
+    "adacpp.ocean_sim_evolve", "adacpp.ocean_sim_init", "adacpp.ocean_sky", "adacpp.ocean_sky_bind",
+    "adacpp.particles", "adacpp.pick", "adacpp.pick_corner", "adacpp.pick_corner_double", "adacpp.pick_corner_single",
+    "adacpp.pick_depth", "adacpp.pick_double", "adacpp.pick_edge", "adacpp.pick_frame", "adacpp.pick_id",
+    "adacpp.pick_points", "adacpp.pick_pos", "adacpp.pick_readback", "adacpp.pick_single", "adacpp.pipe",
+    "adacpp.post", "adacpp.post_dummy", "adacpp.post_layout", "adacpp.post_pass", "adacpp.quads_nearest",
+    "adacpp.readback", "adacpp.shadow_bind", "adacpp.top_double", "adacpp.top_lines_blend", "adacpp.top_points",
+    "adacpp.top_wide_blend", "adacpp.tri_blend_cull_back", "adacpp.tri_blend_cull_front",
+    "adacpp.tri_blend_inner_back", "adacpp.tri_blend_inner_front", "adacpp.tri_double_back",
+    "adacpp.tri_double_front", "hzb_init_ss", "late_lines", "late_tris",
+]
+entries = [
+    "cs_brdf", "cs_irradiance", "cs_prefilter", "fs_composite", "fs_down", "fs_pick", "fs_pick_corner",
+    "fs_prefilter", "fs_shadow_cut", "fs_up", "vs_full", "vs_shadow_cut", "vs_tri_corners", "vs_tri_pick",
+    "vs_wide_pick",
+]
