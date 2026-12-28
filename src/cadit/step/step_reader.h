@@ -1547,7 +1547,8 @@ private:
         auto ex = std::make_shared<ng::ExtrusionN>();
         ex->profile = prof;
         ex->frame = in->args[2].is_ref() ? placement(in->args[2].i) : ng::Frame{};
-        ex->direction = in->args[3].is_ref() ? point(in->args[3].i) : ng::Vec3{0, 0, 1}; // DIRECTION via point()
+        if (in->args[3].is_ref())
+            ex->direction = ng::pointing_along(point(in->args[3].i)); // DIRECTION via point()
         ex->depth = in->args[4].as_double();
         return ex;
     }

@@ -577,7 +577,7 @@ private:
             cps.push_back(pt(out, p));
         std::vector<double> knots;
         std::vector<int> mults;
-        compact_knots(c.U, knots, mults);
+        compact_knots(ngeom::complete_knots(c.U, c.ctrl.size(), c.degree), knots, mults);
         std::string common = std::to_string(c.degree) + "," + refs(cps) + ",.UNSPECIFIED.," + ifc_bool(c.closed) +
                              ",.F.," + ilist(mults) + "," + rlist(knots) + ",.UNSPECIFIED.";
         if (!c.weights.empty())
@@ -689,8 +689,8 @@ private:
         grid += ")";
         std::vector<double> uk, vk;
         std::vector<int> um, vm;
-        compact_knots(s.Uu, uk, um);
-        compact_knots(s.Uv, vk, vm);
+        compact_knots(ngeom::complete_knots(s.Uu, s.nu, s.u_degree), uk, um);
+        compact_knots(ngeom::complete_knots(s.Uv, s.nv, s.v_degree), vk, vm);
         std::string common = std::to_string(s.u_degree) + "," + std::to_string(s.v_degree) + "," + grid +
                              ",.UNSPECIFIED.," + ifc_bool(s.u_closed) + "," + ifc_bool(s.v_closed) + ",.F.," +
                              ilist(um) + "," + ilist(vm) + "," + rlist(uk) + "," + rlist(vk) + ",.UNSPECIFIED.";

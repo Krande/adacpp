@@ -135,10 +135,18 @@ private:
             return nothing(in, 7, 10);
         if (is(in, "IFCTSHAPEPROFILEDEF"))
             return nothing(in, 7, 12);
+        if (is(in, "IFCRECTANGLEHOLLOWPROFILEDEF"))
+            return nothing(in, 6, 8);
         if (is(in, "IFCDERIVEDPROFILEDEF"))
             return straight_profile(ref(in, 2), depth + 1);
         if (is(in, "IFCARBITRARYCLOSEDPROFILEDEF"))
             return straight_curve(ref(in, 2));
+        if (is(in, "IFCARBITRARYPROFILEDEFWITHVOIDS")) {
+            bool all = straight_curve(ref(in, 2));
+            for (const long hole : refs(in, 3))
+                all = all && straight_curve(hole);
+            return all;
+        }
         return false;
     }
     bool straight_curve(long id, int depth = 0) {

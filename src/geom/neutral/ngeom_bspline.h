@@ -71,6 +71,7 @@ inline HPoint deboor_inplace(int p, int span, double u, const std::vector<double
             double a = den > 1e-300 ? (u - U[span - p + j]) / den : 0.0;
             d[j] = mix(d[j - 1], d[j], a);
         }
+    // NOLINTNEXTLINE(clang-analyzer-security.ArrayBound): p is no less than 0, the readers refuse such a degree
     return d[p];
 }
 
@@ -275,6 +276,15 @@ struct BSplineCurve : Curve {
         return m < 1 ? 1 : m;
     }
 };
+
+// The knots of `n` control points as a file has to state them, n + degree + 1. The evaluator looks at fewer, so that a
+// curve read without its last knot, or with some more, has the wrong number (see valid_bspline_direction); a CAD kernel
+// that is given that many reads another curve. A curve whose degree its points can't carry stays as it is.
+inline std::vector<double> complete_knots(std::vector<double> U, size_t n, int degree) {
+    if (degree >= 1 && n > static_cast<size_t>(degree) && U.size() >= n + degree)
+        U.resize(n + degree + 1, U.back());
+    return U;
+}
 
 // The curve a file describes, or null when its numbers don't fit together (see valid_bspline_direction).
 // `weights` is null for a curve that isn't rational. Those beyond the control points belong to none and are
