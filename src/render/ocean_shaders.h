@@ -2043,6 +2043,15 @@ fn add(b: Burst) {
   if (i < {{BURSTS}}u) { bursts[i] = b; } else { atomicSub(&args.bursts, 1u); }
 }
 
+// Whether the steel at a point, a wall or a brace, is also there in another of the crests' slices.
+fn goes_on(own: u32, level: f32) -> bool {
+  for (var i = 0u; i < min(points.count, {{POINTS}}u); i++) {
+    if (abs(points.out[i].w - level) < 0.5 * S.sea.w && abs(points.out[i].z - points.out[own].z) < 0.5 &&
+        distance(points.at[i].xy, points.at[own].xy) < 5.0) { return true; }
+  }
+  return false;
+}
+
 const LOOKS: i32 = {{LOOKS}};
 const ASIDE: i32 = 3; // a hit is the hardest of so many looks before and after it
 @compute @workgroup_size(8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -2064,10 +2073,20 @@ const ASIDE: i32 = 3; // a hit is the hardest of so many looks before and after 
     let age = hit_age - 0.3 * rand01(seed + 6u); // not all along a wall at the same moment
     if (age <= 0.0) { continue; }
     // The slice that is nearest to the crest that comes right after, which is about as high as what is felt, has the
-    // points for it.
-    let level = points.out[id.x].w / S.sea.w;
-    let nearest = clamp(round(felt[i] / S.sea.w - 0.6), 0.0, 2.0) + 0.6;
-    if (abs(level - nearest) > 0.3) { continue; }
+    // points for it, or for what ends below that the highest one it is in.
+    let level = points.out[id.x].w;
+    let nearest = (clamp(round(felt[i] / S.sea.w - 0.6), 0.0, 2.0) + 0.6) * S.sea.w;
+    var used = level < nearest + 0.3 * S.sea.w;
+    for (var above = level + S.sea.w; used && above < nearest + 0.3 * S.sea.w; above += S.sea.w) {
+      used = !goes_on(id.x, above);
+    }
+    if (!used) { continue; }
+    // A deck's side has nothing below it: the waves go through under it, and only the top of one that is high enough
+    // hits it.
+    var hung = 1.0;
+    if (level > S.sea.w && points.out[id.x].z > 0.5 && !goes_on(id.x, level - S.sea.w)) {
+      hung = smoothstep(0.0, 0.3, (felt[i] - level) / hs) * 0.6;
+    }
     let crest = water(xy, age).x;
     let hit = smoothstep(0.33, 1.1, felt[i] / (0.5 * hs) + 0.25 * (rand01(seed) - 0.5));
     // How high it goes: a wide wall that faces the waves sends the whole of one up, it goes round a slender tube and
@@ -2077,7 +2096,7 @@ const ASIDE: i32 = 3; // a hit is the hardest of so many looks before and after 
     let faces = clamp(-dot(out, S.sea.xy), 0.0, 1.0);
     let broad = points.out[id.x].z;
     let square = mix(1.0, smoothstep(0.25, 0.9, faces), broad);
-    let high = hit * hs * mix(0.24, 1.2, broad) * mix(0.3, 1.0, faces) * mix(0.15, 1.0, square) * (0.8 + 0.4 * rand01(seed + 1u)) * smoothstep(1.2, 6.0, hs);
+    let high = hit * hs * mix(0.24, 1.2, broad) * mix(0.3, 1.0, faces) * mix(0.15, 1.0, square) * (0.8 + 0.4 * rand01(seed + 1u)) * smoothstep(1.2, 6.0, hs) * hung;
     if (high < 0.5) { continue; }
     // Along a wall each runs into the next one; a brace's is as wide as the brace.
     let wide = mix(0.5 * p.z + 0.2, 0.7 * p.z + 0.4, broad);
