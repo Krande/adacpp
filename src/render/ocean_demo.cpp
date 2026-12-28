@@ -154,7 +154,7 @@ void build_jacket(Renderer &r) {
     add(r, tube({7.0f, -7.0f, 19.5f}, {16.0f, -14.0f, 26.0f}, 0.35f), yellow, 0.2f, 0.45f);
 }
 
-// A floating platform: two pontoons 18 m down, four columns, two braces and a deck.
+// A floating platform: two pontoons 18 m down, four columns, braces under water and up through it, and a deck.
 void build_semi(Renderer &r) {
     const std::array<float, 4> yellow{0.75f, 0.6f, 0.08f, 1}, grey{0.55f, 0.55f, 0.58f, 1};
     const std::array<float, 4> white{0.72f, 0.73f, 0.74f, 1}, red{0.6f, 0.08f, 0.05f, 1};
@@ -165,6 +165,9 @@ void build_semi(Renderer &r) {
     }
     for (float x : {-22.0f, 22.0f})
         add(r, tube({x, -22.0f, -8.0f}, {x, 22.0f, -8.0f}, 1.0f), yellow, 0.2f, 0.45f, 1);
+    for (float y : {-22.0f, 22.0f})
+        for (float side : {-1.0f, 1.0f})
+            add(r, tube({side * 18.0f, y, -8.0f}, {side * 2.0f, y, 16.0f}, 0.8f), yellow, 0.2f, 0.45f, 1);
     add(r, box(-29.0f, -29.0f, 16.0f, 29.0f, 29.0f, 20.0f), grey, 0.1f, 0.6f, 1);
     add(r, box(-24.0f, -14.0f, 20.0f, 2.0f, 20.0f, 32.0f), white, 0.0f, 0.8f, 1);
     add(r, tube({18.0f, -20.0f, 20.0f}, {18.0f, -20.0f, 34.0f}, 1.2f), yellow, 0.2f, 0.45f, 1);
@@ -367,6 +370,9 @@ int main(int argc, char **argv) {
         // From where the waves come from.
         {"spray-hit-a", {-62.0f, -66.0f, 15.0f}, {-8.0f, -8.0f, 7.0f}, 45, storm, grey_sky, 9.4, true},
         {"spray-hit-b", {-62.0f, -66.0f, 15.0f}, {-8.0f, -8.0f, 7.0f}, 45, storm, grey_sky, 10.8, true},
+        // At slender braces, from both sides.
+        {"spray-brace-a", {-30.0f, -56.0f, 9.0f}, {-2.0f, -20.0f, 4.0f}, 45, storm, grey_sky, 9.0, true},
+        {"spray-brace-b", {30.0f, 62.0f, 10.0f}, {0.0f, 20.0f, 4.0f}, 45, storm, grey_sky, 11.0, true},
         {"boat-nobed", boat, boat_at, 50, [](OceanDesc &o) { o.seabed = false; }},
         // The foam where the waves break on the legs: close, from above and in a rough sea, and without it.
         {"foam-leg", leg, leg_at, 50, [](OceanDesc &o) { o.quality = OceanQuality::High; }},

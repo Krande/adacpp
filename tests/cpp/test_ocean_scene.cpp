@@ -1030,8 +1030,10 @@ void test_spray_in_a_storm(NativeDevice &dev) {
     OceanDesc ocean;
     ocean.enabled = true;
     ocean.shadows = ocean.reflections = ocean.seabed = false;
+    float towards = 1.5708f; // onto the plates
     auto image = [&](float foam, double time) {
         ocean.structure_foam = foam;
+        ocean.wind_direction = ocean.swell_direction = towards;
         s.r.set_ocean(ocean);
         s.r.set_time(time);
         s.draw();
@@ -1059,12 +1061,21 @@ void test_spray_in_a_storm(NativeDevice &dev) {
     const auto then = image(1.0f, 21.7);
     image(1.0f, 90.0);
     CHECK(image(1.0f, 21.7) == then);
+    towards = 0.8f;
+    const size_t askew = flying();
+    towards = 0.0f;
+    const size_t edge = flying();
+    towards = 1.5708f;
     lift(18);
     const size_t clear = flying();
-    std::fprintf(stderr,
-                 "pixels with spray over the horizon: %zu in a storm, %zu in a moderate sea, %zu clear of the water\n",
-                 storm, moderate, clear);
+    std::fprintf(
+        stderr,
+        "pixels with spray over the horizon: %zu in a storm, %zu when it comes askew, %zu at the plates' edges, "
+        "%zu in a moderate sea, %zu clear of the water\n",
+        storm, askew, edge, moderate, clear);
     CHECK(storm > 30);
+    CHECK(askew > 30);
+    CHECK(edge < askew);
     CHECK(moderate == 0);
     CHECK(clear == 0);
 }

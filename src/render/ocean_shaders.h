@@ -1093,21 +1093,24 @@ fn grain(p: vec3<f32>) -> vec4<f32> { return textureSampleLevel(noise, sampR, p,
 fn jet(b: Burst, q: vec3<f32>, fine: bool) -> f32 {
   let seed = b.axis.z;
   let old = b.axis.w;
-  let x = q.x * b.size.x + seed * 90.0; // metres
+  let fine_as = clamp(3.0 / b.size.x, 1.0, 3.0); // a small one is not one lump of what tears a large one up
+  let x = q.x * b.size.x * fine_as + seed * 90.0; // metres
   let top = (0.5 + 0.8 * grain(vec3<f32>(x * 0.055, seed * 3.0, 0.2)).r) * (1.0 - 0.45 * q.x * q.x);
   let z = max(q.z, 0.0);
   let wide = 0.2 + 0.25 * z + 0.45 * exp(-7.0 * z);
-  let rim = min((top - z) / 0.4, min(1.0 - abs(q.y - 0.4 * z * z) / wide, (1.15 - abs(q.x)) / 0.45));
+  let rim = min((top - z) / 0.4, min(1.0 - abs(q.y - 0.4 * z * z) / wide, (1.15 - abs(q.x) * (1.0 + 0.2 * z)) / 0.45));
   if (!fine) { return smoothstep(0.0, 0.5, rim); }
   if (rim < -0.8) { return 0.0; }
   let bend = grain(vec3<f32>(x * 0.04, seed, z * 0.5)).ra - 0.5;
-  let y = q.y * b.size.y + 2.5 * bend.y;
+  let y = q.y * b.size.y * fine_as + 2.5 * bend.y;
   let u = x + 3.5 * bend.x;
   let strands = grain(vec3<f32>(u * 0.13, y * 0.13 + seed, z * 0.45)).g;
   let drops = grain(vec3<f32>(u * 0.3, y * 0.3, z * 1.4 + seed)).b;
   let torn = clamp(0.35 + 0.5 * z + 0.6 * old, 0.0, 1.3);
   let body = rim + (strands - 0.5) * (0.7 + 1.5 * torn) + (drops - 0.5) * (0.3 + 1.2 * torn);
-  return smoothstep(0.05, 1.0, body) * mix(1.0, 0.1 + 0.9 * drops, min(torn, 1.0)) * (1.0 - 0.5 * min(z, 1.0));
+  // Once nothing follows from below, it frays there too.
+  let foot = mix(1.0, smoothstep(0.0, 0.45, z + 0.6 * (strands - 0.5)), smoothstep(0.1, 0.4, old));
+  return smoothstep(0.05, 1.0, body) * mix(1.0, 0.1 + 0.9 * drops, min(torn, 1.0)) * (1.0 - 0.5 * min(z, 1.0)) * foot;
 }
 fn mist(q: vec3<f32>, seed: f32, old: f32, fine: bool) -> f32 {
   let c = (q - vec3<f32>(0.0, 0.1, 0.45)) * vec3<f32>(0.95, 0.95, 1.15);
@@ -1909,7 +1912,7 @@ inline constexpr const char *kOceanSprayFindWGSL = R"WGSL(
 struct Points {
   count: atomic<u32>,
   at: array<vec4<f32>, {{POINTS}}>, // xy: metres from the slice's corner, z: how long it is, w: how solid what is there is
-  out: array<vec4<f32>, {{POINTS}}>, // xy: the way the wall faces there
+  out: array<vec4<f32>, {{POINTS}}>, // xy: the way the wall faces there, z: 1 a broad wall .. 0 a slender brace
 };
 @group(0) @binding(3) var<storage, read_write> points: Points;
 
@@ -1925,12 +1928,15 @@ fn steel(q: vec2<i32>) -> bool {
   let away = vec2<i32>(round(back * 2.0));
   var n = 0.0;
   var sum = vec2<f32>(0.0);
+  var sq = vec3<f32>(0.0); // xx, xy, yy, from the middle of the square
   for (var j = 0; j < cell; j++) {
     for (var i = 0; i < cell; i++) {
       let q = vec2<i32>(id.xy) * cell + vec2<i32>(i, j);
       if (steel(q) && !steel(q + away) && !steel(q + 2 * away) && full_at(vec2<f32>(q + 3 * away)) < 0.9) {
         n += 1.0;
         sum += vec2<f32>(q) + 0.5;
+        let c = vec2<f32>(vec2<i32>(i, j)) + 0.5 - 0.5 * f32(cell);
+        sq += vec3<f32>(c.x * c.x, c.x * c.y, c.y * c.y);
       }
     }
   }
@@ -1945,18 +1951,36 @@ fn steel(q: vec2<i32>) -> bool {
     solid += full_at(at + (vec2<f32>(cos(a), sin(a)) * r * 4.0 - back * 2.0) / P.x) * (1.0 - r * r) / 32.0;
   }
   solid = min(solid * 1.2, 1.0);
-  var out = back * 0.5;
+  // The wall faces away from what is full. Where nothing is, at a plate alone, across the way its outline runs here.
+  var out = vec2<f32>(0.0);
   for (var i = 0; i < 64; i++) {
     let r = sqrt((f32(i) + 0.5) / 64.0);
     let a = f32(i) * 2.399963;
     let o = vec2<f32>(cos(a), sin(a)) * r;
-    if (!steel(vec2<i32>(floor(at + o * max(1.5 / P.x, 2.0))))) { out += o; }
+    out += o * (1.0 - full_at(at + o * max(1.5 / P.x, 6.0)));
   }
-  out = normalize(out);
+  let mid = at - vec2<f32>(vec2<i32>(id.xy) * cell) - 0.5 * f32(cell);
+  let v = sq / n - vec3<f32>(mid.x * mid.x, mid.x * mid.y, mid.y * mid.y);
+  let turn = 0.5 * atan2(2.0 * v.y, v.x - v.z);
+  let across = vec2<f32>(-sin(turn), cos(turn));
+  if (length(out) < 5.0 && max(v.x, v.z) > 4.0) { out += 10.0 * across * select(-1.0, 1.0, dot(across, back) >= 0.0); }
+  out = normalize(out + back * 0.5);
+  // How far the wall runs on to both sides, of 4 m: a plate is broad too, though there is nothing behind it.
+  var run = 0.0;
+  for (var side = -1.0; side < 2.0; side += 2.0) {
+    for (var i = 1; i <= 8; i++) {
+      let next = at + vec2<f32>(out.y, -out.x) * side * 0.5 * f32(i) / P.x;
+      var on = false;
+      for (var d = -2; d <= 2; d++) { on = on || steel(vec2<i32>(floor(next + out * f32(d)))); }
+      if (!on) { break; }
+      run += 1.0 / 16.0;
+    }
+  }
+  let broad = max(smoothstep(0.1, 0.6, solid), smoothstep(0.3, 0.7, run));
   // The outline is two texels deep here, seen along the waves.
   let long = min(0.5 * n / max(dot(out, back), 0.35), 1.4 * f32(cell)) * P.x;
   points.at[slot] = vec4<f32>(vec2<f32>(at.x, size - at.y) * P.x, long, solid);
-  points.out[slot] = vec4<f32>(out.x, -out.y, 0.0, 0.0);
+  points.out[slot] = vec4<f32>(out.x, -out.y, broad, 0.0);
 }
 )WGSL";
 
@@ -2026,14 +2050,16 @@ const ASIDE: i32 = 3; // a hit is the hardest of so many looks before and after 
     let out = points.out[id.x].xy;
     let along = vec2<f32>(out.y, -out.x);
     let faces = clamp(-dot(out, S.sea.xy), 0.0, 1.0);
-    let high = hit * hs * mix(0.6, 1.2, p.w) * mix(0.45, 1.0, faces) * (0.8 + 0.4 * rand01(seed + 1u)) * smoothstep(1.2, 6.0, hs);
+    let broad = points.out[id.x].z;
+    let high = hit * hs * mix(0.24, 1.2, broad) * mix(0.45, 1.0, faces) * (0.8 + 0.4 * rand01(seed + 1u)) * smoothstep(1.2, 6.0, hs);
     if (high < 0.5) { continue; }
-    let wide = 0.7 * p.z + 0.4;
+    // Along a wall each runs into the next one; a brace's is as wide as the brace.
+    let wide = mix(0.5 * p.z + 0.2, 0.7 * p.z + 0.4, broad);
     let slide = along * dot(along, S.sea.xy) * 0.35 * sqrt(2.0 * G * high);
     // From the top of what piles up there, about as pile_at() of kOceanCommonWGSL has it.
     let crest = water(xy, age).x;
     let start = vec3<f32>(xy, S.place.z + crest + 0.8 * p.w * faces * max(crest + 0.3 * hs, 0.0) - 0.5);
-    let strength = S.place.w * smoothstep(0.0, 0.25, hit);
+    let strength = S.place.w * smoothstep(0.0, 0.25, hit) * mix(0.18, 1.0, broad);
 
     // The jet: thrown up hard, held back a little by the air, and it falls again.
     let slow = 1.7; // s until the air has stopped it
