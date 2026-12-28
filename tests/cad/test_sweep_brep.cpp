@@ -94,10 +94,10 @@ static double off_surface(const SweepBrep &s, const SweepBrep::Face &f, const Ve
             const Vec3 d = edge_point(s, s.edges[f.swept], t) - p;
             return (d - u * u.dot(d)).norm();
         };
-        int near = 0;
+        int nearest_step = 0;
         for (int i = 1; i <= 32; ++i)
-            near = off(i / 32.0) < off(near / 32.0) ? i : near;
-        double a = std::max(0, near - 1) / 32.0, b = std::min(32, near + 1) / 32.0;
+            nearest_step = off(i / 32.0) < off(nearest_step / 32.0) ? i : nearest_step;
+        double a = std::max(0, nearest_step - 1) / 32.0, b = std::min(32, nearest_step + 1) / 32.0;
         for (int i = 0; i < 50; ++i) {
             const double m = a + (b - a) / 3, n = b - (b - a) / 3;
             if (off(m) < off(n))

@@ -398,13 +398,13 @@ struct Span { // a side, or a part of one
         }
         if (!curve || curve->spline)
             return;
-        const double u = curve->p.dot(n), v = curve->q.dot(n), far = std::hypot(u, v), at = std::atan2(v, u);
+        const double u = curve->p.dot(n), v = curve->q.dot(n), amplitude = std::hypot(u, v), at = std::atan2(v, u);
         const double first = std::ceil((std::min(t0, t1) - at) / ngeom::PI);
         for (int i = 0; i < 3; ++i) { // no more within a full turn
             const double k = first + i;
             if (!(at + k * ngeom::PI <= std::max(t0, t1)))
                 break;
-            const double d = curve->centre.dot(n) + (std::fmod(k, 2) == 0 ? far : -far);
+            const double d = curve->centre.dot(n) + (std::fmod(k, 2) == 0 ? amplitude : -amplitude);
             least = std::min(least, d);
             most = std::max(most, d);
         }
