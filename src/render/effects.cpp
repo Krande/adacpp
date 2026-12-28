@@ -46,6 +46,8 @@ AppearanceDesc sanitize_appearance(const AppearanceDesc &desc) {
     fix(out.jitter_strength, 0.0f, 1.0f, defaults.jitter_strength);
     fix(out.weathering_strength, 0.0f, 1.0f, defaults.weathering_strength);
     fix(out.orange_peel_strength, 0.0f, 1.0f, defaults.orange_peel_strength);
+    fix(out.cloud_cover, 0.0f, 1.0f, defaults.cloud_cover);
+    fix(out.cloud_cover_high, 0.0f, 1.0f, defaults.cloud_cover_high);
     if (!std::isfinite(out.waterline_z))
         out.waterline_z = defaults.waterline_z;
     fix(out.sun_elevation, -1.5f, 1.5f, defaults.sun_elevation); // never quite the pole either way
