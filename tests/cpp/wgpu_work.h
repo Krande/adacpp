@@ -1,7 +1,8 @@
 // Counts what the renderer draws and how much memory it holds on the GPU, from outside: the draw calls, by the label of
 // the pipeline they are made with, and the bytes of the buffers and textures alive. Like wgpu_calls.h it wraps the
 // calls at link time (the linker's --wrap, see render_frame.cmake), but it only counts, with no text and no look at the
-// data, so that it can stay in while frames are timed. Include it in one source file only, and not beside wgpu_calls.h.
+// data, so that it can stay in while frames are timed; what an indirect draw
+// was given is left for the caller to read. Include it in one source file only, and not beside wgpu_calls.h.
 // Without ADACPP_TEST_WGPU_WORK (a linker that cannot wrap) it counts nothing: see kCounted.
 #pragma once
 
@@ -9,6 +10,8 @@
 #include <cstdint>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <webgpu.h>
 
@@ -17,14 +20,18 @@ namespace wgpu_work {
 struct Work {
     uint32_t draws = 0;         // of every kind
     uint32_t line_draws = 0;    // of them, the feature edges'
-    uint64_t line_vertices = 0; // of the feature edges drawn directly; an indirect draw's are only known to the GPU
+    uint64_t line_vertices = 0; // of the feature edges drawn directly; an indirect draw's are in `line_args`
 };
 
 inline Work now;                                        // since the caller last cleared it
 inline int64_t live_bytes = 0;                          // buffers and textures, by their descriptors
 inline std::unordered_map<const void *, int64_t> bytes; // of each of them
 inline std::unordered_map<const void *, bool> edges;    // the pipelines, and whether they draw feature edges
-inline bool drawing_edges = false;                      // the pipeline set last does
+// While `keep_args` is set: the buffer and the offset of the arguments of each indirect draw of feature edges, for the
+// caller to read once the frame is done. The buffers can be copied from: see the wrapped wgpuDeviceCreateBuffer.
+inline bool keep_args = false;
+inline std::vector<std::pair<WGPUBuffer, uint64_t>> line_args;
+inline bool drawing_edges = false; // the pipeline set last does
 
 inline void add(const void *handle, int64_t size) {
     bytes[handle] = size;
@@ -71,7 +78,10 @@ constexpr bool kCounted = false;
 extern "C" {
 WGPUBuffer __real_wgpuDeviceCreateBuffer(WGPUDevice device, const WGPUBufferDescriptor *d);
 WGPUBuffer __wrap_wgpuDeviceCreateBuffer(WGPUDevice device, const WGPUBufferDescriptor *d) {
-    const WGPUBuffer buffer = __real_wgpuDeviceCreateBuffer(device, d);
+    WGPUBufferDescriptor readable = *d;
+    if (d->usage & WGPUBufferUsage_Indirect)
+        readable.usage |= WGPUBufferUsage_CopySrc;
+    const WGPUBuffer buffer = __real_wgpuDeviceCreateBuffer(device, &readable);
     wgpu_work::add(buffer, int64_t(d->size));
     return buffer;
 }
@@ -125,6 +135,8 @@ void __wrap_wgpuRenderPassEncoderDrawIndexed(WGPURenderPassEncoder pass, uint32_
 void __real_wgpuRenderPassEncoderDrawIndirect(WGPURenderPassEncoder pass, WGPUBuffer args, uint64_t at);
 void __wrap_wgpuRenderPassEncoderDrawIndirect(WGPURenderPassEncoder pass, WGPUBuffer args, uint64_t at) {
     wgpu_work::drew(0);
+    if (wgpu_work::keep_args && wgpu_work::drawing_edges)
+        wgpu_work::line_args.emplace_back(args, at);
     __real_wgpuRenderPassEncoderDrawIndirect(pass, args, at);
 }
 }
