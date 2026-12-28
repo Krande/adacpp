@@ -770,6 +770,38 @@ Mat4 scaled(float sx, float sy, float tx = 0, float ty = 0, float tz = 0) {
     return {sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, 1, 0, tx, ty, tz, 1};
 }
 
+// A GLB found damaged when part of it is in the renderer already: what was added goes again. (What a damaged GLB is
+// told, and all that needs no device: test_glb_damaged.cpp.)
+void test_refused_glb(NativeDevice &dev) {
+    // Two copies of a square with so many vertices that the second one sends the first to the renderer; then a
+    // triangle with an index past them.
+    const uint32_t vertices = 1'100'000;
+    std::vector<float> positions(size_t(vertices) * 3, 0.0f);
+    const float square[] = {-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0};
+    std::copy(std::begin(square), std::end(square), positions.begin());
+    for (const bool damaged : {true, false}) {
+        GlbBuilder b;
+        b.floats(positions, "VEC3", 3);
+        b.indices({0, 1, 2, 0, 2, 3});
+        b.indices({0, 1, damaged ? vertices : 2});
+        const Bytes glb = b.finish(R"("scene":0,"scenes":[{"nodes":[0,1,2]}],
+            "nodes":[{"mesh":0},{"mesh":0},{"mesh":1}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]},
+                      {"primitives":[{"attributes":{"POSITION":0},"indices":2}]}])");
+        Stage s(dev, -2, 2, -2, 2);
+        std::string error;
+        try {
+            load_glb_bytes(s.r, glb);
+        } catch (const std::runtime_error &e) {
+            error = e.what();
+        }
+        CHECK((error.find("node 2, mesh 1: an index (1100000)") != std::string::npos) == damaged);
+        CHECK((s.r.bounds() == std::array<float, 6>{}) == damaged);
+        s.draw();
+        CHECK((s.at(0.5f, 0.0f) == std::array<int, 4>{10, 20, 30, 255}) == damaged);
+    }
+}
+
 void test_quads(NativeDevice &dev) {
     Stage s(dev, -3, 3, -3, 3);
     // Top row first: red, green; then blue, white.
@@ -2598,23 +2630,44 @@ void test_cost(NativeDevice &dev) {
             }
             return best;
         };
-        s.draw();
-        frame_ms(); // warm
-        const double with = frame_ms();
-        InstanceDesc hidden = s.r.instance_desc(edges->instance);
+        const InstanceDesc shown = s.r.instance_desc(edges->instance);
+        InstanceDesc hidden = shown;
         hidden.flags |= kHidden;
-        s.r.set_instance(edges->instance, hidden);
-        s.draw();
-        const double without = frame_ms();
-        hidden.flags &= ~uint32_t(kHidden);
-        s.r.set_instance(edges->instance, hidden);
+        // Two frames after the switch that are not timed, then two that are.
+        auto run_ms = [&](const InstanceDesc &desc) {
+            s.r.set_instance(edges->instance, desc);
+            auto draw_two = [&] {
+                for (int f = 0; f < 2; ++f) {
+                    s.r.render(s.target.view(), Stage::kSize, Stage::kSize);
+                    dev.wait_idle();
+                }
+            };
+            draw_two();
+            const auto f0 = Clock::now();
+            draw_two();
+            return ms_since(f0) / 2;
+        };
+        // Runs with and without the edges take turns, so that whatever else the computer is doing meets both, and
+        // the best run of each counts. The first round warms up.
+        double with = 1e30, without = 1e30, lowest = 1e30, highest = 0;
+        for (int round = 0; round < 9; ++round) {
+            const double a = run_ms(shown), b = run_ms(hidden);
+            if (round == 0)
+                continue;
+            with = std::min(with, a);
+            without = std::min(without, b);
+            lowest = std::min(lowest, a / b);
+            highest = std::max(highest, a / b);
+        }
+        s.r.set_instance(edges->instance, shown);
         std::string name = dev.info().device + " " + dev.info().description;
         std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
         bool software = false;
         for (const char *word : {"llvmpipe", "lavapipe", "swiftshader", "softpipe", "warp", "basic render"})
             software |= name.find(word) != std::string::npos;
-        std::printf("cost: a frame takes %.2f ms with the edges, %.2f ms without (x%.2f)%s\n", with, without,
-                    with / without, software ? ", on a software adapter: not checked" : "");
+        std::printf(
+            "cost: a frame takes %.2f ms with the edges, %.2f ms without (x%.2f, single rounds x%.2f to x%.2f)%s\n",
+            with, without, with / without, lowest, highest, software ? ", on a software adapter: not checked" : "");
         if (!software)
             CHECK(with < without * 3.5); // about 2; over 5 with every edge a strip
         s.r.set_edge_lod(0);
@@ -4558,6 +4611,7 @@ int main() {
 #else
     std::printf("built without Draco: its test is skipped\n");
 #endif
+    run("test_refused_glb", [&] { test_refused_glb(*dev); });
     run("test_quads", [&] { test_quads(*dev); });
     run("test_depth_far", [&] { test_depth_far(*dev); });
     run("test_edges_on_faces", [&] { test_edges_on_faces(*dev); });

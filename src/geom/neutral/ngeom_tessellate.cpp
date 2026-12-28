@@ -2199,21 +2199,10 @@ bool surface_is_planar(const Surface &s) {
 }
 
 std::shared_ptr<PlaneSurface> fit_plane(const std::vector<Loop3> &loops) {
-    if (loops.empty() || loops[0].pts.size() < 3)
+    auto plane = loops.empty() ? nullptr : plane_of_polygon(loops[0].pts);
+    if (!plane)
         return nullptr;
-    const auto &outer = loops[0].pts;
-    Vec3 n{0, 0, 0}, c{0, 0, 0};
-    size_t m = outer.size();
-    for (size_t i = 0; i < m; ++i) {
-        Vec3 a = outer[i];
-        Vec3 b = outer[(i + 1) % m];
-        n = n + Vec3{(a.y - b.y) * (a.z + b.z), (a.z - b.z) * (a.x + b.x), (a.x - b.x) * (a.y + b.y)};
-        c = c + a;
-    }
-    if (n.norm() < 1e-12)
-        return nullptr;
-    n = n.normalized();
-    c = c * (1.0 / m);
+    const Vec3 c = plane->f.o, n = plane->f.z;
     double span = 0, dev = 0;
     for (const Loop3 &l : loops)
         for (const Vec3 &p : l.pts) {
@@ -2222,7 +2211,7 @@ std::shared_ptr<PlaneSurface> fit_plane(const std::vector<Loop3> &loops) {
         }
     if (dev > 1e-3 * std::max(span, 1e-9) + 1e-6)
         return nullptr;
-    return std::make_shared<PlaneSurface>(Frame::from_axis_ref(c, n, Vec3{1, 0, 0}));
+    return plane;
 }
 
 // ---- face mesher (face_to_mesh) -----------------------------------------------------
@@ -2838,7 +2827,7 @@ bool tessellate_face_impl(const FaceSurfaceN &face, const TessParams &tp, TessMe
         return false;
     Mesh mesh(outm);
     const Surface &surf = *face.surface;
-    bool same_sense = face.same_sense;
+    const bool same_sense = face.same_sense;
 
     std::vector<Loop3> loops3d = build_loops3d(face, tp);
     // A face WITH bounds whose loops all discretized to <3 points: chord-simplification of a
@@ -2862,20 +2851,8 @@ bool tessellate_face_impl(const FaceSurfaceN &face, const TessParams &tp, TessMe
         return false;
     }
 
-    // Placeholder-plane face (plain IfcFace / explicit face-set polygon): the declared surface is the
-    // z=0 identity plane, so fit the REAL plane from the 3D loop up front. Without this the 3D poly
-    // projects validly onto z=0 (face_to_mesh succeeds, so the on-failure re-fit below never runs) and
-    // the whole face-set collapses flat.
-    std::shared_ptr<PlaneSurface> refit;
-    if (face.fit_plane_from_loop) {
-        refit = fit_plane(loops3d);
-        if (refit)
-            same_sense = true; // fitted normal follows the loop winding
-    }
-    const Surface &use_surf = refit ? *refit : surf;
-
     auto cp = mesh.checkpoint();
-    const char *reason = face_to_mesh(use_surf, loops3d, tp, same_sense, mesh);
+    const char *reason = face_to_mesh(surf, loops3d, tp, same_sense, mesh);
     auto produced = [&]() { return mesh.checkpoint()[1] > cp[1]; };
     if (!reason && produced())
         return true;
@@ -2899,7 +2876,7 @@ bool tessellate_face_impl(const FaceSurfaceN &face, const TessParams &tp, TessMe
             if (fl.empty())
                 continue;
             auto cp2 = mesh.checkpoint();
-            if (!face_to_mesh(use_surf, fl, fine, same_sense, mesh) && mesh.checkpoint()[1] > cp2[1])
+            if (!face_to_mesh(surf, fl, fine, same_sense, mesh) && mesh.checkpoint()[1] > cp2[1])
                 return true;
             mesh.rollback(cp2);
         }
@@ -3098,6 +3075,103 @@ Tess2Out cap_triangulation(const std::vector<std::vector<Uv>> &loops_uv) {
     return run_tess2(loops_uv, 1.0, 1.0);
 }
 
+// Outward-facing triangles for a solid emitted by emit_tri from vertex `vbeg` on: each normal comes
+// from the winding, and the winding from the direction the profile's outline runs in (and from the
+// handedness of a sweep's frames), so a solid may come out inside-out as a whole (negative signed
+// volume, shaded dark). Turn every triangle round when it did.
+void turn_outward(Mesh &mesh, size_t vbeg) {
+    auto &pos = mesh.m.positions;
+    auto &nrm = mesh.m.normals;
+    const size_t vend = pos.size() / 3;
+    auto Pv = [&](size_t k) -> Vec3 { return {pos[3 * k], pos[3 * k + 1], pos[3 * k + 2]}; };
+    double sv = 0.0;
+    for (size_t k = vbeg; k + 2 < vend; k += 3)
+        sv += Pv(k).dot(Pv(k + 1).cross(Pv(k + 2)));
+    if (!(sv < 0.0))
+        return;
+    for (size_t k = vbeg; k + 2 < vend; k += 3) {
+        for (int c = 0; c < 3; ++c)
+            std::swap(pos[3 * (k + 1) + c], pos[3 * (k + 2) + c]);
+        for (int c = 0; c < 9; ++c)
+            nrm[3 * k + c] = -nrm[3 * k + c];
+    }
+}
+
+// The boundary loops of a revolved or swept profile, outline first: `uv` for the caps, `rings` for
+// the side walls.
+struct ProfileLoops {
+    std::vector<std::vector<Uv>> uv;
+    std::vector<std::vector<Vec3>> rings; // without the closing point; holes run against the outline
+};
+
+// The caps are wound like the outline (cap_triangulation), so a hole's wall meets them edge against
+// edge only when its ring runs the other way round than the outline's. Profiles come with their holes
+// in either direction, so that is settled here by area. The outline itself keeps its direction:
+// turn_outward turns the whole solid if that was the wrong one.
+ProfileLoops profile_loops(const FaceSurfaceN &profile, const TessParams &tp) {
+    ProfileLoops out;
+    std::vector<double> areas; // parallel to out.rings
+    for (const FaceBoundN &b : profile.bounds) {
+        if (!b.loop)
+            continue;
+        std::vector<Vec3> ring = b.loop->discretize(tp.deflection, tp.max_angle);
+        std::vector<Uv> uv;
+        uv.reserve(ring.size());
+        for (const Vec3 &p : ring)
+            uv.push_back({p.x, p.y});
+        const double area = poly_area(uv);
+        if (ring.size() > 1 && (ring.front() - ring.back()).norm() < 1e-12)
+            ring.pop_back();
+        // the outline is the loop round the others, wherever it stands in the list
+        const bool outline = areas.empty() || std::abs(area) > std::abs(areas.front());
+        if (uv.size() >= 3)
+            out.uv.insert(outline ? out.uv.begin() : out.uv.end(), std::move(uv));
+        // fewer than 3 points is no hole (the caps leave it out too)
+        if (outline || ring.size() >= 3) {
+            out.rings.insert(outline ? out.rings.begin() : out.rings.end(), std::move(ring));
+            areas.insert(outline ? areas.begin() : areas.end(), area);
+        }
+    }
+    for (size_t l = 1; l < out.rings.size(); ++l)
+        if ((areas[l] < 0.0) == (areas[0] < 0.0))
+            std::reverse(out.rings[l].begin(), out.rings[l].end());
+    return out;
+}
+
+// Room for the walls of every ring through `nst` stations and for two caps, flat-shaded, so that the
+// output does not move while it grows.
+void reserve_walls_and_caps(Mesh &mesh, const ProfileLoops &loops, size_t nst) {
+    size_t n = 0;
+    for (const std::vector<Vec3> &ring : loops.rings)
+        n += ring.size();
+    // two triangles per ring edge and span; a cap of n points and h holes has n + 2 * h - 2
+    const size_t verts = 3 * (2 * n * (nst - 1) + 2 * (n + 2 * loops.rings.size()));
+    mesh.m.positions.reserve(mesh.m.positions.size() + 3 * verts);
+    mesh.m.normals.reserve(mesh.m.normals.size() + 3 * verts);
+    mesh.m.indices.reserve(mesh.m.indices.size() + verts);
+}
+
+// Side walls of one profile ring carried through `nst` stations: at(j, p) is ring point p at station
+// j, and a quad joins each ring edge to itself at the next station.
+template <class At> void emit_walls(Mesh &mesh, const std::vector<Vec3> &ring, size_t nst, const At &at) {
+    const size_t n = ring.size();
+    if (n < 2)
+        return;
+    std::vector<Vec3> A(n), B(n);
+    for (size_t i = 0; i < n; ++i)
+        A[i] = at(0, ring[i]);
+    for (size_t j = 1; j < nst; ++j) {
+        for (size_t i = 0; i < n; ++i)
+            B[i] = at(j, ring[i]);
+        for (size_t i = 0; i < n; ++i) {
+            const size_t i2 = (i + 1) % n;
+            emit_tri(mesh, A[i], A[i2], B[i2]);
+            emit_tri(mesh, A[i], B[i2], B[i]);
+        }
+        A.swap(B);
+    }
+}
+
 // ExtrudedAreaSolid -> two caps (profile triangulated in local XY, with holes; cap_triangulation) +
 // a quad side band per boundary loop. Profile lives in the local XY plane (z=0); the position
 // frame F places the swept solid; d is the local sweep vector (direction * depth).
@@ -3151,30 +3225,10 @@ void tessellate_extrusion(const ExtrusionN &ex, const TessParams &tp, Mesh &mesh
         }
     }
 
-    // Outward-facing normals: emit_tri derives each normal from its winding, so if the profile
-    // loop's discretized orientation is CW the whole extrusion comes out inside-out (negative
-    // signed volume) and shades dark. Flip every triangle in this extrusion's range when that
-    // happens — same guard as tessellate_revolve, robust to the incoming loop orientation.
-    {
-        auto &pos = mesh.m.positions;
-        auto &nrm = mesh.m.normals;
-        const size_t vbeg = cp0[0] / 3, vend = pos.size() / 3;
-        auto Pv = [&](size_t k) -> Vec3 { return {pos[3 * k], pos[3 * k + 1], pos[3 * k + 2]}; };
-        double sv = 0.0;
-        for (size_t k = vbeg; k + 2 < vend; k += 3)
-            sv += Pv(k).dot(Pv(k + 1).cross(Pv(k + 2)));
-        if (sv < 0.0) {
-            for (size_t k = vbeg; k + 2 < vend; k += 3) {
-                for (int c = 0; c < 3; ++c)
-                    std::swap(pos[3 * (k + 1) + c], pos[3 * (k + 2) + c]);
-                for (int c = 0; c < 9; ++c)
-                    nrm[3 * k + c] = -nrm[3 * k + c];
-            }
-        }
-    }
+    turn_outward(mesh, cp0[0] / 3);
 }
 
-// RevolvedAreaSolid -> sweep the profile boundary ring around (axis_origin, axis_dir) by angle.
+// RevolvedAreaSolid -> sweep the profile boundary rings around (axis_origin, axis_dir) by angle.
 // Points on the axis trace nothing (their quads collapse), so a profile touching the axis (e.g.
 // a cone's apex/centre) closes correctly. Full revolutions need no end caps.
 void tessellate_revolve(const RevolveN &rv, const TessParams &tp, Mesh &mesh) {
@@ -3188,29 +3242,12 @@ void tessellate_revolve(const RevolveN &rv, const TessParams &tp, Mesh &mesh) {
     axd = axd.normalized();
     const double ang = (rv.angle != 0.0) ? rv.angle : TWO_PI;
 
-    std::vector<Vec3> ring;
-    std::vector<std::vector<Uv>> loops_uv; // all profile loops (outer + holes) for the end caps
-    for (const FaceBoundN &b : rv.profile->bounds) {
-        if (!b.loop)
-            continue;
-        std::vector<Vec3> r = b.loop->discretize(tp.deflection, tp.max_angle);
-        std::vector<Uv> uv;
-        uv.reserve(r.size());
-        for (const Vec3 &p : r)
-            uv.push_back({p.x, p.y});
-        if (uv.size() >= 3)
-            loops_uv.push_back(std::move(uv));
-        if (ring.empty())
-            ring = std::move(r); // outer loop drives the side walls
-    }
-    if (ring.size() > 1 && (ring.front() - ring.back()).norm() < 1e-12)
-        ring.pop_back();
-    const size_t n = ring.size();
-    if (n < 2)
+    const ProfileLoops loops = profile_loops(*rv.profile, tp);
+    if (loops.rings.empty() || loops.rings.front().size() < 2)
         return;
 
     double rmax = 0;
-    for (const Vec3 &p : ring) {
+    for (const Vec3 &p : loops.rings.front()) {
         Vec3 rel = p - axo;
         rmax = std::max(rmax, (rel - axd * axd.dot(rel)).norm());
     }
@@ -3218,35 +3255,24 @@ void tessellate_revolve(const RevolveN &rv, const TessParams &tp, Mesh &mesh) {
     double step = angle_step(rmax, defl, tp.max_angle);
     int nseg = std::max(3, (int) std::ceil(ang / std::max(step, 1e-6)));
 
-    std::vector<std::vector<Vec3>> R(nseg + 1, std::vector<Vec3>(n));
-    for (int j = 0; j <= nseg; ++j) {
-        double th = ang * (double) j / (double) nseg;
-        for (size_t i = 0; i < n; ++i) {
-            Vec3 pr = rotate_about(ring[i], axo, axd, th);
-            R[j][i] = F.to_world(pr.x, pr.y, pr.z);
-        }
-    }
     const auto cp0 = mesh.checkpoint(); // this revolve's triangle range starts here
-    for (int j = 0; j < nseg; ++j) {
-        const auto &A = R[j];
-        const auto &B = R[j + 1];
-        for (size_t i = 0; i < n; ++i) {
-            size_t i2 = (i + 1) % n;
-            emit_tri(mesh, A[i], A[i2], B[i2]);
-            emit_tri(mesh, A[i], B[i2], B[i]);
-        }
-    }
+    reserve_walls_and_caps(mesh, loops, (size_t) nseg + 1);
+    for (const std::vector<Vec3> &ring : loops.rings)
+        emit_walls(mesh, ring, (size_t) nseg + 1, [&](size_t j, const Vec3 &p) -> Vec3 {
+            Vec3 pr = rotate_about(p, axo, axd, ang * (double) j / (double) nseg);
+            return F.to_world(pr.x, pr.y, pr.z);
+        });
 
     // Partial revolution (angle < 2pi): cap the two open ends with the triangulated
     // profile at th=0 and th=ang, so a swept beam is a closed solid instead of an open
     // tube. A full turn (cylinder/cone) closes on itself and needs no caps. Mirrors
     // tessellate_sweep's start/end-cap handling (start reversed so its normal faces out).
-    if (ang < TWO_PI - 1e-6 && !loops_uv.empty()) {
+    if (ang < TWO_PI - 1e-6 && !loops.uv.empty()) {
         auto Pr = [&](double th, double u, double v) -> Vec3 {
             Vec3 pr = rotate_about({u, v, 0.0}, axo, axd, th);
             return F.to_world(pr.x, pr.y, pr.z);
         };
-        Tess2Out cap = cap_triangulation(loops_uv);
+        Tess2Out cap = cap_triangulation(loops.uv);
         if (cap.ok) {
             for (const Tri &t : cap.tris) {
                 const Uv &u0 = cap.verts[t[0]], &u1 = cap.verts[t[1]], &u2 = cap.verts[t[2]];
@@ -3256,27 +3282,7 @@ void tessellate_revolve(const RevolveN &rv, const TessParams &tp, Mesh &mesh) {
         }
     }
 
-    // Outward-facing normals: emit_tri derives each normal from its winding, so if the
-    // profile loop was CW the whole revolve comes out inside-out (negative signed volume)
-    // and shades dark. Flip every triangle in this revolve's range when that happens —
-    // handles walls + caps together regardless of the incoming loop orientation.
-    {
-        auto &pos = mesh.m.positions;
-        auto &nrm = mesh.m.normals;
-        const size_t vbeg = cp0[0] / 3, vend = pos.size() / 3;
-        auto Pv = [&](size_t k) -> Vec3 { return {pos[3 * k], pos[3 * k + 1], pos[3 * k + 2]}; };
-        double sv = 0.0;
-        for (size_t k = vbeg; k + 2 < vend; k += 3)
-            sv += Pv(k).dot(Pv(k + 1).cross(Pv(k + 2)));
-        if (sv < 0.0) {
-            for (size_t k = vbeg; k + 2 < vend; k += 3) {
-                for (int c = 0; c < 3; ++c)
-                    std::swap(pos[3 * (k + 1) + c], pos[3 * (k + 2) + c]);
-                for (int c = 0; c < 9; ++c)
-                    nrm[3 * k + c] = -nrm[3 * k + c];
-            }
-        }
-    }
+    turn_outward(mesh, cp0[0] / 3);
 }
 
 // FixedReferenceSweptAreaSolid -> sweep the profile along a precomputed field of per-station frames
@@ -3289,26 +3295,8 @@ void tessellate_sweep(const SweepN &sw, const TessParams &tp, Mesh &mesh) {
         return;
     const Frame &F = sw.frame;
 
-    // outer boundary ring (local UV) for the walls + all loops for the cap triangulation
-    std::vector<Vec3> ring;
-    std::vector<std::vector<Uv>> loops_uv;
-    for (const FaceBoundN &b : sw.profile->bounds) {
-        if (!b.loop)
-            continue;
-        std::vector<Vec3> r = b.loop->discretize(tp.deflection, tp.max_angle);
-        std::vector<Uv> uv;
-        uv.reserve(r.size());
-        for (const Vec3 &p : r)
-            uv.push_back({p.x, p.y});
-        if (uv.size() >= 3)
-            loops_uv.push_back(std::move(uv));
-        if (ring.empty())
-            ring = std::move(r); // outer loop drives the walls
-    }
-    if (ring.size() > 1 && (ring.front() - ring.back()).norm() < 1e-12)
-        ring.pop_back();
-    const size_t n = ring.size();
-    if (n < 2)
+    const ProfileLoops loops = profile_loops(*sw.profile, tp);
+    if (loops.rings.empty() || loops.rings.front().size() < 2)
         return;
 
     // profile (u,v) at station j -> world point
@@ -3317,17 +3305,18 @@ void tessellate_sweep(const SweepN &sw, const TessParams &tp, Mesh &mesh) {
         return F.to_world(local.x, local.y, local.z);
     };
 
-    for (size_t j = 0; j + 1 < ns; ++j) {
-        for (size_t i = 0; i < n; ++i) {
-            size_t i2 = (i + 1) % n;
-            Vec3 a = P(j, ring[i].x, ring[i].y), b = P(j, ring[i2].x, ring[i2].y);
-            Vec3 c = P(j + 1, ring[i2].x, ring[i2].y), d = P(j + 1, ring[i].x, ring[i].y);
-            emit_tri(mesh, a, b, c);
-            emit_tri(mesh, a, c, d);
-        }
-    }
+    const auto cp0 = mesh.checkpoint(); // this sweep's triangle range starts here
+    reserve_walls_and_caps(mesh, loops, ns);
+    for (const std::vector<Vec3> &ring : loops.rings)
+        emit_walls(mesh, ring, ns, [&](size_t j, const Vec3 &p) { return P(j, p.x, p.y); });
 
-    Tess2Out cap = cap_triangulation(loops_uv);
+    // A path whose last section is its first has no ends.
+    auto same = [](const Vec3 &a, const Vec3 &b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+    const bool closed = ns > 3 && same(sw.origin.front(), sw.origin.back()) &&
+                        same(sw.dir_x.front(), sw.dir_x.back()) && same(sw.dir_y.front(), sw.dir_y.back());
+    Tess2Out cap;
+    if (!closed)
+        cap = cap_triangulation(loops.uv);
     if (cap.ok) {
         for (const Tri &t : cap.tris) {
             const Uv &u0 = cap.verts[t[0]], &u1 = cap.verts[t[1]], &u2 = cap.verts[t[2]];
@@ -3337,6 +3326,7 @@ void tessellate_sweep(const SweepN &sw, const TessParams &tp, Mesh &mesh) {
             emit_tri(mesh, P(ns - 1, u0[0], u0[1]), P(ns - 1, u1[0], u1[1]), P(ns - 1, u2[0], u2[1]));
         }
     }
+    turn_outward(mesh, cp0[0] / 3);
 }
 
 // Sphere primitive -> a UV (lat/long) sphere. Segment counts follow the deflection (angle_step),

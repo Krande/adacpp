@@ -8,6 +8,17 @@ project(adacpp_render LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# For the tests that read damaged files: a read or write outside memory ends them, also where it does no harm.
+option(
+    ADACPP_RENDER_SANITIZE
+    "Build with the address and undefined-behaviour sanitizers (GCC and Clang)"
+    OFF
+)
+if(ADACPP_RENDER_SANITIZE)
+    add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
 set(ADACPP_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../..)
 set(MESHOPT_DIR ${ADACPP_ROOT}/third_party/meshoptimizer/src)
 file(GLOB MESHOPT_SOURCES ${MESHOPT_DIR}/*.cpp)
@@ -250,7 +261,7 @@ else()
         )
     endif()
 
-    # The camera controller has no GPU in it, so its test runs anywhere: ctest --test-dir <build dir>
+    # The cameras have no GPU in them, so their test runs anywhere: ctest --test-dir <build dir>
     # (pixi run -e render test-render). Skipped where the tests are not shipped with the sources.
     option(ADACPP_RENDER_TESTS "Build the renderer's tests" ON)
     set(ADACPP_RENDER_CAMERA_TEST
@@ -258,16 +269,48 @@ else()
     )
     if(ADACPP_RENDER_TESTS AND EXISTS ${ADACPP_RENDER_CAMERA_TEST})
         enable_testing()
-        add_executable(
+        add_executable(adacpp_render_camera_test ${ADACPP_RENDER_CAMERA_TEST})
+        target_link_libraries(
             adacpp_render_camera_test
-            ${ADACPP_RENDER_CAMERA_TEST}
-            camera_controller.cpp
+            PRIVATE adacpp_render_headless
         )
-        target_include_directories(
-            adacpp_render_camera_test
-            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
-        )
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(
+                adacpp_render_camera_test
+                PRIVATE dl pthread m
+            )
+            set_target_properties(
+                adacpp_render_camera_test
+                PROPERTIES BUILD_RPATH "$ENV{CONDA_PREFIX}/lib"
+            )
+        endif()
         add_test(NAME camera_controller COMMAND adacpp_render_camera_test)
+    endif()
+
+    # Damaged GLBs: made in memory and read as far as the upload, so no GPU either.
+    set(ADACPP_RENDER_GLB_TEST ${ADACPP_ROOT}/tests/cpp/test_glb_damaged.cpp)
+    if(ADACPP_RENDER_TESTS AND EXISTS ${ADACPP_RENDER_GLB_TEST})
+        enable_testing()
+        add_executable(adacpp_render_glb_test ${ADACPP_RENDER_GLB_TEST})
+        target_link_libraries(
+            adacpp_render_glb_test
+            PRIVATE adacpp_render_headless
+        )
+        if(ADACPP_RENDER_DRACO)
+            target_compile_definitions(
+                adacpp_render_glb_test
+                PRIVATE ADACPP_RENDER_DRACO
+            )
+        endif()
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(adacpp_render_glb_test PRIVATE dl pthread m)
+            set_target_properties(
+                adacpp_render_glb_test
+                PROPERTIES BUILD_RPATH "$ENV{CONDA_PREFIX}/lib"
+            )
+        endif()
+        add_test(NAME glb_damaged COMMAND adacpp_render_glb_test)
+        set_tests_properties(glb_damaged PROPERTIES TIMEOUT 300)
     endif()
 
     # The effects' CPU math (flicker, ramps, tone mapping, environment maps): no GPU either.
@@ -444,6 +487,7 @@ else()
         )
         add_test(NAME presentation_mode COMMAND adacpp_render_presentation_test)
         set_tests_properties(presentation_mode PROPERTIES SKIP_RETURN_CODE 77)
+        include(${ADACPP_ROOT}/tests/cpp/render_frame.cmake)
     endif()
 
     # adacpp._render, the Python module (nanobind). Its own small extension, so headless rendering does not

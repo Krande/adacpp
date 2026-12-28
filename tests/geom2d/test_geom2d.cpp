@@ -294,6 +294,58 @@ static void test_offset() {
     CHECK(parse_join("mitre") == Join::Miter, "mitre spelling");
 }
 
+// The offset is that of the region the polygons cover, however the region is cut into polygons.
+static void test_offset_of_several_polygons() {
+    const double d = 0.1;
+    const Polygons edge{box(0, 0, 1, 1), box(1, 0, 2, 1)};         // they share the edge x = 1
+    const Polygons overlap{box(0, 0, 1.1, 1), box(1, 0, 2, 1)};    // they overlap by d, less than 2 d
+    const Polygons corner{box(0, 0, 1, 1), box(1, 1, 2, 2)};       // they share the point (1,1)
+    const Polygons separate{box(0, 0, 1, 1), box(1.5, 0, 2.5, 1)}; // 0.5 apart, more than 2 d
+    const Polygons nested{box(0, 0, 2, 2), box(0, 0.5, 1, 1)};     // the second lies in the first, on its edge
+    // [0,3]^2 with the hole [1,2]^2, and polygons that fill the hole or its left half.
+    const Polygon frame{rect(0, 0, 3, 3), rect(1, 1, 2, 2)};
+    const Polygons filled{frame, box(1, 1, 2, 2)}, half_filled{frame, box(1, 1, 1.5, 2)};
+    const Polygon half_hole{rect(0, 0, 3, 3), {{1.5, 1}, {1.5, 2}, {2, 2}, {2, 1}}};
+
+    // Inwards. The corners of a rectangle stay sharp whatever the join.
+    for (Join j : {Join::Round, Join::Miter, Join::Square, Join::Bevel}) {
+        CHECK_SAME(offset(edge, -d, j), (Polygons{box(0.1, 0.1, 1.9, 0.9)}), "shared edge, inwards");
+        CHECK(near(total_area(offset(edge, -d, j)), 1.44), "shared edge, inwards: area 1.8 * 0.8");
+        CHECK_SAME(offset(overlap, -d, j), (Polygons{box(0.1, 0.1, 1.9, 0.9)}), "overlap, inwards");
+        CHECK_SAME(offset({edge[1], edge[0]}, -d, j), offset(edge, -d, j), "the order does not matter");
+        CHECK_SAME(offset(corner, -d, j), (Polygons{box(0.1, 0.1, 0.9, 0.9), box(1.1, 1.1, 1.9, 1.9)}),
+                   "shared point, inwards: two pieces");
+        CHECK_SAME(offset(separate, -d, j), (Polygons{box(0.1, 0.1, 0.9, 0.9), box(1.6, 0.1, 2.4, 0.9)}),
+                   "separate, inwards");
+        CHECK_SAME(offset(nested, -d, j), (Polygons{box(0.1, 0.1, 1.9, 1.9)}), "nested, inwards");
+        CHECK_SAME(offset(filled, -d, j), (Polygons{box(0.1, 0.1, 2.9, 2.9)}), "filled hole, inwards");
+        // The same outline as one polygon gives the same vertices, round joins included.
+        CHECK(offset(half_filled, -d, j) == offset({half_hole}, -d, j), "half filled hole, inwards");
+    }
+    // The hole that is left, [1.5,2]x[1,2], grows to [1.4,2.1]x[0.9,2.1].
+    CHECK_SAME(offset(half_filled, -d, Join::Miter),
+               (Polygons{{rect(0.1, 0.1, 2.9, 2.9), {{1.4, 0.9}, {1.4, 2.1}, {2.1, 2.1}, {2.1, 0.9}}}}),
+               "half filled hole, inwards, miter");
+    // An L of two boxes, [0,2]x[0,1] and [0,1]x[1,2]: every edge moves in by d.
+    CHECK_SAME(offset({box(0, 0, 2, 1), box(0, 1, 1, 2)}, -d, Join::Miter),
+               (Polygons{{{{0.1, 0.1}, {1.9, 0.1}, {1.9, 0.9}, {0.9, 0.9}, {0.9, 1.9}, {0.1, 1.9}}}}),
+               "part of an edge shared, inwards");
+
+    // Outwards, with mitred corners.
+    CHECK_SAME(offset(edge, d, Join::Miter), (Polygons{box(-0.1, -0.1, 2.1, 1.1)}), "shared edge, outwards");
+    CHECK(near(total_area(offset(edge, d, Join::Miter)), 2.64), "shared edge, outwards: area 2.2 * 1.2");
+    CHECK_SAME(offset(overlap, d, Join::Miter), (Polygons{box(-0.1, -0.1, 2.1, 1.1)}), "overlap, outwards");
+    CHECK_SAME(
+        offset(corner, d, Join::Miter),
+        (Polygons{
+            {{{-0.1, -0.1}, {1.1, -0.1}, {1.1, 0.9}, {2.1, 0.9}, {2.1, 2.1}, {0.9, 2.1}, {0.9, 1.1}, {-0.1, 1.1}}}}),
+        "shared point, outwards: one piece");
+    CHECK_SAME(offset(separate, d, Join::Miter), (Polygons{box(-0.1, -0.1, 1.1, 1.1), box(1.4, -0.1, 2.6, 1.1)}),
+               "separate, outwards");
+    CHECK_SAME(offset(nested, d, Join::Miter), (Polygons{box(-0.1, -0.1, 2.1, 2.1)}), "nested, outwards");
+    CHECK_SAME(offset(filled, d, Join::Miter), (Polygons{box(-0.1, -0.1, 3.1, 3.1)}), "filled hole, outwards");
+}
+
 // ---- simplify, area, orient, hull, point location ------------------------------------------------
 
 static void test_simplify() {
@@ -398,6 +450,22 @@ static void test_pole() {
     Pole z = pole_of_inaccessibility(Polygon{{{0, 0}, {1, 1}, {2, 2}}}, 1e-6);
     CHECK(z.radius == 0 && z.centre == (Point{0, 0}), "zero-area pole");
     CHECK(throws([] { pole_of_inaccessibility(box(0, 0, 1, 1), 0); }), "tolerance 0 throws");
+    // Points that are not finite, in the outline or in a hole, are named as this function's.
+    const auto message = [](const Polygon &p) {
+        try {
+            pole_of_inaccessibility(p, 1e-3);
+        } catch (const std::invalid_argument &e) {
+            return std::string(e.what());
+        }
+        return std::string("nothing thrown");
+    };
+    const std::string want = "geom2d: pole_of_inaccessibility point is not finite";
+    // (An infinite outline is tested in tests/py, in a process with a memory limit.)
+    CHECK(message(box(0, 0, NAN, 1)) == want, "pole, NaN in the outline: " + message(box(0, 0, NAN, 1)));
+    for (double bad : {double(NAN), double(INFINITY), -double(INFINITY)}) {
+        const Polygon p{rect(0, 0, 4, 4), {{1, 1}, {2, 1}, {2, bad}}};
+        CHECK(message(p) == want, "pole, a hole's point not finite: " + message(p));
+    }
 }
 
 int main() {
@@ -409,6 +477,7 @@ int main() {
     test_operand_overlaps();
     test_sliver_and_precision();
     test_offset();
+    test_offset_of_several_polygons();
     test_simplify();
     test_area_orient();
     test_convex_hull();

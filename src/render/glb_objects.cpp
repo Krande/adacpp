@@ -1,6 +1,10 @@
 #include "glb_objects.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <string>
+
+#include "glb_parse.h"
 
 namespace adacpp::render::detail {
 
@@ -38,7 +42,7 @@ int32_t ObjectTable::for_node(const tinygltf::Model &model, int node_index, int3
         const auto &node = model.nodes.at(node_index);
         GlbObject o;
         o.id = it->first;
-        o.name = !node.name.empty() || node.mesh < 0 ? node.name : model.meshes.at(node.mesh).name;
+        o.name = !node.name.empty() || node.mesh < 0 ? node.name : model.meshes[node.mesh].name;
         o.parent = parent;
         objects_.push_back(std::move(o));
     }
@@ -123,7 +127,7 @@ std::string ObjectTable::text(const tinygltf::Value &v) {
     if (v.IsInt())
         return std::to_string(v.Get<int>());
     if (v.IsReal())
-        return std::to_string(int64_t(v.Get<double>()));
+        return std::to_string(int64_t(std::clamp(v.Get<double>(), -9e18, 9e18)));
     return {};
 }
 
@@ -137,6 +141,10 @@ bool ObjectTable::id_less(const std::string &a, const std::string &b) {
     if (da && a.size() != b.size())
         return a.size() < b.size();
     return a < b;
+}
+
+namespace {
+constexpr uint64_t kMaxRangeOverlap = 64;
 }
 
 std::vector<RangeSegment> segments_from_extras(const tinygltf::Value *ranges, size_t index_count,
@@ -153,10 +161,13 @@ std::vector<RangeSegment> segments_from_extras(const tinygltf::Value *ranges, si
             const auto &v = ranges->Get(key);
             if (!v.IsArray() || v.ArrayLen() < 2)
                 continue;
+            // tinygltf keeps an integer as an int: one above 2^31 has wrapped, and wraps back here.
             auto num = [](const tinygltf::Value &x) {
-                return x.IsInt() ? double(x.Get<int>()) : x.IsReal() ? x.Get<double>() : 0.0;
+                return x.IsInt()    ? uint32_t(x.Get<int>())
+                       : x.IsReal() ? uint32_t(std::clamp(x.Get<double>(), 0.0, double(UINT32_MAX)))
+                                    : 0u;
             };
-            rs.push_back({uint32_t(num(v.Get(0))), uint32_t(num(v.Get(1))), &key});
+            rs.push_back({num(v.Get(0)), num(v.Get(1)), &key});
         }
     }
     std::stable_sort(rs.begin(), rs.end(), [](const Range &a, const Range &b) {
@@ -164,12 +175,18 @@ std::vector<RangeSegment> segments_from_extras(const tinygltf::Value *ranges, si
     });
     std::vector<RangeSegment> out;
     uint32_t cursor = 0;
+    uint64_t covered = 0;
     for (const Range &r : rs) {
         if (r.start >= index_count || r.count == 0)
             continue;
         if (r.start > cursor)
             out.push_back({cursor, r.start - cursor, -1});
         const uint32_t c = std::min<uint32_t>(r.count, uint32_t(index_count) - r.start);
+        // Ranges may overlap, but each is worked through on its own: not without limit.
+        covered += c;
+        if (covered / kMaxRangeOverlap > index_count)
+            throw GlbError("the draw ranges cover the " + std::to_string(index_count) + " indices more than " +
+                           std::to_string(kMaxRangeOverlap) + " times over");
         out.push_back({r.start, c, objects.by_id(*r.id)});
         cursor = std::max(cursor, r.start + c);
     }

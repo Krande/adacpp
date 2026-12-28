@@ -241,6 +241,132 @@ static void semantic_checks() {
     CHECK(axis, "box welded normals stay axis-aligned (crease preserved)");
 }
 
+// ---- indexed input: triangles that share vertices ---------------------------------------------------
+
+static uint32_t add_vert(Mesh &m, Vec3 p) {
+    for (double x : {p.x, p.y, p.z})
+        m.pos.push_back((float) x);
+    for (float x : {0.0f, 0.0f, 1.0f}) // a placeholder: the weld takes normals from the triangles
+        m.nrm.push_back(x);
+    return (uint32_t) (m.pos.size() / 3 - 1);
+}
+
+// A convex face with vertices of its own, which its triangles share.
+static void add_face(Mesh &m, const std::vector<Vec3> &loop) {
+    std::vector<uint32_t> v;
+    for (const Vec3 &p : loop)
+        v.push_back(add_vert(m, p));
+    for (size_t k = 1; k + 1 < v.size(); ++k)
+        m.idx.insert(m.idx.end(), {v[0], v[k], v[k + 1]});
+}
+
+static Vec3 corner(const Mesh &m, size_t k) {
+    const float *p = &m.pos[3 * m.idx[k]];
+    return {p[0], p[1], p[2]};
+}
+
+// Weld `m` and check the vertex count, that every corner stays where it was, and that its normal is a
+// unit vector within `max_deg` of its own triangle's.
+static void check_indexed(const char *name, const Mesh &m, size_t want_verts, double max_deg) {
+    Mesh w = m;
+    weld_mesh(w.pos, w.idx, w.nrm);
+    const size_t nv = w.pos.size() / 3;
+    CHECK(nv == want_verts, name);
+    CHECK(w.nrm.size() == w.pos.size() && w.idx.size() == m.idx.size(), name);
+    size_t moved = 0, off = 0;
+    for (size_t k = 0; k < w.idx.size(); ++k) {
+        if (w.idx[k] >= nv || (corner(w, k) - corner(m, k)).norm() > 1e-5) {
+            ++moved;
+            continue;
+        }
+        const size_t t = k - k % 3;
+        const Vec3 n = (corner(m, t + 1) - corner(m, t)).cross(corner(m, t + 2) - corner(m, t));
+        const float *q = &w.nrm[3 * w.idx[k]];
+        const Vec3 vn{q[0], q[1], q[2]};
+        if (std::fabs(vn.norm() - 1.0) > 1e-5 ||
+            vn.dot(n) < n.norm() * std::cos(max_deg * adacpp::ngeom::PI / 180.0) - 1e-5)
+            ++off;
+    }
+    CHECK(moved == 0, name);
+    CHECK(off == 0, name);
+    std::printf("  %-16s corners=%zu  verts: %zu -> %zu (want %zu)  moved=%zu  normals off=%zu\n", name, m.idx.size(),
+                m.pos.size() / 3, nv, want_verts, moved, off);
+}
+
+static void indexed_checks() {
+    // A box of six faces: the faces meet at 90 degrees and stay apart.
+    Mesh box;
+    const Vec3 p000{0, 0, 0}, p100{2, 0, 0}, p110{2, 3, 0}, p010{0, 3, 0};
+    const Vec3 p001{0, 0, 4}, p101{2, 0, 4}, p111{2, 3, 4}, p011{0, 3, 4};
+    add_face(box, {p000, p010, p110, p100});
+    add_face(box, {p001, p101, p111, p011});
+    add_face(box, {p000, p100, p101, p001});
+    add_face(box, {p010, p011, p111, p110});
+    add_face(box, {p000, p001, p011, p010});
+    add_face(box, {p100, p110, p111, p101});
+    check_indexed("faces: box", box, 24, 0.1);
+
+    // A cylinder of two caps and a wall in two halves: the wall is smooth across its seams, the rims
+    // are sharp. 24 segments of 15 degrees: a wall vertex has two triangles of one segment and one of
+    // the next, so its area-weighted normal is at most 10 degrees from a triangle's.
+    Mesh cyl;
+    const int n = 24;
+    auto rim = [&](int i, double z) {
+        const double a = 2.0 * adacpp::ngeom::PI * (i % n) / n;
+        return Vec3{std::cos(a), std::sin(a), z};
+    };
+    std::vector<Vec3> bottom, top;
+    for (int i = 0; i < n; ++i) {
+        bottom.push_back(rim(n - i, 0));
+        top.push_back(rim(i, 2));
+    }
+    add_face(cyl, bottom);
+    add_face(cyl, top);
+    for (int half : {0, n / 2}) {
+        const uint32_t base = (uint32_t) (cyl.pos.size() / 3);
+        for (int i = 0; i <= n / 2; ++i) {
+            add_vert(cyl, rim(half + i, 0));
+            add_vert(cyl, rim(half + i, 2));
+        }
+        for (uint32_t i = 0; i < (uint32_t) n / 2; ++i) {
+            const uint32_t a = base + 2 * i;
+            cyl.idx.insert(cyl.idx.end(), {a, a + 2, a + 3, a, a + 3, a + 1});
+        }
+    }
+    check_indexed("faces: cylinder", cyl, 4 * n, 10.1);
+
+    // One vertex per position, shared across the sharp edges, as a mesh boolean returns it: a box less
+    // a box along one of its edges. Each of the 12 positions is in three planes.
+    Mesh notched;
+    const std::vector<Vec3> section{{0, 0, 0}, {2, 0, 0}, {2, 1, 0}, {1, 1, 0}, {1, 2, 0}, {0, 2, 0}};
+    for (double z : {0.0, 3.0})
+        for (const Vec3 &p : section)
+            add_vert(notched, {p.x, p.y, z});
+    for (uint32_t k = 0; k < 6; ++k) {
+        const uint32_t l = (k + 1) % 6;
+        notched.idx.insert(notched.idx.end(), {k, l, l + 6, k, l + 6, k + 6});
+    }
+    for (const auto &t : {std::array<uint32_t, 3>{3, 0, 1}, {3, 1, 2}, {3, 5, 0}, {3, 4, 5}}) {
+        notched.idx.insert(notched.idx.end(), {t[0] + 6, t[1] + 6, t[2] + 6});
+        notched.idx.insert(notched.idx.end(), {t[0], t[2], t[1]});
+    }
+    check_indexed("shared: notched", notched, 36, 0.1);
+
+    // Vertices no triangle uses are dropped, and one far off does not widen the weld tolerance (1e-6 of
+    // the size), which would join the tetrahedron's corners.
+    Mesh tet;
+    add_vert(tet, {1e7, 0, 0});
+    for (const Vec3 &p : {Vec3{0, 0, 0}, Vec3{1, 0, 0}, Vec3{0, 1, 0}, Vec3{0, 0, 1}})
+        add_vert(tet, p);
+    tet.idx = {1, 3, 2, 1, 2, 4, 2, 3, 4, 1, 4, 3};
+    check_indexed("unused, far off", tet, 12, 0.1);
+    Mesh one; // more vertices than corners
+    add_tri(one, {0, 0, 0}, {1, 0, 0}, {0, 1, 0});
+    for (int i = 1; i <= 6; ++i)
+        add_vert(one, {0, 0, (double) i});
+    check_indexed("unused, 6 of 9", one, 3, 0.1);
+}
+
 int main() {
     std::printf("weld_mesh CSR parity + semantics:\n");
     compare("shared-edge", [] {
@@ -252,6 +378,7 @@ int main() {
     compare("grid8", make_grid(8, 3.0));
     compare("grid32", make_grid(32, 10.0)); // 2048 tris, high fan-in, scale stress
     semantic_checks();
+    indexed_checks();
     if (g_fail) {
         std::printf("weld: %d checks FAILED\n", g_fail);
         return 1;

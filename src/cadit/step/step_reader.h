@@ -24,6 +24,7 @@
 #include <cctype>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -41,6 +42,7 @@
 #include "ngeom_sweep.h"    // make_swept_disk (shared with the IFC reader)
 #include "ngeom_topology.h" // pulls ngeom_curves.h / ngeom_surfaces.h / ngeom_math.h
 #include "step_binio.h"
+#include "spf_text.h"
 #include "step_part21.h"
 
 namespace adacpp::step {
@@ -121,6 +123,27 @@ struct TypeLists {
     std::vector<long> units;  // unit complex records / SI_UNIT / CONVERSION_BASED_UNIT
 };
 
+// The products of a file as it links them, and where each solid belongs. A product that is used several times is
+// here once, with a link for each use: the paths of NgeomRoot::instance_paths are the ways through these links.
+struct ProductStructure {
+    struct Node {
+        long rep = 0; // its SHAPE_REPRESENTATION; 0: known by its PRODUCT_DEFINITION only
+        long pd = 0;  // PRODUCT_DEFINITION; 0: none
+    };
+    struct Link {
+        int parent = 0, child = 0; // in nodes
+        long item1 = 0, item2 = 0; // the placements in the child and in the parent; 0: the same place
+        long nauo = 0;             // NEXT_ASSEMBLY_USAGE_OCCURRENCE; 0: none
+    };
+    struct Body {
+        int node = -1;      // in nodes; -1: in no product
+        double scale = 1.0; // from its length unit to the file's
+    };
+    std::vector<Node> nodes;
+    std::vector<Link> links;               // without cycles
+    std::unordered_map<long, Body> bodies; // by the solid's id
+};
+
 // True for a sub-record name of a unit complex entity: every sub of one is a *_UNIT type
 // (NAMED_UNIT, SI_UNIT, LENGTH_UNIT, CONVERSION_BASED_UNIT, PLANE_ANGLE_UNIT...) and their order is
 // free, so the first sub-record's name is enough to classify the whole record as a unit.
@@ -190,6 +213,17 @@ public:
     // id, or when the table is absent (has_types()).
     bool has_types() const {
         return !types.empty();
+    }
+    // How many statements there are of each type.
+    std::map<std::string, long> type_counts() const {
+        std::vector<long> n(type_names.size(), 0);
+        for (const uint16_t t : types)
+            ++n[t];
+        std::map<std::string, long> out;
+        for (size_t t = 0; t < n.size(); ++t)
+            if (n[t] && !type_names[t].empty())
+                out[type_names[t]] = n[t];
+        return out;
     }
     std::string_view type_name(long id) const {
         auto lo = std::lower_bound(ids.begin(), ids.end(), id);
@@ -831,6 +865,11 @@ public:
         bound_parse_cache_ = true;
     }
 
+    // Call before build_metadata if product_structure() is wanted after it.
+    void keep_structure() {
+        keep_structure_ = true;
+    }
+
     void build_metadata(const TypeLists &tl) {
         build_colour_map(tl.styled);
         build_product_name_map(tl.sdr);
@@ -840,14 +879,110 @@ public:
         clear_geom_cache();
     }
 
-    // True when at least one solid is placed more than once (CDSR instancing in the source). Lets
-    // the STEP writer decide UP FRONT (before any per-solid resolve) whether the output will carry
-    // the shared assembly-root block that mapped-instance emission hangs its NAUO/CDSR records off.
-    bool any_multi_instance() const {
-        for (const auto &kv : xform_map_)
-            if (kv.second.size() > 1)
-                return true;
-        return false;
+    // The products above the solids of `root_ids`, from the same links as the solids' transforms and paths.
+    ProductStructure product_structure(const std::vector<long> &root_ids) {
+        ProductStructure s;
+        std::unordered_map<long, int> node_of_rep, node_of_pd;
+        auto node = [&](long rep, long pd) {
+            const auto [it, fresh] = node_of_rep.try_emplace(rep, static_cast<int>(s.nodes.size()));
+            if (fresh)
+                s.nodes.push_back({rep, pd ? pd : definition_of(rep)});
+            if (const long known = s.nodes[it->second].pd)
+                node_of_pd.try_emplace(known, it->second);
+            return it->second;
+        };
+        std::vector<long> above;      // representations whose links are still to follow
+        std::vector<long> by_product; // solids whose place in the tree only the product links tell
+        for (const long sid : root_ids) {
+            const auto reps = reps_of_solid_.find(sid);
+            if (reps == reps_of_solid_.end())
+                continue;
+            const auto [geom_rep, place_rep] = reps->second;
+            ProductStructure::Body body{-1, rep_factor(geom_rep)};
+            const bool placed = edges_.count(place_rep) > 0;
+            long pd = definition_of(place_rep);
+            if (!pd)
+                pd = definition_of(geom_rep);
+            const auto paths = path_map_.find(sid);
+            const bool linked = !placed && paths != path_map_.end() && paths->second.front().size() > 1;
+            if (placed || linked || pd) {
+                const size_t known = s.nodes.size();
+                body.node = node(place_rep, pd);
+                if (placed && s.nodes.size() > known)
+                    above.push_back(place_rep);
+                if (linked)
+                    by_product.push_back(sid);
+            }
+            s.bodies.emplace(sid, body);
+        }
+        for (size_t i = 0; i < above.size(); ++i) {
+            const long rep = above[i];
+            const int child = node_of_rep.at(rep);
+            for (const Edge &e : edges_.at(rep)) {
+                const size_t known = s.nodes.size();
+                const int parent = node(e.rep_2, 0);
+                if (s.nodes.size() > known && edges_.count(e.rep_2))
+                    above.push_back(e.rep_2);
+                const long nauo = occurrence_of(e.cdsr);
+                if (const Instance *in = inst(nauo);
+                    in && in->args.size() >= 5) { // products without a shape of their own
+                    if (!s.nodes[parent].pd && in->args[3].is_ref())
+                        s.nodes[parent].pd = in->args[3].i;
+                    if (!s.nodes[child].pd && in->args[4].is_ref())
+                        s.nodes[child].pd = in->args[4].i;
+                }
+                s.links.push_back({parent, child, e.i1, e.i2, nauo});
+            }
+        }
+        std::unordered_set<int> linked; // children whose one link by the products is there
+        for (const long sid : by_product) {
+            int child = s.bodies.at(sid).node;
+            const Path &path = path_map_.at(sid).front(); // PRODUCT_DEFINITIONs, then the solid's own representation
+            for (size_t d = path.size() - 1; d-- > 0;) {
+                if (!linked.insert(child).second)
+                    break;
+                const long pd = path[d].first;
+                const auto [it, fresh] = node_of_pd.try_emplace(pd, static_cast<int>(s.nodes.size()));
+                if (fresh)
+                    s.nodes.push_back({0, pd});
+                const auto nauo = nauo_of_child_.find(s.nodes[child].pd);
+                s.links.push_back({it->second, child, 0, 0, nauo == nauo_of_child_.end() ? 0 : nauo->second});
+                child = it->second;
+            }
+        }
+        break_cycles(s);
+        clear_geom_cache();
+        return s;
+    }
+
+    // The texts of a record's leading string arguments, "" for one that is no string.
+    template <size_t N> std::array<std::string, N> leading_texts(long id) {
+        std::array<std::string, N> out;
+        if (const Instance *in = inst(id); in && !in->complex)
+            for (size_t k = 0; k < N && k < in->args.size(); ++k)
+                if (in->args[k].kind == Kind::Str)
+                    out[k] = spf::read_text(in->args[k].s);
+        return out;
+    }
+    // The PRODUCT of a PRODUCT_DEFINITION, 0 if there is none.
+    long product_of(long pd) {
+        for (int up = 0; up < 2; ++up) { // PRODUCT_DEFINITION, PRODUCT_DEFINITION_FORMATION
+            const Instance *in = inst(pd);
+            if (!in || in->args.size() < 3 || !in->args[2].is_ref())
+                return 0;
+            pd = in->args[2].i;
+        }
+        return pd;
+    }
+    // The reference designator of a NEXT_ASSEMBLY_USAGE_OCCURRENCE.
+    std::string designator_of(long nauo) {
+        const Instance *in = inst(nauo);
+        return in && in->args.size() > 5 && in->args[5].kind == Kind::Str ? spf::read_text(in->args[5].s) : "";
+    }
+    // From the child's coordinates to the parent's, both in the file's unit.
+    Mat4 link_placement(const ProductStructure &s, const ProductStructure::Link &l) {
+        return l.item1 && l.item2 ? edge_placement(s.nodes[l.child].rep, {s.nodes[l.parent].rep, l.item1, l.item2, 0})
+                                  : mat4::ident();
     }
 
     // Copy the already-built, read-only metadata maps from a master resolver so worker threads can
@@ -1106,7 +1241,7 @@ public:
     void clear_geom_cache() {
         parse_cache_.clear();
         surf_cache_.clear();
-        undirected_surfaces_.clear();
+        unusable_.clear();
         curve_cache_.clear();
         face_cache_.clear();
     }
@@ -1176,7 +1311,9 @@ private:
     double unit_scale_ = 1.0;
     double angle_scale_ = 1.0; // radians per the file's plane-angle unit (1.0 = radians; ~0.01745 = degrees)
     std::unordered_map<long, std::shared_ptr<ng::Surface>> surf_cache_;
-    std::unordered_set<long> undirected_surfaces_; // SURFACE_OF_LINEAR_EXTRUSION without a readable direction
+    // Surfaces that are given but can't be used: a B-spline whose numbers don't fit together, a surface swept
+    // along no readable direction or from such a B-spline. And those B-spline curves.
+    std::unordered_set<long> unusable_;
     std::unordered_map<long, std::shared_ptr<ng::Curve>> curve_cache_;
     std::unordered_map<long, std::shared_ptr<ng::FaceSurfaceN>> face_cache_;
 
@@ -1191,13 +1328,18 @@ private:
     std::unordered_map<long, RGBA> colour_map_; // STYLED_ITEM geometric-item id -> colour
 
     struct Edge {
-        long rep_2, i1, i2;
+        long rep_2, i1, i2, cdsr;
     };
     using Path = std::vector<std::pair<long, std::string>>; // root-first (rep_id, product_name) levels
     std::unordered_map<long, std::vector<Edge>> edges_;     // rep_1 -> placement edges
     std::unordered_map<long, std::vector<Mat4>> xform_map_; // solid id -> world matrices (>1 placed)
     std::unordered_map<long, std::vector<Path>> path_map_;  // solid id -> per-instance assembly paths
     std::unordered_map<long, std::string> name_of_rep_;     // rep id -> product name
+    // for product_structure(), empty without keep_structure()
+    bool keep_structure_ = false;
+    std::unordered_map<long, std::pair<long, long>> reps_of_solid_; // solid id -> (geometry rep, placement rep)
+    std::unordered_map<long, long> definition_of_rep_;              // rep id -> PRODUCT_DEFINITION
+    std::unordered_map<long, long> nauo_of_child_;                  // PRODUCT_DEFINITION -> its last use
 
     // Resolve an entity. Full-map mode: a direct lookup. Streaming mode: parse on demand from the
     // offset index, caching the parsed Instance (kept alive until clear_geom_cache()).
@@ -1251,9 +1393,60 @@ private:
         return r;
     }
 
+    long definition_of(long rep) const {
+        const auto it = definition_of_rep_.find(rep);
+        return it == definition_of_rep_.end() ? 0 : it->second;
+    }
+    // CDSR(#relation, #pds) -> PRODUCT_DEFINITION_SHAPE(name, description, #nauo)
+    long occurrence_of(long cdsr) {
+        const Instance *in = inst(cdsr);
+        in = in && in->args.size() > 1 && in->args[1].is_ref() ? inst(in->args[1].i) : nullptr;
+        if (!in || in->args.size() < 3 || !in->args[2].is_ref())
+            return 0;
+        const long id = in->args[2].i;
+        in = inst(id);
+        return in && in->type == "NEXT_ASSEMBLY_USAGE_OCCURRENCE" ? id : 0;
+    }
+    // Leave out the links that lead back to a product below: no file may have them, and no reader could follow them.
+    static void break_cycles(ProductStructure &s) {
+        std::vector<std::vector<size_t>> up(s.nodes.size());
+        for (size_t l = 0; l < s.links.size(); ++l)
+            up[s.links[l].child].push_back(l);
+        enum : char { New, Open, Done };
+        std::vector<char> state(s.nodes.size(), New), keep(s.links.size(), 1);
+        std::vector<std::pair<int, size_t>> stack; // node, its next link
+        for (int first = 0; first < static_cast<int>(s.nodes.size()); ++first) {
+            if (state[first] != New)
+                continue;
+            state[first] = Open;
+            stack.push_back({first, 0});
+            while (!stack.empty()) {
+                const auto [n, k] = stack.back();
+                if (k == up[n].size()) {
+                    state[n] = Done;
+                    stack.pop_back();
+                    continue;
+                }
+                ++stack.back().second;
+                const int parent = s.links[up[n][k]].parent;
+                if (state[parent] == Open)
+                    keep[up[n][k]] = 0;
+                else if (state[parent] == New) {
+                    state[parent] = Open;
+                    stack.push_back({parent, 0});
+                }
+            }
+        }
+        size_t kept = 0;
+        for (size_t l = 0; l < s.links.size(); ++l)
+            if (keep[l])
+                s.links[kept++] = s.links[l];
+        s.links.resize(kept);
+    }
+
     std::string solid_name(const Instance *in, long id) const {
         if (!in->args.empty() && in->args[0].kind == Kind::Str && !in->args[0].s.empty())
-            return unescape(in->args[0].s);
+            return spf::read_text(in->args[0].s);
         return "#" + std::to_string(id);
     }
 
@@ -1356,8 +1549,8 @@ private:
     }
 
     // SWEPT_DISK_SOLID('', #directrix, radius, inner_radius, start, end) -> ng::SweepN. Directrix is a
-    // POLYLINE of 3D points; radius/inner give the disk/annulus. The inverse of emit_swept_disk, so an
-    // IFC->STEP->IFC rebar recovers the same swept disk (shared make_swept_disk with the IFC reader).
+    // POLYLINE of 3D points; radius/inner give the disk/annulus. The inverse of emit_swept_disk;
+    // make_swept_disk notes the radii, so STEP->IFC keeps the swept disk.
     std::shared_ptr<ng::SweepN> build_swept_disk(const Instance *in) {
         if (!in || in->args.size() < 3 || !in->args[1].is_ref())
             return nullptr;
@@ -1405,8 +1598,23 @@ private:
             it.sweep = build_swept_disk(in);
         else if (in->type == "BOOLEAN_RESULT")
             it.boolean = build_boolean(in);
-        else if (in->type == "MANIFOLD_SOLID_BREP" && in->args.size() > 1 && in->args[1].is_ref())
-            shell_into(in->args[1].i, it.faces);
+        else if (in->type == "MANIFOLD_SOLID_BREP" || in->type == "BREP_WITH_VOIDS") {
+            std::vector<long> shells; // first, as shell_into may free `in`
+            if (in->args.size() > 1 && in->args[1].is_ref())
+                shells.push_back(in->args[1].i);
+            if (in->type == "BREP_WITH_VOIDS" && in->args.size() > 2 && in->args[2].kind == Kind::List)
+                for (const Value &v : in->args[2].items)
+                    if (v.is_ref())
+                        shells.push_back(v.i);
+            // shell_into ignores the flag of a void, so one given as .F. would add its volume: the operand is left out
+            for (const long shell : shells)
+                if (const Instance *sh = inst(shell); sh && sh->type == "ORIENTED_CLOSED_SHELL" &&
+                                                      sh->args.size() > 3 && sh->args[3].kind == Kind::Enum &&
+                                                      sh->args[3].s == "F")
+                    return it;
+            for (const long shell : shells)
+                shell_into(shell, it.faces);
+        }
         return it;
     }
     // BOOLEAN_RESULT('', operator, #first, #second) -> ng::BooleanN (null if an operand is unresolvable).
@@ -1436,12 +1644,25 @@ private:
         }
         return r;
     }
-    static std::vector<int> ints(const Value &v) {
-        std::vector<int> r;
+    static std::vector<long> ints(const Value &v) {
+        std::vector<long> r;
         if (v.kind == Kind::List) {
             r.reserve(v.items.size());
             for (const Value &x : v.items)
-                r.push_back((int) x.i);
+                r.push_back(x.i);
+        }
+        return r;
+    }
+    // The control points of a list; none when an entry isn't a reference, as the others would move up.
+    std::vector<ng::Vec3> control_points(const Value &v) {
+        std::vector<ng::Vec3> r;
+        if (v.kind == Kind::List) {
+            r.reserve(v.items.size());
+            for (const Value &x : v.items) {
+                if (!x.is_ref())
+                    return {};
+                r.push_back(point(x.i));
+            }
         }
         return r;
     }
@@ -1453,62 +1674,50 @@ private:
         return nullptr;
     }
 
-    // Build a BSplineCurve from raw Part-21 args. closed is forced false to match ngeom_decode.h
+    // Build a BSplineCurve from raw Part-21 args; null, and in unusable_, when it is refused (see
+    // make_bspline_curve). closed is forced false to match ngeom_decode.h
     // (the decoder reads B_SPLINE_CURVE.closed_curve but ignores it for evaluation).
-    std::shared_ptr<ng::Curve> build_bspline_curve(long deg, const Value &cp, const Value &mults, const Value &knots,
-                                                   const Value *weights) {
-        std::vector<ng::Vec3> control;
-        if (cp.kind == Kind::List) {
-            control.reserve(cp.items.size());
-            for (const Value &r : cp.items)
-                if (r.is_ref())
-                    control.push_back(point(r.i));
-        }
-        std::vector<double> w = weights ? reals(*weights) : std::vector<double>{};
-        return std::make_shared<ng::BSplineCurve>((int) deg, std::move(control), reals(knots), ints(mults),
-                                                  std::move(w), false);
+    std::shared_ptr<ng::Curve> build_bspline_curve(long id, long deg, const Value &cp, const Value &mults,
+                                                   const Value &knots, const Value *weights) {
+        std::vector<double> w;
+        if (weights)
+            w = reals(*weights);
+        auto c =
+            ng::make_bspline_curve(deg, control_points(cp), reals(knots), ints(mults), weights ? &w : nullptr, false);
+        if (!c)
+            unusable_.insert(id);
+        return c;
     }
 
-    // Build a BSplineSurface from raw Part-21 args (grid = list of u-rows of control-point refs;
-    // optional weights = same-shaped grid of reals). u_closed/v_closed (the B_SPLINE_SURFACE Part-21
-    // enum flags) MUST be honoured: a closed/periodic surface (e.g. a hose, whose u knot vector is
-    // non-clamped with end multiplicity < degree+1) covers a full u/v period, so the tessellator has
-    // to unwrap the seam. Dropping them routes the face through the generic (non-periodic) path, which
-    // tears the tube at the u=umin/umax seam. See ngeom_bspline.h BSplineSurface::point (period wrap).
-    std::shared_ptr<ng::Surface> build_bspline_surface(long u_deg, long v_deg, const Value &grid, const Value &u_mults,
-                                                       const Value &v_mults, const Value &u_knots, const Value &v_knots,
-                                                       const Value *weights, bool u_closed = false,
-                                                       bool v_closed = false) {
-        auto s = std::make_shared<ng::BSplineSurface>();
-        s->u_degree = (int) u_deg;
-        s->v_degree = (int) v_deg;
-        s->u_closed = u_closed;
-        s->v_closed = v_closed;
-        if (grid.kind != Kind::List || grid.items.empty())
-            return s;
-        s->nu = (int) grid.items.size();
-        s->nv = grid.items[0].kind == Kind::List ? (int) grid.items[0].items.size() : 0;
-        s->ctrl.resize((size_t) s->nu * s->nv);
-        for (int iu = 0; iu < s->nu; ++iu) {
-            const Value &row = grid.items[iu];
-            if (row.kind != Kind::List)
-                continue;
-            for (int iv = 0; iv < s->nv && iv < (int) row.items.size(); ++iv)
-                if (row.items[iv].is_ref())
-                    s->ctrl[(size_t) iu * s->nv + iv] = point(row.items[iv].i);
+    // Build a BSplineSurface from raw Part-21 args, or null, and in unusable_, when it is refused (grid = list of
+    // u-rows of control-point refs; optional weights = same-shaped grid of reals). u_closed/v_closed (the
+    // B_SPLINE_SURFACE Part-21 enum flags) MUST be honoured: a closed/periodic surface (e.g. a hose, whose u knot
+    // vector is non-clamped with end multiplicity < degree+1) covers a full u/v period, so the tessellator has to
+    // unwrap the seam. Dropping them routes the face through the generic (non-periodic) path, which tears the tube at
+    // the u=umin/umax seam. See ngeom_bspline.h BSplineSurface::point (period wrap).
+    std::shared_ptr<ng::Surface> build_bspline_surface(long id, long u_deg, long v_deg, const Value &grid,
+                                                       const Value &u_mults, const Value &v_mults, const Value &u_knots,
+                                                       const Value &v_knots, const Value *weights,
+                                                       bool u_closed = false, bool v_closed = false) {
+        std::vector<std::vector<ng::Vec3>> ctrl;
+        if (grid.kind == Kind::List) {
+            ctrl.reserve(grid.items.size());
+            for (const Value &row : grid.items)
+                ctrl.push_back(control_points(row));
         }
-        s->Uu = ng::bspline_detail::expand_knots(reals(u_knots), ints(u_mults));
-        s->Uv = ng::bspline_detail::expand_knots(reals(v_knots), ints(v_mults));
+        std::vector<std::vector<double>> w;
         if (weights && weights->kind == Kind::List) {
-            s->weights.resize((size_t) s->nu * s->nv);
-            for (int iu = 0; iu < s->nu && iu < (int) weights->items.size(); ++iu) {
-                const Value &row = weights->items[iu];
-                if (row.kind != Kind::List)
-                    continue;
-                for (int iv = 0; iv < s->nv && iv < (int) row.items.size(); ++iv)
-                    s->weights[(size_t) iu * s->nv + iv] = row.items[iv].as_double();
+            // By row and column: weights beyond the control points belong to none and are left out.
+            for (size_t iu = 0; iu < ctrl.size() && iu < weights->items.size(); ++iu) {
+                w.push_back(reals(weights->items[iu]));
+                if (w[iu].size() > ctrl[iu].size())
+                    w[iu].resize(ctrl[iu].size());
             }
         }
+        auto s = ng::make_bspline_surface(u_deg, v_deg, ctrl, reals(u_knots), ints(u_mults), reals(v_knots),
+                                          ints(v_mults), weights ? &w : nullptr, u_closed, v_closed);
+        if (!s)
+            unusable_.insert(id);
         return s;
     }
 
@@ -1525,7 +1734,7 @@ private:
         // 4=u_closed,5=v_closed,6=self_intersect.
         bool u_closed = bs->size() > 4 && enum_flag_true((*bs)[4]);
         bool v_closed = bs->size() > 5 && enum_flag_true((*bs)[5]);
-        return build_bspline_surface((*bs)[0].i, (*bs)[1].i, (*bs)[2], (*bk)[0], (*bk)[1], (*bk)[2], (*bk)[3],
+        return build_bspline_surface(in->id, (*bs)[0].i, (*bs)[1].i, (*bs)[2], (*bk)[0], (*bk)[1], (*bk)[2], (*bk)[3],
                                      (rat && !rat->empty()) ? &(*rat)[0] : nullptr, u_closed, v_closed);
     }
     std::shared_ptr<ng::Curve> bspline_curve_complex(const Instance *in) {
@@ -1534,7 +1743,7 @@ private:
         const auto *rat = sub(in, "RATIONAL_B_SPLINE_CURVE");
         if (!bc || !bk || bc->size() < 2 || bk->size() < 2)
             return nullptr;
-        return build_bspline_curve((*bc)[0].i, (*bc)[1], (*bk)[0], (*bk)[1],
+        return build_bspline_curve(in->id, (*bc)[0].i, (*bc)[1], (*bk)[0], (*bk)[1],
                                    (rat && !rat->empty()) ? &(*rat)[0] : nullptr);
     }
 
@@ -1572,7 +1781,7 @@ private:
             if (t == "B_SPLINE_SURFACE_WITH_KNOTS" && in->args.size() >= 12)
                 // args: 0=name,1=u_deg,2=v_deg,3=grid,4=form,5=u_closed,6=v_closed,7=self_int,
                 // 8=u_mults,9=v_mults,10=u_knots,11=v_knots.
-                s = build_bspline_surface(in->args[1].i, in->args[2].i, in->args[3], in->args[8], in->args[9],
+                s = build_bspline_surface(id, in->args[1].i, in->args[2].i, in->args[3], in->args[8], in->args[9],
                                           in->args[10], in->args[11], nullptr, enum_flag_true(in->args[5]),
                                           enum_flag_true(in->args[6]));
             else if (t == "SURFACE_OF_LINEAR_EXTRUSION" && in->args.size() >= 3 && in->args[1].is_ref() &&
@@ -1589,10 +1798,11 @@ private:
                 } else if (vec && vec->type == "DIRECTION") {
                     dir = point(in->args[2].i);
                 }
-                if (!(dir.norm() > 0.0))
-                    undirected_surfaces_.insert(id); // no surface, and no guess at one (see face())
-                else if (prof)
+                const bool directed = dir.norm() > 0.0;
+                if (directed && prof)
                     s = std::make_shared<ng::LinearExtrusionSurface>(prof, dir, depth);
+                else if (!directed || unusable_.count(in->args[1].i))
+                    unusable_.insert(id); // no surface, and no guess at one (see face())
             } else if (t == "SURFACE_OF_REVOLUTION" && in->args.size() >= 3 && in->args[1].is_ref() &&
                        in->args[2].is_ref()) {
                 // SURFACE_OF_REVOLUTION('',#swept_curve,#AXIS1_PLACEMENT('',#loc,#axis))
@@ -1605,6 +1815,8 @@ private:
                     adir = point(ax->args[2].i);
                 if (prof)
                     s = std::make_shared<ng::RevolutionSurface>(prof, loc, adir);
+                else if (unusable_.count(in->args[1].i))
+                    unusable_.insert(id);
             } else if (in->args.size() >= 2 && in->args[1].is_ref()) {
                 ng::Frame fr = placement(in->args[1].i);
                 if (t == "PLANE")
@@ -1639,14 +1851,16 @@ private:
         } else if (in) {
             std::string_view t = in->type;
             if (t == "B_SPLINE_CURVE_WITH_KNOTS" && in->args.size() >= 8)
-                cv = build_bspline_curve(in->args[1].i, in->args[2], in->args[6], in->args[7], nullptr);
+                cv = build_bspline_curve(id, in->args[1].i, in->args[2], in->args[6], in->args[7], nullptr);
             else if ((t == "SURFACE_CURVE" || t == "SEAM_CURVE" || t == "INTERSECTION_CURVE") && in->args.size() >= 2 &&
-                     in->args[1].is_ref())
+                     in->args[1].is_ref()) {
                 // Curve-on-surface wrapper: ('',#curve_3d,(#pcurve,...),master). Unwrap to the 3D
                 // curve (arg1). Exporters like OCC wrap CIRCLE/LINE in these; without unwrapping the
                 // edge geometry is null and a closed (full-circle) edge collapses to a point.
                 cv = curve(in->args[1].i);
-            else if (in->args.size() >= 2 && in->args[1].is_ref()) {
+                if (unusable_.count(in->args[1].i))
+                    unusable_.insert(id);
+            } else if (in->args.size() >= 2 && in->args[1].is_ref()) {
                 ng::Frame fr = placement(in->args[1].i);
                 if (t == "CIRCLE" && in->args.size() >= 3)
                     cv = std::make_shared<ng::CircleCurve>(fr, in->args[2].as_double());
@@ -1779,10 +1993,10 @@ private:
             if (in->args[2].is_ref())
                 f->surface = surface(in->args[2].i);
             f->same_sense = enum_true(in->args[3]);
-            // An extruded surface whose direction can't be read stays null, which the consumers count as a
-            // dropped face: neither +Z nor the plane through its outline is that surface.
-            const bool undirected = in->args[2].is_ref() && undirected_surfaces_.count(in->args[2].i) > 0;
-            if (!f->surface && !undirected && !f->bounds.empty() && f->bounds[0].loop) {
+            // A surface that can't be used stays null, which the consumers count as a dropped face: neither
+            // +Z for a direction nor the plane through its outline is that surface.
+            const bool unusable = in->args[2].is_ref() && unusable_.count(in->args[2].i) > 0;
+            if (!f->surface && !unusable && !f->bounds.empty() && f->bounds[0].loop) {
                 f->surface = plane_from_loop(*f->bounds[0].loop);
                 if (!f->surface) {
                     ++degenerate_faces_skipped_;
@@ -1795,15 +2009,32 @@ private:
         return f;
     }
 
-    // CLOSED_SHELL / OPEN_SHELL('',(#face,...)) -> append its faces. ORIENTED_CLOSED_SHELL('',*,
-    // #base_shell,orient) (BREP_WITH_VOIDS void shells) -> dereference to its base shell.
-    void shell_into(long id, std::vector<std::shared_ptr<ng::FaceSurfaceN>> &out) {
+    // Append face `id`, looking the other way if `turned`. A loop runs counter-clockwise about the normal of
+    // its FACE (the surface's, flipped by same_sense), so a turned face has its sense and every bound the other
+    // way. It is a copy: face_cache_ and other uses of the shell share the face itself.
+    void face_into(long id, bool turned, std::vector<std::shared_ptr<ng::FaceSurfaceN>> &out) {
+        std::shared_ptr<ng::FaceSurfaceN> f = face(id);
+        if (!f)
+            return;
+        if (turned) {
+            f = std::make_shared<ng::FaceSurfaceN>(*f);
+            f->same_sense = !f->same_sense;
+            for (ng::FaceBoundN &b : f->bounds)
+                b.orientation = !b.orientation;
+        }
+        out.push_back(std::move(f));
+    }
+
+    // CLOSED_SHELL / OPEN_SHELL('',(#face,...)) -> append its faces, turned if `turned`.
+    // ORIENTED_CLOSED_SHELL('',*,#base_shell,orient) (BREP_WITH_VOIDS void shells) -> its base shell, whose
+    // faces .F. turns: a cavity's shell may look out of the cavity by itself, into the material.
+    void shell_into(long id, std::vector<std::shared_ptr<ng::FaceSurfaceN>> &out, bool turned = false) {
         const Instance *in = inst(id);
         if (!in)
             return;
         if (in->type == "ORIENTED_CLOSED_SHELL") {
             if (in->args.size() > 2 && in->args[2].is_ref())
-                shell_into(in->args[2].i, out); // orientation flag ignored for tessellation
+                shell_into(in->args[2].i, out, turned != (in->args.size() > 3 && !enum_true(in->args[3])));
             return;
         }
         if (in->type != "CLOSED_SHELL" && in->type != "OPEN_SHELL")
@@ -1818,8 +2049,7 @@ private:
                 for (long fid : face_ids) {
                     const size_t k = face_seen_++;
                     if (k >= face_lo_ && k < face_hi_)
-                        if (auto fp = face(fid))
-                            out.push_back(fp);
+                        face_into(fid, turned, out);
                 }
                 return;
             }
@@ -1828,8 +2058,7 @@ private:
                 // Default (incl. the multi-threaded mesh/glb path): unchanged.
                 for (const Value &fr : in->args[1].items)
                     if (fr.is_ref())
-                        if (auto fp = face(fr.i))
-                            out.push_back(fp);
+                        face_into(fr.i, turned, out);
                 return;
             }
             // Single-threaded bounded path (StepNgeomStream): copy the face refs out first (clearing
@@ -1841,8 +2070,7 @@ private:
                 if (fr.is_ref())
                     face_ids.push_back(fr.i);
             for (size_t i = 0; i < face_ids.size(); ++i) {
-                if (auto fp = face(face_ids[i]))
-                    out.push_back(fp);
+                face_into(face_ids[i], turned, out);
                 if ((i & 1023u) == 1023u)
                     parse_cache_.clear();
             }
@@ -1885,8 +2113,9 @@ private:
     }
 
     // BFS an entity's style reference tree for the first COLOUR_RGB / pre-defined colour and the
-    // first SURFACE_STYLE_TRANSPARENT (alpha = 1 - transparency). Mirrors the Python _find_colour.
-    bool find_colour(long ref_id, RGBA &out) {
+    // first SURFACE_STYLE_TRANSPARENT (alpha = 1 - transparency). `lines`: also in the styles of curves and points,
+    // whose colours are those of edges and are nearer to the top than a surface's.
+    bool find_colour(long ref_id, bool lines, RGBA &out) {
         std::deque<std::pair<long, int>> q;
         q.push_back({ref_id, 0});
         std::unordered_set<long> seen;
@@ -1902,6 +2131,8 @@ private:
             if (!rec || rec->complex)
                 continue;
             std::string_view t = rec->type;
+            if (!lines && (t == "CURVE_STYLE" || t == "POINT_STYLE"))
+                continue;
             if (t == "COLOUR_RGB" && !have_rgb && rec->args.size() >= 4) {
                 r = (float) rec->args[1].as_double();
                 g = (float) rec->args[2].as_double();
@@ -1954,13 +2185,13 @@ private:
                 collect_refs(in->args[1].items, style_refs);
             else if (in->args[1].is_ref())
                 style_refs.push_back(in->args[1].i);
-            for (long rid : style_refs) {
-                RGBA c{};
-                if (find_colour(rid, c)) {
-                    colour_map_[item.i] = c;
-                    break;
-                }
-            }
+            RGBA c{};
+            auto among = [&](bool lines) {
+                return std::any_of(style_refs.begin(), style_refs.end(),
+                                   [&](long rid) { return find_colour(rid, lines, c); });
+            };
+            if (among(false) || among(true))
+                colour_map_[item.i] = c;
         }
     }
 
@@ -2269,7 +2500,10 @@ private:
                 continue;
             if (!in->args[0].is_ref() || !in->args[1].is_ref() || name_of_rep_.count(in->args[1].i))
                 continue;
+            const long rep = in->args[1].i;
             const Instance *pds = inst(in->args[0].i); // PRODUCT_DEFINITION_SHAPE(name, desc, #pd)
+            if (keep_structure_ && pds && pds->args.size() > 2 && pds->args[2].is_ref())
+                definition_of_rep_.emplace(rep, pds->args[2].i);
             const Instance *pd =
                 (pds && pds->args.size() > 2 && pds->args[2].is_ref()) ? inst(pds->args[2].i) : nullptr;
             const Instance *pdf = (pd && pd->args.size() > 2 && pd->args[2].is_ref()) ? inst(pd->args[2].i) : nullptr;
@@ -2278,17 +2512,33 @@ private:
             if (prod && prod->args.size() >= 2)
                 for (int k : {1, 0}) // PRODUCT(id, name, ...): prefer name, fall back to id
                     if (prod->args[k].kind == Kind::Str) {
-                        std::string nm = unescape(prod->args[k].s);
+                        std::string nm = spf::read_text(prod->args[k].s);
                         // Match the Python path's cand.strip(): trim surrounding whitespace and skip
                         // whitespace-only candidates, so product names compare 1:1 (e.g. "M10 x 20").
                         const char *ws = " \t\n\r\f\v";
                         size_t a = nm.find_first_not_of(ws), b = nm.find_last_not_of(ws);
                         if (a == std::string::npos)
                             continue;
-                        name_of_rep_[in->args[1].i] = nm.substr(a, b - a + 1);
+                        name_of_rep_[rep] = nm.substr(a, b - a + 1);
                         break;
                     }
         }
+    }
+
+    // From the coordinates of `rep_id` to those of the edge's other rep: inv(M(item_1)) * M(item_2).
+    Mat4 edge_placement(long rep_id, const Edge &e) {
+        // Placement translations are authored in their own rep's unit; bring each into the global
+        // unit frame before composing so a mixed-unit child/parent pair maps consistently (R is
+        // orthonormal, so rigid_inverse stays valid after only the translation is scaled).
+        Mat4 mc = placement_mat4(e.i1), mp = placement_mat4(e.i2);
+        const double fc = rep_factor(rep_id), fp = rep_factor(e.rep_2);
+        mc[12] *= fc;
+        mc[13] *= fc;
+        mc[14] *= fc;
+        mp[12] *= fp;
+        mp[13] *= fp;
+        mp[14] *= fp;
+        return mat4::mul(mat4::rigid_inverse(mc), mp);
     }
 
     // All (world matrix, assembly path) pairs reaching `rep_id` (which is rep_1 of edges). Each
@@ -2301,18 +2551,7 @@ private:
         on_path.insert(rep_id);
         std::vector<std::pair<Mat4, Path>> out;
         for (const Edge &e : it->second) {
-            // Placement translations are authored in their own rep's unit; bring each into the global
-            // unit frame before composing so a mixed-unit child/parent pair maps consistently (R is
-            // orthonormal, so rigid_inverse stays valid after only the translation is scaled).
-            Mat4 mc = placement_mat4(e.i1), mp = placement_mat4(e.i2);
-            const double fc = rep_factor(rep_id), fp = rep_factor(e.rep_2);
-            mc[12] *= fc;
-            mc[13] *= fc;
-            mc[14] *= fc;
-            mp[12] *= fp;
-            mp[13] *= fp;
-            mp[14] *= fp;
-            Mat4 t_edge = mat4::mul(mat4::rigid_inverse(mc), mp);
+            const Mat4 t_edge = edge_placement(rep_id, e);
             for (auto &[t_parent, parent_path] : world_matrices(e.rep_2, on_path)) {
                 Path p = parent_path;
                 p.push_back(path_level(rep_id));
@@ -2403,7 +2642,7 @@ private:
                 continue;
             if (!idt->args[2].is_ref() || !idt->args[3].is_ref())
                 continue;
-            edges_[refs[0]].push_back({refs[1], idt->args[2].i, idt->args[3].i});
+            edges_[refs[0]].push_back({refs[1], idt->args[2].i, idt->args[3].i, id});
         }
         // Per solid: walk from its placement rep to the root, keep non-trivial placements.
         for (long sid : root_ids) {
@@ -2413,6 +2652,8 @@ private:
             long geom_rep = git->second;
             auto pit = place_rep_of_geom.find(geom_rep);
             long place_rep = pit != place_rep_of_geom.end() ? pit->second : geom_rep;
+            if (keep_structure_)
+                reps_of_solid_.emplace(sid, std::make_pair(geom_rep, place_rep));
             std::unordered_set<long> on_path;
             auto pairs = world_matrices(place_rep, on_path);
             std::vector<Mat4> mats;
@@ -2467,6 +2708,8 @@ private:
                 if (!in || in->complex || in->args.size() < 5 || !in->args[3].is_ref() || !in->args[4].is_ref())
                     continue;
                 nauo_parent[in->args[4].i] = in->args[3].i; // related(child) -> relating(parent)
+                if (keep_structure_)
+                    nauo_of_child_[in->args[4].i] = id;
             }
             auto pd_name = [&](long pd_id) -> std::string {
                 const Instance *pd = inst(pd_id);
@@ -2477,7 +2720,7 @@ private:
                 if (prod && prod->args.size() >= 2)
                     for (int k : {1, 0}) // PRODUCT(id, name, ...): prefer name, fall back to id
                         if (prod->args[k].kind == Kind::Str) {
-                            std::string nm = unescape(prod->args[k].s);
+                            std::string nm = spf::read_text(prod->args[k].s);
                             const char *ws = " \t\n\r\f\v";
                             size_t a = nm.find_first_not_of(ws), b = nm.find_last_not_of(ws);
                             if (a != std::string::npos)

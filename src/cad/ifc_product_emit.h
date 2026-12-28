@@ -39,6 +39,7 @@ namespace adacpp::ifc_product_emit {
 
 namespace me = adacpp::ifc_member_emit;
 namespace sc = adacpp::ifc_schema;
+namespace tf = adacpp::ifc_transform;
 using Mat4 = std::array<double, 16>; //!< column-major
 
 inline Mat4 identity() {
@@ -441,20 +442,35 @@ public:
         if (parent.empty())
             parent = path.size() > 1 ? zone_for(path) : default_parent();
         Placed rel = placed_of(parent);
-        const Mat4 local = rel.lp ? mul(inverse(rel.world), world) : world;
+        const tf::Split place = tf::split(world);
+        const Mat4 local = rel.lp ? mul(inverse(rel.world), place.rigid) : place.rigid;
+        const bool has_body = p.has_member_body || !roots.empty() || !p.items.empty() || !p.mapped.empty();
+        const bool body = has_body && place.holds_body();
+        const bool rest = place.fit == tf::Fit::Scaled;
+        if (has_body && !body) {
+            issues_.push_back({label, o.guid, "its body is not written: its placement " + unheld(place)});
+            refused_.insert(o.guid);
+        } else if (!has_body && o.has_placement) {
+            check_frame(place, label, o.guid);
+        }
 
         long product = 0;
-        if (p.has_member_body) {
+        if (body && p.has_member_body) {
             me::Member m = p.member;
             fill_member(m, p, o, local, rel.lp);
             m.object_placement = mw_->placement(out, local, rel.lp);
-            placed_[o.guid] = {m.object_placement, world};
+            m.rest = place.rest;
+            m.has_rest = rest;
+            placed_[o.guid] = {m.object_placement, place.rigid, world};
+            if (rest && m.has_material_profile && tf::resizes(place.rest))
+                issues_.push_back(
+                    {label, o.guid, "its material profile is not written: the placement scales the section it states"});
             product = mw_->emit(out, m);
             if (product)
                 body_rep_[o.guid] = mw_->last_body_rep();
             if (!product && roots.empty()) {
                 issues_.push_back({label, o.guid, "its profile body is not writable"});
-                product = product_without_body(out, p, o, local, world, rel.lp);
+                product = product_without_body(out, p, o, local, place.rigid, world, rel.lp);
             }
         }
         if (!product) {
@@ -464,9 +480,12 @@ public:
                 items.push_back(item);
                 rep_type = rep_type.empty() || rep_type == rt ? rt : std::string("SolidModel");
             };
-            if (!p.mapped.empty()) {
+            if (!body) {
+                // no body given, or refused above
+            } else if (!p.mapped.empty()) {
                 for (const MappedItem &mi : p.mapped)
-                    add(mapped_item(out, mi, label, o.guid), "MappedRepresentation");
+                    if (long id = mapped_item(out, mi, rest ? &place.rest : nullptr, label, o.guid))
+                        add(id, "MappedRepresentation");
             } else if (!p.items.empty()) {
                 for (const Item &it : p.items) {
                     std::string rt;
@@ -504,15 +523,25 @@ public:
                 rep_type = clipping ? "Clipping" : "CSG";
             }
             std::vector<long> reps;
-            if (p.has_axis_node)
-                reps.push_back(mw_->axis_rep_node(out, p.axis_node));
-            else if (p.axis.size() >= 2)
+            if (place.fit == tf::Fit::Degenerate || (place.fit == tf::Fit::Sheared && p.has_axis_node)) {
+                if (p.has_axis_node || p.axis.size() >= 2)
+                    issues_.push_back({label, o.guid, "its axis is not written: its placement " + unheld(place)});
+            } else if (p.has_axis_node) {
+                reps.push_back(mw_->axis_rep_node(out, p.axis_node, rest ? &place.rest : nullptr));
+            } else if (p.axis.size() >= 2) {
+                if (place.fit != tf::Fit::Rigid)
+                    for (std::array<double, 3> &pt : p.axis)
+                        pt = tf::apply(place.rest, pt);
                 reps.push_back(mw_->axis_rep(out, p.axis));
+            }
             if (!items.empty()) {
                 reps.push_back(mw_->entity(out, "IFCSHAPEREPRESENTATION(#" + std::to_string(ctx_body_) + ",'Body','" +
                                                     rep_type + "'," + me::MemberWriter::refs(items) + ")"));
-                if (p.mapped.empty())
+                if (p.mapped.empty()) {
                     body_rep_[o.guid] = reps.back();
+                    if (rest)
+                        reps.back() = mw_->mapped_rep(out, ctx_body_, "Body", reps.back(), place.rest);
+                }
             }
             long pds = reps.empty()
                            ? 0
@@ -522,7 +551,7 @@ public:
             long lp = mw_->placement(out, local, rel.lp);
             product = mw_->product_entity(out, m, lp, pds);
             mw_->attach(out, product, m);
-            placed_[o.guid] = {lp, world};
+            placed_[o.guid] = {lp, place.rigid, world};
         }
         guid_ids_[o.guid] = product;
         child_of(parent, product, def.name, label, o.guid);
@@ -565,24 +594,19 @@ public:
         }
         long rep = mw_->entity(out, "IFCSHAPEREPRESENTATION(#" + std::to_string(ctx_body_) + ",'Body','" + rep_type +
                                         "'," + me::MemberWriter::refs(items) + ")");
-        long o0 = mw_->entity(out, "IFCCARTESIANPOINT((0.,0.,0.))");
-        long origin = mw_->entity(out, "IFCAXIS2PLACEMENT3D(#" + std::to_string(o0) + ",$,$)");
-        long map =
-            mw_->entity(out, "IFCREPRESENTATIONMAP(#" + std::to_string(origin) + ",#" + std::to_string(rep) + ")");
+        mw_->representation_map(out, rep);
         for (size_t k = 0; k < transforms.size(); ++k) {
-            const auto &T = transforms[k];
-            double sc = std::sqrt((double) T[0] * T[0] + (double) T[1] * T[1] + (double) T[2] * T[2]);
-            if (!(sc > 0))
-                sc = 1;
-            auto D = [&](double a, double b, double c) {
-                return mw_->entity(out, "IFCDIRECTION(" + me::MemberWriter::p3({a / sc, b / sc, c / sc}) + ")");
-            };
-            long ax = D(T[0], T[1], T[2]), ay = D(T[4], T[5], T[6]), az = D(T[8], T[9], T[10]);
-            long org = mw_->entity(out, "IFCCARTESIANPOINT(" + me::MemberWriter::p3({T[12], T[13], T[14]}) + ")");
-            long op = mw_->entity(out, "IFCCARTESIANTRANSFORMATIONOPERATOR3D(#" + std::to_string(ax) + ",#" +
-                                           std::to_string(ay) + ",#" + std::to_string(org) + "," + me::real(sc) + ",#" +
-                                           std::to_string(az) + ")");
-            long mi = mw_->entity(out, "IFCMAPPEDITEM(#" + std::to_string(map) + ",#" + std::to_string(op) + ")");
+            Mat4 T{};
+            for (int i = 0; i < 16; ++i)
+                T[i] = transforms[k][i];
+            tf::Operator<double> op;
+            if (!tf::operator_of(T, op)) {
+                issues_.push_back({name, "",
+                                   "its copy " + std::to_string(k + 1) + " of " + std::to_string(transforms.size()) +
+                                       " is not written: its placement " + unheld(tf::split(T))});
+                continue;
+            }
+            long mi = mw_->mapped_item(out, rep, op);
             long sr = mw_->entity(out, "IFCSHAPEREPRESENTATION(#" + std::to_string(ctx_body_) +
                                            ",'Body','MappedRepresentation',(#" + std::to_string(mi) + "))");
             long pds = mw_->entity(out, "IFCPRODUCTDEFINITIONSHAPE($,$,(#" + std::to_string(sr) + "))");
@@ -642,7 +666,22 @@ public:
 
 private:
     std::map<std::string, long> body_rep_; //!< product guid -> its Body IfcShapeRepresentation
-    std::map<std::string, long> maps_;     //!< product guid -> IfcRepresentationMap of that Body
+    std::set<std::string> refused_;        //!< products whose body was not written (an Issue says why)
+
+    // Why a body can't be written under `s`, after "its placement ".
+    static std::string unheld(const tf::Split &s) {
+        return s.fit == tf::Fit::Sheared ? "is sheared, which no transformation operator can hold"
+                                         : "flattens it or is not finite";
+    }
+    // An object without a body has a frame only. A scale changes nothing of it, and one that is mirrored keeps its
+    // origin, z and x; one that is sheared or flattened can't keep its axes.
+    void check_frame(const tf::Split &s, const std::string &label, const std::string &guid) {
+        if (!s.holds_body())
+            issues_.push_back({label, guid,
+                               std::string("its placement is ") +
+                                   (s.fit == tf::Fit::Sheared ? "sheared" : "flattened or not finite") +
+                                   ": written with the nearest right-handed axes"});
+    }
 
     // Schema::render with nested entity values written through the member writer.
     std::string render(std::string &out, const std::string &cls, const sc::AttrMap &a) {
@@ -721,34 +760,28 @@ private:
         return "#" + std::to_string(id);
     }
 
-    // A mapped copy of a product's Body (the source must already be written: records stream in order).
-    long mapped_item(std::string &out, const MappedItem &mi, const std::string &label, const std::string &guid) {
+    // A mapped copy of a product's Body (the source must already be written: records stream in order), further moved
+    // by `rest` if given: what this product's placement can't hold. 0 if it can't be written: an Issue says why.
+    long mapped_item(std::string &out, const MappedItem &mi, const Mat4 *rest, const std::string &label,
+                     const std::string &guid) {
         auto rep = body_rep_.find(mi.source);
+        if (rep == body_rep_.end() && refused_.count(mi.source)) {
+            issues_.push_back({label, guid, "its copy of '" + mi.source + "' is not written: neither is that body"});
+            return 0;
+        }
         if (rep == body_rep_.end())
             throw std::invalid_argument("native IFC writer: '" + label + "' maps the body of '" + mi.source +
                                         "', which is not a product with a body written before it");
-        long map = 0;
-        auto m = maps_.find(mi.source);
-        if (m != maps_.end()) {
-            map = m->second;
-        } else {
-            long o = point3(out, {0, 0, 0});
-            long a = mw_->entity(out, "IFCAXIS2PLACEMENT3D(" + ref(o) + ",$,$)");
-            map = mw_->entity(out, "IFCREPRESENTATIONMAP(" + ref(a) + "," + ref(rep->second) + ")");
-            maps_[mi.source] = map;
-        }
-        const Mat4 &T = mi.transform;
-        auto len = [](double a, double b, double c) { return std::sqrt(a * a + b * b + c * c); };
-        const double sx = len(T[0], T[1], T[2]), sy = len(T[4], T[5], T[6]), sz = len(T[8], T[9], T[10]);
-        if (!(sx > 0 && sy > 0 && sz > 0))
+        if (tf::split(mi.transform).fit == tf::Fit::Degenerate)
             throw std::invalid_argument("native IFC writer: '" + label + "' has a degenerate mapped-item transform");
-        long ax = dir3(out, {T[0] / sx, T[1] / sx, T[2] / sx}), ay = dir3(out, {T[4] / sy, T[5] / sy, T[6] / sy}),
-             az = dir3(out, {T[8] / sz, T[9] / sz, T[10] / sz}), org = point3(out, {T[12], T[13], T[14]});
-        long op = mw_->entity(out, "IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM(" + ref(ax) + "," + ref(ay) + "," +
-                                       ref(org) + "," + me::real(sx) + "," + ref(az) + "," + me::real(sy) + "," +
-                                       me::real(sz) + ")");
-        (void) guid;
-        return mw_->entity(out, "IFCMAPPEDITEM(" + ref(map) + "," + ref(op) + ")");
+        const Mat4 T = rest ? mul(*rest, mi.transform) : mi.transform;
+        tf::Operator<double> op;
+        if (!tf::operator_of(T, op, /*separate=*/true)) {
+            issues_.push_back(
+                {label, guid, "its copy of '" + mi.source + "' is not written: its transform " + unheld(tf::split(T))});
+            return 0;
+        }
+        return mw_->mapped_item(out, rep->second, op);
     }
 
     // A CSG primitive or a tessellated face set (Item).
@@ -849,7 +882,8 @@ private:
 
     struct Placed {
         long lp = 0;
-        Mat4 world = identity();
+        Mat4 world = identity(); //!< what the IfcLocalPlacement says: rigid
+        Mat4 given = identity(); //!< the matrix it was made from, for what is placed by it without one of its own
     };
     struct Child {
         long id;
@@ -970,13 +1004,13 @@ private:
     }
 
     long product_without_body(std::string &out, const Product &p, const Obj &o, const Mat4 &local, const Mat4 &world,
-                              long rel_lp) {
+                              const Mat4 &given, long rel_lp) {
         me::Member m;
         fill_member(m, p, o, local, rel_lp);
         long lp = mw_->placement(out, local, rel_lp);
         long product = mw_->product_entity(out, m, lp, 0);
         mw_->attach(out, product, m);
-        placed_[o.guid] = {lp, world};
+        placed_[o.guid] = {lp, world, given};
         return product;
     }
 
@@ -1027,6 +1061,11 @@ private:
         return it == placed_.end() ? Placed{} : it->second;
     }
 
+    // The IfcLocalPlacement of `s` relative to `rel`.
+    long placement(std::string &out, const tf::Split &s, const Placed &rel) {
+        return mw_->placement(out, rel.lp ? mul(inverse(rel.world), s.rigid) : s.rigid, rel.lp);
+    }
+
     // A container (spatial element, or an element other products are parts of).
     long container(std::string &out, const Obj &o) {
         const sc::EntityDef &def = schema_.entity(o.ifc_class);
@@ -1036,16 +1075,18 @@ private:
                                         ") is not a product");
         const bool to_project = o.parent.empty() || o.parent == project_guid_;
         Placed rel = to_project ? Placed{} : placed_of(o.parent);
-        const Mat4 world = o.has_placement ? o.placement : rel.world;
-        const Mat4 local = rel.lp ? mul(inverse(rel.world), world) : world;
-        long lp = mw_->placement(out, local, rel.lp);
+        const Mat4 world = o.has_placement ? o.placement : rel.given;
+        const tf::Split place = tf::split(world);
+        if (o.has_placement)
+            check_frame(place, label, o.guid);
+        long lp = placement(out, place, rel);
         sc::AttrMap a = attrs_of(o);
         if (schema_.has_attr(def, "ObjectPlacement"))
             a["ObjectPlacement"] = sc::Attr::of(lp);
         long id = mw_->entity(out, render(out, def.name, a));
         guid_ids_[o.guid] = id;
         class_of_[o.guid] = def.name;
-        placed_[o.guid] = {lp, world};
+        placed_[o.guid] = {lp, place.rigid, world};
         mw_->attach_psets(out, id, o.psets);
         mw_->attach_qsets(out, id, o.qsets);
         ports(out, id, o);
@@ -1085,6 +1126,13 @@ private:
         check_guid(o.guid, host_label + " opening");
         if (o.name.empty())
             o.name = "opening";
+        const Placed hp = placed_of(host_guid);
+        const Mat4 world = o.has_placement ? o.placement : hp.given;
+        const tf::Split place = tf::split(world);
+        if (!place.holds_body()) {
+            issues_.push_back({host_label + "/" + o.name, o.guid, "not written: its placement " + unheld(place)});
+            return;
+        }
         adacpp::ngeom::NgeomDoc doc =
             adacpp::ngeom::decode(reinterpret_cast<const uint8_t *>(op.blob.data()), op.blob.size());
         std::vector<long> items;
@@ -1103,10 +1151,10 @@ private:
         }
         long rep = mw_->entity(out, "IFCSHAPEREPRESENTATION(#" + std::to_string(ctx_body_) + ",'Body','" + rep_type +
                                         "'," + me::MemberWriter::refs(items) + ")");
+        if (place.fit == tf::Fit::Scaled)
+            rep = mw_->mapped_rep(out, ctx_body_, "Body", rep, place.rest);
         long pds = mw_->entity(out, "IFCPRODUCTDEFINITIONSHAPE($,$,(#" + std::to_string(rep) + "))");
-        Placed hp = placed_of(host_guid);
-        const Mat4 world = o.has_placement ? o.placement : hp.world;
-        long lp = mw_->placement(out, hp.lp ? mul(inverse(hp.world), world) : world, hp.lp);
+        long lp = placement(out, place, hp);
         sc::AttrMap a = attrs_of(o);
         a["ObjectPlacement"] = sc::Attr::of(lp);
         a["Representation"] = sc::Attr::of(pds);
@@ -1114,7 +1162,7 @@ private:
             a["PredefinedType"] = sc::Attr::text("OPENING");
         long id = mw_->entity(out, render(out, o.ifc_class, a));
         guid_ids_[o.guid] = id;
-        placed_[o.guid] = {lp, world};
+        placed_[o.guid] = {lp, place.rigid, world};
         mw_->attach_psets(out, id, o.psets);
         mw_->entity(out, "IFCRELVOIDSELEMENT('" + next_guid() + "'," + mw_->owner_history() + ",$,$,#" +
                              std::to_string(host) + ",#" + std::to_string(id) + ")");
@@ -1129,13 +1177,16 @@ private:
             if (port.ifc_class.empty())
                 port.ifc_class = "IfcDistributionPort";
             check_guid(port.guid, (o.name.empty() ? o.guid : o.name) + " port " + port.name);
-            const Mat4 world = port.has_placement ? port.placement : hp.world;
-            long lp = mw_->placement(out, hp.lp ? mul(inverse(hp.world), world) : world, hp.lp);
+            const Mat4 world = port.has_placement ? port.placement : hp.given;
+            const tf::Split place = tf::split(world);
+            if (port.has_placement)
+                check_frame(place, port.name.empty() ? port.guid : port.name, port.guid);
+            long lp = placement(out, place, hp);
             sc::AttrMap a = attrs_of(port);
             a["ObjectPlacement"] = sc::Attr::of(lp);
             long id = mw_->entity(out, render(out, port.ifc_class, a));
             guid_ids_[port.guid] = id;
-            placed_[port.guid] = {lp, world};
+            placed_[port.guid] = {lp, place.rigid, world};
             mw_->attach_psets(out, id, port.psets);
             ids.push_back(id);
         }
