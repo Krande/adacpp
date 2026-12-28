@@ -1,6 +1,45 @@
 # CHANGELOG
 
 
+## v0.63.1 (2026-12-28)
+
+### Bug Fixes
+
+- **clash**: Refuse malformed input instead of crashing or measuring it
+  ([#161](https://github.com/Krande/adacpp/pull/161),
+  [`92d2735`](https://github.com/Krande/adacpp/commit/92d2735de569d75da2b4e6fde22b9b5b8c046afa))
+
+- **mesh**: Keep small details far from the origin in OBJ files
+  ([#156](https://github.com/Krande/adacpp/pull/156),
+  [`4c8a786`](https://github.com/Krande/adacpp/commit/4c8a78684d28c38546f0a77cf4b1ea1c39593637))
+
+- **render**: Keep section caps working with one sample a pixel
+  ([#137](https://github.com/Krande/adacpp/pull/137),
+  [`beb7762`](https://github.com/Krande/adacpp/commit/beb7762ac6c95e426913279a20e29bb26b7c5a9b))
+
+- **render**: Refuse damaged GLBs instead of reading or writing outside memory
+  ([#160](https://github.com/Krande/adacpp/pull/160),
+  [`eca46a6`](https://github.com/Krande/adacpp/commit/eca46a63a739dcab75e5533e6355b7a58a86eafc))
+
+- **step**: Keep products, names and colours, and write readable solids from IFC
+  ([#164](https://github.com/Krande/adacpp/pull/164),
+  [`1eb7167`](https://github.com/Krande/adacpp/commit/1eb7167456b6e59da0ed269787479018e4118cb7))
+
+- **step,ifc**: Refuse damaged B-splines instead of crashing, and read IFC surface weights
+  ([#159](https://github.com/Krande/adacpp/pull/159),
+  [`787fc9a`](https://github.com/Krande/adacpp/commit/787fc9ae035fee1b062a66435a2f150538981d4c))
+
+### Chores
+
+- **render**: Add pages that explain a recorded frame, call by call
+  ([#163](https://github.com/Krande/adacpp/pull/163),
+  [`e05e678`](https://github.com/Krande/adacpp/commit/e05e678aeb1c9827fb2c5bff17e0d7755a15ca8b))
+
+- **render**: Time and count scenes whose cost lies in the edges
+  ([#165](https://github.com/Krande/adacpp/pull/165),
+  [`1c00187`](https://github.com/Krande/adacpp/commit/1c0018770209f0f01402a5f6e06945e2463e51fe))
+
+
 ## v0.63.0 (2026-12-27)
 
 ### Bug Fixes
