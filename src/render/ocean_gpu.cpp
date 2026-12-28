@@ -628,7 +628,7 @@ struct Ocean::Impl {
                                    "adacpp.ocean_spray_points");
         spray_uniform = make_buffer(device, sizeof(SprayUniform), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst,
                                     "adacpp.ocean_spray_u");
-        spray_bursts = make_buffer(device, kSprayBursts * 48, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
+        spray_bursts = make_buffer(device, kSprayBursts * 64, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
                                    "adacpp.ocean_spray_bursts");
         spray_args =
             make_buffer(device, 16, WGPUBufferUsage_Storage | WGPUBufferUsage_Indirect | WGPUBufferUsage_CopyDst,
@@ -730,7 +730,7 @@ struct Ocean::Impl {
         wgpuQueueWriteBuffer(queue, spray_uniform.get(), 0, &u, sizeof(u));
         const uint32_t args[4] = {6, 0, 0, 0};
         wgpuQueueWriteBuffer(queue, spray_args.get(), 0, args, sizeof(args));
-        const std::array<float, size_t(kSprayBursts) * 12> gone{};
+        const std::array<float, size_t(kSprayBursts) * 16> gone{};
         wgpuQueueWriteBuffer(queue, spray_bursts.get(), 0, gone.data(), sizeof(gone));
         encode_compute(enc, spray_fly_pl.get(), spray_fly_bind.get(), kSprayPoints / 8, 1, "adacpp.ocean_spray_fly");
     }

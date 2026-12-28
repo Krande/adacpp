@@ -1024,7 +1024,7 @@ fn left_behind(xy: vec2<f32>) -> f32 {
 // was thrown out with, `q`: what flies straight on keeps its place in them, so the fingers and the mist between them
 // grow with the burst and thin out as they do. Follows kOceanCommonWGSL.
 inline constexpr const char *kOceanSprayWGSL = R"WGSL(
-struct Burst { at: vec4<f32>, size: vec4<f32>, axis: vec4<f32> };
+struct Burst { at: vec4<f32>, size: vec4<f32>, axis: vec4<f32>, foot: vec4<f32> };
 @group(1) @binding(12) var<storage, read> bursts: array<Burst>;
 @group(1) @binding(13) var noise: texture_3d<f32>;
 const LO: vec3<f32> = vec3<f32>(-1.35, -1.1, -0.05);
@@ -1033,15 +1033,17 @@ struct VOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) @interpolate(flat) i: u32,
   @location(1) @interpolate(flat) water: f32, // the surface under it, over the still level
+  @location(2) @interpolate(flat) low: f32,   // how far down its box goes, in the burst's coordinates
 };
 
 fn out_of(b: Burst) -> vec2<f32> { return vec2<f32>(-b.axis.y, b.axis.x); }
 // The part of the target the burst's box covers: min, max in NDC.
-fn covered(b: Burst) -> vec4<f32> {
+fn covered(b: Burst, low: f32) -> vec4<f32> {
   var lo = vec2<f32>(1.0);
   var hi = vec2<f32>(-1.0);
   for (var c = 0u; c < 8u; c++) {
-    let q = select(LO, HI, vec3<bool>((c & 1u) > 0u, (c & 2u) > 0u, (c & 4u) > 0u)) * b.size.xyz;
+    var q = select(vec3<f32>(LO.xy, low), HI, vec3<bool>((c & 1u) > 0u, (c & 2u) > 0u, (c & 4u) > 0u)) * b.size.xyz;
+    q.z += b.foot.x * q.x;
     let p = F.view_proj * vec4<f32>(b.at.xyz + vec3<f32>(b.axis.xy * q.x + out_of(b) * q.y, q.z), 1.0);
     if (p.w < 0.05) { return vec4<f32>(-1.0, -1.0, 1.0, 1.0); }
     lo = min(lo, p.xy / p.w);
@@ -1071,8 +1073,17 @@ fn away(b: Burst) -> f32 {
   }
   let b = bursts[i];
   let at = vec2<f32>(f32(corner % 2u), f32(((corner + 1u) / 3u) % 2u));
-  let r = covered(b);
   var o: VOut;
+  o.water = surface_height(b.at.xy);
+  // What still comes out of the water reaches down to it, all along its foot.
+  o.low = LO.z;
+  if (b.at.w < 0.5 && b.axis.w < 0.4) {
+    let side = b.axis.xy * b.size.x;
+    let gap = min(o.water, min(surface_height(b.at.xy + side) - b.foot.x * b.size.x,
+                               surface_height(b.at.xy - side) + b.foot.x * b.size.x)) + U.center.z - b.at.z;
+    o.low = min(LO.z, max(gap, -6.0) / b.size.z);
+  }
+  let r = covered(b, o.low);
   o.pos = vec4<f32>(mix(r.xy, r.zw, at), 1.0, 1.0);
   // Not where the water is cut away, nor for a camera in the water, under a surface that hides it.
   if (any(r.xy >= r.zw) || (U.cut.w > 0.5 && cut_side(b.at.xyz - F.cam_pos.xyz) > 0.0) ||
@@ -1080,7 +1091,6 @@ fn away(b: Burst) -> f32 {
     o.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
   }
   o.i = i;
-  o.water = surface_height(b.at.xy);
   return o;
 }
 
@@ -1097,19 +1107,22 @@ fn jet(b: Burst, q: vec3<f32>, fine: bool) -> f32 {
   let x = q.x * b.size.x * fine_as + seed * 90.0; // metres
   let top = (0.5 + 0.8 * grain(vec3<f32>(x * 0.055, seed * 3.0, 0.2)).r) * (1.0 - 0.45 * q.x * q.x);
   let z = max(q.z, 0.0);
+  // One that has just come out is a few metres high, and as uneven as that: single tongues, the middle ones first.
+  let first = max(1.5 / b.size.z - 0.15, 0.0) * (1.8 * grain(vec3<f32>(x * 0.11, seed * 7.0, 0.6)).a + 0.8 * q.x * q.x);
+  let up = q.z * min(b.size.z / 8.0, 1.0); // for the noise, which is not to be squeezed flat with it
   let wide = 0.2 + 0.25 * z + 0.45 * exp(-7.0 * z);
-  let rim = min((top - z) / 0.4, min(1.0 - abs(q.y - 0.4 * z * z) / wide, (1.15 - abs(q.x) * (1.0 + 0.2 * z)) / 0.45));
+  let rim = min((top - first - q.z) / 0.4, min(1.0 - abs(q.y - 0.4 * z * z) / wide, (1.15 - abs(q.x) * (1.0 + 0.2 * z)) / 0.45));
   if (!fine) { return smoothstep(0.0, 0.5, rim); }
   if (rim < -0.8) { return 0.0; }
-  let bend = grain(vec3<f32>(x * 0.04, seed, z * 0.5)).ra - 0.5;
+  let bend = grain(vec3<f32>(x * 0.04, seed, up * 0.5)).ra - 0.5;
   let y = q.y * b.size.y * fine_as + 2.5 * bend.y;
   let u = x + 3.5 * bend.x;
-  let strands = grain(vec3<f32>(u * 0.13, y * 0.13 + seed, z * 0.45)).g;
-  let drops = grain(vec3<f32>(u * 0.3, y * 0.3, z * 1.4 + seed)).b;
-  let torn = clamp(0.35 + 0.5 * z + 0.6 * old, 0.0, 1.3);
+  let strands = grain(vec3<f32>(u * 0.13, y * 0.13 + seed, up * 0.45)).g;
+  let drops = grain(vec3<f32>(u * 0.3, y * 0.3, up * 1.4 + seed)).b;
+  let torn = clamp(0.35 + 0.5 * z + 0.6 * old + 0.5 * b.foot.y * old, 0.0, 1.6);
   let body = rim + (strands - 0.5) * (0.7 + 1.5 * torn) + (drops - 0.5) * (0.3 + 1.2 * torn);
   // Once nothing follows from below, it frays there too.
-  let foot = mix(1.0, smoothstep(0.0, 0.45, z + 0.6 * (strands - 0.5)), smoothstep(0.1, 0.4, old));
+  let foot = mix(1.0, smoothstep(0.0, 0.45, q.z + 0.6 * (strands - 0.5)), smoothstep(0.1, 0.4, old));
   return smoothstep(0.05, 1.0, body) * mix(1.0, 0.1 + 0.9 * drops, min(torn, 1.0)) * (1.0 - 0.5 * min(z, 1.0)) * foot;
 }
 fn mist(q: vec3<f32>, seed: f32, old: f32, fine: bool) -> f32 {
@@ -1120,7 +1133,8 @@ fn mist(q: vec3<f32>, seed: f32, old: f32, fine: bool) -> f32 {
   let at = q + vec3<f32>(seed * 5.0, seed * 9.0, seed - old * 0.35);
   let big = grain(at * 0.42);
   let small = grain(at * 1.1 + big.a * 0.15);
-  return smoothstep(0.1, 1.1, ball * 1.15 + (big.r - 0.5) * 1.5 + (small.g - 0.5) * 0.75);
+  // Torn all through, not a ball with a rough skin.
+  return smoothstep(0.1, 1.1, ball * 0.95 + (big.r - 0.5) * 2.6 + (small.g - 0.5) * 1.1) * smoothstep(-0.3, 0.25, ball);
 }
 fn thickness(b: Burst, q: vec3<f32>, fine: bool) -> f32 {
   if (b.at.w > 0.5) { return mist(q, b.axis.z, b.axis.w, fine); }
@@ -1131,11 +1145,12 @@ fn thickness(b: Burst, q: vec3<f32>, fine: bool) -> f32 {
   let b = bursts[in.i];
   let size = vec2<f32>(textureDimensions(scene_depth));
   let ray = view_ray(in.pos.xy / size);
-  let turn = mat3x3<f32>(vec3<f32>(b.axis.x, -b.axis.y, 0.0), vec3<f32>(b.axis.y, b.axis.x, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+  let turn = mat3x3<f32>(vec3<f32>(b.axis.x, -b.axis.y, -b.foot.x * b.axis.x),
+                         vec3<f32>(b.axis.y, b.axis.x, -b.foot.x * b.axis.y), vec3<f32>(0.0, 0.0, 1.0));
   let o = turn * (ray.o + F.cam_pos.xyz - b.at.xyz) / b.size.xyz;
   let d = turn * ray.d / b.size.xyz;
   let inv = 1.0 / select(d, vec3<f32>(1e-6), abs(d) < vec3<f32>(1e-6));
-  let t0 = (LO - o) * inv;
+  let t0 = (vec3<f32>(LO.xy, in.low) - o) * inv;
   let t1 = (HI - o) * inv;
   let a3 = min(t0, t1);
   let b3 = max(t0, t1);
@@ -1144,7 +1159,7 @@ fn thickness(b: Burst, q: vec3<f32>, fine: bool) -> f32 {
   let depth = textureLoad(scene_depth, vec2<i32>(in.pos.xy), 0);
   if (depth > 0.0) { end = min(end, dot(rel_at(in.pos.xy / size, depth) - ray.o, ray.d)); }
   // The ball in the box that there can be any of it in.
-  let ball = select(vec4<f32>(0.0, 0.1, 0.55, 1.5), vec4<f32>(0.0, 0.1, 0.45, 1.4), b.at.w > 0.5);
+  let ball = select(vec4<f32>(0.0, 0.1, 0.55, 1.5 + LO.z - in.low), vec4<f32>(0.0, 0.1, 0.45, 1.4), b.at.w > 0.5);
   let oc = o - ball.xyz;
   let dd = dot(d, d);
   let half_b = dot(oc, d) / dd;
@@ -1214,7 +1229,7 @@ fn thickness(b: Burst, q: vec3<f32>, fine: bool) -> f32 {
   // Light comes through it: brightest against the sun.
   let through = 0.3 + 0.5 * pow(max(dot(ray.d, U.sun.xyz), 0.0), 6.0);
   let white = mix(vec3<f32>(0.93, 0.95, 0.96), vec3<f32>(0.62, 0.78, 0.8), 0.6 * foot * (1.0 - b.at.w));
-  let c = white * (sun_light() * through * lit * (0.15 + 0.85 * sun) + grey * mix(0.75, 1.5, sky) * mix(0.8, 1.0, lit));
+  let c = white * (sun_light() * through * lit * (0.15 + 0.85 * sun) + grey * mix(mix(0.4, 0.75, lit), 1.5, sky) * mix(0.85, 1.0, lit));
   return vec4<f32>(to_target(c), min(a, 0.98));
 }
 )WGSL";
@@ -2001,6 +2016,7 @@ struct Burst {
   at: vec4<f32>,   // world: where the water that was thrown out with no speed is now; w: 0 a jet, 1 its mist
   size: vec4<f32>, // how far the fastest has come: along the wall, out from it, up (m); w: optical depth, 0: none
   axis: vec4<f32>, // the direction along the wall, a random number, how far it is through its life (0..1)
+  foot: vec4<f32>, // x: how the water it was thrown out of rose along the wall, y: 1 thrown past the wall's end
 };
 struct Args { corners: u32, bursts: atomic<u32>, first: u32, base: u32 };
 @group(0) @binding(0) var<uniform> S: SprayU;
@@ -2021,6 +2037,7 @@ fn water(xy: vec2<f32>, age: f32) -> vec2<f32> {
   return h;
 }
 fn add(b: Burst) {
+  if (b.size.w <= 0.0) { return; } // kOceanSprayWGSL counts on it
   let i = atomicAdd(&args.bursts, 1u);
   if (i < {{BURSTS}}u) { bursts[i] = b; } else { atomicSub(&args.bursts, 1u); }
 }
@@ -2040,26 +2057,32 @@ const ASIDE: i32 = 3; // a hit is the hardest of so many looks before and after 
     for (var j = 1; j <= ASIDE; j++) { hardest = hardest && felt[i] >= felt[i - j] && felt[i] > felt[i + j]; }
     if (!hardest) { continue; }
     let bow = felt[i - 1] - 2.0 * felt[i] + felt[i + 1];
-    let age = S.past.y + (f32(i - ASIDE - 1) + clamp(0.5 * (felt[i - 1] - felt[i + 1]) / min(bow, -1e-6), -0.5, 0.5)) * S.past.x;
-    if (age <= 0.0) { continue; }
+    let hit_age = S.past.y + (f32(i - ASIDE - 1) + clamp(0.5 * (felt[i - 1] - felt[i + 1]) / min(bow, -1e-6), -0.5, 0.5)) * S.past.x;
     let number = u32(i32(S.past.z) + 65536 - i) % 65536u;
     let seed = pcgHash(own + number * 911u);
+    let age = hit_age - 0.3 * rand01(seed + 6u); // not all along a wall at the same moment
+    if (age <= 0.0) { continue; }
     let hit = smoothstep(0.33, 1.1, felt[i] / (0.5 * hs) + 0.25 * (rand01(seed) - 0.5));
     // How high it goes: a wide wall that faces the waves sends the whole of one up, it goes round a slender tube and
-    // slides along a wall that is turned away.
+    // slides along a wall that is turned away, which has only a low wash.
     let out = points.out[id.x].xy;
     let along = vec2<f32>(out.y, -out.x);
     let faces = clamp(-dot(out, S.sea.xy), 0.0, 1.0);
     let broad = points.out[id.x].z;
-    let high = hit * hs * mix(0.24, 1.2, broad) * mix(0.45, 1.0, faces) * (0.8 + 0.4 * rand01(seed + 1u)) * smoothstep(1.2, 6.0, hs);
+    let square = mix(1.0, smoothstep(0.25, 0.9, faces), broad);
+    let high = hit * hs * mix(0.24, 1.2, broad) * mix(0.3, 1.0, faces) * mix(0.15, 1.0, square) * (0.8 + 0.4 * rand01(seed + 1u)) * smoothstep(1.2, 6.0, hs);
     if (high < 0.5) { continue; }
     // Along a wall each runs into the next one; a brace's is as wide as the brace.
     let wide = mix(0.5 * p.z + 0.2, 0.7 * p.z + 0.4, broad);
-    let slide = along * dot(along, S.sea.xy) * 0.35 * sqrt(2.0 * G * high);
-    // From the top of what piles up there, about as pile_at() of kOceanCommonWGSL has it.
+    let slide = along * dot(along, S.sea.xy) * 0.2 * sqrt(2.0 * G * high);
+    // From the top of what piles up there, about as pile_at() of kOceanCommonWGSL has it, and as that slopes.
     let crest = water(xy, age).x;
-    let start = vec3<f32>(xy, S.place.z + crest + 0.8 * p.w * faces * max(crest + 0.3 * hs, 0.0) - 0.5);
-    let strength = S.place.w * smoothstep(0.0, 0.25, hit) * mix(0.18, 1.0, broad);
+    let pile = 0.42 * min(S.place.w, 1.0) * p.w * faces;
+    let start = vec3<f32>(xy, S.place.z + crest + pile * max(crest + 0.3 * hs, 0.0) - 0.5);
+    let rise = (water(xy + along * wide, age).x - water(xy - along * wide, age).x) * (1.0 + pile) / (2.0 * wide);
+    let foot = vec4<f32>(clamp(rise, -0.8, 0.8), min(2.0 * abs(dot(along, S.sea.xy)), 1.0), 0.0, 0.0);
+    // Little is thrown off a wall the waves only run along, and from its end all of it is seen at once.
+    let strength = S.place.w * smoothstep(0.0, 0.25, hit) * mix(0.18, 1.0, broad) * mix(0.03, 1.0, square * square);
 
     // The jet: thrown up hard, held back a little by the air, and it falls again.
     let slow = 1.7; // s until the air has stopped it
@@ -2074,6 +2097,7 @@ const ASIDE: i32 = 3; // a hit is the hardest of so many looks before and after 
                          strength * (5.0 + 45.0 / (1.0 + 1.3 * age * age)) * smoothstep(0.0, 0.12, age) *
                              (1.0 - smoothstep(0.55, 1.0, age / life)));
       b.axis = vec4<f32>(along, rand01(seed + 3u), age / life);
+      b.foot = foot;
       add(b);
     }
     // Its mist: soon stopped, then the wind has it.
@@ -2087,6 +2111,7 @@ const ASIDE: i32 = 3; // a hit is the hardest of so many looks before and after 
       b.size = vec4<f32>(wide + 0.3 * far, 0.8 + 0.4 * far, far,
                          strength * 3.5 * smoothstep(0.1, 0.8, age) * smoothstep(1.0, 7.0, high) * pow(1.0 - age / stays, 1.8));
       b.axis = vec4<f32>(along, rand01(seed + 5u), age / stays);
+      b.foot = foot;
       add(b);
     }
   }
