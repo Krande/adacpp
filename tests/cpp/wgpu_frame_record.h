@@ -828,7 +828,8 @@ inline const char *Recorder::mapped(WGPUBuffer buffer, size_t size) {
 }
 
 // The buffers that the frame's shaders could write, as they are after it, as numbers of 32 bits. Not those of a bind
-// group layout that WebGPU made from the shader itself: it does not say which they are.
+// group layout that WebGPU made from the shader itself: it does not say which they are. Of those, the counts of an
+// indirect draw are here all the same.
 inline Json Recorder::written() {
     std::set<int> found;
     for (const Json &c : frame_)
@@ -839,6 +840,8 @@ inline Json Recorder::written() {
                 for (const Json &rule : rules.value("entries", Json::array()))
                     if (rule["binding"] == e["binding"] && rule.value("buffer", "") == "Storage")
                         found.insert(e["buffer"].get<int>());
+        } else if (c["call"] == "drawIndirect") {
+            found.insert(c["buffer"].get<int>());
         }
     Json out = Json::array();
     for (const int number : found) {

@@ -1687,8 +1687,14 @@ struct Renderer::Impl {
             size_t visible_cap = 0;
             bool dirty = true;
             float z = 0.0f;
-            std::string label;
-        } foot{.label = "adacpp.ocean_foot"}, waterline{.label = "adacpp.ocean_line"};
+            const char *label, *frame_label, *visible_label;
+        };
+        Slice foot{.label = "adacpp.ocean_foot",
+                   .frame_label = "adacpp.ocean_foot_frame",
+                   .visible_label = "adacpp.visible_foot"};
+        Slice waterline{.label = "adacpp.ocean_line",
+                        .frame_label = "adacpp.ocean_line_frame",
+                        .visible_label = "adacpp.visible_line"};
 
         // The model's shadow on the water (encode_water_shadow), kept from frame to frame.
         BufferRef water_shadow_frame_buf, visible_water_shadow_buf;
@@ -4634,9 +4640,8 @@ struct Renderer::Impl {
         const float sides[s.kLeans][2] = {{lean, 0}, {-lean, 0}, {0, lean}, {0, -lean}};
         for (uint32_t k = 0; k < s.kLeans; ++k) {
             if (!s.frame_bufs[k])
-                s.frame_bufs[k] =
-                    make_buffer(kPresentationFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst,
-                                (s.label + "_frame").c_str());
+                s.frame_bufs[k] = make_buffer(kPresentationFrameBytes,
+                                              WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, s.frame_label);
             float frame[kPresentationFrameBytes / 4] = {};
             const Mat4 vp = slice(0.5f * size, sides[k][0], sides[k][1]);
             std::memcpy(frame, vp.data(), 64);
@@ -4649,7 +4654,7 @@ struct Renderer::Impl {
         const Mat4 all = slice(0.5f * size + lean * (above + below), 0, 0);
         const float eye[3] = {cx, cy, z + above};
         at_rest = true;
-        const bool made = cull_view(all, eye, true, s.visible_buf, s.visible_cap, (s.label + "_visible").c_str());
+        const bool made = cull_view(all, eye, true, s.visible_buf, s.visible_cap, s.visible_label);
         at_rest = false;
 
         WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
@@ -4658,7 +4663,7 @@ struct Renderer::Impl {
         da.depthStoreOp = WGPUStoreOp_Store;
         da.depthClearValue = 1.0f;
         WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-        rp.label = sv(s.label.c_str());
+        rp.label = sv(s.label);
         rp.colorAttachmentCount = 0;
         rp.depthStencilAttachment = &da;
         WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
@@ -4666,8 +4671,7 @@ struct Renderer::Impl {
         wgpuRenderPassEncoderSetPipeline(pass, mode->cache->get_shadow_cast(false));
         for (uint32_t k = 0; k < s.kLeans; ++k) {
             if (made || !s.frame_binds[k])
-                s.frame_binds[k] =
-                    make_scene_bind(s.frame_bufs[k].get(), s.visible_buf.get(), (s.label + "_frame").c_str());
+                s.frame_binds[k] = make_scene_bind(s.frame_bufs[k].get(), s.visible_buf.get(), s.frame_label);
             wgpuRenderPassEncoderSetBindGroup(pass, 0, s.frame_binds[k].get(), 0, nullptr);
             draw_shadow_casters(pass);
         }
@@ -4726,8 +4730,8 @@ struct Renderer::Impl {
             const detail::OceanSky sky{appearance.sun_elevation, appearance.sun_azimuth, appearance.sun_color,
                                        appearance.overcast,      appearance.cloud_cover, appearance.cloud_cover_high};
             mode->ocean->simulate(enc, time, ov, sky);
-            encode_wet(enc);
             encode_ocean_slices(enc, ov.seabed_z);
+            encode_wet(enc);
             mode->ocean->encode_spray(enc, time);
             encode_water_shadow(enc, ov);
         }

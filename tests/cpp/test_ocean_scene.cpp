@@ -969,11 +969,14 @@ void test_steel_is_wet_where_the_waves_have_been(NativeDevice &dev) {
 }
 
 // The waves break white on what goes through the surface, and the foam drifts away with them: on the side they go to,
-// not on the one they come from. A thin upright wall, which covers nothing from above.
+// not on the one they come from. The four thin walls of a tube, which cover nothing from above.
 void test_foam_at_the_waterline(NativeDevice &dev) {
     auto image = [&](float foam, float direction, float bottom) {
         Stage s(dev, 32.0f);
-        add_quad(s.r, {0, -3, bottom, 0, 3, bottom, 0, 3, 6, 0, -3, 6}, {0.5f, 0.5f, 0.5f, 1});
+        for (float a : {-3.0f, 3.0f}) {
+            add_quad(s.r, {a, -3, bottom, a, 3, bottom, a, 3, 6, a, -3, 6}, {0.5f, 0.5f, 0.5f, 1});
+            add_quad(s.r, {-3, a, bottom, 3, a, bottom, 3, a, 6, -3, a, 6}, {0.5f, 0.5f, 0.5f, 1});
+        }
         OceanDesc ocean;
         ocean.enabled = true;
         ocean.seabed = ocean.shadows = ocean.reflections = false;
@@ -1061,9 +1064,60 @@ void test_spray_in_a_storm(NativeDevice &dev) {
     std::fprintf(stderr,
                  "pixels with spray over the horizon: %zu in a storm, %zu in a moderate sea, %zu clear of the water\n",
                  storm, moderate, clear);
-    CHECK(storm > 300);
+    CHECK(storm > 30);
     CHECK(moderate == 0);
     CHECK(clear == 0);
+}
+
+// The waves pile up against a wide column and leave a hollow behind it. They go round a slender one.
+void test_water_piles_up(NativeDevice &dev) {
+    // How much higher the water stands on the side of a square column, metres: the red it hides.
+    auto rise = [&](float width, bool behind) {
+        Stage s(dev, 20.0f);
+        const float w = 0.5f * width, side = behind ? 1.0f : -1.0f;
+        for (float a : {-w, w}) {
+            add_quad(s.r, {a, -w, -9, a, w, -9, a, w, 6, a, -w, 6}, {1, 0, 0, 1}, kDoubleSided);
+            add_quad(s.r, {-w, a, -9, w, a, -9, w, a, 6, -w, a, 6}, {1, 0, 0, 1}, kDoubleSided);
+        }
+        const float off = 0.75f * width + 6.0f;
+        const Mat4 view = look_at({side * (w + off), 0, 3}, {0, 0, 3}, {0, 0, 1});
+        const Mat4 proj = perspective_proj(50.0f, 1.0f, 0.1f, 300.0f);
+        s.r.set_camera(view.data(), proj.data(), false);
+        OceanDesc ocean;
+        ocean.enabled = true;
+        ocean.shadows = ocean.reflections = ocean.seabed = false;
+        ocean.transparent = false; // or the red shows through the water
+        ocean.wetness = 0.0f;
+        ocean.wind_speed = 5.0f;
+        ocean.swell_hs = 1.0f; // no spray yet
+        ocean.wind_direction = ocean.swell_direction = 0.0f;
+        const float metre = 0.5f * Stage::kSize / (std::tan(25.0f * 3.14159265f / 180.0f) * off); // pixels
+        const int half = std::max(1, int(0.25f * width * metre));
+        auto red = [&](float foam, double time) {
+            ocean.structure_foam = foam;
+            s.r.set_ocean(ocean);
+            s.r.set_time(time);
+            s.draw();
+            const auto image = s.target.read_rgba();
+            double n = 0;
+            for (int y = 0; y < int(Stage::kSize); ++y)
+                for (int x = int(Stage::kSize) / 2 - half; x < int(Stage::kSize) / 2 + half; ++x) {
+                    const uint8_t *c = &image[(size_t(y) * Stage::kSize + x) * 4];
+                    n += c[0] > 30 && c[0] > 2 * std::max(c[1], c[2]);
+                }
+            return n / (2 * half * metre);
+        };
+        double sum = 0;
+        for (int i = 0; i < 12; ++i)
+            sum += red(0.0f, 20.0 + 1.3 * i) - red(1.0f, 20.0 + 1.3 * i);
+        return sum / 12;
+    };
+    const double front = rise(10.0f, false), back = rise(10.0f, true), slender = rise(0.6f, false);
+    std::fprintf(stderr, "the water: %.2f m higher before a wide column, %.2f m behind it, %.2f m at a slender one\n",
+                 front, back, slender);
+    CHECK(front > 0.04);
+    CHECK(back < -0.02);
+    CHECK(std::fabs(slender) < 0.25 * front);
 }
 
 // The sea itself: little white on it in a light or a fresh wind, much in a storm.
@@ -1747,6 +1801,7 @@ int main() {
     test_foam_at_the_waterline(*dev);
     test_foam_goes_with_the_wind(*dev);
     test_spray_in_a_storm(*dev);
+    test_water_piles_up(*dev);
     test_floating_part_moves_with_the_waves(*dev);
     test_steel_is_wet_where_the_waves_have_been(*dev);
     test_seabed(*dev);

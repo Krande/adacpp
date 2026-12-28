@@ -4,9 +4,11 @@
 // and below the water.
 //
 //   adacpp_render_ocean_demo <out_dir> [--size WxH] [--bench N] [--backend B] [--only NAME[,NAME...]]
+//                            [--clip SECONDS] [--fps N] [--from SECOND]
 //
 // Writes <out_dir>/<name>.png for every view in main() and, with --bench, prints each one's mean frame time
-// (ms). --only keeps the views whose name starts with one of the given ones.
+// (ms). --only keeps the views whose name starts with one of the given ones. --clip writes <name>-0000.png and so on
+// instead, the pictures of a film that long.
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -205,7 +207,9 @@ struct View {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <out_dir> [--size WxH] [--bench N] [--backend B] [--only NAME[,NAME...]]\n",
+        std::fprintf(stderr,
+                     "usage: %s <out_dir> [--size WxH] [--bench N] [--backend B] [--only NAME[,NAME...]]\n"
+                     "       [--clip SECONDS] [--fps N] [--from SECOND]\n",
                      argv[0]);
         return 2;
     }
@@ -213,6 +217,7 @@ int main(int argc, char **argv) {
     uint32_t w = 1280, h = 720;
     int bench = 0;
     std::string backend = "auto", only;
+    double clip = 0.0, fps = 25.0, from = -1.0; // `from` below 0: the view's own time
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--size" && i + 1 < argc) {
@@ -229,6 +234,16 @@ int main(int argc, char **argv) {
             backend = argv[++i];
         else if (a == "--only" && i + 1 < argc)
             only = argv[++i];
+        else if (a == "--clip" && i + 1 < argc)
+            clip = std::strtod(argv[++i], nullptr);
+        else if (a == "--fps" && i + 1 < argc)
+            fps = std::strtod(argv[++i], nullptr);
+        else if (a == "--from" && i + 1 < argc)
+            from = std::strtod(argv[++i], nullptr);
+    }
+    if (!(fps > 0.0)) {
+        std::fprintf(stderr, "--fps takes a number above 0\n");
+        return 2;
     }
     auto wanted = [&](const std::string &name) {
         if (only.empty())
@@ -346,6 +361,12 @@ int main(int argc, char **argv) {
         {"spray-semi-a", {90.0f, -110.0f, 22.0f}, {0.0f, 0.0f, 8.0f}, 40, storm, grey_sky, 10.8, true},
         {"spray-semi-b", {90.0f, -110.0f, 22.0f}, {0.0f, 0.0f, 8.0f}, 40, storm, grey_sky, 11.6, true},
         {"spray-semi-c", {90.0f, -110.0f, 22.0f}, {0.0f, 0.0f, 8.0f}, 40, storm, grey_sky, 12.4, true},
+        // The water that piles up against a wide column, and the free wave.
+        {"pile", {-62.0f, -52.0f, 13.0f}, {-19.0f, -20.0f, 4.0f}, 40, storm, grey_sky, 6.2, true},
+        {"pile-free", {-62.0f, -52.0f, 13.0f}, {-19.0f, -20.0f, 4.0f}, 40, [&](OceanDesc &o) { storm(o); o.structure_foam = 0.0f; }, grey_sky, 6.2, true},
+        // From where the waves come from.
+        {"spray-hit-a", {-62.0f, -66.0f, 15.0f}, {-8.0f, -8.0f, 7.0f}, 45, storm, grey_sky, 9.4, true},
+        {"spray-hit-b", {-62.0f, -66.0f, 15.0f}, {-8.0f, -8.0f, 7.0f}, 45, storm, grey_sky, 10.8, true},
         {"boat-nobed", boat, boat_at, 50, [](OceanDesc &o) { o.seabed = false; }},
         // The foam where the waves break on the legs: close, from above and in a rough sea, and without it.
         {"foam-leg", leg, leg_at, 50, [](OceanDesc &o) { o.quality = OceanQuality::High; }},
@@ -457,6 +478,17 @@ int main(int argc, char **argv) {
             if (v.look)
                 v.look(sky);
             r.set_appearance(sky);
+            const int frames = int(std::lround(clip * fps));
+            for (int i = 0; i < frames; ++i) {
+                r.set_time((from >= 0.0 ? from : v.time) + i / fps);
+                r.render(t.view(), w, h);
+                char number[16];
+                std::snprintf(number, sizeof(number), "-%04d.png", i);
+                if (!save(out / (v.name + std::string(number)), t.read_rgba(), w, h))
+                    return 1;
+            }
+            if (frames > 0)
+                continue;
             r.set_time(v.time);
             r.render(t.view(), w, h);
             if (!save(out / (std::string(v.name) + ".png"), t.read_rgba(), w, h))

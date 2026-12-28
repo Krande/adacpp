@@ -659,7 +659,7 @@ fn wet_steel(group: u32, p: vec3<f32>, n: vec3<f32>, surface: vec4<f32>) -> vec4
     let film = 1.0 - smoothstep(reached.x - 0.7, reached.x + 0.1, above + tongues * 1.6);
     let damp = 1.0 - smoothstep(reached.y - 1.2, reached.y + 0.2, above + tongues * 1.8);
     // Under water there is no such surface: that is the water's own to draw.
-    let out_of_water = smoothstep(reached.z - 1.2, reached.z - 0.1, above) * frame.wet_look.x;
+    let out_of_water = smoothstep(reached.z - 1.0, reached.z, above) * frame.wet_look.x;
     let dark = (1.0 - 0.3 * damp * out_of_water) * (1.0 - 0.3 * film * out_of_water);
     var rough = mix(surface.w, min(surface.w, 0.3), 0.5 * damp * out_of_water);
     rough = mix(rough, 0.08, film * out_of_water);

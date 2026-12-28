@@ -180,6 +180,39 @@ text = """
 It reads the slice and writes a small picture of how much stands close by, for each point of the seabed. The seabed is \
 drawn darker and hollowed out there."""
 
+[pass."adacpp.ocean_wet"]
+line = "Works out how far up the steel is wet."
+text = """
+For each place around the model, it works out how high the water has just been there, and how high in the last minute. \
+It does not remember this from earlier frames: it works the waves of those moments out again. The steel is drawn wet \
+or damp up to these heights."""
+
+[pass."adacpp.ocean_line (render)"]
+line = "Looks at a thin slice of the model at the level of the water."
+text = """
+As at the seabed, but at the height where the waves meet the model. All this is only done when the model, the water \
+level or the direction of the waves has changed."""
+
+[pass."adacpp.ocean_line (compute)"]
+line = "Spreads the slice out into the foam and the piled-up water around the model."
+text = """
+First it fills the hollows of the slice, because a column is made of plates and only their edges are in it. Then it \
+writes a small picture that says how close to the steel each point of the water is, and whether it lies on the side \
+that the waves have passed. The water is white there. The picture also says where something wide stands in the way of \
+the waves: they pile up before it, and are lower behind it."""
+
+[pass."adacpp.ocean_spray_find"]
+line = "Finds where the waves hit the model."
+text = """
+It walks along the outline of the slice and notes points that face the waves. Spray can be thrown up there. This too \
+is only done when the slice has changed."""
+
+[pass."adacpp.ocean_spray_fly"]
+line = "Works out where the spray is now."
+text = """
+For each noted point, it looks at the waves of the last few moments. One that was high enough has thrown a sheet of \
+water up along the wall, and how old that is says how far it has come. Nothing is kept from the frame before."""
+
 [pass."adacpp.ocean_shadow"]
 line = "The model as the sun sees it, for shadows in the water."
 text = """
@@ -226,7 +259,7 @@ parts = [
     { of = ["adacpp.edge", "adacpp.edge_line_culled", "adacpp.edge_far_culled", "adacpp.edge_culled", "adacpp.wide", "adacpp.wide_culled", "adacpp.lines", "adacpp.lines_culled", "adacpp.points"], text = "Edges, other lines and points: after the faces, so that an edge on a face wins over it" },
     { of = ["adacpp.cap_count", "adacpp.cap_fill", "adacpp.cap_reset"], text = "Cut faces, where a section plane cuts a solid open" },
     { of = ["adacpp.ocean_seabed"], text = "The seabed, with a sea" },
-    { of = ["adacpp.ocean_surface", "adacpp.ocean_volume"], text = "The water, in a pass of its own" },
+    { of = ["adacpp.ocean_surface", "adacpp.ocean_volume", "adacpp.ocean_spray"], text = "The water and the spray above it, in a pass of their own" },
     { of = ["adacpp.tri_blend_inner", "adacpp.tri_blend_cull", "adacpp.wide_blend", "adacpp.lines_blend"], text = "See-through parts, mixed with what is behind them" },
     { of = ["fs_alpha", "fs_additive"], text = "Smoke and sparks" },
     { of = ["adacpp.quad_tested", "adacpp.quad_front"], text = "Pictures lying in the scene" },
@@ -439,6 +472,32 @@ text = "Each workgroup takes one column of the grid and writes the finished poin
 title = "Marks on the seabed"
 text = "For each point of the seabed, it looks at many points of the slice around it and notes how many are covered."
 
+[pipeline."adacpp.ocean_wet_pipeline"]
+title = "Wet steel"
+text = """
+For each place around the model, it adds up the largest waves at moments of the last minute and keeps the highest \
+level."""
+
+[pipeline."adacpp.ocean_solid_pipeline"]
+title = "Fill the hollows"
+text = """
+From each point of the slice, it walks in eight directions. If there is a wall in every one of them, the point is \
+inside something, and counts as full."""
+
+[pipeline."adacpp.ocean_line_pipeline"]
+title = "Foam and piled-up water around the model"
+text = """
+For each point of the water, it looks at the slice close by, a few metres around, and in the direction the waves come \
+from, and notes how much of the model is there."""
+
+[pipeline."adacpp.ocean_spray_find_pipeline"]
+title = "Places for spray"
+text = "It splits the slice into squares and notes at most one point of the outline in each."
+
+[pipeline."adacpp.ocean_spray_fly_pipeline"]
+title = "Spray in the air"
+text = "It writes one box for each sheet of water and each cloud of mist that is in the air, and how many there are."
+
 [pipeline."adacpp.shadow_cast"]
 title = "Depth only"
 text = """
@@ -469,6 +528,13 @@ title = "Water seen from inside"
 text = """
 Draws the water as a body: for a camera under the surface, and for the side of the water where it is cut open. With \
 the camera above the surface and no cut, its shape lies outside the view."""
+
+[pipeline."adacpp.ocean_spray"]
+title = "Spray"
+text = """
+One box for each sheet of water that a wave has thrown up along a wall, and for the mist around it. The shader walks \
+through the box and adds up how much water is there. The GPU itself has counted how many there are. In a calm sea it \
+draws none."""
 
 # ---- shader entry points -----------------------------------------------------------------------------------------
 
@@ -590,6 +656,30 @@ text = "The runs of a workgroup share the adding up of one column."
 
 [entry."adacpp.ocean_foot_shader/main"]
 text = "One run makes one point of the marks."
+
+[entry.wet]
+text = "One run works out how high the water has been at one place."
+
+[entry."adacpp.ocean_solid_shader/main"]
+text = "One run fills one point of the slice."
+
+[entry."adacpp.ocean_line_shader/main"]
+text = "One run makes one point of the foam's picture."
+
+[entry."adacpp.ocean_spray_find_pipeline/main"]
+text = "One run looks for the outline in one square of the slice."
+
+[entry."adacpp.ocean_spray_fly_pipeline/main"]
+text = "One run works out the bursts of spray at one of the noted points."
+
+[entry."adacpp.ocean_spray/vs"]
+instance = "box"
+text = "It places a corner of the box around the spray."
+
+[entry."adacpp.ocean_spray/fs"]
+text = """
+It walks along the line of sight through the box, bends the way round the wall, and adds up the spray and the light in \
+it. It stops at the steel and at the water."""
 
 [entry."adacpp.ocean_sky/vs"]
 text = "It places the corners of the large triangle, and works out which way the camera looks at each."
@@ -731,12 +821,12 @@ text = "The second half after the rows are added up."
 
 [buffer."adacpp.ocean_u"]
 text = """
-What every ocean shader needs: the level of the water, its colour, the sun, the shadow and the place of the marks on \
-the seabed."""
+What every ocean shader needs: the level of the water, its colour, the sun, the shadow and the places of the \
+marks on the seabed and of the foam around the model."""
 twice = """
-This is no mistake. The first write is the whole buffer. The square of the seabed that the marks cover is only known \
-when the slice for them is drawn, so a second, small write fills it in. Both writes are done before the list runs, so \
-every pass sees the final values."""
+This is no mistake. The first write is the whole buffer. The squares that the marks on the seabed and the foam cover \
+are only known when the slices for them are drawn, so small writes fill them in afterwards. All of them are done before \
+the list runs, so every pass sees the final values."""
 
 [buffer."adacpp.ocean_foot_frame"]
 text = "The view from above onto the slice at the seabed. There is one for each side that the view leans to."
@@ -746,6 +836,33 @@ text = "The clusters that reach into the slice at the seabed."
 
 [buffer."adacpp.ocean_foot_u"]
 text = "How large a point of the slice is, in metres."
+
+[buffer."adacpp.ocean_cloud_u"]
+text = "How much of the sky the clouds cover, and how far the wind has moved them. A clear sky has none."
+
+[buffer."adacpp.ocean_wet_u"]
+text = "The largest waves, and for each part of the model where it stands and how it has moved in the last minute."
+
+[buffer."adacpp.ocean_line_frame"]
+text = "The view from above onto the slice at the level of the water. There is one for each side that the view leans to."
+
+[buffer."adacpp.visible_line"]
+text = "The clusters that reach into the slice at the level of the water."
+
+[buffer."adacpp.ocean_line_u"]
+text = "How large a point of the slice is, in metres, and where the waves come from."
+
+[buffer."adacpp.ocean_spray_points"]
+text = "The places where the waves hit the model, which way the wall faces there, and how wide it is."
+
+[buffer."adacpp.ocean_spray_u"]
+text = "The time, the wind and the largest waves, for the spray."
+
+[buffer."adacpp.ocean_spray_bursts"]
+text = "Where each sheet of water and cloud of mist is, how large it is and how dense."
+
+[buffer."adacpp.ocean_spray_args"]
+text = "How many boxes of spray to draw. The GPU writes this number, and the draw reads it from here."
 
 [buffer."adacpp.ocean_shadow_u"]
 text = "The view from the sun, for the shadow in the water."
@@ -822,6 +939,31 @@ text = "The depth of the thin slice at the seabed. A point that nothing covers k
 
 [texture."adacpp.ocean_foot"]
 text = "The marks around what stands on the seabed."
+
+[texture."adacpp.ocean_line_slice"]
+text = "The depth of the thin slice at the level of the water. A point that nothing covers keeps the value it was cleared to."
+
+[texture."adacpp.ocean_solid"]
+text = "The slice at the level of the water with its hollows filled."
+
+[texture."adacpp.ocean_line"]
+text = """
+Where the water is white because it beats on the model or drifts away behind it, and where it piles up or is lower \
+because the model is in its way."""
+
+[texture."adacpp.ocean_spray_noise"]
+text = "A block of noise that tears the spray into strands and drops. It is made once."
+
+[texture."adacpp.ocean_cloud_dome"]
+text = "The clouds, as they stand in the sky seen from the model. The water mirrors them."
+
+[texture."adacpp.ocean_cloud_shade"]
+text = "How much of the sun the clouds let through, for each place on the water and the model."
+
+[texture."adacpp.ocean_wet"]
+text = """
+How high the steel is wet and damp around the model. What stands and each floating structure have a layer of their \
+own."""
 
 [texture."adacpp.ocean_shadow"]
 text = "How far from the sun the nearest part of the model is, for the shadow in the water."
@@ -906,6 +1048,24 @@ text = "Rows in, textures out"
 [layout."of adacpp.ocean_foot_pipeline"]
 text = "Slice in, marks out"
 
+[layout."of adacpp.ocean_solid_pipeline"]
+text = "Slice in, filled slice out"
+
+[layout."of adacpp.ocean_line_pipeline"]
+text = "Slices in, foam out"
+
+[layout."of adacpp.ocean_wet_pipeline"]
+text = "Waves in, wet heights out"
+
+[layout."adacpp.ocean_spray_layout"]
+text = "What the drawing of the spray reads"
+
+[layout."of adacpp.ocean_spray_find_pipeline"]
+text = "Slices in, places out"
+
+[layout."of adacpp.ocean_spray_fly_pipeline"]
+text = "Places in, spray out"
+
 # ---- without an explanation ----------------------------------------------------------------------------------------
 # Every label and shader entry point in src/render has a text above or stands here. tests/py/test_explain_pages.py
 # fails on one that does neither, and on one that is gone from the source.
@@ -914,13 +1074,17 @@ text = "Slice in, marks out"
 why = "Shader modules, samplers, pipeline layouts and bind groups: the pages name the things made of them, or in them."
 labels = [
     "adacpp.cull_shader", "adacpp.cull_shader_ss", "adacpp.env_sampler", "adacpp.env_shader",
-    "adacpp.geometry", "adacpp.nearest_sampler", "adacpp.ocean_foam_shader", "adacpp.ocean_foot_shader",
+    "adacpp.geometry", "adacpp.nearest_sampler", "adacpp.ocean_cloud_shader", "adacpp.ocean_foam_shader",
+    "adacpp.ocean_foam_mip_shader", "adacpp.ocean_foot_shader", "adacpp.ocean_line_shader",
+    "adacpp.ocean_solid_shader", "adacpp.ocean_spray_pipeline_layout",
     "adacpp.ocean_pipeline_layout", "adacpp.ocean_sampler", "adacpp.ocean_scene_sampler",
     "adacpp.ocean_seabed_pipeline_layout", "adacpp.ocean_shadow_sampler", "adacpp.ocean_sky_pipeline_layout",
+    "adacpp.ocean_wet_shader",
     "adacpp.particle_shader", "adacpp.pipeline_layout", "adacpp.post_sampler", "adacpp.post_shader",
     "adacpp.presentation_pipeline_layout", "adacpp.presentation_shader", "adacpp.quad_shader",
     "adacpp.shader", "adacpp.shadow_cast_pipeline_layout", "adacpp.shadow_sampler",
     "adacpp.sprite_pipeline_layout", "adacpp.sprite_sampler", "adacpp.sprite_shader",
+    "adacpp.wet_sampler",
 ]
 
 [[unexplained]]
@@ -928,12 +1092,14 @@ why = "No page has a scene that uses it yet."
 labels = [
     "adacpp.bloom", "adacpp.colors", "adacpp.cull_late", "adacpp.cull_readback", "adacpp.env", "adacpp.env_pass",
     "adacpp.env_src", "adacpp.frame_early", "adacpp.frame_late", "adacpp.gpu_timing", "adacpp.gpu_timing_readback",
-    "adacpp.gpu_timing_resolve", "adacpp.hdr", "adacpp.hzb_init", "adacpp.hzb_init_ss_layout", "adacpp.morph",
-    "adacpp.ocean_bind", "adacpp.ocean_cols_bind", "adacpp.ocean_evolve_bind", "adacpp.ocean_foam",
-    "adacpp.ocean_foam_layout", "adacpp.ocean_foam_pipeline", "adacpp.ocean_foot_bind", "adacpp.ocean_init",
+    "adacpp.dry", "adacpp.gpu_timing_resolve", "adacpp.hdr", "adacpp.hzb_init", "adacpp.hzb_init_ss_layout", "adacpp.morph",
+    "adacpp.ocean_cloud_pipeline",
+    "adacpp.ocean_line_bind", "adacpp.ocean_bind", "adacpp.ocean_cols_bind", "adacpp.ocean_evolve_bind", "adacpp.ocean_foam",
+    "adacpp.ocean_foam_layout", "adacpp.ocean_foam_mip", "adacpp.ocean_foam_mip_pipeline", "adacpp.ocean_foam_pipeline", "adacpp.ocean_foot_bind", "adacpp.ocean_init",
     "adacpp.ocean_init_bind", "adacpp.ocean_init_pipeline", "adacpp.ocean_reflect_dummy",
     "adacpp.ocean_reflect_dummy_depth", "adacpp.ocean_rows_bind", "adacpp.ocean_scene_bind",
     "adacpp.ocean_sim_evolve", "adacpp.ocean_sim_init", "adacpp.ocean_sky", "adacpp.ocean_sky_bind",
+    "adacpp.ocean_spray_bind", "adacpp.ocean_spray_noise_pipeline",
     "adacpp.particles", "adacpp.pick", "adacpp.pick_corner", "adacpp.pick_corner_double", "adacpp.pick_corner_single",
     "adacpp.pick_depth", "adacpp.pick_double", "adacpp.pick_edge", "adacpp.pick_frame", "adacpp.pick_id",
     "adacpp.pick_points", "adacpp.pick_pos", "adacpp.pick_readback", "adacpp.pick_single", "adacpp.pipe",
@@ -944,7 +1110,7 @@ labels = [
     "adacpp.tri_double_front", "hzb_init_ss", "late_lines", "late_tris",
 ]
 entries = [
-    "cs_brdf", "cs_irradiance", "cs_prefilter", "fs_composite", "fs_down", "fs_pick", "fs_pick_corner",
+    "dome", "shade", "cs_brdf", "cs_irradiance", "cs_prefilter", "fs_composite", "fs_down", "fs_pick", "fs_pick_corner",
     "fs_prefilter", "fs_shadow_cut", "fs_up", "vs_full", "vs_shadow_cut", "vs_tri_corners", "vs_tri_pick",
     "vs_wide_pick",
 ]

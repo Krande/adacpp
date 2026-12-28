@@ -227,7 +227,7 @@ struct OceanDesc {
     bool transparent = true;
     // Metres of visibility: the distance in the water after which about 5% of a thing's contrast is left (in
     // the clearest channel). Around 50 is clear ocean water, 25 a clear day in the North Sea, 8 murky coastal
-    // water. 0 = use `absorption` instead.
+    // water. 0 = use `absorption` instead. That is in a calm sea: waves over a metre stir bubbles into it.
     float clarity = 25.0f;
     // The surface's own alpha where there is nothing beneath it to tint (open sea, or the far background):
     // 1 = opaque deep-water look: < 1 lets a little of the background show at the horizon.
