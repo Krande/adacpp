@@ -367,12 +367,13 @@ static void lost_swept_surface(Format format, const CurveArgs &args) {
 struct Case {
     std::string name;
     std::function<void(Format)> run;
+    bool step_only = false; // of something IFC doesn't have
 };
 
 template <class Args, class Change>
 static Case changed(const std::string &name, void (*check)(Format, const Args &), Args args, Change change) {
     change(args);
-    return {name, [=](Format format) { check(format, args); }};
+    return {name, [=](Format format) { check(format, args); }, false};
 }
 
 static std::string repeated(const std::string &entry, size_t n) {
@@ -656,19 +657,337 @@ static void test_periodic_curve(Format format) {
     CHECK(std::abs(got.area - PI * r * r) < 0.02 * PI * r * r, "the area inside the curve");
 }
 
+// --- STEP's B-splines that leave their knots to their type ---
+
+struct Implied {
+    std::string type; // UNIFORM_, QUASI_UNIFORM_ or BEZIER_
+    int degree;
+    int points;
+    std::string mults, knots; // what ISO 10303-42 has for them
+};
+static const std::vector<Implied> kImplied = {
+    {"UNIFORM_", 3, 4, "(1,1,1,1,1,1,1,1)", "(-3.,-2.,-1.,0.,1.,2.,3.,4.)"},
+    {"UNIFORM_", 2, 5, "(1,1,1,1,1,1,1,1)", "(-2.,-1.,0.,1.,2.,3.,4.,5.)"},
+    {"UNIFORM_", 1, 3, "(1,1,1,1,1)", "(-1.,0.,1.,2.,3.)"},
+    {"QUASI_UNIFORM_", 3, 4, "(4,4)", "(0.,1.)"},
+    {"QUASI_UNIFORM_", 3, 7, "(4,1,1,1,4)", "(0.,1.,2.,3.,4.)"},
+    {"QUASI_UNIFORM_", 1, 3, "(2,1,2)", "(0.,1.,2.)"},
+    {"BEZIER_", 3, 4, "(4,4)", "(0.,1.)"},
+    {"BEZIER_", 3, 10, "(4,3,3,4)", "(0.,1.,2.,3.)"},
+    {"BEZIER_", 2, 5, "(3,2,3)", "(0.,1.,2.)"},
+    {"BEZIER_", 1, 3, "(2,1,2)", "(0.,1.,2.)"},
+};
+static std::string name_of(const Implied &k) {
+    return k.type + " degree " + std::to_string(k.degree) + " points " + std::to_string(k.points);
+}
+
+// The same solid with the knots in the file and without them has the same mesh, corner by corner.
+static void same_mesh(const File &implied, const File &written) {
+    const Read i = read(implied), w = read(written);
+    CHECK(i.lost == 0 && w.lost == 0 && i.area > 0, "all faces are there");
+    CHECK(mesh_distance(i.mesh, w.mesh) == 0, "the mesh of the same solid with its knots in the file");
+}
+
+static void test_implied_curve(const Implied &k, bool rational) {
+    CurveArgs c;
+    c.degree = std::to_string(k.degree);
+    c.mults = k.mults;
+    c.knots = k.knots;
+    std::vector<std::string> weights;
+    for (int i = 0; i < k.points; ++i) {
+        const double x = i / (k.points - 1.0);
+        c.points.push_back({x, (i % (k.points - 1)) ? -0.2 * (1 + i % 3) : 0.0, 0});
+        weights.push_back(i % 2 ? "2." : "1.");
+    }
+    if (rational)
+        c.weights = list(weights);
+    const auto model = [&](bool written) {
+        File f{Format::Step, {}};
+        const std::string plane = write_plane(f);
+        std::string curve;
+        if (written) {
+            curve = write_curve(f, c);
+        } else {
+            std::vector<std::string> points;
+            for (const Vec3 &p : c.points)
+                points.push_back(f.point(p));
+            const std::string args = c.degree + "," + list(points) + ",.UNSPECIFIED.,.F.,.F.";
+            curve = rational ? f.add("(RATIONAL_B_SPLINE_CURVE(" + c.weights + ")" + k.type +
+                                     "CURVE()BOUNDED_CURVE()B_SPLINE_CURVE(" + args + ")CURVE())")
+                             : f.add(k.type + "CURVE(''," + args + ")");
+        }
+        write_solid(f, plane,
+                    {write_edge(f, {0, 0, 0}, {1, 0, 0}, curve), write_edge(f, {1, 0, 0}, {1, 1, 0}),
+                     write_edge(f, {1, 1, 0}, {0, 1, 0}), write_edge(f, {0, 1, 0}, {0, 0, 0})});
+        return f;
+    };
+    same_mesh(model(false), model(true));
+    const Read r = read(model(false));
+    const auto *curve = dynamic_cast<const BSplineCurve *>(edge_curve(r));
+    CHECK(curve && curve->U.size() == (size_t) (k.points + k.degree + 1), "the edge has its B-spline");
+}
+
+// The given knots along u and those of two linear segments of the same type along v, so that both directions
+// are told apart.
+static std::string implied_surface(File &f, const std::string &type, const SurfaceArgs &s) {
+    std::vector<std::string> rows;
+    for (const auto &row : s.grid) {
+        std::vector<std::string> points;
+        for (const Vec3 &p : row)
+            points.push_back(f.point(p));
+        rows.push_back(list(points));
+    }
+    const std::string args =
+        s.u_degree + "," + s.v_degree + "," + list(rows) + ",.UNSPECIFIED.," + s.u_closed + "," + s.v_closed + ",.F.";
+    if (s.weights.empty())
+        return f.add(type + "SURFACE(''," + args + ")");
+    return f.add("(RATIONAL_B_SPLINE_SURFACE(" + s.weights + ")" + type + "SURFACE()B_SPLINE_SURFACE(" + args +
+                 ")SURFACE())");
+}
+
+static void test_implied_surface(const Implied &k, bool rational) {
+    SurfaceArgs s;
+    s.u_degree = std::to_string(k.degree);
+    s.v_degree = "1";
+    s.u_mults = k.mults;
+    s.u_knots = k.knots;
+    const bool uniform = k.type == "UNIFORM_";
+    s.v_mults = uniform ? "(1,1,1,1,1)" : "(2,1,2)";
+    s.v_knots = uniform ? "(-1.,0.,1.,2.,3.)" : "(0.,1.,2.)";
+    std::vector<std::string> weights;
+    for (int iu = 0; iu < k.points; ++iu) {
+        const double x = iu / (k.points - 1.0), z = (iu % (k.points - 1)) ? 0.1 * (1 + iu % 3) : 0.0;
+        s.grid.push_back({{x, 0, z}, {x, 0.4, z + 0.1}, {x, 1, z}});
+        weights.push_back(iu % 2 ? "(2.,1.,2.)" : "(1.,1.,1.)");
+    }
+    if (rational)
+        s.weights = list(weights);
+    // The outline is the surface's own, as the ends of one that isn't clamped are none of its control points.
+    File probe{Format::Step, {}};
+    const std::string at = write_surface(probe, s);
+    write_solid(probe, at, {write_edge(probe, {0, 0, 0}, {1, 0, 0}), write_edge(probe, {1, 0, 0}, {0, 0, 0})});
+    const Read known = read(probe);
+    CHECK(known.surface() != nullptr, "the surface with its knots in the file");
+    if (!known.surface())
+        return;
+    double u0, u1, v0, v1;
+    known.surface()->domain(u0, u1, v0, v1);
+    std::vector<Vec3> outline;
+    for (int side = 0; side < 4; ++side)
+        for (int i = 0; i < 12; ++i) {
+            const double t = i / 12.0, r = side < 2 ? t : 1 - t;
+            outline.push_back(side % 2 == 0 ? known.surface()->point(u0 + (u1 - u0) * r, side ? v1 : v0)
+                                            : known.surface()->point(side == 1 ? u1 : u0, v0 + (v1 - v0) * r));
+        }
+    const auto model = [&](bool written) {
+        File f{Format::Step, {}};
+        const std::string surface = written ? write_surface(f, s) : implied_surface(f, k.type, s);
+        std::vector<std::string> edges;
+        for (size_t i = 0; i < outline.size(); ++i)
+            edges.push_back(write_edge(f, outline[i], outline[(i + 1) % outline.size()]));
+        write_solid(f, surface, edges);
+        return f;
+    };
+    same_mesh(model(false), model(true));
+}
+
+// A tube in unclamped uniform knots, its first three rows of points repeated at the end. The surface is closed
+// along u, and the face runs once round it.
+static void test_implied_periodic_surface(Format) {
+    const int n = 12;
+    SurfaceArgs s;
+    s.u_degree = "3";
+    s.v_degree = "1";
+    s.u_closed = ".T.";
+    std::vector<std::string> knots;
+    for (int i = 0; i < n + 7; ++i)
+        knots.push_back(std::to_string(i - 3) + ".");
+    s.u_knots = list(knots);
+    s.u_mults = repeated("1", knots.size());
+    s.v_knots = "(-1.,0.,1.,2.)";
+    s.v_mults = "(1,1,1,1)";
+    for (int i = 0; i < n + 3; ++i) {
+        const double a = 2 * PI * i / n;
+        s.grid.push_back({{std::cos(a), std::sin(a), 0}, {std::cos(a), std::sin(a), 2}});
+    }
+    const double r = (4 + 2 * std::cos(2 * PI / n)) / 6; // of the points at the knots
+    const auto model = [&](bool written) {
+        File f{Format::Step, {}};
+        const std::string surface = written ? write_surface(f, s) : implied_surface(f, "UNIFORM_", s);
+        std::vector<std::string> loop;
+        const auto rim = [&](int i, double z) {
+            const double a = 2 * PI * (i % n) / n;
+            return Vec3{r * std::cos(a), r * std::sin(a), z};
+        };
+        for (int i = 0; i < n; ++i)
+            loop.push_back(write_edge(f, rim(i, 0), rim(i + 1, 0)));
+        loop.push_back(write_edge(f, rim(0, 0), rim(0, 2)));
+        for (int i = n; i > 0; --i)
+            loop.push_back(write_edge(f, rim(i, 2), rim(i - 1, 2)));
+        loop.push_back(write_edge(f, rim(0, 2), rim(0, 0)));
+        write_solid(f, surface, loop);
+        return f;
+    };
+    same_mesh(model(false), model(true));
+    const Read got = read(model(false));
+    CHECK(got.surface() != nullptr, "the face has its B-spline surface");
+    if (!got.surface())
+        return;
+    bool up, vp;
+    double u_period, v_period;
+    got.surface()->periods(up, u_period, vp, v_period);
+    CHECK(up && !vp && u_period == n, "the surface keeps its period");
+    CHECK(std::abs(got.area - 2 * PI * r * 2) < 0.03 * 2 * PI * r * 2, "the area of the tube");
+}
+
+// Records whose knots can't be worked out, as the edge of the unit square and as its surface.
+static void lost_implied_curve(const std::string &record) {
+    File f{Format::Step, {}};
+    const std::string plane = write_plane(f);
+    for (const Vec3 &p : bulge().points)
+        f.point(p);
+    const std::string curve = f.add(record);
+    write_solid(f, plane,
+                {write_edge(f, {0, 0, 0}, {1, 0, 0}, curve), write_edge(f, {1, 0, 0}, {1, 1, 0}),
+                 write_edge(f, {1, 1, 0}, {0, 1, 0}), write_edge(f, {0, 1, 0}, {0, 0, 0})});
+    const Read r = read(f);
+    CHECK(r.face() != nullptr && edge_curve(r) == nullptr, "the edge has no curve");
+    CHECK(std::abs(r.area - 1.0) < 1e-6, "the area inside the straight edge");
+    // A surface swept from it has no profile, and is lost as one is whose profile is damaged.
+    File g{Format::Step, {}};
+    write_plane(g);
+    for (const Vec3 &p : bulge().points)
+        g.point(p);
+    const std::string profile = g.add(record);
+    const std::string along = g.add("VECTOR(''," + g.add("DIRECTION('',(0.,1.,0.))") + ",1.)");
+    write_solid(g, g.add("SURFACE_OF_LINEAR_EXTRUSION(''," + profile + "," + along + ")"),
+                {write_edge(g, {0, 0, 0}, {1, 0, 0}), write_edge(g, {1, 0, 0}, {1, 1, 0}),
+                 write_edge(g, {1, 1, 0}, {0, 1, 0}), write_edge(g, {0, 1, 0}, {0, 0, 0})});
+    const Read swept = read(g);
+    CHECK(swept.lost == 1 && swept.area == 0, "a face on a surface swept from it is counted as lost");
+}
+static void lost_implied_surface(const std::string &record) {
+    File f{Format::Step, {}};
+    for (const auto &row : patch().grid)
+        for (const Vec3 &p : row)
+            f.point(p);
+    const std::string surface = f.add(record);
+    write_solid(f, surface,
+                {write_edge(f, {0, 0, 0}, {1, 0, 0}), write_edge(f, {1, 0, 0}, {1, 1, 0}),
+                 write_edge(f, {1, 1, 0}, {0, 1, 0}), write_edge(f, {0, 1, 0}, {0, 0, 0})});
+    const Read r = read(f);
+    CHECK(r.lost == 1 && r.surface() == nullptr && r.area == 0, "the face is counted as lost");
+}
+
+// The unit square with the record as its surface, or as its first edge: the same mesh as with the other record.
+static void written_knots_count(bool as_surface, const std::string &record, const std::string &plain) {
+    const auto model = [&](const std::string &r) {
+        File f{Format::Step, {}};
+        std::string surface, curve;
+        if (as_surface) {
+            for (const auto &row : patch().grid)
+                for (const Vec3 &p : row)
+                    f.point(p);
+            surface = f.add(r);
+        } else {
+            surface = write_plane(f);
+            for (const Vec3 &p : bulge().points)
+                f.point(p);
+            curve = f.add(r);
+        }
+        write_solid(f, surface,
+                    {write_edge(f, {0, 0, 0}, {1, 0, 0}, curve), write_edge(f, {1, 0, 0}, {1, 1, 0}),
+                     write_edge(f, {1, 1, 0}, {0, 1, 0}), write_edge(f, {0, 1, 0}, {0, 0, 0})});
+        return f;
+    };
+    same_mesh(model(record), model(plain));
+    const Read r = read(model(record));
+    CHECK(as_surface ? r.surface() != nullptr : edge_curve(r) != nullptr, "the B-spline is there");
+    CHECK(r.area > 1.1, "its shape is that of the written knots"); // flat or straight: 1
+}
+
+static void add_implied_cases(std::vector<Case> &cases) {
+    for (const Implied &k : kImplied)
+        for (const bool rational : {false, true}) {
+            const std::string name = name_of(k) + (rational ? " with weights" : "");
+            cases.push_back({"implied, curve, " + name, [=](Format) { test_implied_curve(k, rational); }, true});
+            cases.push_back({"implied, surface, " + name, [=](Format) { test_implied_surface(k, rational); }, true});
+        }
+    cases.push_back({"implied, periodic surface", test_implied_periodic_surface, true});
+    // write_plane() takes #1 to #5, so the points of an edge are #6 to #9, and of a surface #1 to #16.
+    const std::string points = "(#6,#7,#8,#9)", flags = ",.UNSPECIFIED.,.F.,.F.";
+    const std::string grid = "((#1,#2,#3,#4),(#5,#6,#7,#8),(#9,#10,#11,#12),(#13,#14,#15,#16))";
+    const auto lost = [&](const std::string &name, const std::string &curve, const std::string &surface) {
+        cases.push_back({"implied, lost curve, " + name, [=](Format) { lost_implied_curve(curve); }, true});
+        cases.push_back({"implied, lost surface, " + name, [=](Format) { lost_implied_surface(surface); }, true});
+    };
+    for (const std::string type : {"UNIFORM_", "QUASI_UNIFORM_", "BEZIER_"})
+        for (const std::string degree :
+             {"0", "-1", "4", "30", "2147483648", "9223372036854775807", "-9223372036854775808", "3.", "$"}) {
+            const std::string name = type + " degree " + degree;
+            lost(name, type + "CURVE(''," + degree + "," + points + flags + ")",
+                 type + "SURFACE('',3," + degree + "," + grid + flags + ",.F.)");
+        }
+    lost("no whole Bezier segments", "BEZIER_CURVE('',2," + points + flags + ")",
+         "BEZIER_SURFACE('',2,3," + grid + flags + ",.F.)");
+    lost("cut short", "BEZIER_CURVE('',3)", "BEZIER_SURFACE('',3,3)");
+    lost("written knots cut short", "B_SPLINE_CURVE_WITH_KNOTS('',3," + points + flags + ")",
+         "B_SPLINE_SURFACE_WITH_KNOTS('',3,3," + grid + flags + ",.F.)");
+    lost("no type with knots", "B_SPLINE_CURVE('',3," + points + flags + ")",
+         "B_SPLINE_SURFACE('',3,3," + grid + flags + ",.F.)");
+    lost("no type with knots, complex", "(BOUNDED_CURVE()B_SPLINE_CURVE(3," + points + flags + ")CURVE())",
+         "(BOUNDED_SURFACE()B_SPLINE_SURFACE(3,3," + grid + flags + ",.F.)SURFACE())");
+    lost("a type the format doesn't have", "PIECEWISE_BEZIER_CURVE('',3," + points + flags + ")",
+         "PIECEWISE_BEZIER_SURFACE('',3,3," + grid + flags + ",.F.)");
+    lost("two types", "(UNIFORM_CURVE()QUASI_UNIFORM_CURVE()B_SPLINE_CURVE(3," + points + flags + "))",
+         "(BEZIER_SURFACE()UNIFORM_SURFACE()B_SPLINE_SURFACE(3,3," + grid + flags + ",.F.))");
+    lost("a weight short",
+         "(BEZIER_CURVE()B_SPLINE_CURVE(3," + points + flags + ")RATIONAL_B_SPLINE_CURVE((1.,1.,1.)))",
+         "(BEZIER_SURFACE()B_SPLINE_SURFACE(3,3," + grid + flags +
+             ",.F.)RATIONAL_B_SPLINE_SURFACE(((1.,1.,1.,1.),(1.,1.,1.),(1.,1.,1.,1.),(1.,1.,1.,1.))))");
+    // Weights that aren't there are no weights of 1.
+    const std::string curve = "B_SPLINE_CURVE(3," + points + flags + ")";
+    const std::string surface = "B_SPLINE_SURFACE(3,3," + grid + flags + ",.F.)";
+    const std::string curve_knots = "B_SPLINE_CURVE_WITH_KNOTS((4,4),(0.,1.),.UNSPECIFIED.)";
+    const std::string surface_knots = "B_SPLINE_SURFACE_WITH_KNOTS((4,4),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.)";
+    for (const std::string weights : {"", "$"}) {
+        const std::string name = weights.empty() ? "no argument for the weights" : "$ for the weights";
+        const std::string rational_curve = "RATIONAL_B_SPLINE_CURVE(" + weights + ")";
+        const std::string rational_surface = "RATIONAL_B_SPLINE_SURFACE(" + weights + ")";
+        lost(name + ", implied knots", "(BEZIER_CURVE()" + curve + rational_curve + ")",
+             "(BEZIER_SURFACE()" + surface + rational_surface + ")");
+        lost(name + ", written knots", "(" + curve + curve_knots + rational_curve + ")",
+             "(" + surface + surface_knots + rational_surface + ")");
+    }
+    // Knots in the file count, whatever a type beside them would imply.
+    cases.push_back({"written knots beside UNIFORM_CURVE",
+                     [=](Format) {
+                         written_knots_count(false, "(" + curve + curve_knots + "UNIFORM_CURVE())",
+                                             "(" + curve + curve_knots + ")");
+                     },
+                     true});
+    cases.push_back({"written knots beside UNIFORM_SURFACE",
+                     [=](Format) {
+                         written_knots_count(true, "(" + surface + surface_knots + "UNIFORM_SURFACE())",
+                                             "(" + surface + surface_knots + ")");
+                     },
+                     true});
+}
+
 int main(int argc, char **argv) {
     std::vector<Case> cases = all_cases();
     cases.push_back({"curve, periodic", test_periodic_curve});
+    add_implied_cases(cases);
     if (argc > 1 && std::string(argv[1]) == "--list") {
         for (const Case &c : cases)
-            std::printf("STEP %s\nIFC %s\n", c.name.c_str(), c.name.c_str());
+            std::printf(c.step_only ? "STEP %s\n" : "STEP %s\nIFC %s\n", c.name.c_str(), c.name.c_str());
         return 0;
     }
     size_t ran = 0;
     for (const Case &c : cases)
         for (const Format format : {Format::Step, Format::Ifc}) {
             g_case = (format == Format::Step ? "STEP " : "IFC ") + c.name;
-            if (argc > 1 && g_case != argv[1])
+            if ((c.step_only && format != Format::Step) || (argc > 1 && g_case != argv[1]))
                 continue;
             ++ran;
             c.run(format);

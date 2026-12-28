@@ -167,6 +167,7 @@ else()
 endif()
 
 # Create a list called ADA_CPP_SOURCES of all cpp files inside the src dir
+include(cmake/kernel.cmake)
 if(BUILD_WASM)
     # Wasm builds now link the cross-built OCCT toolkits (see wasm_occt.cmake), so
     # the OCCT-backed CAD sources that the wasm bindings call must be compiled in
@@ -187,6 +188,8 @@ if(BUILD_WASM)
         src/geom/neutral/ngeom_extrude.cpp
         src/geom/neutral/ngeom_meshopt.cpp
         src/geom/neutral/ngeom_boolean.cpp
+        ${KERNEL_SOURCES}
+        ${KERNEL_OCCT_SOURCES}
         ${FEA_SOURCES}
         ${LIBTESS2_SOURCES}
         ${MESHOPT_SOURCES}
@@ -216,6 +219,8 @@ else()
         src/cadit/ifc/ngeom_taxonomy_kernel.cpp
         src/geom/neutral/ngeom_meshopt.cpp
         src/geom/neutral/ngeom_boolean.cpp
+        ${KERNEL_SOURCES}
+        ${KERNEL_OCCT_SOURCES}
         ${FEA_SOURCES}
         ${LIBTESS2_SOURCES}
         ${MESHOPT_SOURCES}

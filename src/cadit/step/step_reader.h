@@ -17,6 +17,8 @@
 // Mixed-unit files (mm/cm/metre contexts in one file) are handled via per-representation rep_factor
 // (rep_scale/global_scale), baked into placement translations + each solid's rotation block — so a
 // metre-context part in an mm file is sized correctly instead of collapsing 1000x.
+// A B-spline may leave its knots to its type (UNIFORM_, QUASI_UNIFORM_, BEZIER_ .._CURVE and .._SURFACE): they are
+// worked out (ngeom_bspline.h implied_knots), and one that has none is refused like any damaged B-spline.
 #pragma once
 
 #include <algorithm>
@@ -26,6 +28,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1167,7 +1170,8 @@ public:
             if (const std::vector<Value> *bs = sub(s, "B_SPLINE_SURFACE"))
                 if (bs->size() > 2 && (*bs)[2].kind == Kind::List)
                     grid = &(*bs)[2];
-        } else if (s->type == "B_SPLINE_SURFACE_WITH_KNOTS" && s->args.size() > 3 && s->args[3].kind == Kind::List) {
+        } else if ((s->type == "B_SPLINE_SURFACE_WITH_KNOTS" || implied_surface_knots(s->type)) && s->args.size() > 3 &&
+                   s->args[3].kind == Kind::List) {
             grid = &s->args[3];
         }
         if (!grid || grid->items.empty())
@@ -1674,31 +1678,74 @@ private:
         return nullptr;
     }
 
+    // The types whose name says what their knots are; none for any other name.
+    static std::optional<ng::ImpliedKnots> implied_curve_knots(std::string_view type) {
+        if (type == "QUASI_UNIFORM_CURVE")
+            return ng::ImpliedKnots::QuasiUniform;
+        if (type == "UNIFORM_CURVE")
+            return ng::ImpliedKnots::Uniform;
+        if (type == "BEZIER_CURVE")
+            return ng::ImpliedKnots::Bezier;
+        return std::nullopt;
+    }
+    static std::optional<ng::ImpliedKnots> implied_surface_knots(std::string_view type) {
+        if (type == "QUASI_UNIFORM_SURFACE")
+            return ng::ImpliedKnots::QuasiUniform;
+        if (type == "UNIFORM_SURFACE")
+            return ng::ImpliedKnots::Uniform;
+        if (type == "BEZIER_SURFACE")
+            return ng::ImpliedKnots::Bezier;
+        return std::nullopt;
+    }
+    // The one such type among the sub-records of a complex instance; none when there are two, which contradict
+    // each other.
+    template <class ByName>
+    static std::optional<ng::ImpliedKnots> implied_knots_of(const Instance *in, ByName by_name) {
+        std::optional<ng::ImpliedKnots> found;
+        for (const auto &[n, a] : in->subs)
+            if (const std::optional<ng::ImpliedKnots> kind = by_name(n)) {
+                if (found && *found != *kind)
+                    return std::nullopt;
+                found = kind;
+            }
+        return found;
+    }
+    // Simple records of a B-spline with neither knots nor a type that implies them. The schemas forbid the first
+    // two (WR1 of b_spline_curve and b_spline_surface) and don't have the third, a name from drafts of the format.
+    static bool knotless_curve(std::string_view type) {
+        return type == "B_SPLINE_CURVE" || type == "RATIONAL_B_SPLINE_CURVE" || type == "PIECEWISE_BEZIER_CURVE";
+    }
+    static bool knotless_surface(std::string_view type) {
+        return type == "B_SPLINE_SURFACE" || type == "RATIONAL_B_SPLINE_SURFACE" || type == "PIECEWISE_BEZIER_SURFACE";
+    }
+
     // Build a BSplineCurve from raw Part-21 args; null, and in unusable_, when it is refused (see
-    // make_bspline_curve). closed is forced false to match ngeom_decode.h
-    // (the decoder reads B_SPLINE_CURVE.closed_curve but ignores it for evaluation).
-    std::shared_ptr<ng::Curve> build_bspline_curve(long id, long deg, const Value &cp, const Value &mults,
-                                                   const Value &knots, const Value *weights) {
+    // make_bspline_curve). `knots_of` gives the knots for the number of control points. closed is forced false to
+    // match ngeom_decode.h (the decoder reads B_SPLINE_CURVE.closed_curve but ignores it for evaluation).
+    template <class KnotsOf>
+    std::shared_ptr<ng::Curve> build_bspline_curve(long id, long deg, const Value &cp, KnotsOf knots_of,
+                                                   const Value *weights) {
         std::vector<double> w;
         if (weights)
             w = reals(*weights);
-        auto c =
-            ng::make_bspline_curve(deg, control_points(cp), reals(knots), ints(mults), weights ? &w : nullptr, false);
+        std::vector<ng::Vec3> ctrl = control_points(cp);
+        const ng::KnotList k = knots_of(ctrl.size());
+        auto c = ng::make_bspline_curve(deg, std::move(ctrl), k.knots, k.mults, weights ? &w : nullptr, false);
         if (!c)
             unusable_.insert(id);
         return c;
     }
 
     // Build a BSplineSurface from raw Part-21 args, or null, and in unusable_, when it is refused (grid = list of
-    // u-rows of control-point refs; optional weights = same-shaped grid of reals). u_closed/v_closed (the
-    // B_SPLINE_SURFACE Part-21 enum flags) MUST be honoured: a closed/periodic surface (e.g. a hose, whose u knot
-    // vector is non-clamped with end multiplicity < degree+1) covers a full u/v period, so the tessellator has to
-    // unwrap the seam. Dropping them routes the face through the generic (non-periodic) path, which tears the tube at
-    // the u=umin/umax seam. See ngeom_bspline.h BSplineSurface::point (period wrap).
+    // u-rows of control-point refs; optional weights = same-shaped grid of reals; the knots as for a curve, u and
+    // v). u_closed/v_closed (the B_SPLINE_SURFACE Part-21 enum flags) MUST be honoured: a closed/periodic surface
+    // (e.g. a hose, whose u knot vector is non-clamped with end multiplicity < degree+1) covers a full u/v period,
+    // so the tessellator has to unwrap the seam. Dropping them routes the face through the generic (non-periodic)
+    // path, which tears the tube at the u=umin/umax seam. See ngeom_bspline.h BSplineSurface::point (period wrap).
+    template <class UKnotsOf, class VKnotsOf>
     std::shared_ptr<ng::Surface> build_bspline_surface(long id, long u_deg, long v_deg, const Value &grid,
-                                                       const Value &u_mults, const Value &v_mults, const Value &u_knots,
-                                                       const Value &v_knots, const Value *weights,
-                                                       bool u_closed = false, bool v_closed = false) {
+                                                       UKnotsOf u_knots_of, VKnotsOf v_knots_of, const Value *weights,
+                                                       bool u_closed, bool v_closed) {
         std::vector<std::vector<ng::Vec3>> ctrl;
         if (grid.kind == Kind::List) {
             ctrl.reserve(grid.items.size());
@@ -1714,37 +1761,73 @@ private:
                     w[iu].resize(ctrl[iu].size());
             }
         }
-        auto s = ng::make_bspline_surface(u_deg, v_deg, ctrl, reals(u_knots), ints(u_mults), reals(v_knots),
-                                          ints(v_mults), weights ? &w : nullptr, u_closed, v_closed);
+        const ng::KnotList u = u_knots_of(ctrl.size()), v = v_knots_of(ctrl.empty() ? 0 : ctrl[0].size());
+        auto s = ng::make_bspline_surface(u_deg, v_deg, ctrl, u.knots, u.mults, v.knots, v.mults,
+                                          weights ? &w : nullptr, u_closed, v_closed);
         if (!s)
             unusable_.insert(id);
         return s;
     }
+    // The two kinds of `knots_of`: the knots a record writes, and those its type implies.
+    static auto written(const Value &mults, const Value &knots) {
+        return [&mults, &knots](size_t) { return ng::KnotList{reals(knots), ints(mults)}; };
+    }
+    static auto implied(ng::ImpliedKnots kind, long degree) {
+        return [kind, degree](size_t n) { return ng::implied_knots(kind, degree, n); };
+    }
 
-    // A rational B-spline is a complex record splitting data across sub-types: B_SPLINE_SURFACE
-    // (degrees, grid, flags), B_SPLINE_SURFACE_WITH_KNOTS (mults, knots), RATIONAL_B_SPLINE_SURFACE
-    // (weights). Sub args have NO leading name string. Same shape for curves.
+    // The weights of a rational B-spline's sub-record `rat`; null only for a B-spline that has no such record. One
+    // without arguments gives a value that is no list: no weights at all, which is refused like one too few.
+    static const Value *weights_of(const std::vector<Value> *rat) {
+        static const Value none;
+        return !rat ? nullptr : rat->empty() ? &none : &(*rat)[0];
+    }
+
+    // A rational B-spline is a complex record splitting data across sub-types, in any order: B_SPLINE_SURFACE
+    // (degrees, grid, flags), B_SPLINE_SURFACE_WITH_KNOTS (mults, knots) or a type that implies the knots and
+    // has no arguments, RATIONAL_B_SPLINE_SURFACE (weights). Sub args have NO leading name string. Same shape
+    // for curves. A B-spline whose knots are neither written nor implied is refused.
     std::shared_ptr<ng::Surface> bspline_surface_complex(const Instance *in) {
         const auto *bs = sub(in, "B_SPLINE_SURFACE");
         const auto *bk = sub(in, "B_SPLINE_SURFACE_WITH_KNOTS");
         const auto *rat = sub(in, "RATIONAL_B_SPLINE_SURFACE");
-        if (!bs || !bk || bs->size() < 3 || bk->size() < 4)
+        if (!bs)
             return nullptr;
+        // Written knots count, whatever a type beside them would imply: they are the file's own numbers.
+        const auto kind = bk ? std::nullopt : implied_knots_of(in, implied_surface_knots);
+        if (bs->size() < 3 || (bk ? bk->size() < 4 : !kind)) {
+            unusable_.insert(in->id);
+            return nullptr;
+        }
         // B_SPLINE_SURFACE sub-args (no leading name): 0=u_deg,1=v_deg,2=grid,3=surface_form,
         // 4=u_closed,5=v_closed,6=self_intersect.
+        const long id = in->id, u_deg = (*bs)[0].i, v_deg = (*bs)[1].i;
+        const Value &grid = (*bs)[2], *weights = weights_of(rat);
         bool u_closed = bs->size() > 4 && enum_flag_true((*bs)[4]);
         bool v_closed = bs->size() > 5 && enum_flag_true((*bs)[5]);
-        return build_bspline_surface(in->id, (*bs)[0].i, (*bs)[1].i, (*bs)[2], (*bk)[0], (*bk)[1], (*bk)[2], (*bk)[3],
-                                     (rat && !rat->empty()) ? &(*rat)[0] : nullptr, u_closed, v_closed);
+        if (kind)
+            return build_bspline_surface(id, u_deg, v_deg, grid, implied(*kind, u_deg), implied(*kind, v_deg), weights,
+                                         u_closed, v_closed);
+        return build_bspline_surface(id, u_deg, v_deg, grid, written((*bk)[0], (*bk)[2]), written((*bk)[1], (*bk)[3]),
+                                     weights, u_closed, v_closed);
     }
     std::shared_ptr<ng::Curve> bspline_curve_complex(const Instance *in) {
         const auto *bc = sub(in, "B_SPLINE_CURVE");
         const auto *bk = sub(in, "B_SPLINE_CURVE_WITH_KNOTS");
         const auto *rat = sub(in, "RATIONAL_B_SPLINE_CURVE");
-        if (!bc || !bk || bc->size() < 2 || bk->size() < 2)
+        if (!bc)
             return nullptr;
-        return build_bspline_curve(in->id, (*bc)[0].i, (*bc)[1], (*bk)[0], (*bk)[1],
-                                   (rat && !rat->empty()) ? &(*rat)[0] : nullptr);
+        // Written knots count, whatever a type beside them would imply: they are the file's own numbers.
+        const auto kind = bk ? std::nullopt : implied_knots_of(in, implied_curve_knots);
+        if (bc->size() < 2 || (bk ? bk->size() < 2 : !kind)) {
+            unusable_.insert(in->id);
+            return nullptr;
+        }
+        const long id = in->id, deg = (*bc)[0].i;
+        const Value *weights = weights_of(rat);
+        if (kind)
+            return build_bspline_curve(id, deg, (*bc)[1], implied(*kind, deg), weights);
+        return build_bspline_curve(id, deg, (*bc)[1], written((*bk)[0], (*bk)[1]), weights);
     }
 
     // Analytic + B-spline surfaces. Analytic entities are `(name, #position, <params...>)` with
@@ -1765,9 +1848,9 @@ private:
         return curve(id);
     }
 
-    // #position an AXIS2_PLACEMENT_3D; B_SPLINE_SURFACE_WITH_KNOTS and rational complex records
-    // carry their own data. Swept surfaces (SURFACE_OF_LINEAR_EXTRUSION / SURFACE_OF_REVOLUTION)
-    // carry a profile curve + a sweep vector/axis instead of a placement.
+    // #position an AXIS2_PLACEMENT_3D; B_SPLINE_SURFACE_WITH_KNOTS, the types with implied knots and
+    // rational complex records carry their own data. Swept surfaces (SURFACE_OF_LINEAR_EXTRUSION /
+    // SURFACE_OF_REVOLUTION) carry a profile curve + a sweep vector/axis instead of a placement.
     std::shared_ptr<ng::Surface> surface(long id) {
         auto c = surf_cache_.find(id);
         if (c != surf_cache_.end())
@@ -1781,9 +1864,16 @@ private:
             if (t == "B_SPLINE_SURFACE_WITH_KNOTS" && in->args.size() >= 12)
                 // args: 0=name,1=u_deg,2=v_deg,3=grid,4=form,5=u_closed,6=v_closed,7=self_int,
                 // 8=u_mults,9=v_mults,10=u_knots,11=v_knots.
-                s = build_bspline_surface(id, in->args[1].i, in->args[2].i, in->args[3], in->args[8], in->args[9],
-                                          in->args[10], in->args[11], nullptr, enum_flag_true(in->args[5]),
+                s = build_bspline_surface(id, in->args[1].i, in->args[2].i, in->args[3],
+                                          written(in->args[8], in->args[10]), written(in->args[9], in->args[11]),
+                                          nullptr, enum_flag_true(in->args[5]), enum_flag_true(in->args[6]));
+            else if (const auto kind = implied_surface_knots(t); kind && in->args.size() >= 7)
+                // the same without args 8 to 11
+                s = build_bspline_surface(id, in->args[1].i, in->args[2].i, in->args[3], implied(*kind, in->args[1].i),
+                                          implied(*kind, in->args[2].i), nullptr, enum_flag_true(in->args[5]),
                                           enum_flag_true(in->args[6]));
+            else if (kind || t == "B_SPLINE_SURFACE_WITH_KNOTS" || knotless_surface(t))
+                unusable_.insert(id); // cut short, or without knots
             else if (t == "SURFACE_OF_LINEAR_EXTRUSION" && in->args.size() >= 3 && in->args[1].is_ref() &&
                      in->args[2].is_ref()) {
                 // SURFACE_OF_LINEAR_EXTRUSION('',#swept_curve,#VECTOR('',#dir,depth))
@@ -1837,9 +1927,9 @@ private:
         return s;
     }
 
-    // Edge geometry. CIRCLE/ELLIPSE -> conic curves; B_SPLINE_CURVE_WITH_KNOTS + rational complex
-    // records -> B-spline curves; LINE (and anything unsupported) -> null, so the edge discretizes
-    // straight through its endpoints (matches the Python serializer's geom=-1 for Line).
+    // Edge geometry. CIRCLE/ELLIPSE -> conic curves; B_SPLINE_CURVE_WITH_KNOTS, the types with implied
+    // knots and rational complex records -> B-spline curves; LINE (and anything unsupported) -> null, so the edge
+    // discretizes straight through its endpoints (matches the Python serializer's geom=-1 for Line).
     std::shared_ptr<ng::Curve> curve(long id) {
         auto c = curve_cache_.find(id);
         if (c != curve_cache_.end())
@@ -1851,7 +1941,11 @@ private:
         } else if (in) {
             std::string_view t = in->type;
             if (t == "B_SPLINE_CURVE_WITH_KNOTS" && in->args.size() >= 8)
-                cv = build_bspline_curve(id, in->args[1].i, in->args[2], in->args[6], in->args[7], nullptr);
+                cv = build_bspline_curve(id, in->args[1].i, in->args[2], written(in->args[6], in->args[7]), nullptr);
+            else if (const auto kind = implied_curve_knots(t); kind && in->args.size() >= 3)
+                cv = build_bspline_curve(id, in->args[1].i, in->args[2], implied(*kind, in->args[1].i), nullptr);
+            else if (kind || t == "B_SPLINE_CURVE_WITH_KNOTS" || knotless_curve(t))
+                unusable_.insert(id); // cut short, or without knots
             else if ((t == "SURFACE_CURVE" || t == "SEAM_CURVE" || t == "INTERSECTION_CURVE") && in->args.size() >= 2 &&
                      in->args[1].is_ref()) {
                 // Curve-on-surface wrapper: ('',#curve_3d,(#pcurve,...),master). Unwrap to the 3D
