@@ -132,7 +132,7 @@ template <class Emitter> long emit_operand(Emitter &em, std::string &out, const 
 }
 
 // Why nothing was written for `root`, where its emitter gave no reason of its own.
-inline const char *skip_reason(const ngeom::NgeomRoot &root) {
+inline std::string skip_reason(const ngeom::NgeomRoot &root) {
     if (root.extrusion)
         return "extrusion:degenerate-profile";
     if (root.revolve)
@@ -147,7 +147,7 @@ inline const char *skip_reason(const ngeom::NgeomRoot &root) {
         return "trimesh:no-step-form";
     if (!root.polylines.empty())
         return "curves:not-a-solid";
-    return "root:no-geometry";
+    return root.unread.empty() ? "root:no-geometry" : root.unread;
 }
 
 } // namespace adacpp::brep_emit

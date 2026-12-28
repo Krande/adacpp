@@ -570,6 +570,8 @@ struct NgeomRoot {
     // reference kernel also refuses). Distinguishes "intentionally empty" from "unsupported": the
     // stream must NOT count these as products_skipped (they'd else drive a pointless OCC fallback).
     bool recognized_empty = false;
+    // Why the reader made no solid of the record, e.g. "extrusion:area-not-flat"; empty if it gave no reason.
+    std::string unread;
     // Presentation colour (STYLED_ITEM -> COLOUR_RGB), populated by the native STEP reader; the
     // NGEOM byte decoder leaves has_color=false (colour travels out-of-band on that path).
     bool has_color = false;
