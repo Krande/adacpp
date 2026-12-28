@@ -110,7 +110,7 @@ Mesh tube(Vec p, Vec q, float r, uint32_t n = 24) {
     return m;
 }
 
-void add(Renderer &r, const Mesh &m, std::array<float, 4> color, float metal, float rough) {
+void add(Renderer &r, const Mesh &m, std::array<float, 4> color, float metal, float rough, uint32_t floating = 0) {
     GeometryDesc g;
     g.positions = m.positions.data();
     g.vertex_count = m.positions.size() / 3;
@@ -124,6 +124,7 @@ void add(Renderer &r, const Mesh &m, std::array<float, 4> color, float metal, fl
     d.roughness = rough;
     d.flags |= kClipped | kCapped; // for the cutaway that cuts the steel too
     r.set_instance(inst, d);
+    r.set_instance_floating(inst, floating);
 }
 
 // Four legs from the seabed (z = -32) to the deck (z = +12), X bracing in three bays on every face with a
@@ -149,6 +150,23 @@ void build_jacket(Renderer &r) {
     add(r, box(-8.0f, -4.0f, 13.0f, 2.0f, 8.0f, 18.0f), white, 0.0f, 0.8f);
     add(r, tube({7.0f, -7.0f, 13.0f}, {7.0f, -7.0f, 20.0f}, 0.6f), yellow, 0.2f, 0.45f);
     add(r, tube({7.0f, -7.0f, 19.5f}, {16.0f, -14.0f, 26.0f}, 0.35f), yellow, 0.2f, 0.45f);
+}
+
+// A floating platform: two pontoons 18 m down, four columns, two braces and a deck.
+void build_semi(Renderer &r) {
+    const std::array<float, 4> yellow{0.75f, 0.6f, 0.08f, 1}, grey{0.55f, 0.55f, 0.58f, 1};
+    const std::array<float, 4> white{0.72f, 0.73f, 0.74f, 1}, red{0.6f, 0.08f, 0.05f, 1};
+    for (float y : {-22.0f, 22.0f}) {
+        add(r, box(-32.0f, y - 6.0f, -18.0f, 32.0f, y + 6.0f, -11.0f), red, 0.1f, 0.5f, 1);
+        for (float x : {-22.0f, 22.0f})
+            add(r, tube({x, y, -12.0f}, {x, y, 16.0f}, 4.5f, 48), yellow, 0.2f, 0.45f, 1);
+    }
+    for (float x : {-22.0f, 22.0f})
+        add(r, tube({x, -22.0f, -8.0f}, {x, 22.0f, -8.0f}, 1.0f), yellow, 0.2f, 0.45f, 1);
+    add(r, box(-29.0f, -29.0f, 16.0f, 29.0f, 29.0f, 20.0f), grey, 0.1f, 0.6f, 1);
+    add(r, box(-24.0f, -14.0f, 20.0f, 2.0f, 20.0f, 32.0f), white, 0.0f, 0.8f, 1);
+    add(r, tube({18.0f, -20.0f, 20.0f}, {18.0f, -20.0f, 34.0f}, 1.2f), yellow, 0.2f, 0.45f, 1);
+    add(r, tube({18.0f, -20.0f, 33.0f}, {42.0f, -34.0f, 48.0f}, 0.7f), yellow, 0.2f, 0.45f, 1);
 }
 
 bool save(const std::filesystem::path &path, std::vector<uint8_t> rgba, uint32_t w, uint32_t h) {
@@ -179,6 +197,8 @@ struct View {
     float fov;
     std::function<void(OceanDesc &)> ocean;
     std::function<void(AppearanceDesc &)> look = {};
+    double time = 10.0;
+    bool afloat = false; // the floating platform, not the jacket
 };
 
 } // namespace
@@ -232,6 +252,7 @@ int main(int argc, char **argv) {
     // Onto the platform's shadow on the water, and level at it for its reflection.
     const Vec lee{10.0f, -62.0f, 36.0f}, lee_at{-9.0f, -9.0f, 0.0f};
     const Vec level{26.0f, -62.0f, 6.0f}, level_at{0.0f, 0.0f, 3.0f};
+    const Vec semi{70.0f, -120.0f, 16.0f}, semi_at{0.0f, 0.0f, 8.0f};
     auto calm = [](OceanDesc &o) {
         o.wind_speed = 3.0f;
         o.swell_hs = 0.2f;
@@ -346,18 +367,33 @@ int main(int argc, char **argv) {
              a.overcast = true;
          }},
         {"clouds-up", {17.0f, -24.0f, -7.0f}, {6.0f, -6.0f, 1.0f}, 60, calm, broken},
+        // The floating platform on the waves, some seconds apart; held still; and in an ordinary sea.
+        {"float-a", semi, semi_at, 45, rough, broken, 10.0, true},
+        {"float-b", semi, semi_at, 45, rough, broken, 14.0, true},
+        {"float-c", semi, semi_at, 45, rough, broken, 18.0, true},
+        {"float-still", semi, semi_at, 45,
+         [&](OceanDesc &o) {
+             rough(o);
+             o.motion = 0.0f;
+         },
+         broken, 10.0, true},
+        {"float-day", {58.0f, -72.0f, 14.0f}, {4.0f, -4.0f, 4.0f}, 50, {}, broken, 10.0, true},
+        {"float-under", {8.0f, -46.0f, -9.0f}, {22.0f, 0.0f, -10.0f}, 60, calm, {}, 10.0, true},
     };
     try {
         std::filesystem::create_directories(out);
         NativeDevice dev(backend);
         std::fprintf(stderr, "adapter: %s (%s)\n", dev.info().device.c_str(), dev.info().backend.c_str());
-        Renderer r(dev.device(), OffscreenTarget::kFormat);
-        r.set_presentation_mode(true);
-        build_jacket(r);
-        r.set_lighting(1.2f, 1.0f);
+        Renderer jacket(dev.device(), OffscreenTarget::kFormat), platform(dev.device(), OffscreenTarget::kFormat);
+        build_jacket(jacket);
+        build_semi(platform);
         PostSettings post;
         post.hdr = true;
-        r.set_post(post);
+        for (Renderer *r : {&jacket, &platform}) {
+            r->set_presentation_mode(true);
+            r->set_lighting(1.2f, 1.0f);
+            r->set_post(post);
+        }
         AppearanceDesc look;
         look.realistic = true;
         OffscreenTarget t(dev, w, h);
@@ -365,6 +401,7 @@ int main(int argc, char **argv) {
         for (const View &v : views) {
             if (!wanted(v.name))
                 continue;
+            Renderer &r = v.afloat ? platform : jacket;
             const Camera cam =
                 look_at(v.eye.data(), v.target.data(), {0, 0, 1}, v.fov, float(w) / float(h), r.bounds());
             r.set_camera(cam.view.data(), cam.proj.data(), false);
@@ -380,7 +417,7 @@ int main(int argc, char **argv) {
             if (v.look)
                 v.look(sky);
             r.set_appearance(sky);
-            r.set_time(10.0);
+            r.set_time(v.time);
             r.render(t.view(), w, h);
             if (!save(out / (std::string(v.name) + ".png"), t.read_rgba(), w, h))
                 return 1;

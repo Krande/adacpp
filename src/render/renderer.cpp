@@ -31,6 +31,7 @@ constexpr uint32_t kPoints = 1u << 10;      // internal: a points instance, for 
 constexpr uint32_t kDashed = 1u << 13;      // internal: a dashed lines instance (material.y dash, .z gap)
 constexpr uint32_t kLineCulled = 1u << 21;  // internal: lines the GPU culling draws chunk by chunk
 constexpr uint32_t kLineEdge = 1u << 22;    // internal: lines drawn by vs_edge (12 vertices a segment)
+constexpr uint32_t kFloatingShift = 24;     // internal: bits 24 and 25, the floating group of what the waves move
 // Lines are culled in chunks of this many consecutive segments (LINE_CHUNK in both shaders), each with a
 // bounding sphere: a surface's feature edges come object by object, so a run of them is one place in the model.
 // Drawn whole, the edges of a 50M-triangle model (34M segments, 12 vertices each in vs_edge) cost far more than
@@ -49,9 +50,10 @@ constexpr size_t kSpriteFrameBytes = 240;       // WGSL `SpriteFrame`
 constexpr size_t kQuadBytes = 96;               // WGSL `Quad`
 constexpr size_t kCounters = 8;                 // cull counters, see kCullWGSL
 
-constexpr size_t kPresentationFrameBytes = kFrameBytes + 48; // WGSL `Frame` in the presentation mode: 3 x vec4 more
-constexpr size_t kMaterialBytes = 32;                        // WGSL `SteelMaterial` (2 x vec4)
-constexpr size_t kMaterialSlots = kMaxSteelMaterials;        // no "slot 0 = none" here, see kSegmentMaterial
+// WGSL `Frame` in the presentation mode: 3 x vec4 more, and 3 for each floating group
+constexpr size_t kPresentationFrameBytes = kFrameBytes + 48 + 48 * Renderer::kMaxFloatingGroups;
+constexpr size_t kMaterialBytes = 32;                 // WGSL `SteelMaterial` (2 x vec4)
+constexpr size_t kMaterialSlots = kMaxSteelMaterials; // no "slot 0 = none" here, see kSegmentMaterial
 
 // Two-pass occlusion culling costs ~0.35 ms a frame where nothing is hidden (an extra render pass, the
 // multisampled targets stored and reloaded, the depth pyramid) and saves tens of ms where most of a big
@@ -1317,6 +1319,9 @@ struct Renderer::Impl {
         bool inst_dirty = true;
         bool seg_dirty = true;
         bool has_emissive = false;
+        uint8_t floating = 0; // Renderer::set_instance_floating
+        bool afloat = false;  // drawn at `placed`, where the waves have moved it (pose_floating), not at desc.model
+        Mat4 placed{};
         uint32_t id = 0, gpu_index = 0, seg_base = 0, vis_base = 0, vis_draw_base = 0, vis_count = 0;
         // Lines: where its chunks' cull items were last written (ensure_gpu_cull_data); kNoItems: nowhere.
         uint32_t items_base = kNoItems, items_index = 0, items_geometry = 0;
@@ -1606,7 +1611,19 @@ struct Renderer::Impl {
 
         // The model's opaque bounds, for the ocean (solid_bounds()).
         std::array<float, 6> solid{0, 0, 0, 0, 0, 0};
+        std::array<float, 6> standing{0, 0, 0, 0, 0, 0}; // those of what does not float; min > max: all of it does
         bool solid_dirty = true;
+
+        // The floating structures (Renderer::set_instance_floating), by group - 1: how the waves move each, where it
+        // is now, and the way back. `reach`: about the most that takes a point of theirs from its place, in x, y, z.
+        struct Body {
+            fx::FloatingResponse response;
+            Mat4 pose{}, inverse{};
+        };
+        std::array<Body, Renderer::kMaxFloatingGroups> bodies;
+        std::array<float, 3> reach{};
+        bool bodies_dirty = true;
+        double posed_time = 0.0;
 
         // The opaque scene resolved to one sample, for the water to look through. `ocean_views` counts the views
         // handed to the ocean (detail::OceanScene::generation).
@@ -1682,6 +1699,13 @@ struct Renderer::Impl {
 
     bool ocean_on() const {
         return mode && mode->ocean_on;
+    }
+
+    // Set while a view takes the floating structures where the waves have not moved them.
+    bool at_rest = false;
+    // The matrix the instance is drawn with.
+    const Mat4 &placed(const Instance &inst) const {
+        return inst.afloat && !at_rest ? inst.placed : inst.desc.model;
     }
 
     // Reusable scratch vectors (avoid per-frame heap alloc/free).
@@ -1966,6 +1990,7 @@ struct Renderer::Impl {
         mode->ocean_on = ocean_desc.enabled;
         mode->ocean->set_desc(ocean_desc);
         mode->waterline.dirty = true; // its foam drifts with the waves
+        mode->bodies_dirty = true;
         if (mode->ocean_on && !was_on)
             take_over_sky();
         else if (!mode->ocean_on && was_on)
@@ -2051,7 +2076,7 @@ struct Renderer::Impl {
     // The scene's structure, placing or visibility has changed: what the mode keeps of it from frame to frame is old.
     void scene_changed() {
         if (mode)
-            mode->foot.dirty = mode->waterline.dirty = mode->water_shadow_dirty = true;
+            mode->foot.dirty = mode->waterline.dirty = mode->water_shadow_dirty = mode->bodies_dirty = true;
     }
 
     // Packs the SteelMaterial table (effects.h) into the WGSL `SteelMaterial` layout: x/y/z = colour (linear
@@ -2895,7 +2920,7 @@ struct Renderer::Impl {
     void pack_instance(Instance *inst, uint32_t *rec) {
         const Geometry &g = geometry(inst->geometry);
         std::memset(rec, 0, kInstanceBytes);
-        std::memcpy(rec, inst->desc.model.data(), 64);
+        std::memcpy(rec, placed(*inst).data(), 64);
         std::memcpy(rec + 16, inst->desc.color.data(), 16);
         uint32_t flags = inst->desc.flags;
         if (g.has_morph && inst->desc.morph_influence != 0.0f)
@@ -2914,6 +2939,8 @@ struct Renderer::Impl {
             flags |= kLineCulled;
         if (g.edge_faces)
             flags |= kLineEdge;
+        if (inst->afloat)
+            flags |= uint32_t(inst->floating) << kFloatingShift;
         rec[20] = flags;
         rec[21] = inst->seg_base;
         std::memcpy(rec + 22, &inst->desc.morph_influence, 4);
@@ -2954,28 +2981,173 @@ struct Renderer::Impl {
                 wgpuQueueWriteBuffer(queue, instance_buf.get(), 0, upload_scratch.data(), upload_scratch.size() * 4);
             instances_all_dirty = false;
         } else {
-            // Sub-range dirty upload: coalesce contiguous dirty runs in GPU order.
-            size_t i = 0;
-            while (i < order.size()) {
-                if (!order[i]->inst_dirty) {
-                    ++i;
-                    continue;
-                }
-                const size_t start = i;
-                while (i < order.size() && order[i]->inst_dirty)
-                    ++i;
-                const size_t count = i - start;
-                upload_scratch.resize(count * words);
-                for (size_t k = 0; k < count; ++k)
-                    pack_instance(order[start + k], upload_scratch.data() + k * words);
-                wgpuQueueWriteBuffer(queue, instance_buf.get(), uint64_t(start) * kInstanceBytes, upload_scratch.data(),
-                                     count * kInstanceBytes);
-            }
+            upload_dirty_instances();
         }
         any_emissive = false;
         for (Instance *inst : order)
             any_emissive |= inst->has_emissive;
         instances_dirty = false;
+    }
+
+    // Sub-range dirty upload: coalesce contiguous dirty runs in GPU order.
+    void upload_dirty_instances() {
+        constexpr size_t words = kInstanceBytes / 4;
+        size_t i = 0;
+        while (i < order.size()) {
+            if (!order[i]->inst_dirty) {
+                ++i;
+                continue;
+            }
+            const size_t start = i;
+            while (i < order.size() && order[i]->inst_dirty)
+                ++i;
+            const size_t count = i - start;
+            upload_scratch.resize(count * words);
+            for (size_t k = 0; k < count; ++k)
+                pack_instance(order[start + k], upload_scratch.data() + k * words);
+            wgpuQueueWriteBuffer(queue, instance_buf.get(), uint64_t(start) * kInstanceBytes, upload_scratch.data(),
+                                 count * kInstanceBytes);
+        }
+    }
+
+    // How the waves move each of the floating structures, from where its triangles go through the still water.
+    void rebuild_bodies() {
+        mode->bodies_dirty = false;
+        mode->reach = {};
+        const float level = ocean_desc.level_z;
+        for (uint32_t group = 1; group <= Renderer::kMaxFloatingGroups; ++group) {
+            auto &body = mode->bodies[group - 1];
+            body.response = {};
+            std::array<float, 6> b{INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY};
+            std::vector<std::array<float, 3>> wet; // x, y, weight
+            for (const Instance *inst : order) {
+                const Geometry &g = geometry(inst->geometry);
+                if (inst->floating != group || !is_opaque(*inst) || g.topology != Topology::Triangles)
+                    continue;
+                const Mat4 &m = inst->desc.model;
+                grow_box(b, g.aabb, m);
+                const float scale = std::cbrt(std::fabs(det3(m)));
+                for (const ClusterCull &c : g.clusters) {
+                    float p[3];
+                    for (int k = 0; k < 3; ++k)
+                        p[k] = m[k] * c.center[0] + m[4 + k] * c.center[1] + m[8 + k] * c.center[2] + m[12 + k];
+                    const float dz = p[2] - level, r = c.radius * scale;
+                    if (std::fabs(dz) < r)
+                        wet.push_back({p[0], p[1], std::sqrt(r * r - dz * dz)});
+                }
+            }
+            if (b[0] > b[3] || b[2] >= level)
+                continue; // there is none, or it does not reach the water
+            fx::FloatingBody at;
+            at.draft = level - b[2];
+            at.points = gathered(wet, b);
+            if (at.points.empty()) // nothing goes through the surface: all of it is under water
+                at.points = {{b[0], b[1], 1}, {b[3], b[1], 1}, {b[0], b[4], 1}, {b[3], b[4], 1}};
+            body.response = fx::floating_response(at, mode->ocean->waves());
+
+            // 3.5 standard deviations: a wave train this long hardly ever has more.
+            double heave = 0, sx = 0, sy = 0;
+            for (const auto &t : body.response.terms) {
+                heave += double(t.heave_re) * t.heave_re + double(t.heave_im) * t.heave_im;
+                sx += double(t.sx_re) * t.sx_re + double(t.sx_im) * t.sx_im;
+                sy += double(t.sy_re) * t.sy_re + double(t.sy_im) * t.sy_im;
+            }
+            const auto most = [&](double v) { return 3.5f * ocean_desc.motion * float(std::sqrt(0.5 * v)); };
+            const float x = std::min(most(sx), 0.35f), y = std::min(most(sy), 0.35f);
+            const float tall = std::max(std::fabs(b[5] - level), std::fabs(b[2] - level));
+            const auto &c = body.response.center;
+            const float wide[2] = {std::max(b[3] - c[0], c[0] - b[0]), std::max(b[4] - c[1], c[1] - b[1])};
+            mode->reach[0] = std::max(mode->reach[0], x * tall);
+            mode->reach[1] = std::max(mode->reach[1], y * tall);
+            mode->reach[2] = std::max(mode->reach[2], most(heave) + x * wide[0] + y * wide[1]);
+        }
+    }
+
+    // The points (x, y, weight) in each cell of a 12 x 12 grid over the box `b` as one.
+    static std::vector<std::array<float, 3>> gathered(const std::vector<std::array<float, 3>> &points,
+                                                      const std::array<float, 6> &b) {
+        constexpr int kSide = 12;
+        std::vector<std::array<double, 3>> cells(size_t(kSide) * kSide, {0, 0, 0});
+        const auto cell = [&](float v, float lo, float hi) {
+            return std::clamp(int((v - lo) / std::max(hi - lo, 1e-3f) * kSide), 0, kSide - 1);
+        };
+        for (const auto &p : points) {
+            auto &c = cells[size_t(cell(p[1], b[1], b[4]) * kSide + cell(p[0], b[0], b[3]))];
+            c[0] += double(p[0]) * p[2];
+            c[1] += double(p[1]) * p[2];
+            c[2] += p[2];
+        }
+        std::vector<std::array<float, 3>> out;
+        for (const auto &c : cells)
+            if (c[2] > 0.0)
+                out.push_back({float(c[0] / c[2]), float(c[1] / c[2]), float(c[2])});
+        return out;
+    }
+
+    // Where a floating structure is now: turned about the middle of its waterline, and lifted.
+    void pose_body(Presentation::Body &body) const {
+        const auto p = fx::floating_pose(body.response, time, ocean_desc.motion);
+        // The shortest turn that takes the upright to the normal of the plane it lies in; by columns.
+        const double z = 1.0 / std::sqrt(1.0 + double(p.slope_x) * p.slope_x + double(p.slope_y) * p.slope_y);
+        const double x = -p.slope_x * z, y = -p.slope_y * z, k = 1.0 / (1.0 + z);
+        const double r[9] = {1 - x * x * k, -x * y * k, -x, -x * y * k, 1 - y * y * k, -y, x, y, z};
+        const double from[3] = {body.response.center[0], body.response.center[1], ocean_desc.level_z};
+        const double to[3] = {from[0], from[1], from[2] + p.heave};
+        body.pose = body.inverse = {};
+        for (int i = 0; i < 3; ++i) {
+            double there = to[i], back = from[i];
+            for (int c = 0; c < 3; ++c) {
+                body.pose[c * 4 + i] = float(r[c * 3 + i]);
+                body.inverse[c * 4 + i] = float(r[i * 3 + c]);
+                there -= r[c * 3 + i] * from[c];
+                back -= r[i * 3 + c] * to[c];
+            }
+            body.pose[12 + i] = float(there);
+            body.inverse[12 + i] = float(back);
+        }
+        body.pose[15] = body.inverse[15] = 1.0f;
+    }
+
+    // Puts the floating structures where the waves have them now, or back in their places without waves; returns
+    // whether any instance is to be uploaded for it.
+    bool pose_floating() {
+        const bool any = std::any_of(order.begin(), order.end(), [](const Instance *i) { return i->floating != 0; });
+        const bool on = any && ocean_on() && ocean_desc.motion > 0.0f;
+        bool posed = false;
+        if (on) {
+            const bool rebuild = mode->bodies_dirty || instances_dirty;
+            if (rebuild)
+                rebuild_bodies();
+            posed = rebuild || mode->posed_time != time;
+            mode->posed_time = time;
+            for (auto &body : mode->bodies)
+                if (posed && !body.response.terms.empty())
+                    pose_body(body);
+        } else if (mode) {
+            mode->reach = {};
+            mode->bodies_dirty = true;
+        }
+        bool moved = false;
+        for (Instance *inst : order) {
+            const bool afloat = on && inst->floating && !mode->bodies[inst->floating - 1].response.terms.empty();
+            if (afloat ? !posed && inst->afloat : !inst->afloat)
+                continue;
+            inst->afloat = afloat;
+            if (afloat)
+                inst->placed = mul(mode->bodies[inst->floating - 1].pose, inst->desc.model);
+            inst->inst_dirty = moved = true;
+        }
+        if (moved && mode)
+            mode->water_shadow_dirty = true;
+        return moved;
+    }
+
+    // What takes a point of a floating structure back to its place without waves, for the shader (rest_point).
+    void write_floating(float *f) const {
+        for (const auto &body : mode->bodies)
+            for (int row = 0; row < 3; ++row)
+                for (int c = 0; c < 4; ++c)
+                    *f++ = body.inverse[c * 4 + row];
     }
 
     void rebuild_opaque_order() {
@@ -3020,7 +3192,7 @@ struct Renderer::Impl {
     // The instance's bounding sphere in world space: its centre into `c`, returns the radius.
     float world_sphere(const Instance &inst, float c[3]) const {
         const Geometry &g = *geometries[inst.geometry];
-        const Mat4 &m = inst.desc.model;
+        const Mat4 &m = placed(inst);
         float scale = 0.0f;
         for (int k = 0; k < 3; ++k) {
             c[k] = m[k] * g.sphere[0] + m[4 + k] * g.sphere[1] + m[8 + k] * g.sphere[2] + m[12 + k];
@@ -3131,7 +3303,7 @@ struct Renderer::Impl {
     // Cull one triangle instance's clusters contiguously into `visible` starting at `vis_cursor`.
     void cull(Instance &inst, const Mat4 &view_proj, const float cam_world[3], uint32_t &vis_cursor, RenderStats &st) {
         const Geometry &g = geometry(inst.geometry);
-        const Mat4 &model = inst.desc.model;
+        const Mat4 &model = placed(inst);
         const Mat4 mvp = mul(view_proj, model);
         const auto planes = frustum_planes(mvp);
         const bool morph = g.has_morph && inst.desc.morph_influence != 0.0f;
@@ -3237,16 +3409,7 @@ struct Renderer::Impl {
         for (auto &inst : instances) {
             if (!inst || (inst->desc.flags & kHidden))
                 continue;
-            const auto &g = *geometries[inst->geometry];
-            const auto &m = inst->desc.model;
-            for (int corner = 0; corner < 8; ++corner) {
-                float p[3] = {g.aabb[(corner & 1) ? 3 : 0], g.aabb[(corner & 2) ? 4 : 1], g.aabb[(corner & 4) ? 5 : 2]};
-                for (int k = 0; k < 3; ++k) {
-                    float w = m[k] * p[0] + m[4 + k] * p[1] + m[8 + k] * p[2] + m[12 + k];
-                    b[k] = std::min(b[k], w);
-                    b[3 + k] = std::max(b[3 + k], w);
-                }
-            }
+            grow_box(b, geometries[inst->geometry]->aabb, inst->desc.model);
             any = true;
         }
         for (auto &quad : quads) {
@@ -3272,6 +3435,18 @@ struct Renderer::Impl {
         return cached_bounds;
     }
 
+    // Grows the box `b` (min xyz, max xyz) by the box `aabb` under `m`.
+    template <class Box> static void grow_box(std::array<float, 6> &b, const Box &aabb, const Mat4 &m) {
+        for (int corner = 0; corner < 8; ++corner) {
+            const float p[3] = {aabb[(corner & 1) ? 3 : 0], aabb[(corner & 2) ? 4 : 1], aabb[(corner & 4) ? 5 : 2]};
+            for (int k = 0; k < 3; ++k) {
+                const float w = m[k] * p[0] + m[4 + k] * p[1] + m[8 + k] * p[2] + m[12 + k];
+                b[k] = std::min(b[k], w);
+                b[3 + k] = std::max(b[3 + k], w);
+            }
+        }
+    }
+
     // Drawn, and part of the opaque model: what casts a shadow, is mirrored in the sea and hollows its bed.
     static bool is_opaque(const Instance &inst) {
         return !(inst.desc.flags & (kHidden | kTransparent | kOnTop));
@@ -3283,27 +3458,33 @@ struct Renderer::Impl {
         const auto &all = scene_bounds(); // says when they are old
         if (!mode->solid_dirty)
             return mode->solid;
-        std::array<float, 6> s{INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY};
+        std::array<float, 6> s{INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY}, standing = s;
         for (const auto &inst : instances) {
             if (!inst || !is_opaque(*inst))
                 continue;
             const auto &g = *geometries[inst->geometry];
             if (g.topology != Topology::Triangles)
                 continue;
-            const auto &m = inst->desc.model;
-            for (int corner = 0; corner < 8; ++corner) {
-                const float p[3] = {g.aabb[(corner & 1) ? 3 : 0], g.aabb[(corner & 2) ? 4 : 1],
-                                    g.aabb[(corner & 4) ? 5 : 2]};
-                for (int k = 0; k < 3; ++k) {
-                    const float w = m[k] * p[0] + m[4 + k] * p[1] + m[8 + k] * p[2] + m[12 + k];
-                    s[k] = std::min(s[k], w);
-                    s[3 + k] = std::max(s[3 + k], w);
-                }
-            }
+            grow_box(s, g.aabb, inst->desc.model);
+            if (!inst->floating)
+                grow_box(standing, g.aabb, inst->desc.model);
         }
         mode->solid = s[0] <= s[3] ? s : all;
+        mode->standing = standing;
         mode->solid_dirty = false;
         return mode->solid;
+    }
+
+    // The seabed: under what stands on it, and with nothing there well below what floats.
+    float seabed_z() const {
+        const auto &all = solid_bounds();
+        const auto &standing = mode->standing;
+        const bool stands = standing[0] <= standing[3] && standing[2] < ocean_desc.level_z - 2.0f;
+        const float z = fx::ocean_seabed_z(ocean_desc, stands ? standing : all);
+        const bool floats = std::any_of(order.begin(), order.end(), [](const Instance *i) { return i->floating; });
+        if (stands || !floats || ocean_desc.water_depth > 0.0f)
+            return z;
+        return std::min(ocean_desc.level_z - kOceanDefaultDepth, all[2] - 10.0f);
     }
 
     std::array<float, 4> ocean_cut() const {
@@ -3347,9 +3528,13 @@ struct Renderer::Impl {
         v.pixels = float(target_h);
         const auto &b = solid_bounds();
         v.middle = {0.5f * (b[0] + b[3]), 0.5f * (b[1] + b[4])};
-        v.seabed_z = fx::ocean_seabed_z(ocean_desc, b);
+        v.seabed_z = seabed_z();
         v.cut = ocean_cut();
         v.box = b;
+        for (int k = 0; k < 3; ++k) {
+            v.box[k] -= mode->reach[k];
+            v.box[3 + k] += mode->reach[k];
+        }
         if (tri_inst_count == 0)
             v.box = {1, 1, 1, 0, 0, 0};
         fit_water_shadow(v);
@@ -3418,6 +3603,7 @@ struct Renderer::Impl {
                                 floor_z ? *floor_z : 0.0f,
                                 0.0f};
         std::copy(tail, tail + 12, f + kFrameBytes / 4);
+        write_floating(f + kFrameBytes / 4 + 12);
         wgpuQueueWriteBuffer(queue, buf, 0, f, sizeof(f));
     }
 
@@ -4357,12 +4543,17 @@ struct Renderer::Impl {
             float frame[kPresentationFrameBytes / 4] = {};
             const Mat4 vp = slice(0.5f * size, sides[k][0], sides[k][1]);
             std::memcpy(frame, vp.data(), 64);
+            // The floating structures where they are without waves: the slice is kept while they come and go.
+            frame[kFrameBytes / 4 + 11] = 1.0f;
+            write_floating(frame + kFrameBytes / 4 + 12);
             wgpuQueueWriteBuffer(queue, s.frame_bufs[k].get(), 0, frame, sizeof(frame));
         }
 
         const Mat4 all = slice(0.5f * size + lean * (above + below), 0, 0);
         const float eye[3] = {cx, cy, z + above};
+        at_rest = true;
         const bool made = cull_view(all, eye, true, s.visible_buf, s.visible_cap, (s.label + "_visible").c_str());
+        at_rest = false;
 
         WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
         da.view = target;
@@ -4921,8 +5112,11 @@ struct Renderer::Impl {
         ensure_targets(w, h);
         if (structure_dirty)
             rebuild_structure();
+        const bool moved = pose_floating();
         if (instances_dirty)
             upload_instances();
+        else if (moved)
+            upload_dirty_instances();
         if (opaque_order_dirty)
             rebuild_opaque_order();
         if (segstate_dirty)
@@ -5382,6 +5576,17 @@ void Renderer::set_instance(uint32_t instance, const InstanceDesc &desc) {
 void Renderer::set_instance_model(uint32_t instance, const float model[16]) {
     auto &inst = impl_->instance(instance);
     std::copy(model, model + 16, inst.desc.model.begin());
+    inst.inst_dirty = true;
+    impl_->instances_dirty = true;
+    impl_->bounds_dirty = true;
+}
+
+void Renderer::set_instance_floating(uint32_t instance, uint32_t group) {
+    auto &inst = impl_->instance(instance);
+    group = std::min(group, kMaxFloatingGroups);
+    if (inst.floating == group)
+        return;
+    inst.floating = uint8_t(group);
     inst.inst_dirty = true;
     impl_->instances_dirty = true;
     impl_->bounds_dirty = true;

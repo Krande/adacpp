@@ -36,8 +36,11 @@ inline constexpr ShaderEdit kPresentationEdits[] = {
     // Appended after `sun_color_overcast` for the same reason `appearance` is appended after `lights` (see
     // above): x = AppearanceDesc::orange_peel_strength (the global amount; a SteelMaterial's own
     // `orange_peel` multiplies it, see materials[] below); y = 1 in the ocean's reflection
-    // pass, which draws nothing below the height z; w unused.
+    // pass, which draws nothing below the height z; w = 1: vs_shadow draws the floating structures where they
+    // are without waves.
     appearance2: vec4<f32>,
+    // For the floating groups 1, 2 and 3, the three rows of the matrix that takes them back there (rest_point).
+    floating: array<vec4<f32>, 9>,
 )WGSL"},
     {R"WGSL(    @location(7) @interpolate(flat) emissive: vec3<f32>, // linear light added after the lighting
 )WGSL",
@@ -96,7 +99,7 @@ inline constexpr ShaderEdit kPresentationEdits[] = {
     {R"WGSL(    out.dist = vtx[vi * 6u + 3u];
 )WGSL",
      R"WGSL(    out.dist = vtx[vi * 6u + 3u];
-    out.seed = inst.bounds.xyz;
+    out.seed = rest_point(inst.flags, inst.bounds.xyz);
     out.steel = steel;
 )WGSL"},
     {R"WGSL(    out.material = vec4<f32>(0.1, 0.75, 1.0, 0.0);
@@ -135,13 +138,15 @@ fn ibl(n: vec3<f32>, n_spec: vec3<f32>, v: vec3<f32>, diffuse: vec3<f32>, f0: ve
         var n_spec = n;
         if (frame.appearance.w > 0.5) {
             let peel_strength = frame.appearance2.x * in.steel.x * detail_fade_at(in.world);
-            n_spec = orange_peel_normal(in.world, n, peel_strength);
+            n_spec = rest_turn(in.flags, orange_peel_normal(rest_point(in.flags, in.world),
+                                                           rest_direction(in.flags, n), peel_strength));
         }
         let l = -frame.light_dir.xyz;
 )WGSL"},
     {R"WGSL(        let rough = clamp(in.material.y, 0.0525, 1.0);
 )WGSL",
-     R"WGSL(        let weathered = realistic_surface(in.seed, in.world, n, rgb, clamp(in.material.y, 0.0525, 1.0), in.steel);
+     R"WGSL(        let weathered = realistic_surface(in.seed, rest_point(in.flags, in.world), rest_direction(in.flags, n), rgb,
+                                          clamp(in.material.y, 0.0525, 1.0), in.steel);
         rgb = weathered.rgb;
         let rough = weathered.w;
 )WGSL"},
@@ -188,6 +193,38 @@ struct SteelMaterial {
 
 @group(0) @binding(5) var<uniform> materials: array<SteelMaterial, {{MATERIAL_SLOTS}}>; // Renderer::set_steel_materials
 
+// The floating group of an instance the waves move (Renderer::set_instance_floating), else 0; and a point or a
+// direction of it back where it is without waves: paint, rust and wear are made there, and so stay on the steel.
+fn floating_group(flags: u32) -> u32 {
+    return (flags >> 24u) & 3u;
+}
+fn rest_point(flags: u32, world: vec3<f32>) -> vec3<f32> {
+    let group = floating_group(flags);
+    if (group == 0u) {
+        return world;
+    }
+    return vec4<f32>(world, 1.0) * rest_rows(group);
+}
+fn rest_direction(flags: u32, d: vec3<f32>) -> vec3<f32> {
+    let group = floating_group(flags);
+    if (group == 0u) {
+        return d;
+    }
+    return vec4<f32>(d, 0.0) * rest_rows(group);
+}
+// The way out again, of a direction.
+fn rest_turn(flags: u32, d: vec3<f32>) -> vec3<f32> {
+    let group = floating_group(flags);
+    if (group == 0u) {
+        return d;
+    }
+    return (rest_rows(group) * d).xyz;
+}
+fn rest_rows(group: u32) -> mat3x4<f32> {
+    let row = group * 3u - 3u;
+    return mat3x4<f32>(frame.floating[row], frame.floating[row + 1u], frame.floating[row + 2u]);
+}
+
 // Shadows (effects.h AppearanceDesc::shadows, Renderer::Impl::encode_shadow_pass): one cascade's depth-only cast pass,
 // bound exactly as vs_tri is (group 0's `frame.view_proj` is the cascade's own light-space matrix for this
 // draw, `visible` this pass's own compacted casters -- see Renderer::Impl::encode_shadow_pass) but with no
@@ -201,7 +238,10 @@ fn vs_shadow(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
         return vec4<f32>(2.0, 2.0, 2.0, 1.0); // outside the clip volume: degenerate, drawn nowhere
     }
     let inst = instances[at.x];
-    let wp = vertex_world(inst, tri_corner(at, at.w));
+    var wp = vertex_world(inst, tri_corner(at, at.w));
+    if (frame.appearance2.w > 0.5) {
+        wp = vec4<f32>(rest_point(inst.flags, wp.xyz), 1.0);
+    }
     return frame.view_proj * wp;
 }
 

@@ -602,6 +602,92 @@ struct SideStage : Stage {
     }
 };
 
+// A floating part goes up and down with the waves, and what is picked there with it; one that is fixed, or held
+// still, does not, and without the ocean both are where they were.
+void test_floating_part_moves_with_the_waves(NativeDevice &dev) {
+    SideStage s(dev); // red to the left, yellow to the right, both 2 m under water
+    const float up[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 8, 1};
+    for (uint32_t i : {0u, 1u})
+        s.r.set_instance_model(i, up); // now from 4 m under the surface to 6 m above it
+    s.look({0, -34, 4}, {0, 0, 4});
+    // The highest row that shows red or yellow.
+    auto top = [&](bool yellow) {
+        const auto image = s.target.read_rgba();
+        for (uint32_t i = 0; i < image.size(); i += 4)
+            if (image[i] > 250 && image[i + 2] < 5 && (image[i + 1] > 250) == yellow)
+                return i / 4 / Stage::kSize;
+        return Stage::kSize;
+    };
+    s.draw();
+    const auto before = s.target.read_rgba();
+    const uint32_t red = top(false), yellow = top(true);
+    CHECK(red < 60 && yellow < 60);
+
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.wind_speed = 14.0f;
+    ocean.swell_hs = 4.0f;
+    ocean.swell_period = 11.0f;
+    s.r.set_ocean(ocean);
+    s.r.set_instance_floating(0, 1);
+    const auto bounds = s.r.bounds();
+    uint32_t lowest = 0, highest = Stage::kSize;
+    double high_at = 0.0;
+    for (int i = 0; i < 12; ++i) {
+        s.r.set_time(1.5 * i);
+        s.draw();
+        const uint32_t row = top(false);
+        if (row < highest)
+            high_at = 1.5 * i;
+        highest = std::min(highest, row);
+        lowest = std::max(lowest, row);
+        CHECK(top(true) == yellow);
+    }
+    std::fprintf(stderr, "the floating part's top: row %u without waves, %u to %u on them\n", red, highest, lowest);
+    CHECK(highest + 3 < red && lowest > red + 3);
+    CHECK(s.r.bounds() == bounds);
+
+    // Above where its top was, there is something to pick while it is up there.
+    auto picked = [&](double time) {
+        s.r.set_time(time);
+        s.draw();
+        bool done = false, hit = false;
+        s.r.pick(64 - 24, highest + 1, Stage::kSize, Stage::kSize, [&](const PickResult &p) {
+            done = true;
+            hit = p.hit && p.instance == 0;
+        });
+        while (!done)
+            dev.wait_idle();
+        return hit;
+    };
+    CHECK(picked(high_at));
+    ocean.motion = 0.0f;
+    s.r.set_ocean(ocean);
+    CHECK(!picked(high_at));
+    CHECK(top(false) == red);
+    ocean.motion = 1.0f;
+    s.r.set_ocean(ocean);
+    CHECK(picked(high_at));
+    s.r.set_instance_floating(0, 0);
+    s.draw();
+    CHECK(top(false) == red);
+    s.r.set_instance_floating(0, 3);
+    s.draw();
+    CHECK(top(false) != red);
+    ocean.enabled = false;
+    s.r.set_ocean(ocean);
+    s.draw();
+    CHECK(s.target.read_rgba() == before);
+    // And with the mode itself off.
+    ocean.enabled = true;
+    s.r.set_ocean(ocean);
+    s.draw();
+    CHECK(top(false) != red);
+    s.r.set_presentation_mode(false);
+    s.draw();
+    CHECK(top(false) == red);
+}
+
 // The cutaway: the water on the viewer's side is gone (the part that stood in it shows its own plain colour),
 // behind the plane it still is there and the submerged part shows through it, over an earthen edge of the
 // seabed. Moving the plane past a part takes the water from it too.
@@ -1517,6 +1603,7 @@ int main() {
     test_cpu_knows_the_gpus_waves(*dev);
     test_clouds(*dev);
     test_foam_at_the_waterline(*dev);
+    test_floating_part_moves_with_the_waves(*dev);
     test_seabed(*dev);
     test_controlled_camera_keeps_the_near_water(*dev);
     test_reflection_starts_at_the_waterline(*dev);

@@ -294,6 +294,12 @@ public:
     // The instance's model matrix alone (column-major), everything else as it was last set: what an
     // animation moves each frame.
     void set_instance_model(uint32_t instance, const float model[16]);
+    // Makes the instance part of floating structure `group` (1 .. kMaxFloatingGroups; 0, the default: it stands still).
+    // Everything in a group moves as one body, up and down and tilting as the waves at its waterline have it, by its
+    // size, its shape there and its draft (fx::floating_response), scaled by OceanDesc::motion -- while the
+    // presentation mode and its ocean are on. bounds() and instance_desc() stay as they are without waves.
+    static constexpr uint32_t kMaxFloatingGroups = 3;
+    void set_instance_floating(uint32_t instance, uint32_t group);
     const InstanceDesc &instance_desc(uint32_t instance) const;
     // Two u32 per segment: RGBA8 colour override (alpha 0 = no override) and SegmentFlags.
     void set_segment_states(uint32_t instance, const uint32_t *packed, size_t segment_count);
