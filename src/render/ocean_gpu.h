@@ -118,9 +118,13 @@ public:
     // kWaterlineMargin metres of water around the model for that to drift away in. It holds for the direction
     // the waves have when it is made.
     static constexpr uint32_t kWaterlineSize = 1024;
-    static constexpr float kWaterlineMargin = 21.0f;
+    static constexpr float kWaterlineMargin = 41.0f;
     WGPUTextureView waterline_target() const;
     void encode_waterline(WGPUCommandEncoder enc, float min_x, float min_y, float size);
+
+    // The spray the waves throw up on the model, from that slice, at `time`; draw() draws it. Once per render(), after
+    // encode_waterline() if that is due. Its strength goes with OceanDesc::structure_foam and the height of the waves.
+    void encode_spray(WGPUCommandEncoder enc, double time);
 
     // The sun's view of the model (a kShadowSize square of 32-bit float depth, 1 = nothing there), for its shadow
     // on the water, in it and on the seabed: the caller draws it with OceanView::shadow_vp. Kept between frames.

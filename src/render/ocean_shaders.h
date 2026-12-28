@@ -335,8 +335,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
 }
 )WGSL";
 
-// A tileable foam micro-structure (R/G bubble lace at two scales, B soft density, A wind-streak noise),
-// built once at startup: the surface shader's per-pixel foam break-up pattern.
+// A tileable foam micro-structure (R/G bubble lace at two scales; B a web, highest on its threads, that closes to a
+// sheet as less of it is asked for; A rows drawn out along x), built once at startup: what the surface shader breaks
+// the foam up with.
 inline constexpr const char *kOceanFoamTexWGSL = R"WGSL(
 @group(0) @binding(0) var dst: texture_storage_2d<rgba8unorm, write>;
 const SIZE: f32 = 512.0;
@@ -364,6 +365,23 @@ fn bubbles(uv: vec2<f32>, period: i32, salt: u32, rmin: f32, rmax: f32) -> f32 {
   }
   return smoothstep(0.8, 1.25, v);
 }
+// 1 on the borders between cells of all sizes, falling to 0 inside them.
+fn web(uv: vec2<f32>, period: i32, salt: u32) -> f32 {
+  let w = vec2<f32>(pfbm(uv * f32(period), period, 4), pfbm(uv * f32(period) + 11.0, period, 4));
+  let p = uv * f32(period) + w * 1.1;
+  let ip = vec2<i32>(floor(p));
+  let fp = p - floor(p);
+  var a = 9.0;
+  var b = 9.0;
+  for (var j = -1; j <= 1; j++) {
+    for (var i = -1; i <= 1; i++) {
+      let o = vec2<i32>(i, j);
+      let d = length(vec2<f32>(o) + h2(((ip + o) % period + period) % period, salt) - fp);
+      if (d < a) { b = a; a = d; } else { b = min(b, d); }
+    }
+  }
+  return 1.0 - smoothstep(0.0, 0.6, b - a);
+}
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -375,11 +393,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let b3 = bubbles(uv, 29, 37u, 0.06, 0.45);
   let b4 = bubbles(uv, 61, 53u, 0.05, 0.42);
   let dens = pfbm(uv * 4.0, 4, 5) * 0.5 + 0.5;
+  let threads = max(web(uv, 8, 71u), 0.9 * web(uv, 19, 83u)) * (0.72 + 0.45 * pfbm(uv * 9.0 + 5.0, 9, 4));
   let fineD = pfbm(uv * 16.0, 16, 3) * 0.5 + 0.5;
   let big = m1 * (0.55 + 0.45 * m2) * (0.75 + 0.25 * b3);
   let fine = 0.45 + 0.55 * b3 * (0.7 + 0.3 * b4);
-  let streak = pfbm(uv * vec2<f32>(4.0, 16.0), 4, 5) * 0.5 + 0.5;
-  textureStore(dst, id.xy, vec4<f32>(clamp(big * 0.6 + dens * 0.4, 0.0, 1.0), clamp(fine * 0.8 + fineD * 0.2, 0.0, 1.0), dens, streak));
+  let rows = pfbm(uv * vec2<f32>(3.0, 18.0) + w1 * 0.35, 3, 5);
+  let streak = 1.0 - smoothstep(0.0, 0.45, abs(rows));
+  textureStore(dst, id.xy, vec4<f32>(clamp(big * 0.6 + dens * 0.4, 0.0, 1.0), clamp(fine * 0.8 + fineD * 0.2, 0.0, 1.0),
+                                        clamp(threads, 0.0, 1.0), streak));
 }
 )WGSL";
 
@@ -425,7 +446,8 @@ struct OceanU {
   box_hi:    vec4<f32>,
   cloud:     vec4<f32>,  // cloudShade's square: min.xy (m), 1 / size, w: 1 = there are clouds
   line:      vec4<f32>,  // lineTex's square: min.xy (m), 1 / size, w: how much foam there is on it
-  waves:     vec4<f32>,  // significant wave height (m), y: how far a wave folds (its Jacobian) when it breaks, zw unused
+  waves:     vec4<f32>,  // significant wave height (m), y: how far a wave folds (its Jacobian) when it breaks,
+                         // z: how much old foam the wind leaves on the sea (0..1), w: how far one sees in the air (m)
 };
 @group(1) @binding(0) var<uniform> U: OceanU;
 @group(1) @binding(1) var dispTex: texture_2d_array<f32>;
@@ -668,6 +690,17 @@ fn foamPattern(xy: vec2<f32>, t: f32) -> f32 {
   return a * 0.78 + b * 0.22;
 }
 
+// The web that foam turns into as it gets old, drawn out along the wind the more there is of it.
+fn foam_web(xy: vec2<f32>, t: f32) -> f32 {
+  let w = U.windDir.xy;
+  let p = vec2<f32>(dot(xy, w), dot(xy, vec2<f32>(-w.y, w.x))) * vec2<f32>(mix(1.0, 0.5, U.waves.z), 1.0);
+  let bend = textureSample(foamTex, sampR, p * 0.017 + vec2<f32>(0.002, 0.0) * t).rg - 0.5;
+  let a = textureSample(foamTex, sampR, p * 0.055 + bend * 0.09).b;
+  let b = textureSample(foamTex, sampR, vec2<f32>(p.y, -p.x) * 0.21 + bend * 0.2 + vec2<f32>(0.004, 0.007) * t).b;
+  let c = textureSample(foamTex, sampR, p * 0.6 + bend * 0.3).g;
+  return max(a, b * (0.35 + 0.55 * a)) * (0.55 + 0.6 * c);
+}
+
 const SURFACE_LOSS: f32 = 0.75; // light spreads out as it leaves water: what is under it looks darker
 
 // The light that comes up through the surface at `s` (camera-relative) along the view direction `dir`: the
@@ -810,15 +843,35 @@ fn mirrored_model(s: vec3<f32>, V: vec3<f32>, sl: vec2<f32>, rough: f32) -> vec4
   return sum / 3.0014; // the sum of the weights
 }
 
-// The foam where the waves break on the model, at the world point `xy` with the water `height` over its level: most
-// of it against the steel and as a crest goes by, torn off and drifting away in the lee.
-fn wash(xy: vec2<f32>, height: f32) -> f32 {
+// The foam where the waves break on the model, at the world point `xy` with the water `height` over its level: the
+// fresh foam against the steel, most of it as a crest goes by (x), and the web of old foam it leaves around the model
+// and that drifts away in the lee (y).
+fn wash(xy: vec2<f32>, height: f32) -> vec2<f32> {
   let uv = (xy - U.line.xy) * U.line.z;
-  if (U.line.w <= 0.0 || any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { return 0.0; }
+  if (U.line.w <= 0.0 || any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { return vec2<f32>(0.0); }
   let m = textureSampleLevel(lineTex, sampR, vec2<f32>(uv.x, 1.0 - uv.y), 0.0).rgb; // drawn with +y up
   let crest = clamp(0.5 + height / max(U.waves.x, 0.2), 0.0, 1.2);
-  let foam = m.x * (0.6 + 0.6 * crest) + m.y * (0.2 + 0.35 * crest) + m.z * (0.45 + 0.2 * crest);
-  return U.line.w * min(foam, 1.15);
+  let patches = textureSampleLevel(foamTex, sampR, xy * 0.013 - U.windDir.xy * U.center.w * 0.004, 0.0).r;
+  let old = (m.x * 0.2 + m.y * 1.1 + m.z * 0.5) * (0.6 + 0.6 * patches);
+  return U.line.w * vec2<f32>(min(m.x * (0.55 + 0.65 * crest) + m.y * 0.15 * crest, 1.15), min(old, 0.65));
+}
+
+// The foam a wave left at `xy` when it broke there: the wave is that much further along the wind by now, and what it
+// left has thinned out since. Not kept anywhere, only read off the waves as they are.
+fn left_behind(xy: vec2<f32>) -> f32 {
+  var foam = 0.0;
+  for (var i = 1; i <= 5; i++) {
+    let d = f32(i * i) * 1.6 + 1.0;
+    var jx = 1.0;
+    var jz = 1.0;
+    for (var c = 0u; c < {{CASCADES}}u; c++) {
+      let dv = textureSampleLevel(derivTex, sampR, (xy + U.windDir.xy * d) * U.cascInvL[c >> 2u][c & 3u], c, 1.0);
+      jx += dv.z;
+      jz += dv.w;
+    }
+    foam = max(foam, clamp((U.waves.y - jx * jz) * 3.0, 0.0, 1.0) * exp(-d / 26.0));
+  }
+  return foam;
 }
 
 @fragment fn fs(in: VSOut, @builtin(front_facing) from_above: bool) -> @location(0) vec4<f32> {
@@ -890,33 +943,108 @@ fn wash(xy: vec2<f32>, height: f32) -> f32 {
 
   var body = water_body(nrm, lit);
 
-  // Foam: instantaneous crest breaking from the Jacobian fold (no persistent clipmap, so not
-  // web-ocean's advected, temporally-decaying foam), broken up by the noise
-  // texture so it is not a flat wash. The fold has to be fairly severe (J well below 1, a crest actually
-  // overtaking itself) before any foam shows, so whitecaps stay scattered instead of a flat wash over the
-  // whole, merely choppy, surface.
+  // Foam: white where a crest breaks (from the Jacobian fold, which has to be fairly severe, so whitecaps stay
+  // scattered) or beats on the model, and the thin web that is left of it afterwards, in rows along a strong wind.
   let fresh = clamp((U.waves.y - J) * 4.0, 0.0, 1.0);
-  let cover = clamp(fresh * U.misc.w + wash(in.rel.xy + F.cam_pos.xy, in.height), 0.0, 1.5);
+  let beaten = wash(in.rel.xy + F.cam_pos.xy, in.height);
+  let cover = clamp(fresh * U.misc.w + beaten.x, 0.0, 1.5);
   let pat = foamPattern(xy, U.center.w);
-  let fw = fwidth(pat) + 0.03;
+  let fw = fwidth(pat) + 0.06;
   let fm = smoothstep(1.0 - cover - fw, 1.0 - cover + fw, pat);
-  let foamMask = clamp(fm * smoothstep(0.0, 0.5, cover), 0.0, 1.0);
+  let white = clamp(fm * smoothstep(0.0, 0.5, cover), 0.0, 1.0);
+  let down = vec2<f32>(dot(xy, U.windDir.xy), dot(xy, vec2<f32>(-U.windDir.y, U.windDir.x)));
+  let rows = textureSample(foamTex, sampR, down * vec2<f32>(0.0045, 0.011)).a *
+             textureSample(foamTex, sampR, down * vec2<f32>(0.0013, 0.0021) + 0.4).r;
+  let old = clamp(0.6 * left_behind(xy) + 0.4 * fresh + beaten.y + U.waves.z * (0.12 + 0.5 * rows), 0.0, 0.8);
+  let threads = foam_web(xy, U.center.w);
+  let tw = fwidth(threads) + 0.12;
+  let lace = smoothstep(1.0 - old - tw, 1.0 - old + tw, threads) * smoothstep(0.02, 0.35, old) * (0.35 + 0.5 * old);
+  // Far off a pixel holds many waves, and only how much of the sea is white is left of them.
+  let near = 1.0 - smoothstep(0.4, 3.0, pixel_at(in.rel) / max(V.z, 0.05));
+  let foamMask = max(white, mix(old * old * 0.45, lace, near));
   let foamAlb = vec3<f32>(0.85, 0.9, 0.93);
-  let foamLit = foamAlb * (sunE * max(dot(nrm, Ld), 0.0) * 0.3 * lit + skyN * 1.2 * mix(0.75, 1.0, lit));
+  let foamSky = mix(skyN, vec3<f32>(dot(skyN, vec3<f32>(0.2126, 0.7152, 0.0722))), 0.6);
+  let foamLit = foamAlb * (sunE * max(dot(nrm, Ld), 0.0) * 0.3 * lit + foamSky * 1.2 * mix(0.75, 1.0, lit));
 
   if (U.ext.w > 0.5) { body = see_through(in.pos, in.rel, -V, sl, body); }
   var col = body * (1.0 - Fr) + refl * Fr + spec;
-  col = mix(col, foamLit, foamMask * 0.95);
+  col = mix(col, foamLit * mix(0.85, 1.25, white), foamMask * 0.95);
 
   // The haze between the eye and the water, in the colour of the sky at the horizon behind it. It lies low:
   // a camera high up looks through less of it.
   if (U.fwd.w < 0.5) {
     let up = max(U.grid.x / 2000.0, 1e-3);
-    let hz = exp(-dist / 30000.0 * (1.0 - exp(-up)) / up);
+    let hz = exp(-dist / U.waves.w * (1.0 - exp(-up)) / up);
     let behind = normalize(vec3<f32>(-V.xy, 0.01 * max(length(V.xy), 1e-3)));
     col = mix(textureSampleLevel(env_spec, env_samp, env_uv(behind), 0.0).rgb, col, hz);
   }
   return vec4<f32>(to_target(col), U.water.a * select(1.0, edge, U.cut.w > 0.5));
+}
+)WGSL";
+
+// The spray in the air (kOceanSprayFlyWGSL): a soft sprite each, drawn after the surface in the same pass. They fade
+// out close in front of the scene behind them, not to be seen as the flat pictures they are. Follows kOceanCommonWGSL.
+inline constexpr const char *kOceanSprayWGSL = R"WGSL(
+struct Sprite { at: vec4<f32>, move_: vec4<f32>, look: vec4<f32> };
+@group(1) @binding(12) var<storage, read> sprites: array<Sprite>;
+struct VOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) at: vec2<f32>, // -1..1 across the sprite
+  @location(1) rel: vec3<f32>,
+  @location(2) @interpolate(flat) look: vec4<f32>,
+  @location(3) @interpolate(flat) size: vec3<f32>, // its radius, how opaque it is, the water's height under it
+};
+
+@vertex fn vs(@builtin(vertex_index) corner: u32, @builtin(instance_index) i: u32) -> VOut {
+  let s = sprites[i];
+  let at = vec2<f32>(f32(corner % 2u), f32(((corner + 1u) / 3u) % 2u)) * 2.0 - 1.0;
+  let middle = s.at.xyz - F.cam_pos.xyz;
+  let V = select(-normalize(middle), -U.fwd.xyz, U.fwd.w > 0.5);
+  var tall = s.move_.xyz - V * dot(s.move_.xyz, V);
+  if (dot(tall, tall) < 1e-3) { tall = vec3<f32>(0.0, 0.0, 1.0) - V * V.z; }
+  tall = normalize(tall + vec3<f32>(1e-4, 0.0, 0.0));
+  let rel = middle + s.at.w * (normalize(cross(tall, V)) * at.x + tall * at.y * s.look.w);
+  var o: VOut;
+  o.pos = F.view_proj * vec4<f32>(rel + F.cam_pos.xyz, 1.0);
+  // Not where the water is cut away, nor for a camera in the water, under a surface that hides it.
+  if (U.cut.w > 0.5) {
+    if (cut_side(middle) > 0.0) { o.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0); }
+  } else if (U.fwd.w < 0.5 && F.cam_pos.z < U.center.z + surface_height(F.cam_pos.xy)) {
+    o.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+  }
+  o.at = at;
+  o.rel = rel;
+  o.look = s.look;
+  o.size = vec3<f32>(s.at.w, s.move_.w, U.center.z + surface_height(s.at.xy));
+  return o;
+}
+@fragment fn fs(in: VOut) -> @location(0) vec4<f32> {
+  let r2 = dot(in.at, in.at);
+  // Torn up more and more as it gets older, in the grain of the foam's own noise.
+  let where_ = in.at * vec2<f32>(0.075, 0.045) * max(sqrt(in.size.x), 1.7) + in.look.yz;
+  let coarse = textureSample(foamTex, sampR, where_).rg;
+  let fine = textureSample(foamTex, sampR, where_ * 3.7 + 0.3).rg;
+  let grain = coarse.x * 0.45 + fine.x * 0.35 + fine.y * 0.2;
+  let body = (1.0 - r2) * (0.1 + 1.6 * grain * grain + 0.35 * grain);
+  var a = smoothstep(0.12 + 0.3 * in.look.x, 0.55 + 0.4 * in.look.x, body) * in.size.y;
+  a *= smoothstep(-0.1, 0.5, in.rel.z + F.cam_pos.z - in.size.z);
+  let own = max(dot(in.rel, U.fwd.xyz), 0.0);
+  let size = vec2<f32>(textureDimensions(scene_depth));
+  let d = textureLoad(scene_depth, vec2<i32>(in.pos.xy), 0);
+  if (d > 0.0) {
+    let behind = dot(rel_at(in.pos.xy / size, d), U.fwd.xyz) - own;
+    a *= clamp(behind / (0.6 * in.size.x), 0.0, 1.0);
+  }
+  if (U.fwd.w < 0.5) { a *= smoothstep(0.5, 3.0, own); } // not a white screen for a camera in the middle of it
+  if (a < 0.004) { discard; }
+  let V = normalize(in.rel);
+  let lit = sun_reach(in.rel, 0.5, 4);
+  let sky = sky_light(vec3<f32>(0.0, 0.0, 1.0));
+  let grey = mix(sky, vec3<f32>(dot(sky, vec3<f32>(0.2126, 0.7152, 0.0722))), 0.6);
+  // Light comes through it: brightest against the sun.
+  let through = 0.16 + 0.5 * pow(max(dot(V, U.sun.xyz), 0.0), 6.0);
+  let c = vec3<f32>(0.88, 0.92, 0.94) * (sun_light() * through * lit + grey * mix(0.8, 2.3, grain) * mix(0.8, 1.0, lit));
+  return vec4<f32>(to_target(c), min(a, 0.95));
 }
 )WGSL";
 
@@ -1452,7 +1580,7 @@ inline constexpr const char *kOceanCloudPassWGSL = R"WGSL(
 inline constexpr const char *kOceanSliceWGSL = R"WGSL(
 @group(0) @binding(0) var slice: texture_depth_2d;
 @group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(2) var<uniform> P: vec4<f32>; // x: metres per texel of `slice`, yz: the way the waves go (unit)
+@group(0) @binding(2) var<uniform> P: vec4<f32>; // x: metres per texel of `slice`, yz: the way the waves go (unit), w: their height
 
 fn around(at: vec2<f32>, radius: f32, taps: i32) -> f32 {
   let size = vec2<i32>(textureDimensions(slice));
@@ -1485,19 +1613,139 @@ inline constexpr const char *kOceanWaterlineWGSL = R"WGSL(
 @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let size = vec2<i32>(textureDimensions(slice));
   let at = (vec2<f32>(id.xy) + 0.5) * vec2<f32>(size) / vec2<f32>(textureDimensions(dst));
-  let near = around(at, max(1.1 / P.x, 1.5), 48);
-  let wide = around(at, max(4.5 / P.x, 3.0), 96);
+  let near = around(at, max((0.9 + 0.3 * P.w) / P.x, 1.5), 64);
+  let wide = around(at, max(9.0 / P.x, 3.0), 160);
   // Back against the waves, in a wedge that widens: what is there sent its foam here, less the further it has come.
   let back = vec2<f32>(-P.y, P.z); // +y is up in the slice
   var lee = 0.0;
   for (var i = 0; i < 128; i++) {
     let along = (f32(i) + 0.5) / 128.0;
-    let d = along * 20.0;
+    let d = along * 40.0;
     let side = (fract(f32(i) * 0.618034) - 0.5) * (0.8 + 0.22 * d);
     let q = vec2<i32>(floor(at + (back * d + vec2<f32>(-back.y, back.x) * side) / P.x));
     if (all(q >= vec2<i32>(0)) && all(q < size) && textureLoad(slice, q, 0) < 1.0) { lee += 1.0 - along; }
   }
-  textureStore(dst, id.xy, vec4<f32>(clamp(vec3<f32>(near * 2.5, wide * 4.0, lee / 9.0), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+  textureStore(dst, id.xy, vec4<f32>(clamp(vec3<f32>(sqrt(near * 5.0), sqrt(wide * 3.0), lee / 10.0), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+}
+)WGSL";
+
+// The spray thrown up where the waves hit the model. `kOceanSprayFindWGSL`, run when the slice at the water's level is
+// made: the points of the steel's outline that face the waves, one for each of 64 x 64 cells of the slice that has any.
+// Follows kOceanSliceWGSL.
+inline constexpr const char *kOceanSprayFindWGSL = R"WGSL(
+struct Points {
+  count: atomic<u32>,
+  at: array<vec4<f32>, {{POINTS}}>, // xy: metres from the slice's corner, z: how wide it is, w: how solid what is there is
+};
+@group(0) @binding(3) var<storage, read_write> points: Points;
+
+fn steel(q: vec2<i32>) -> bool {
+  let size = vec2<i32>(textureDimensions(slice));
+  return all(q >= vec2<i32>(0)) && all(q < size) && textureLoad(slice, q, 0) < 1.0;
+}
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let size = f32(textureDimensions(slice).x);
+  let cell = i32(textureDimensions(slice).x / 64u);
+  let back = vec2<f32>(-P.y, P.z); // to where the waves come from; +y is up in the slice
+  let away = vec2<i32>(round(back * 2.0));
+  var n = 0.0;
+  var sum = vec2<f32>(0.0);
+  for (var j = 0; j < cell; j++) {
+    for (var i = 0; i < cell; i++) {
+      let q = vec2<i32>(id.xy) * cell + vec2<i32>(i, j);
+      if (steel(q) && !steel(q + away) && !steel(q + 2 * away)) {
+        n += 1.0;
+        sum += vec2<f32>(q) + 0.5;
+      }
+    }
+  }
+  if (n < 1.0) { return; }
+  let at = sum / n;
+  let slot = atomicAdd(&points.count, 1u);
+  if (slot >= {{POINTS}}u) { return; }
+  let solid = clamp(around(at - back * 2.0 / P.x, 4.0 / P.x, 64) * 1.6, 0.0, 1.0);
+  points.at[slot] = vec4<f32>(vec2<f32>(at.x, size - at.y) * P.x, n * P.x, solid);
+}
+)WGSL";
+
+// And `kOceanSprayFlyWGSL`, each frame: the spray in the air. Time is cut into slots; in each of them a wave that is
+// high at a point at that moment throws a burst up there, and what flies now are the bursts of the last few slots, each
+// where its age puts it. Nothing is kept from the frame before. Follows kOceanNoiseWGSL.
+inline constexpr const char *kOceanSprayFlyWGSL = R"WGSL(
+const G: f32 = 9.81;
+struct SprayU {
+  slot: vec4<f32>,  // the slot's length (s), how much of it has gone, its number, waves in use
+  place: vec4<f32>, // the slice's corner (m), the level of the still water, how much spray there is
+  sea: vec4<f32>,   // the way the waves go (unit), their significant height (m)
+  wind: vec4<f32>,  // m/s
+  waves: array<array<vec4<f32>, 2>, {{WAVES}}>, // k, amplitude, phase now; angular frequency
+};
+struct Points { count: u32, at: array<vec4<f32>, {{POINTS}}> };
+struct Sprite {
+  at: vec4<f32>,   // world, w: its radius (m)
+  move_: vec4<f32>, // m/s, w: how opaque it is
+  look: vec4<f32>, // how far it is through its life (0..1), two random numbers, how long it is drawn out
+};
+struct Args { corners: u32, sprites: atomic<u32>, first: u32, base: u32 };
+@group(0) @binding(0) var<uniform> S: SprayU;
+@group(0) @binding(1) var<storage, read> points: Points;
+@group(0) @binding(2) var<storage, read_write> sprites: array<Sprite>;
+@group(0) @binding(3) var<storage, read_write> args: Args;
+
+fn rand01(s: u32) -> f32 { return f32(pcgHash(s) >> 8u) / 16777216.0; }
+fn water(xy: vec2<f32>, age: f32) -> f32 {
+  var h = 0.0;
+  for (var i = 0; i < i32(S.slot.w); i++) {
+    let w = S.waves[i];
+    h += w[0].z * cos(dot(w[0].xy, xy) + w[0].w + w[1].x * age);
+  }
+  return h;
+}
+
+@compute @workgroup_size(16, 4) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= min(points.count, {{POINTS}}u)) { return; }
+  let p = points.at[id.x];
+  let xy = S.place.xy + p.xy;
+  let whole = fract(S.slot.y + rand01(id.x * 7919u + 3u));
+  let number = u32(S.slot.z) + select(0u, 1u, whole < S.slot.y) + 65536u - id.y;
+  let age = (whole + f32(id.y)) * S.slot.x;
+  let seed = pcgHash(id.x * 911u + pcgHash(number % 65536u));
+  let hs = S.sea.z;
+  // A crest that comes in hits hard, a trough not at all.
+  let h = water(xy, age);
+  let hit = smoothstep(0.1, 0.85, h / (0.5 * hs) + 0.5 * (rand01(seed) - 0.5));
+  // How high it goes: a wide wall sends the whole wave up, it goes round a slender tube.
+  let high = hit * hs * mix(0.55, 2.0, p.w) * (0.6 + 0.8 * rand01(seed + 1u)) * smoothstep(1.2, 6.0, hs);
+  if (high < 0.35) { return; }
+  let now = water(xy, 0.0);
+  let along = vec2<f32>(-S.sea.y, S.sea.x);
+  for (var j = 0u; j < {{SPRITES}}u; j++) {
+    let s = seed + 101u * (j + 1u);
+    let mist = j >= {{SPRITES}}u / 2u;
+    let a = rand01(s);
+    let b = rand01(s + 1u);
+    let c = rand01(s + 2u);
+    let up = sqrt(2.0 * G * high * mix(0.15, 1.0, a)) * select(1.2, 1.35, mist);
+    let slow = select(1.7, 0.75, mist);  // s until the air has stopped it
+    let fall = select(G, 1.3, mist);     // drops fall, mist sinks
+    let life = select(up / G * 2.0 + 0.6, 1.8 + 2.4 * c, mist);
+    if (age >= life) { continue; }
+    let out = along * (b - 0.5) * 1.1 * up - S.sea.xy * (0.05 + 0.3 * c) * up;
+    let gone = slow * (1.0 - exp(-age / slow));
+    let drift = S.wind.xy * select(0.2, 0.4, mist);
+    let start = xy + along * (c - 0.5) * p.z - S.sea.xy * 0.3;
+    let z = h + (up + fall * slow) * gone - fall * slow * age;
+    let speed = vec3<f32>(out, up) * exp(-age / slow) + vec3<f32>(drift, -fall * slow) * (1.0 - exp(-age / slow));
+    let radius = (0.3 + 0.1 * high * (0.5 + b)) * (select(0.7, 1.1, mist) + age * select(0.55, 0.75, mist));
+    if (z + 0.5 * radius < now) { continue; }
+    var q: Sprite;
+    q.at = vec4<f32>(start + out * gone + drift * (age - gone), S.place.z + z, radius);
+    q.move_ = vec4<f32>(speed, S.place.w * smoothstep(0.0, 0.15, age) * (1.0 - smoothstep(0.45, 1.0, age / life)) *
+                                 select(0.95, 0.32, mist) * smoothstep(0.0, 0.3, hit) *
+                                 smoothstep(-0.5, 0.6, (z - now) / radius));
+    q.look = vec4<f32>(age / life, rand01(s + 3u), rand01(s + 4u), select(1.0 + 0.06 * length(speed), 1.0, mist));
+    sprites[atomicAdd(&args.sprites, 1u)] = q;
+  }
 }
 )WGSL";
 

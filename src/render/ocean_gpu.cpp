@@ -317,6 +317,7 @@ struct Ocean::Impl {
         build_slice(line, kWaterlineSize, kWaterlineMaskSize, kOceanWaterlineWGSL, "adacpp.ocean_line");
         build_clouds();
         build_wet();
+        build_spray();
         build_scene_layout(); // before build_ocean_layout(): the ocean pipeline's layout references it
         build_ocean_layout();
         build_sky_layout();
@@ -482,7 +483,7 @@ struct Ocean::Impl {
         if (!(size > 0.0f))
             return;
         const auto to = wave_direction();
-        const float u[4] = {size / float(s.depth_size), to[0], to[1], 0};
+        const float u[4] = {size / float(s.depth_size), to[0], to[1], wave_height()};
         wgpuQueueWriteBuffer(queue, s.uniform.get(), 0, u, sizeof(u));
         WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
         cd.label = sv(label);
@@ -545,6 +546,111 @@ struct Ocean::Impl {
     TextureRef wet_tex;
     TextureViewRef wet_view;
     BindGroupRef wet_bind;
+
+    // The spray (kOceanSprayFindWGSL, kOceanSprayFlyWGSL): where the waves hit the model, and what flies of it.
+    static constexpr uint32_t kSprayPoints = 256, kSprayBursts = 4, kSpraySprites = 20, kSprayWaves = 96;
+    static constexpr double kSpraySlot = 1.4;     // seconds
+    static constexpr float kSprayMinWaves = 1.2f; // metres, significant: none in a sea that is lower
+    struct SprayUniform {
+        float slot[4], place[4], sea[4], wind[4];
+        float waves[kSprayWaves][8];
+    };
+    BufferRef spray_points, spray_uniform, spray_sprites, spray_args;
+    ComputePipelineRef spray_find_pl, spray_fly_pl;
+    BindGroupRef spray_find_bind, spray_fly_bind;
+    RenderPipelineRef spray_pipeline;
+    bool spraying = false; // there is spray in this frame
+
+    void build_spray() {
+        spray_points = make_buffer(device, 16 + kSprayPoints * 16, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
+                                   "adacpp.ocean_spray_points");
+        spray_uniform = make_buffer(device, sizeof(SprayUniform), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst,
+                                    "adacpp.ocean_spray_u");
+        spray_sprites = make_buffer(device, kSprayPoints * kSprayBursts * kSpraySprites * 48, WGPUBufferUsage_Storage,
+                                    "adacpp.ocean_spray_sprites");
+        spray_args =
+            make_buffer(device, 16, WGPUBufferUsage_Storage | WGPUBufferUsage_Indirect | WGPUBufferUsage_CopyDst,
+                        "adacpp.ocean_spray_args");
+        auto pipeline = [&](std::string code, const char *label) {
+            replace_all(code, "{{POINTS}}", std::to_string(kSprayPoints));
+            replace_all(code, "{{SPRITES}}", std::to_string(kSpraySprites));
+            replace_all(code, "{{WAVES}}", std::to_string(kSprayWaves));
+            ShaderModuleRef shader = make_shader(device, code, label);
+            WGPUComputePipelineDescriptor pd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+            pd.label = sv(label);
+            pd.layout = nullptr;
+            pd.compute.module = shader.get();
+            pd.compute.entryPoint = sv("main");
+            return ComputePipelineRef(wgpuDeviceCreateComputePipeline(device, &pd));
+        };
+        spray_find_pl =
+            pipeline(std::string(kOceanSliceWGSL) + kOceanSprayFindWGSL, "adacpp.ocean_spray_find_pipeline");
+        spray_fly_pl = pipeline(std::string(kOceanNoiseWGSL) + kOceanSprayFlyWGSL, "adacpp.ocean_spray_fly_pipeline");
+        BindGroupLayoutRef find(wgpuComputePipelineGetBindGroupLayout(spray_find_pl.get(), 0));
+        spray_find_bind = make_bind(device, find.get(),
+                                    {view_entry(0, line.depth_view.get()), buffer_entry(2, line.uniform.get()),
+                                     buffer_entry(3, spray_points.get())},
+                                    "adacpp.ocean_spray_find");
+        BindGroupLayoutRef fly(wgpuComputePipelineGetBindGroupLayout(spray_fly_pl.get(), 0));
+        spray_fly_bind = make_bind(device, fly.get(),
+                                   {buffer_entry(0, spray_uniform.get()), buffer_entry(1, spray_points.get()),
+                                    buffer_entry(2, spray_sprites.get()), buffer_entry(3, spray_args.get())},
+                                   "adacpp.ocean_spray_fly");
+    }
+
+    void encode_compute(WGPUCommandEncoder enc, WGPUComputePipeline pl, WGPUBindGroup bind, uint32_t gx, uint32_t gy,
+                        const char *label) {
+        WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+        cd.label = sv(label);
+        WGPUComputePassEncoder cp = wgpuCommandEncoderBeginComputePass(enc, &cd);
+        wgpuComputePassEncoderSetPipeline(cp, pl);
+        wgpuComputePassEncoderSetBindGroup(cp, 0, bind, 0, nullptr);
+        wgpuComputePassEncoderDispatchWorkgroups(cp, gx, gy, 1);
+        wgpuComputePassEncoderEnd(cp);
+        wgpuComputePassEncoderRelease(cp);
+    }
+
+    // The points spray comes from, once the slice at the water's level and its uniform are there.
+    void find_spray(WGPUCommandEncoder enc) {
+        const uint32_t none[4] = {0, 0, 0, 0};
+        wgpuQueueWriteBuffer(queue, spray_points.get(), 0, none, sizeof(none));
+        if (line.size > 0.0f)
+            encode_compute(enc, spray_find_pl.get(), spray_find_bind.get(), 8, 8, "adacpp.ocean_spray_find");
+    }
+
+    void fly_spray(WGPUCommandEncoder enc, double time) {
+        spraying = desc.structure_foam > 0.0f && line.size > 0.0f && wave_height() > kSprayMinWaves;
+        if (!spraying)
+            return;
+        SprayUniform u{};
+        const double slots = time / kSpraySlot, number = std::floor(slots);
+        const size_t count = std::min<size_t>(waves.size(), kSprayWaves);
+        u.slot[0] = float(kSpraySlot);
+        u.slot[1] = float(slots - number);
+        u.slot[2] = float(number - 65536.0 * std::floor(number / 65536.0));
+        u.slot[3] = float(count);
+        u.place[0] = line.min[0];
+        u.place[1] = line.min[1];
+        u.place[2] = desc.level_z;
+        u.place[3] = std::min(desc.structure_foam, 1.0f);
+        const auto to = wave_direction();
+        u.sea[0] = to[0];
+        u.sea[1] = to[1];
+        u.sea[2] = wave_height();
+        u.wind[0] = desc.wind_speed * std::cos(desc.wind_direction);
+        u.wind[1] = desc.wind_speed * std::sin(desc.wind_direction);
+        for (size_t i = 0; i < count; ++i) {
+            const fx::OceanWave &w = waves[i];
+            const float v[5] = {w.kx, w.ky, w.amp,
+                                float(std::remainder(w.phase - w.omega * time, 2.0 * 3.14159265358979)), w.omega};
+            std::copy(v, v + 5, u.waves[i]);
+        }
+        wgpuQueueWriteBuffer(queue, spray_uniform.get(), 0, &u, sizeof(u));
+        const uint32_t args[4] = {6, 0, 0, 0};
+        wgpuQueueWriteBuffer(queue, spray_args.get(), 0, args, sizeof(args));
+        encode_compute(enc, spray_fly_pl.get(), spray_fly_bind.get(), kSprayPoints / 16, kSprayBursts / 4,
+                       "adacpp.ocean_spray_fly");
+    }
 
     void build_wet() {
         wet_buf = make_buffer(device, sizeof(WetUniform), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
@@ -658,7 +764,7 @@ struct Ocean::Impl {
     }
 
     void build_ocean_layout() {
-        WGPUBindGroupLayoutEntry e[12] = {};
+        WGPUBindGroupLayoutEntry e[13] = {};
         for (auto &x : e)
             x = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         e[0].binding = 0;
@@ -694,9 +800,12 @@ struct Ocean::Impl {
             e[i].texture.sampleType = WGPUTextureSampleType_Float;
             e[i].texture.viewDimension = WGPUTextureViewDimension_2D;
         }
+        e[12].binding = 12;
+        e[12].visibility = WGPUShaderStage_Vertex;
+        e[12].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
         WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
         ld.label = sv("adacpp.ocean_layout");
-        ld.entryCount = 12;
+        ld.entryCount = 13;
         ld.entries = e;
         ocean_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &ld));
 
@@ -893,7 +1002,8 @@ struct Ocean::Impl {
                                 view_entry(4, foam_sampled_view.get()), sampler_entry(5, sim_sampler.get()),
                                 view_entry(6, foot.mask_view.get()), view_entry(7, shadow_view.get()),
                                 sampler_entry(8, shadow_sampler.get()), view_entry(9, dome_view.get()),
-                                view_entry(10, shade_view.get()), view_entry(11, line.mask_view.get())},
+                                view_entry(10, shade_view.get()), view_entry(11, line.mask_view.get()),
+                                buffer_entry(12, spray_sprites.get())},
                                "adacpp.ocean_bind");
 
         built_quality = desc.quality;
@@ -1019,7 +1129,10 @@ struct Ocean::Impl {
         std::copy(on_water.begin(), on_water.end(), f + kLineUniforms);
         f[116] = wave_height();
         // More of them break in a strong wind, which tears their tops off.
-        f[117] = 0.55f + 0.22f * std::clamp((desc.wind_speed - 10.0f) / 18.0f, 0.0f, 1.0f);
+        f[117] = 0.55f + 0.31f * std::clamp((desc.wind_speed - 10.0f) / 18.0f, 0.0f, 1.0f);
+        // The share of the sea that is white goes with about the cube of the wind; a storm also fills the air.
+        f[118] = std::pow(std::clamp((desc.wind_speed - 5.0f) / 23.0f, 0.0f, 1.0f), 1.6f);
+        f[119] = 30000.0f * std::exp(-0.14f * std::max(desc.wind_speed - 12.0f, 0.0f));
         f[52] = h;
         f[53] = k;
         f[54] = k / float(tier.rings);
@@ -1104,6 +1217,7 @@ struct Ocean::Impl {
         };
         render_pipeline = pipeline(kOceanSurfaceWGSL, pipeline_layout.get(), true, false, "adacpp.ocean_surface");
         volume_pipeline = pipeline(kOceanVolumeWGSL, pipeline_layout.get(), false, false, "adacpp.ocean_volume");
+        spray_pipeline = pipeline(kOceanSprayWGSL, pipeline_layout.get(), false, false, "adacpp.ocean_spray");
         seabed_pipeline = pipeline(kOceanSeabedWGSL, seabed_pipeline_layout.get(), false, true, "adacpp.ocean_seabed");
         built_color_format = color_format;
         built_depth_format = depth_format;
@@ -1237,6 +1351,12 @@ void Ocean::encode_footprint(WGPUCommandEncoder enc, float min_x, float min_y, f
 
 void Ocean::encode_waterline(WGPUCommandEncoder enc, float min_x, float min_y, float size) {
     impl_->encode_slice(enc, impl_->line, Impl::kLineUniforms, impl_->wash(), min_x, min_y, size, "adacpp.ocean_line");
+    impl_->find_spray(enc);
+}
+
+void Ocean::encode_spray(WGPUCommandEncoder enc, double time) {
+    if (enabled() && impl_->sim_built)
+        impl_->fly_spray(enc, time);
 }
 
 bool Ocean::seabed_drawn() const {
@@ -1279,6 +1399,10 @@ void Ocean::draw(WGPURenderPassEncoder pass, WGPUBindGroup frame_bind, WGPUBindG
     if (im.desc.cutaway || im.near_water()) { // the shader decides whether the camera is in the water
         wgpuRenderPassEncoderSetPipeline(pass, im.volume_pipeline.get());
         wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+    }
+    if (im.spraying) {
+        wgpuRenderPassEncoderSetPipeline(pass, im.spray_pipeline.get());
+        wgpuRenderPassEncoderDrawIndirect(pass, im.spray_args.get(), 0);
     }
 }
 

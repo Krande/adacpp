@@ -219,7 +219,7 @@ struct OceanDesc {
     float swell_period = 10.0f;   // seconds, the swell's peak period
     // Linear RGB, the colour deep water fades to. Its hue also sets which light the water takes first
     // (fx::ocean_extinction): the channel it holds least of.
-    std::array<float, 3> water_color{0.02f, 0.08f, 0.11f};
+    std::array<float, 3> water_color{0.009f, 0.036f, 0.058f};
     // 1/m, the extinction `clarity` stands for (3 / clarity). Only read when `clarity` is 0.
     float absorption = 0.12f;
     // See-through water: what lies below the surface shows, refracted by the waves and faded with the distance

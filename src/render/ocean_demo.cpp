@@ -267,6 +267,20 @@ int main(int argc, char **argv) {
         o.swell_hs = 3.5f;
         o.swell_period = 11.0f;
     };
+    auto fresh = [](OceanDesc &o) {
+        o.wind_speed = 12.0f;
+        o.swell_hs = 2.0f;
+    };
+    auto storm = [](OceanDesc &o) {
+        o.wind_speed = 26.0f;
+        o.swell_hs = 8.0f;
+        o.swell_period = 13.0f;
+        o.patch_size = 760.0f;
+    };
+    auto grey_sky = [](AppearanceDesc &a) {
+        a.cloud_cover = 0.9f;
+        a.cloud_cover_high = 0.6f;
+    };
     const View views[] = {
         {"off-boat", boat, boat_at, 50, [](OceanDesc &o) { o.enabled = false; }},
         {"boat", boat, boat_at, 50, {}},
@@ -319,6 +333,19 @@ int main(int argc, char **argv) {
              o.swell_period = 14.0f;
              o.patch_size = 760.0f;
          }},
+        // The sea around a platform on a calm day, in a fresh wind and in a storm, as from a neighbour's deck.
+        {"sea-calm", {30.0f, -64.0f, 34.0f}, {0.0f, 0.0f, 0.0f}, 45, calm, broken},
+        {"sea-fresh", {44.0f, -70.0f, 42.0f}, {-4.0f, 4.0f, 0.0f}, 45, fresh, grey_sky},
+        {"sea-storm", {44.0f, -76.0f, 32.0f}, {-4.0f, 4.0f, 4.0f}, 50, storm, grey_sky},
+        {"sea-storm-low", {50.0f, -60.0f, 14.0f}, {0.0f, 0.0f, 6.0f}, 50, storm, grey_sky},
+        {"sea-storm-semi", {90.0f, -140.0f, 22.0f}, {0.0f, 0.0f, 8.0f}, 45, storm, grey_sky, 10.0, true},
+        // Spray, some seconds apart.
+        {"spray-a", {50.0f, -60.0f, 14.0f}, {0.0f, 0.0f, 6.0f}, 40, storm, grey_sky, 10.8},
+        {"spray-b", {50.0f, -60.0f, 14.0f}, {0.0f, 0.0f, 6.0f}, 40, storm, grey_sky, 11.6},
+        {"spray-c", {50.0f, -60.0f, 14.0f}, {0.0f, 0.0f, 6.0f}, 40, storm, grey_sky, 12.4},
+        {"spray-semi-a", {90.0f, -110.0f, 22.0f}, {0.0f, 0.0f, 8.0f}, 40, storm, grey_sky, 10.8, true},
+        {"spray-semi-b", {90.0f, -110.0f, 22.0f}, {0.0f, 0.0f, 8.0f}, 40, storm, grey_sky, 11.6, true},
+        {"spray-semi-c", {90.0f, -110.0f, 22.0f}, {0.0f, 0.0f, 8.0f}, 40, storm, grey_sky, 12.4, true},
         {"boat-nobed", boat, boat_at, 50, [](OceanDesc &o) { o.seabed = false; }},
         // The foam where the waves break on the legs: close, from above and in a rough sea, and without it.
         {"foam-leg", leg, leg_at, 50, [](OceanDesc &o) { o.quality = OceanQuality::High; }},

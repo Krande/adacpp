@@ -4728,6 +4728,7 @@ struct Renderer::Impl {
             mode->ocean->simulate(enc, time, ov, sky);
             encode_wet(enc);
             encode_ocean_slices(enc, ov.seabed_z);
+            mode->ocean->encode_spray(enc, time);
             encode_water_shadow(enc, ov);
         }
         encode_shadow_pass(enc, view_proj);

@@ -697,6 +697,7 @@ void test_cutaway_takes_the_water_on_the_viewers_side(NativeDevice &dev) {
     ocean.enabled = true;
     ocean.wind_speed = 3.0f;
     ocean.water_depth = 16.0f;
+    ocean.water_color = {0.02f, 0.08f, 0.11f};
     s.draw_ocean(ocean);
     const auto wet = s.shown(-5, -6, -7);
     CHECK(wet[0] < 120); // through 28 m of water
@@ -1000,12 +1001,93 @@ void test_foam_at_the_waterline(NativeDevice &dev) {
         return mean(with, x0, x1, y0, y1) - mean(without, x0, x1, y0, y1);
     };
     std::fprintf(stderr, "foam at the wall %.1f, in its lee %.1f, on the other side %.1f\n", more(-2, 2, -3, 3),
-                 more(4, 10, -4, 4), more(-10, -4, -4, 4));
+                 more(10, 18, -4, 4), more(-18, -10, -4, 4));
     CHECK(more(-2, 2, -3, 3) > 15);
-    CHECK(more(4, 10, -4, 4) > 4 * std::fabs(more(-10, -4, -4, 4)) + 1);
+    CHECK(more(10, 18, -4, 4) > 4 * std::fabs(more(-18, -10, -4, 4)) + 1);
     CHECK(std::fabs(more(-32, -24, -32, 32)) < 0.01 && std::fabs(more(-32, 32, 20, 32)) < 0.01);
     // Out of the water there is nothing to break on.
     CHECK(image(1, 0, 3) == image(0, 0, 3));
+}
+
+// A storm throws spray up from steel that stands in the way of its waves, a moderate sea does not, nor is there any
+// over steel that the water does not reach. What flies at a time does not depend on what was drawn before.
+void test_spray_in_a_storm(NativeDevice &dev) {
+    SideStage s(dev);
+    s.look({0, -34, 4}, {0, 0, 4});
+    s.r.set_lighting(0.5f, 0.5f);
+    auto lift = [&](float z) {
+        const float up[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, z, 1};
+        for (uint32_t i : {0u, 1u}) {
+            InstanceDesc d = s.r.instance_desc(i);
+            d.flags = kDoubleSided;
+            std::copy(up, up + 16, d.model.begin());
+            s.r.set_instance(i, d);
+        }
+    };
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.shadows = ocean.reflections = ocean.seabed = false;
+    auto image = [&](float foam, double time) {
+        ocean.structure_foam = foam;
+        s.r.set_ocean(ocean);
+        s.r.set_time(time);
+        s.draw();
+        return s.target.read_rgba();
+    };
+    // Over the horizon, which is in the middle of the picture, spray is all that the setting changes.
+    auto flying = [&] {
+        size_t most = 0;
+        for (int i = 0; i < 8; ++i) {
+            const auto with = image(1.0f, 20.0 + 1.7 * i), without = image(0.0f, 20.0 + 1.7 * i);
+            size_t n = 0;
+            for (size_t k = 0; k < size_t(Stage::kSize) * 60 * 4; k += 4)
+                n += std::abs(int(with[k]) - int(without[k])) > 3;
+            most = std::max(most, n);
+        }
+        return most;
+    };
+    lift(9); // from 3 m under the surface to 7 m above it
+    ocean.wind_speed = 7.0f;
+    ocean.swell_hs = 0.5f;
+    const size_t moderate = flying();
+    ocean.wind_speed = 22.0f;
+    ocean.swell_hs = 5.0f;
+    const size_t storm = flying();
+    const auto then = image(1.0f, 21.7);
+    image(1.0f, 90.0);
+    CHECK(image(1.0f, 21.7) == then);
+    lift(18);
+    const size_t clear = flying();
+    std::fprintf(stderr,
+                 "pixels with spray over the horizon: %zu in a storm, %zu in a moderate sea, %zu clear of the water\n",
+                 storm, moderate, clear);
+    CHECK(storm > 300);
+    CHECK(moderate == 0);
+    CHECK(clear == 0);
+}
+
+// The sea itself: little white on it in a light or a fresh wind, much in a storm.
+void test_foam_goes_with_the_wind(NativeDevice &dev) {
+    Stage s(dev, 60.0f);
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.shadows = ocean.reflections = ocean.seabed = false;
+    auto white = [&](float wind) {
+        ocean.wind_speed = wind;
+        s.r.set_ocean(ocean);
+        s.r.set_time(12.0);
+        s.draw();
+        const auto image = s.target.read_rgba();
+        double sum = 0;
+        for (size_t k = 0; k < image.size(); k += 4)
+            sum += image[k];
+        return sum / (image.size() / 4);
+    };
+    const double calm = white(4.0f), fresh = white(12.0f), storm = white(26.0f);
+    std::fprintf(stderr, "the sea's red: %.1f in a light wind, %.1f in a fresh one, %.1f in a storm\n", calm, fresh,
+                 storm);
+    CHECK(std::fabs(fresh - calm) < 10);
+    CHECK(storm > fresh + 20);
 }
 
 void test_seabed(NativeDevice &dev) {
@@ -1663,6 +1745,8 @@ int main() {
     test_cpu_knows_the_gpus_waves(*dev);
     test_clouds(*dev);
     test_foam_at_the_waterline(*dev);
+    test_foam_goes_with_the_wind(*dev);
+    test_spray_in_a_storm(*dev);
     test_floating_part_moves_with_the_waves(*dev);
     test_steel_is_wet_where_the_waves_have_been(*dev);
     test_seabed(*dev);
