@@ -201,6 +201,17 @@ writes a small picture that says how close to the steel each point of the water 
 that the waves have passed. The water is white there. The picture also says where something wide stands in the way of \
 the waves: they pile up before it, and are lower behind it."""
 
+[pass."adacpp.ocean_crest (render)"]
+line = "Looks at a thin slice of the model where the crests of the waves reach."
+text = """
+The largest waves hit the model higher up than the still water stands, and a brace that leans is somewhere else there. \
+The spray needs to know where. There are three of these slices, one above the other, for lower and higher waves. They \
+use the same picture as the one before them, which is not needed any more."""
+
+[pass."adacpp.ocean_crest (compute)"]
+line = "Fills the hollows of that slice."
+text = "A column is made of plates and only their edges are in the slice. The spray has to know that it is full."
+
 [pass."adacpp.ocean_spray_find"]
 line = "Finds where the waves hit the model."
 text = """
@@ -849,6 +860,15 @@ text = "The view from above onto the slice at the level of the water. There is o
 [buffer."adacpp.visible_line"]
 text = "The clusters that reach into the slice at the level of the water."
 
+[buffer."adacpp.ocean_crest_frame"]
+text = "The view from above onto the slice at the level of the crests. There is one for each side that the view leans to."
+
+[buffer."adacpp.ocean_crest_u"]
+text = "How large a point of the slice is, in metres, where the waves come from, and how high above the still water it is."
+
+[buffer."adacpp.visible_crest"]
+text = "The clusters that reach into the slice at the level of the crests."
+
 [buffer."adacpp.ocean_line_u"]
 text = "How large a point of the slice is, in metres, and where the waves come from."
 
@@ -941,10 +961,12 @@ text = "The depth of the thin slice at the seabed. A point that nothing covers k
 text = "The marks around what stands on the seabed."
 
 [texture."adacpp.ocean_line_slice"]
-text = "The depth of the thin slice at the level of the water. A point that nothing covers keeps the value it was cleared to."
+text = """
+The depth of the thin slice at the level of the water, and after that of the one at the level of the crests. A point \
+that nothing covers keeps the value it was cleared to."""
 
 [texture."adacpp.ocean_solid"]
-text = "The slice at the level of the water with its hollows filled."
+text = "The slice at the level of the water, and after that the one of the crests, with its hollows filled."
 
 [texture."adacpp.ocean_line"]
 text = """

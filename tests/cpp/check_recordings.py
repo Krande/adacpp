@@ -35,7 +35,8 @@ SCENES = {
     ),
     "sea": (
         ["adacpp.ocean_evolve", "adacpp.ocean_fft_rows", "adacpp.ocean_fft_cols", *["adacpp.ocean_foot"] * 2]
-        + [*["adacpp.ocean_line"] * 2, "adacpp.ocean_spray_find", "adacpp.ocean_wet", "adacpp.ocean_spray_fly"]
+        + [*["adacpp.ocean_line"] * 2, *[*["adacpp.ocean_crest"] * 2, "adacpp.ocean_spray_find"] * 3]
+        + ["adacpp.ocean_wet", "adacpp.ocean_spray_fly"]
         + ["adacpp.ocean_shadow", *["adacpp.shadow_cast"] * 3, "adacpp.ocean_reflection", MAIN, "adacpp.ocean"]
         + ["after_ocean"],
         ["adacpp.ocean_sky_pipeline", "adacpp.ocean_seabed", "adacpp.ocean_surface", "adacpp.ocean_volume"]

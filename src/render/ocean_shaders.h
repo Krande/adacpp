@@ -1920,16 +1920,17 @@ fn ahead_of(at: vec2<f32>, along: vec2<f32>, radius: f32) -> f32 {
 }
 )WGSL";
 
-// The spray thrown up where the waves hit the model. `kOceanSprayFindWGSL`, run when the slice at the water's level is
-// made: the points of the steel's outline that face the waves, one for each square of about 4 m that has any.
+// The spray thrown up where the waves hit the model. `kOceanSprayFindWGSL`, run when the slices at the crests' levels
+// are made: the points of the steel's outline that face the waves, one for each square of about 4 m that has any.
 // Follows kOceanSliceWGSL.
 inline constexpr const char *kOceanSprayFindWGSL = R"WGSL(
 struct Points {
   count: atomic<u32>,
   at: array<vec4<f32>, {{POINTS}}>, // xy: metres from the slice's corner, z: how long it is, w: how solid what is there is
-  out: array<vec4<f32>, {{POINTS}}>, // xy: the way the wall faces there, z: 1 a broad wall .. 0 a slender brace
+  out: array<vec4<f32>, {{POINTS}}>, // xy: the way the wall faces there, z: 1 a broad wall .. 0 a slender brace, w: P.w
 };
 @group(0) @binding(3) var<storage, read_write> points: Points;
+// Here P.w is how high the slice is above the still water.
 
 fn steel(q: vec2<i32>) -> bool {
   let size = vec2<i32>(textureDimensions(slice));
@@ -1995,7 +1996,7 @@ fn steel(q: vec2<i32>) -> bool {
   // The outline is two texels deep here, seen along the waves.
   let long = min(0.5 * n / max(dot(out, back), 0.35), 1.4 * f32(cell)) * P.x;
   points.at[slot] = vec4<f32>(vec2<f32>(at.x, size - at.y) * P.x, long, solid);
-  points.out[slot] = vec4<f32>(out.x, -out.y, broad, 0.0);
+  points.out[slot] = vec4<f32>(out.x, -out.y, broad, P.w);
 }
 )WGSL";
 
@@ -2007,7 +2008,7 @@ const G: f32 = 9.81;
 struct SprayU {
   past: vec4<f32>,  // the time from one look at the waves to the next (s), how long ago the last was, its number, waves in use
   place: vec4<f32>, // the slice's corner (m), the level of the still water, how much spray there is
-  sea: vec4<f32>,   // the way the waves go (unit), their significant height (m)
+  sea: vec4<f32>,   // the way the waves go (unit), their significant height, from one slice of the crests to the next (m)
   wind: vec4<f32>,  // m/s
   waves: array<array<vec4<f32>, 2>, {{WAVES}}>, // k, amplitude, phase now; angular frequency
 };
@@ -2062,6 +2063,12 @@ const ASIDE: i32 = 3; // a hit is the hardest of so many looks before and after 
     let seed = pcgHash(own + number * 911u);
     let age = hit_age - 0.3 * rand01(seed + 6u); // not all along a wall at the same moment
     if (age <= 0.0) { continue; }
+    // The slice that is nearest to the crest that comes right after, which is about as high as what is felt, has the
+    // points for it.
+    let level = points.out[id.x].w / S.sea.w;
+    let nearest = clamp(round(felt[i] / S.sea.w - 0.6), 0.0, 2.0) + 0.6;
+    if (abs(level - nearest) > 0.3) { continue; }
+    let crest = water(xy, age).x;
     let hit = smoothstep(0.33, 1.1, felt[i] / (0.5 * hs) + 0.25 * (rand01(seed) - 0.5));
     // How high it goes: a wide wall that faces the waves sends the whole of one up, it goes round a slender tube and
     // slides along a wall that is turned away, which has only a low wash.
@@ -2076,7 +2083,6 @@ const ASIDE: i32 = 3; // a hit is the hardest of so many looks before and after 
     let wide = mix(0.5 * p.z + 0.2, 0.7 * p.z + 0.4, broad);
     let slide = along * dot(along, S.sea.xy) * 0.2 * sqrt(2.0 * G * high);
     // From the top of what piles up there, about as pile_at() of kOceanCommonWGSL has it, and as that slopes.
-    let crest = water(xy, age).x;
     let pile = 0.42 * min(S.place.w, 1.0) * p.w * faces;
     let start = vec3<f32>(xy, S.place.z + crest + pile * max(crest + 0.3 * hs, 0.0) - 0.5);
     let rise = (water(xy + along * wide, age).x - water(xy - along * wide, age).x) * (1.0 + pile) / (2.0 * wide);

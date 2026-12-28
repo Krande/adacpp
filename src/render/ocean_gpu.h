@@ -122,8 +122,15 @@ public:
     WGPUTextureView waterline_target() const;
     void encode_waterline(WGPUCommandEncoder enc, float min_x, float min_y, float size);
 
+    // And for the model's slices at crest_level(0 .. kCrests - 1), the lowest first, always all of them: the heights at
+    // which the waves that throw up spray hit it. A brace that leans is metres aside of where it goes through the still
+    // water. They use waterline_target() again, one after the other, so encode_waterline() comes first if that is due.
+    static constexpr uint32_t kCrests = 3;
+    float crest_level(uint32_t i) const;
+    void encode_crest(WGPUCommandEncoder enc, uint32_t i, float min_x, float min_y, float size);
+
     // The spray the waves throw up on the model, from that slice, at `time`; draw() draws it. Once per render(), after
-    // encode_waterline() if that is due. Its strength goes with OceanDesc::structure_foam and the height of the waves.
+    // encode_crest() if that is due. Its strength goes with OceanDesc::structure_foam and the height of the waves.
     void encode_spray(WGPUCommandEncoder enc, double time);
 
     // The sun's view of the model (a kShadowSize square of 32-bit float depth, 1 = nothing there), for its shadow

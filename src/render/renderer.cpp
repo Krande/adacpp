@@ -1689,7 +1689,8 @@ struct Renderer::Impl {
             size_t visible_cap = 0;
             bool dirty = true;
             float z = 0.0f;
-            const char *label, *frame_label, *visible_label;
+            const char *label = "adacpp.ocean_crest", *frame_label = "adacpp.ocean_crest_frame",
+                       *visible_label = "adacpp.visible_crest";
         };
         Slice foot{.label = "adacpp.ocean_foot",
                    .frame_label = "adacpp.ocean_foot_frame",
@@ -1697,6 +1698,7 @@ struct Renderer::Impl {
         Slice waterline{.label = "adacpp.ocean_line",
                         .frame_label = "adacpp.ocean_line_frame",
                         .visible_label = "adacpp.visible_line"};
+        Slice crests[detail::Ocean::kCrests];
 
         // The model's shadow on the water (encode_water_shadow), kept from frame to frame.
         BufferRef water_shadow_frame_buf, visible_water_shadow_buf;
@@ -1712,9 +1714,12 @@ struct Renderer::Impl {
             water_shadow_frame_bind.reset();
             for (auto &b : shadow_cast_frame_binds)
                 b.reset();
-            for (Slice *s : {&foot, &waterline})
+            for (Slice *s : slices())
                 for (auto &b : s->frame_binds)
                     b.reset();
+        }
+        std::array<Slice *, 2 + detail::Ocean::kCrests> slices() {
+            return {&foot, &waterline, &crests[0], &crests[1], &crests[2]};
         }
     };
     static constexpr uint32_t kShadowCascades = Presentation::kShadowCascades;
@@ -2007,7 +2012,8 @@ struct Renderer::Impl {
         const bool was_on = mode->ocean_on;
         mode->ocean_on = ocean_desc.enabled;
         mode->ocean->set_desc(ocean_desc);
-        mode->waterline.dirty = true; // its foam drifts with the waves
+        for (Presentation::Slice *s : mode->slices()) // the foam drifts with the waves, and they hit that side
+            s->dirty = s->dirty || s != &mode->foot;
         mode->bodies_dirty = true;
         if (mode->ocean_on && !was_on)
             take_over_sky();
@@ -2093,8 +2099,11 @@ struct Renderer::Impl {
 
     // The scene's structure, placing or visibility has changed: what the mode keeps of it from frame to frame is old.
     void scene_changed() {
-        if (mode)
-            mode->foot.dirty = mode->waterline.dirty = mode->water_shadow_dirty = mode->bodies_dirty = true;
+        if (!mode)
+            return;
+        mode->water_shadow_dirty = mode->bodies_dirty = true;
+        for (Presentation::Slice *s : mode->slices())
+            s->dirty = true;
     }
 
     // Packs the SteelMaterial table (effects.h) into the WGSL `SteelMaterial` layout: x/y/z = colour (linear
@@ -4587,27 +4596,34 @@ struct Renderer::Impl {
     }
 
     // What stands on or goes through the seabed, for the hollows the ocean draws around it, and what goes through
-    // the water's surface, for the foam there: the model's slices at those levels, seen from straight above, into
-    // the ocean's own targets. A wall that stands upright covers nothing from above, so it is drawn leaning a
-    // couple of texels to each of the four sides. Only when the model or the level has moved.
+    // the water's surface and stands in the way of the crests, for the foam and the spray there: the model's slices at
+    // those levels, seen from straight above, into the ocean's own targets. A wall that stands upright covers nothing
+    // from above, so it is drawn leaning a couple of texels to each of the four sides. Only when the model or the level
+    // has moved.
     void encode_ocean_slices(WGPUCommandEncoder enc, float bed) {
         auto &o = *mode->ocean;
         auto place = [&](Presentation::Slice &s, float z, float above, float below, float margin, uint32_t texels,
-                         WGPUTextureView target, void (detail::Ocean::*made)(WGPUCommandEncoder, float, float, float)) {
+                         WGPUTextureView target, const auto &made) {
             if (!s.dirty && z == s.z)
                 return;
             s.dirty = false;
             s.z = z;
             float min[2] = {0, 0}, size = 0;
             encode_ocean_slice(enc, s, above, below, margin, texels, target, min, size);
-            (o.*made)(enc, min[0], min[1], size);
+            made(min[0], min[1], size);
         };
         if (o.seabed_drawn()) // the margin: room for the hollows at the edges
             place(mode->foot, bed, 0.8f, 1.0f, 6.0f, detail::Ocean::kFootprintSize, o.footprint_target(),
-                  &detail::Ocean::encode_footprint);
-        if (o.desc().structure_foam > 0.0f)
+                  [&](float x, float y, float size) { o.encode_footprint(enc, x, y, size); });
+        if (o.desc().structure_foam > 0.0f) {
             place(mode->waterline, o.desc().level_z, 0.5f, 0.5f, detail::Ocean::kWaterlineMargin,
-                  detail::Ocean::kWaterlineSize, o.waterline_target(), &detail::Ocean::encode_waterline);
+                  detail::Ocean::kWaterlineSize, o.waterline_target(),
+                  [&](float x, float y, float size) { o.encode_waterline(enc, x, y, size); });
+            for (uint32_t i = 0; i < detail::Ocean::kCrests; ++i)
+                place(mode->crests[i], o.crest_level(i), 0.5f, 0.5f, detail::Ocean::kWaterlineMargin,
+                      detail::Ocean::kWaterlineSize, o.waterline_target(),
+                      [&](float x, float y, float size) { o.encode_crest(enc, i, x, y, size); });
+        }
     }
     // Draws the model from `above` over s.z down to `below` it into the depth texture `target`; the square of
     // the world it covers is [min, min + size], size 0 = the model does not reach there.
