@@ -172,12 +172,13 @@ double time_frames(Renderer &r, NativeDevice &dev, OffscreenTarget &t, uint32_t 
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / n;
 }
 
-// A picture: a camera, and what differs from the common sea state.
+// A picture: a camera, and what differs from the common sea state and sky.
 struct View {
     const char *name;
     Vec eye, target;
     float fov;
     std::function<void(OceanDesc &)> ocean;
+    std::function<void(AppearanceDesc &)> look = {};
 };
 
 } // namespace
@@ -236,6 +237,10 @@ int main(int argc, char **argv) {
         o.swell_hs = 0.2f;
     };
     auto cut = [](OceanDesc &o) { o.cutaway = true; };
+    auto broken = [](AppearanceDesc &a) {
+        a.cloud_cover = 0.5f;
+        a.cloud_cover_high = 0.4f;
+    };
     const View views[] = {
         {"off-boat", boat, boat_at, 50, [](OceanDesc &o) { o.enabled = false; }},
         {"boat", boat, boat_at, 50, {}},
@@ -289,6 +294,43 @@ int main(int argc, char **argv) {
              o.patch_size = 760.0f;
          }},
         {"boat-nobed", boat, boat_at, 50, [](OceanDesc &o) { o.seabed = false; }},
+        // Clouds: over the horizon, over the platform, down on their shadows, in the evening, under a grey sky.
+        {"clouds-far", {0.0f, -400.0f, 40.0f}, {0.0f, 0.0f, 90.0f}, 60, {}, broken},
+        {"clouds-few",
+         {0.0f, -400.0f, 40.0f},
+         {0.0f, 0.0f, 90.0f},
+         60,
+         {},
+         [](AppearanceDesc &a) { a.cloud_cover = 0.25f; }},
+        {"clouds-thin",
+         {0.0f, -400.0f, 40.0f},
+         {0.0f, 0.0f, 90.0f},
+         60,
+         {},
+         [](AppearanceDesc &a) { a.cloud_cover_high = 0.6f; }},
+        {"clouds-boat", {40.0f, -60.0f, 5.0f}, {0.0f, 0.0f, 22.0f}, 60, {}, broken},
+        {"clouds-calm", {0.0f, -160.0f, 12.0f}, {0.0f, 0.0f, 6.0f}, 60, calm, broken},
+        {"clouds-above", {0.0f, -2500.0f, 900.0f}, {0.0f, 0.0f, 0.0f}, 50, {}, broken},
+        {"clouds-evening",
+         {0.0f, -400.0f, 40.0f},
+         {200.0f, 0.0f, 90.0f},
+         60,
+         {},
+         [](AppearanceDesc &a) {
+             a.cloud_cover = 0.45f;
+             a.cloud_cover_high = 0.5f;
+             a.sun_elevation = 0.12f;
+         }},
+        {"clouds-grey",
+         {0.0f, -400.0f, 40.0f},
+         {0.0f, 0.0f, 90.0f},
+         60,
+         {},
+         [](AppearanceDesc &a) {
+             a.cloud_cover = 0.6f;
+             a.overcast = true;
+         }},
+        {"clouds-up", {17.0f, -24.0f, -7.0f}, {6.0f, -6.0f, 1.0f}, 60, calm, broken},
     };
     try {
         std::filesystem::create_directories(out);
@@ -303,7 +345,6 @@ int main(int argc, char **argv) {
         r.set_post(post);
         AppearanceDesc look;
         look.realistic = true;
-        r.set_appearance(look);
         OffscreenTarget t(dev, w, h);
 
         for (const View &v : views) {
@@ -320,6 +361,10 @@ int main(int argc, char **argv) {
             if (v.ocean)
                 v.ocean(ocean);
             r.set_ocean(ocean);
+            AppearanceDesc sky = look;
+            if (v.look)
+                v.look(sky);
+            r.set_appearance(sky);
             r.set_time(10.0);
             r.render(t.view(), w, h);
             if (!save(out / (std::string(v.name) + ".png"), t.read_rgba(), w, h))

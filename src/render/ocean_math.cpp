@@ -272,8 +272,7 @@ std::vector<OceanWave> ocean_waves(const OceanDesc &desc, uint32_t n, size_t cou
                 continue;
             w.omega = std::floor(omega / w0) * w0;
             // The texture's first texel is the point 0, and its centre is sampled half a texel further on.
-            w.phase = 2.0f * kPi * rand01(seed * 2u + 18u + pcg_hash(seed)) -
-                      (w.kx + w.ky) * 0.5f * length / float(n);
+            w.phase = 2.0f * kPi * rand01(seed * 2u + 18u + pcg_hash(seed)) - (w.kx + w.ky) * 0.5f * length / float(n);
             waves.push_back(w);
         }
     }

@@ -9,7 +9,7 @@
 // (world.z = level + disp.y; see the comment above it). kOceanSurfaceWGSL's shading (the water body, sun
 // glitter, foam) follows web-ocean's js/wgsl/ocean.js fragment shader's formulas, rewritten against this
 // renderer's own Frame uniform and image-based-lighting group (shaders.h's `ibl`/`env_uv`) instead of
-// web-ocean's own Hillaire-atmosphere cubemap and CDLOD instancing.
+// web-ocean's own Hillaire-atmosphere cubemap and CDLOD instancing. kOceanCloudWGSL's clouds are its js/wgsl/sky.js's.
 //
 // MIT License
 //
@@ -423,6 +423,7 @@ struct OceanU {
   shadow:    vec4<f32>,  // 1 = on, how much of the sun it takes away, 1 / its width, 1 / its depth (1/m)
   box_lo:    vec4<f32>,  // the model's bounds, world; lo.x > hi.x: no model
   box_hi:    vec4<f32>,
+  cloud:     vec4<f32>,  // cloudShade's square: min.xy (m), 1 / size, w: 1 = there are clouds
 };
 @group(1) @binding(0) var<uniform> U: OceanU;
 @group(1) @binding(1) var dispTex: texture_2d_array<f32>;
@@ -433,6 +434,8 @@ struct OceanU {
 @group(1) @binding(6) var footTex: texture_2d<f32>;
 @group(1) @binding(7) var shadowTex: texture_depth_2d;
 @group(1) @binding(8) var shadowSamp: sampler_comparison;
+@group(1) @binding(9) var cloudDome: texture_2d<f32>;  // kOceanCloudPassWGSL
+@group(1) @binding(10) var cloudShade: texture_2d<f32>;
 
 // Image-based lighting (effects_gpu.h's Environment, shared with the main pipeline's group 2 -- the
 // SAME slot number, and the same bind group object; see ocean_gpu.h's constructor comment for why):
@@ -502,15 +505,35 @@ fn env_uv(d: vec3<f32>) -> vec2<f32> {
   let e = normalize(vec3<f32>(dot(F.env_rot[0].xyz, d), dot(F.env_rot[1].xyz, d), dot(F.env_rot[2].xyz, d)));
   return vec2<f32>(atan2(e.x, -e.z) / (2.0 * PI) + 0.5, acos(clamp(e.y, -1.0, 1.0)) / PI);
 }
+// The sky along `d` (its z over 0), with its clouds.
+fn sky_at(d: vec3<f32>) -> vec3<f32> {
+  let c = textureSampleLevel(env_spec, env_samp, env_uv(d), 0.0).rgb;
+  if (U.cloud.w < 0.5) { return c; }
+  let u = normalize(d);
+  let cloud = textureSampleLevel(cloudDome, sampR, u.xy / (1.0 + max(u.z, 0.0)) * 0.5 + 0.5, 0.0);
+  return c * (1.0 - cloud.a) + cloud.rgb;
+}
 fn sky_light(n: vec3<f32>) -> vec3<f32> {
   return textureSampleLevel(env_irr, env_samp, env_uv(n), 0.0).rgb / PI;
 }
 fn sun_light() -> f32 { return max(U.sun.z, 0.0) * 3.0 + 0.3; }
 
-// How much of the sun reaches the camera-relative point `rel`, past the model: 1 = all of it. `soft` is how far
+// How much of the sun the clouds let through to the water point `xy` (world): all of it outside their image.
+fn cloud_reach(xy: vec2<f32>) -> f32 {
+  if (U.cloud.w < 0.5) { return 1.0; }
+  let uv = (xy - U.cloud.xy) * U.cloud.z;
+  let in2 = min(uv, 1.0 - uv);
+  let inside = clamp(min(in2.x, in2.y) * 8.0, 0.0, 1.0);
+  return mix(1.0, textureSampleLevel(cloudShade, sampR, uv, 0.0).r, inside);
+}
+
+// How much of the sun reaches the camera-relative point `rel`, past the model and the clouds: 1 = all of it. `soft` is how far
 // (metres) the light around it is mixed in, at `taps` points. Below the surface the sun's rays are taken to go straight on: what
 // stands in the water then casts its shadow from its own foot, and lines up with the shadows on the steel.
 fn sun_reach(rel: vec3<f32>, soft: f32, taps: i32) -> f32 {
+  return model_reach(rel, soft, taps) * cloud_reach(rel.xy + F.cam_pos.xy);
+}
+fn model_reach(rel: vec3<f32>, soft: f32, taps: i32) -> f32 {
   if (U.shadow.x < 0.5) { return 1.0; }
   let c = U.shadow_vp * vec4<f32>(rel + F.cam_pos.xyz, 1.0);
   if (any(abs(c.xy) >= vec2<f32>(1.0)) || c.z <= 0.0) { return 1.0; }
@@ -846,7 +869,7 @@ fn mirrored_model(s: vec3<f32>, V: vec3<f32>, sl: vec2<f32>, rough: f32) -> vec4
   var R = reflect(-V, nrm);
   R.z = max(R.z, 0.02);
   R = normalize(R);
-  let skyRefl = textureSampleLevel(env_spec, env_samp, env_uv(R), 0.0).rgb;
+  let skyRefl = sky_at(R);
   let model = mirrored_model(in.rel, V, smooth_s, rough);
   let refl = skyRefl * (1.0 - model.a) + model.rgb;
   let Fr = fresnelWater(max(dot(nrm, V), 0.0));
@@ -985,7 +1008,7 @@ fn underside(s: vec3<f32>, dir: vec3<f32>, body: vec3<f32>, scene: vec3<f32>) {
   if (dot(out, out) < 0.5) { return; }
   let c = 1.0 - clamp(dot(out, n), 0.0, 1.0);
   let fr = 0.02 + 0.98 * c * c * c * c * c;
-  var sky = textureSampleLevel(env_spec, env_samp, env_uv(vec3<f32>(out.xy, max(out.z, 0.02))), 0.0).rgb;
+  var sky = sky_at(vec3<f32>(out.xy, max(out.z, 0.02)));
   sky += vec3<f32>(1.0, 0.95, 0.85) * sun_light() * pow(max(dot(out, U.sun.xyz), 0.0), 300.0) * step(0.0, U.sun.z);
   under_open = mix(sky, mirrored, fr);
   under_over = mix(scene, mirrored, fr);
@@ -1255,6 +1278,159 @@ fn lost_in_water(p: vec3<f32>, dir: vec3<f32>) -> bool {
 }
 )WGSL";
 
+// Clouds, ported from web-ocean's js/wgsl/sky.js (its two flat layers, their shapes and their light; z-up here, and
+// drifting with the ocean's wind): a broken low one and a thin high one, both spheres around the earth so they sink
+// to the horizon. The sky draws them per pixel; the water takes them from kOceanCloudPassWGSL's two images. Wants
+// kOceanNoiseWGSL and a uniform `C: CloudU` (ocean_gpu.cpp's write_cloud_uniform()). Lengths in kilometres.
+inline constexpr const char *kOceanCloudWGSL = R"WGSL(
+struct CloudU {
+  layers:  vec4<f32>,  // cover of the low and the high layer (0..1), how thick each is (optical depth)
+  sun:     vec4<f32>,  // its direction, world (unit), w: haze 0..1
+  sun_col: vec4<f32>,  // the light on the clouds, w: seconds, for their slow change of shape
+  horizon: vec4<f32>,  // the sky's colour there, w: the dome image's texel, radians
+  zenith:  vec4<f32>,
+  drift:   vec4<f32>,  // how far each layer has come with the wind, km
+  eye:     vec4<f32>,  // the camera: world xy and height over the water, km
+  area:    vec4<f32>,  // the shadow image's square on the water: min xy, km across
+};
+
+const CLOUD_ROT: mat2x2<f32> = mat2x2<f32>(0.8, 0.6, -0.6, 0.8);
+const CLOUD_LOW: f32 = 2.0;
+const CLOUD_HIGH: f32 = 4.5;
+const CLOUD_EARTH: f32 = 6371.0;
+
+// `fp`: the size of what one sample stands for, in the same unit as `p`: octaves finer than that are left out.
+fn cloud_fbm(p: vec2<f32>, fp: f32, octaves: i32, billow: f32) -> f32 {
+  var s = 0.0; var a = 0.5; var q = p; var f = 1.0;
+  for (var i = 0; i < octaves; i++) {
+    let w = 1.0 - smoothstep(0.08, 0.28, fp * f);
+    if (w <= 0.0) { break; }
+    var n = gnoise(q);
+    if (i >= 2) { n = mix(n, abs(n) * 2.0 - 0.38, billow); }
+    s += a * n * w;
+    q = CLOUD_ROT * q * 2.03 + vec2<f32>(13.1, 7.7);
+    f *= 2.03; a *= 0.5;
+  }
+  return s;
+}
+// Over 0: there is cloud at `at`.
+fn low_edge(at: vec2<f32>, fp: f32, octaves: i32) -> f32 {
+  let q = at - C.drift.xy;
+  var p = q * 0.38 + vec2<f32>(C.sun_col.w * 0.0004, C.sun_col.w * 0.00012);
+  p += vec2<f32>(gnoise(p * 0.3 + vec2<f32>(1.7, 9.2)), gnoise(p * 0.3 + vec2<f32>(8.3, 2.8))) * 1.4;
+  return cloud_fbm(p * vec2<f32>(1.0, 1.7), fp * 0.65, octaves, 0.35) * 1.3 + 0.5 +
+         gnoise(q * 0.05 + vec2<f32>(3.1, 1.3)) * 0.7 - (1.0 - C.layers.x);
+}
+// Its density from that: a wisp at the edge, full a little way in.
+fn low_soft(edge: f32, fp: f32) -> f32 { return smoothstep(0.0, 0.45 + min(fp * 0.65, 1.0) * 0.3, edge); }
+fn low_density(at: vec2<f32>, fp: f32, octaves: i32) -> f32 {
+  return low_soft(low_edge(at, fp, octaves), fp);
+}
+fn high_edge(at: vec2<f32>, fp: f32, octaves: i32) -> f32 {
+  let q = at - C.drift.zw;
+  let p = CLOUD_ROT * (q * vec2<f32>(0.09, 0.20)) + vec2<f32>(C.sun_col.w * 0.00015, 0.0);
+  return cloud_fbm(p, fp * 0.2, octaves, 0.0) * 1.25 + 0.5 + gnoise(q * 0.012 + vec2<f32>(7.0, 3.0)) * 0.6 -
+         (1.0 - C.layers.y);
+}
+fn high_density(at: vec2<f32>, fp: f32, octaves: i32) -> f32 {
+  return clamp(high_edge(at, fp, octaves) / (0.85 + min(fp * 0.2, 1.0) * 0.3), 0.0, 1.0);
+}
+
+struct CloudHit { at: vec2<f32>, dist: f32, mu: f32 }; // mu: the cosine it goes through the layer at
+fn cloud_hit(dir: vec3<f32>, height: f32) -> CloudHit {
+  let h = max(height - C.eye.z, 0.1);
+  let b = dir.z * CLOUD_EARTH;
+  let t = -b + sqrt(b * b + 2.0 * CLOUD_EARTH * h + h * h);
+  let p = vec3<f32>(0.0, 0.0, CLOUD_EARTH) + dir * t;
+  return CloudHit(p.xy + C.eye.xy, t, max(dot(normalize(p), dir), 0.03));
+}
+fn cloud_phase(c: f32, g: f32) -> f32 { return (1.0 - g * g) / (12.566371 * pow(1.0 + g * g - 2.0 * g * c, 1.5)); }
+
+// The light a layer of density `d` sends down along `dir`, and how much it hides. s1..s3: the density further and
+// further towards the sun.
+fn cloud_shade(dir: vec3<f32>, mu: f32, d: f32, s1: f32, s2: f32, s3: f32, sigma: f32, g: f32) -> vec4<f32> {
+  let tau = d * sigma / mu;
+  let alpha = 1.0 - exp(-tau);
+  let through = exp(-(d * 0.5 + s1 * 0.6 + s2 + s3 * 0.7) * sigma * 0.55);
+  let c = dot(dir, C.sun.xyz);
+  let phase = mix(cloud_phase(c, g), cloud_phase(c, -0.2), 0.25);
+  let single = through * phase * mix(alpha * 0.55, tau * exp(-tau) * 2.2, smoothstep(-0.2, 0.7, c)) * 3.0;
+  let rim = clamp((d - s1) * 2.5, 0.0, 1.0);
+  let many = (0.025 + 0.22 * rim) * mix(1.0, through, 0.5) * alpha * (0.25 + 0.75 * smoothstep(-0.3, 0.9, c));
+  let sky = (C.horizon.rgb * 0.5 + C.zenith.rgb * 0.3) * alpha * (1.0 - 0.35 * d);
+  return vec4<f32>(C.sun_col.rgb * (single + many) + sky, alpha);
+}
+
+// The clouds along `dir` (world, unit), `angle` (radians) wide: their light, and how much of the sky they hide.
+fn clouds_at(dir: vec3<f32>, angle: f32) -> vec4<f32> {
+  if (dir.z <= 0.0) { return vec4<f32>(0.0); }
+  let sun = C.sun.xy / max(length(C.sun.xy), 1e-4);
+  var lo = vec4<f32>(0.0);
+  var hi = vec4<f32>(0.0);
+  var lo_seen = 1.0;
+  var hi_seen = 1.0;
+  if (C.layers.x > 0.0) {
+    let h = cloud_hit(dir, CLOUD_LOW);
+    let fp = h.dist * angle / h.mu;
+    let here = (1.0 - smoothstep(18.0, 36.0, h.dist)) * (1.0 - smoothstep(1.2, 1.8, C.eye.z));
+    let edge = select(-1.0, low_edge(h.at, fp, 7), here > 0.0);
+    let d = low_soft(edge, fp) * here;
+    if (d > 0.002) {
+      lo = cloud_shade(dir, h.mu, d, low_density(h.at + sun * 0.08, fp, 5) * here,
+                       low_density(h.at + sun * 0.25, fp, 4) * here, low_density(h.at + sun * 0.6, fp, 3) * here,
+                       C.layers.z, 0.75);
+      lo *= smoothstep(0.0, fp * 1.4 + 1e-6, edge);
+      lo_seen = exp(-h.dist * 0.02 * (0.6 + 0.4 * C.sun.w));
+    }
+  }
+  if (C.layers.y > 0.0) {
+    let h = cloud_hit(dir, CLOUD_HIGH);
+    let fp = h.dist * angle / h.mu;
+    let here = (1.0 - smoothstep(30.0, 70.0, h.dist)) * (1.0 - smoothstep(3.0, 4.2, C.eye.z));
+    let edge = select(-1.0, high_edge(h.at, fp, 6), here > 0.0);
+    let d = clamp(edge / (0.85 + min(fp * 0.2, 1.0) * 0.3), 0.0, 1.0) * here;
+    if (d > 0.002) {
+      let s1 = high_density(h.at + sun * 0.15, fp, 4) * here;
+      let s2 = high_density(h.at + sun * 0.5, fp, 3) * here;
+      hi = cloud_shade(dir, h.mu, d, s1, s2, s2, C.layers.w, 0.8);
+      hi *= smoothstep(0.0, fp * 0.75 + 1e-6, edge);
+      hi_seen = exp(-h.dist * 0.01 * (0.6 + 0.4 * C.sun.w));
+    }
+  }
+  return vec4<f32>(lo.rgb * lo_seen + hi.rgb * hi_seen * (1.0 - lo.a),
+                   lo.a * lo_seen + hi.a * hi_seen * (1.0 - lo.a));
+}
+)WGSL";
+
+// What the water needs of the clouds, once a frame: `dome`, the upper half of the sky around the camera (uv = dir.xy /
+// (1 + dir.z) / 2 + 1/2), for its reflection and for looking up through it; and `shade`, how much of the sun reaches
+// each point of a square of the sea.
+inline constexpr const char *kOceanCloudPassWGSL = R"WGSL(
+@group(0) @binding(0) var<uniform> C: CloudU;
+@group(0) @binding(1) var dst: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8) fn dome(@builtin(global_invocation_id) id: vec3<u32>) {
+  let p = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(textureDimensions(dst)) * 2.0 - 1.0;
+  let r2 = dot(p, p);
+  // A little past the horizon too, so the last texels before it are filtered with something like themselves.
+  let dir = normalize(vec3<f32>(2.0 * p, max(1.0 - r2, 0.01)));
+  textureStore(dst, id.xy, select(clouds_at(dir, C.horizon.w), vec4<f32>(0.0), r2 > 1.2));
+}
+
+@compute @workgroup_size(8, 8) fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
+  let size = f32(textureDimensions(dst).x);
+  let fp = C.area.z / size;
+  let ground = C.area.xy + (vec2<f32>(id.xy) + 0.5) * fp;
+  let mu = max(C.sun.z, 0.12); // a low sun's shadows would come from clouds out of sight
+  let along = C.sun.xy / mu;
+  var tau = 0.0;
+  if (C.layers.x > 0.0) { tau += low_density(ground + along * CLOUD_LOW, fp, 6) * C.layers.z / mu; }
+  if (C.layers.y > 0.0) { tau += high_density(ground + along * CLOUD_HIGH, fp, 4) * C.layers.w / mu; }
+  // What a cloud takes from the sun it mostly gives back as light from everywhere: never quite dark.
+  textureStore(dst, id.xy, vec4<f32>(0.12 + 0.88 * exp(-tau), 0.0, 0.0, 1.0));
+}
+)WGSL";
+
 // What stands on (or goes through) the seabed, seen from straight above and spread out: the depth map is the
 // model's slice at the seabed (renderer.cpp's encode_ocean_footprint), 1 where there is nothing. r: what is
 // close by (the dark line of contact), g: within the scour hole's few metres.
@@ -1314,11 +1490,12 @@ struct Frame {
 const PI: f32 = 3.14159265358979;
 
 struct SkyU {
-  camRight: vec4<f32>, // world xyz * tan(fovX / 2), w unused
+  camRight: vec4<f32>, // world xyz * tan(fovX / 2), w: a pixel in radians
   camUp:    vec4<f32>, // world xyz * tan(fovY / 2), w unused
   camFwd:   vec4<f32>, // world xyz (unit), w: 1 = sky all the way down to the sea
 };
 @group(1) @binding(0) var<uniform> S: SkyU;
+@group(1) @binding(1) var<uniform> C: CloudU;
 
 // The SAME slot number (2), and the same bind group object, as the main pipeline's own environment group
 // (and the ocean surface's -- see ocean_gpu.h's constructor comment for why).
@@ -1346,7 +1523,12 @@ struct VO { @builtin(position) pos: vec4<f32>, @location(0) dir: vec3<f32> };
   // From high up the curved sea ends well below eye level: down to there it is still sky.
   var dir = normalize(in.dir);
   if (S.camFwd.w > 0.5) { dir.z = max(dir.z, 0.01); }
-  let c = textureSampleLevel(env_spec, env_samp, env_uv(normalize(dir)), 0.0).rgb;
+  dir = normalize(dir);
+  var c = textureSampleLevel(env_spec, env_samp, env_uv(dir), 0.0).rgb;
+  if (max(C.layers.x, C.layers.y) > 0.0) {
+    let cloud = clouds_at(normalize(in.dir), S.camRight.w);
+    c = c * (1.0 - cloud.a) + cloud.rgb;
+  }
   if ((F.fx_info.y & 1u) != 0u) { return vec4<f32>(c, 1.0); } // FX_LINEAR, the HDR target
   let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
   return vec4<f32>(select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308)), 1.0);

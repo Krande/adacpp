@@ -162,27 +162,33 @@ OffscreenTarget::OffscreenTarget(NativeDevice &dev, uint32_t width, uint32_t hei
 }
 
 std::vector<uint8_t> OffscreenTarget::read_rgba() {
-    const uint32_t row = width_ * 4;
+    return read_texels(dev_, texture_.get(), width_, height_, 4);
+}
+
+std::vector<uint8_t> read_texels(NativeDevice &dev, WGPUTexture texture, uint32_t width, uint32_t height,
+                                 uint32_t bytes_per_texel, uint32_t layer) {
+    const uint32_t row = width * bytes_per_texel;
     const uint32_t padded = (row + 255) & ~255u; // bytesPerRow must be a multiple of 256
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
     bd.label = sv("adacpp.readback");
-    bd.size = uint64_t(padded) * height_;
+    bd.size = uint64_t(padded) * height;
     bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
-    BufferRef buf(wgpuDeviceCreateBuffer(dev_.device(), &bd));
+    BufferRef buf(wgpuDeviceCreateBuffer(dev.device(), &bd));
 
     WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
-    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev_.device(), &ed);
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev.device(), &ed);
     WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-    src.texture = texture_.get();
+    src.texture = texture;
+    src.origin.z = layer;
     WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
     dst.buffer = buf.get();
     dst.layout.bytesPerRow = padded;
-    dst.layout.rowsPerImage = height_;
-    WGPUExtent3D extent = {width_, height_, 1};
+    dst.layout.rowsPerImage = height;
+    WGPUExtent3D extent = {width, height, 1};
     wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent);
     WGPUCommandBufferDescriptor cd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cd);
-    WGPUQueue queue = wgpuDeviceGetQueue(dev_.device());
+    WGPUQueue queue = wgpuDeviceGetQueue(dev.device());
     wgpuQueueSubmit(queue, 1, &cmd);
     wgpuCommandBufferRelease(cmd);
     wgpuCommandEncoderRelease(enc);
@@ -199,14 +205,14 @@ std::vector<uint8_t> OffscreenTarget::read_rgba() {
     mcb.userdata2 = &done;
     wgpuBufferMapAsync(buf.get(), WGPUMapMode_Read, 0, bd.size, mcb);
     while (!done)
-        wgpuDevicePoll(dev_.device(), true, nullptr);
+        wgpuDevicePoll(dev.device(), true, nullptr);
     wgpuQueueRelease(queue);
     if (status != WGPUMapAsyncStatus_Success)
         throw std::runtime_error("adacpp.render: readback map failed");
 
     const auto *mapped = static_cast<const uint8_t *>(wgpuBufferGetConstMappedRange(buf.get(), 0, bd.size));
-    std::vector<uint8_t> out(size_t(row) * height_);
-    for (uint32_t y = 0; y < height_; ++y)
+    std::vector<uint8_t> out(size_t(row) * height);
+    for (uint32_t y = 0; y < height; ++y)
         std::memcpy(out.data() + size_t(y) * row, mapped + size_t(y) * padded, row);
     wgpuBufferUnmap(buf.get());
     return out;

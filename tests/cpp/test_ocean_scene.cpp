@@ -9,12 +9,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <vector>
 
 #include "glb_effects.h"
+#include "effects_gpu.h"
 #include "native_device.h"
+#include "ocean_gpu.h"
 #include "renderer.h"
 
 using namespace adacpp::render;
@@ -82,6 +85,12 @@ Mat4 perspective_proj(float fov_deg, float aspect, float n, float f) {
     proj[11] = -1;
     proj[14] = 2 * f * n / (n - f);
     return proj;
+}
+
+float half_to_float(uint16_t h) {
+    const int e = (h >> 10) & 31, m = h & 1023;
+    const float v = e == 0 ? std::ldexp(float(m), -24) : std::ldexp(float(m + 1024), e - 25);
+    return h & 0x8000 ? -v : v;
 }
 
 // A top-down orthographic view of the water from z = 10, as test_render_scene.cpp's own Stage: simple
@@ -722,6 +731,96 @@ void test_far_plane_does_not_end_the_sea(NativeDevice &dev) {
 
 // The seabed shows through shallow water and not through deep, and is gone with `seabed` off; what reaches
 // down to it darkens the sand around it.
+// The waves the CPU works with (fx::ocean_waves) are the ones the GPU simulates: the height of the first cascade,
+// read back, is the sum of all of them.
+void test_cpu_knows_the_gpus_waves(NativeDevice &dev) {
+    WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    e.binding = 0;
+    e.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
+    e.buffer.type = WGPUBufferBindingType_Uniform;
+    WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    ld.entryCount = 1;
+    ld.entries = &e;
+    BindGroupLayoutRef frame(wgpuDeviceCreateBindGroupLayout(dev.device(), &ld));
+    WGPUQueue queue = wgpuDeviceGetQueue(dev.device());
+    detail::Environment env(dev.device(), queue);
+    detail::Ocean ocean(dev.device(), queue, frame.get(), env.layout());
+    OceanDesc d;
+    d.enabled = true;
+    d.wind_speed = 11.0f;
+    d.wind_direction = 0.8f;
+    d.swell_hs = 2.0f;
+    d.swell_direction = -0.4f;
+    d.quality = OceanQuality::Low;
+    ocean.set_desc(d);
+    for (double t : {0.0, 37.25}) {
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev.device(), nullptr);
+        ocean.simulate(enc, t, {});
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+        wgpuQueueSubmit(queue, 1, &cmd);
+        wgpuCommandBufferRelease(cmd);
+        wgpuCommandEncoderRelease(enc);
+        const uint32_t n = 128; // of the Low tier
+        const auto texels = read_texels(dev, ocean.displacement(), n, n, 8);
+        const auto all = fx::ocean_waves(d, n, size_t(n) * n);
+        double off = 0, of = 0, off_some = 0;
+        for (uint32_t y = 3; y < n; y += 13)
+            for (uint32_t x = 5; x < n; x += 11) {
+                uint16_t h;
+                std::memcpy(&h, &texels[(size_t(y) * n + x) * 8 + 2], 2);
+                const double gpu = half_to_float(h), step = double(d.patch_size) / n;
+                const float at[2] = {float((x + 0.5) * step), float((y + 0.5) * step)};
+                off += std::pow(fx::ocean_wave_height(all, at[0], at[1], t) - gpu, 2);
+                off_some += std::pow(fx::ocean_wave_height(ocean.waves(), at[0], at[1], t) - gpu, 2);
+                of += gpu * gpu;
+            }
+        std::printf("at %.2f s: all the waves are %.4f of the height off, the %zu largest %.3f\n", t,
+                    std::sqrt(off / of), ocean.waves().size(), std::sqrt(off_some / of));
+        CHECK(std::sqrt(off / of) < 0.01);
+        CHECK(std::sqrt(off_some / of) < 0.45);
+    }
+    wgpuQueueRelease(queue);
+}
+
+// Clouds show in the sky and in the water, take sunlight from it, and are gone with the ocean.
+void test_clouds(NativeDevice &dev) {
+    auto image = [&](float cover, float high, bool on, bool level) {
+        Stage s(dev, 300.0f);
+        if (level)
+            s.r.set_camera(look_at({0, 0, 12}, {0, 100, 32}, {0, 0, 1}).data(),
+                           perspective_proj(60, 1, 0.5f, 5000).data(), false);
+        OceanDesc ocean;
+        ocean.enabled = on;
+        ocean.wind_speed = 4.0f;
+        ocean.quality = OceanQuality::Low;
+        s.r.set_ocean(ocean);
+        AppearanceDesc look;
+        look.realistic = true;
+        look.cloud_cover = cover;
+        look.cloud_cover_high = high;
+        s.r.set_appearance(look);
+        s.r.set_time(3.0);
+        s.draw();
+        return s.target.read_rgba();
+    };
+    auto mean = [](const std::vector<uint8_t> &image, uint32_t y0, uint32_t y1, int k) {
+        double sum = 0;
+        for (uint32_t y = y0; y < y1; ++y)
+            for (uint32_t x = 0; x < Stage::kSize; ++x)
+                sum += image[(size_t(y) * Stage::kSize + x) * 4 + k];
+        return sum / ((y1 - y0) * Stage::kSize);
+    };
+    auto blue = [&](const std::vector<uint8_t> &i, uint32_t y0, uint32_t y1) {
+        return mean(i, y0, y1, 2) - mean(i, y0, y1, 0);
+    };
+    const auto clear = image(0, 0, true, true), full = image(1, 0, true, true), high = image(0, 1, true, true);
+    CHECK(blue(full, 0, 30) < 0.6 * blue(clear, 0, 30));
+    CHECK(blue(high, 0, 30) < 0.8 * blue(clear, 0, 30));
+    const auto sea = image(0, 0, true, false), shaded = image(1, 0, true, false);
+    CHECK(mean(shaded, 0, Stage::kSize, 1) < mean(sea, 0, Stage::kSize, 1) - 4);
+    CHECK(image(0, 0, false, true) == image(1, 1, false, true));
+}
+
 void test_seabed(NativeDevice &dev) {
     // A thin upright wall, from `bottom` to over the water: seen from straight above it covers nothing. Another
     // one, all over the water, puts it off the middle of the model.
@@ -1374,6 +1473,8 @@ int main() {
     test_cutaway_cuts_the_steel_when_asked(*dev);
     test_camera_under_water(*dev);
     test_far_plane_does_not_end_the_sea(*dev);
+    test_cpu_knows_the_gpus_waves(*dev);
+    test_clouds(*dev);
     test_seabed(*dev);
     test_controlled_camera_keeps_the_near_water(*dev);
     test_reflection_starts_at_the_waterline(*dev);

@@ -44,6 +44,10 @@ private:
     AdapterInfo info_;
 };
 
+// The texels of `layer` of a texture (made with CopySrc), tightly packed, top row first.
+std::vector<uint8_t> read_texels(NativeDevice &dev, WGPUTexture texture, uint32_t width, uint32_t height,
+                                 uint32_t bytes_per_texel, uint32_t layer = 0);
+
 class OffscreenTarget {
 public:
     static constexpr WGPUTextureFormat kFormat = WGPUTextureFormat_RGBA8Unorm;

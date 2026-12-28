@@ -4414,7 +4414,9 @@ struct Renderer::Impl {
     detail::OceanReflection encode_presentation(WGPUCommandEncoder enc, const Mat4 &view_proj, const float cam[3]) {
         if (ocean_on()) {
             const detail::OceanView ov = ocean_view(cam);
-            mode->ocean->simulate(enc, time, ov, appearance.sun_elevation, appearance.sun_azimuth);
+            const detail::OceanSky sky{appearance.sun_elevation, appearance.sun_azimuth, appearance.sun_color,
+                                       appearance.overcast,      appearance.cloud_cover, appearance.cloud_cover_high};
+            mode->ocean->simulate(enc, time, ov, sky);
             encode_ocean_footprint(enc, ov.seabed_z);
             encode_water_shadow(enc, ov);
         }

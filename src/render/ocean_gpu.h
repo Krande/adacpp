@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "effects.h"
 #include "gpu.h"
@@ -57,6 +58,16 @@ struct OceanView {
     float shadow_depth = 1.0f;    // metres from its near side to its far side
 };
 
+// The sky over the water (AppearanceDesc's own values, handed over every frame so both always agree).
+struct OceanSky {
+    float sun_elevation = 0.6458f; // radians, the convention fx::ocean_sun_direction takes
+    float sun_azimuth = 0.9f;
+    std::array<float, 3> sun_color{1, 1, 1};
+    bool overcast = false;
+    float cloud_cover = 0.0f;
+    float cloud_cover_high = 0.0f;
+};
+
 class Ocean {
 public:
     // `frame_layout` (group 0, the Frame uniform) and `env_layout` (the renderer's group 2, Environment::
@@ -79,12 +90,13 @@ public:
     // Runs this frame's spectrum evolution + inverse FFT, and writes the uniform draw() will use (cheap
     // enough to call every frame the ocean is on; does nothing when it is not, besides remembering the sun
     // for the next time it is). Call once per render(), before the pass that draws the surface, once
-    // `view` (the frame's camera) is known. `sun_elevation`/`sun_azimuth` are AppearanceDesc's
-    // own (radians, the same convention fx::ocean_sun_direction takes): kept in step with the model/sky's
-    // own sun every frame, cheaply, rather than through a separate setter that every appearance change
-    // would have to remember to call.
-    void simulate(WGPUCommandEncoder enc, double time, const OceanView &view, float sun_elevation = 0.6458f,
-                  float sun_azimuth = 0.9f);
+    // `view` (the frame's camera) is known.
+    void simulate(WGPUCommandEncoder enc, double time, const OceanView &view, const OceanSky &sky = {});
+
+    // The largest waves of the sea as it is now (fx::ocean_waves), and the texture the first cascade of it is in
+    // (layer 0; patch_size metres across, xyz = along world x, up, along world y): a test holds one against the other.
+    const std::vector<fx::OceanWave> &waves() const;
+    WGPUTexture displacement() const;
 
     // What stands on the seabed, for the hollows and the dark contact around it: the caller draws the model's
     // slice at the seabed from straight above into footprint_target() (a kFootprintSize square of 32-bit float

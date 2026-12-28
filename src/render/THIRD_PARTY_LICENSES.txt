@@ -10,7 +10,7 @@ to adacpp itself (see the repository's own LICENSE).
 --------------------------------------------------------------------------------
 web-ocean (https://github.com/noniv/web-ocean) -- MIT licence
   (in ocean_shaders.h: the FFT ocean spectrum, inverse FFT and foam-texture
-  compute shaders; in ocean_math.cpp: the CPU port of the same spectrum
+  compute shaders, and the clouds; in ocean_math.cpp: the CPU port of the same spectrum
   formulas used to unit-test them -- see effects.h's OceanDesc)
 --------------------------------------------------------------------------------
 MIT License
