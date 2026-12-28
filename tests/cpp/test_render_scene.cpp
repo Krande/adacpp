@@ -11,7 +11,8 @@
 //                             backend than the one asked for
 //   ADACPP_TEST_COST_FRAMES   a number, 2000 say: test_cost also times that many frames in each state, and prints how
 //                             they spread and what the slow ones did; and how long a start takes
-//                             (Linux and Windows)
+//                             (Linux and Windows). Then test_cost_scenes times the scenes of render_cost_scenes.h
+//   ADACPP_TEST_ONLY_SCENES   all, or a part of a name (hidden, say): only run test_cost_scenes, with those scenes
 //   ADACPP_TEST_ONLY_STARTS   1: only time starts, as the long measurement does, after a check that processes are
 //                             started, read and ended as they should be. That check needs no adapter; without one the
 //                             rest is skipped and, unless ADACPP_TEST_REQUIRE_GPU is set, nothing has failed
@@ -45,7 +46,9 @@
 #include "glb_effects.h"
 #include "glb_scene.h"
 #include "native_device.h"
+#include "render_cost_scenes.h"
 #include "renderer.h"
+#include "wgpu_work.h"
 
 #ifdef __linux__
 #include <dlfcn.h> // the calls counted by the long measurement of a frame
@@ -1721,7 +1724,8 @@ template <typename Take> void print_kind(const char *kind, const std::vector<Fra
     std::printf("\n");
 }
 
-void print_frames(const char *state, const char *how, const std::vector<FrameCost> &frames) {
+// The lines on how the frames' times spread. Returns their median.
+double print_spread(const char *state, const char *how, const std::vector<FrameCost> &frames) {
     auto ms = [](const FrameCost &f) { return f.ms; };
     auto any = [](const FrameCost &) { return true; };
     const double median = quantile(frames, 0.5, ms, any);
@@ -1746,6 +1750,12 @@ void print_frames(const char *state, const char *how, const std::vector<FrameCos
                                                     frames.begin() + std::ptrdiff_t(frames.size() * (t + 1) / 10)),
                              0.5, ms, any));
     std::printf("\n");
+    return median;
+}
+
+void print_frames(const char *state, const char *how, const std::vector<FrameCost> &frames) {
+    const double median = print_spread(state, how, frames);
+    auto slow = [&](const FrameCost &f) { return f.ms > 1.5 * median; };
     print_kind("typical", frames, [&](const FrameCost &f) { return !slow(f); });
     print_kind("slow", frames, slow);
 }
@@ -1931,12 +1941,7 @@ template <typename R> void measure_states(R &r, CostScene &scene, int frames, bo
     }
 }
 
-void measure_cost(NativeDevice &dev, Stage &s, const Bytes &glb, const GlbOptions &options, int frames) {
-    CostScene scene{dev.device(), nullptr, &dev, s.target.view()};
-    s.draw();
-    measure_states(s.r, scene, frames, false);
-
-    // Once more with the passes timed, which costs time itself: on a device of its own, as `dev` has no timestamps.
+WGPUBackendType backend_of(const NativeDevice &dev) {
     WGPUBackendType backend = WGPUBackendType_Undefined;
     const std::string &name = dev.info().backend;
     for (const auto &[text, type] :
@@ -1945,7 +1950,16 @@ void measure_cost(NativeDevice &dev, Stage &s, const Bytes &glb, const GlbOption
           std::pair{"gles", WGPUBackendType_OpenGLES}})
         if (name == text)
             backend = type;
-    const TimedDevice timed(backend);
+    return backend;
+}
+
+void measure_cost(NativeDevice &dev, Stage &s, const Bytes &glb, const GlbOptions &options, int frames) {
+    CostScene scene{dev.device(), nullptr, &dev, s.target.view()};
+    s.draw();
+    measure_states(s.r, scene, frames, false);
+
+    // Once more with the passes timed, which costs time itself: on a device of its own, as `dev` has no timestamps.
+    const TimedDevice timed(backend_of(dev));
     if (!timed.device) {
         std::printf("cost: this adapter does not time passes\n");
         return;
@@ -2700,6 +2714,8 @@ void test_cost(NativeDevice &dev) {
     CHECK(added.triangles == res.triangles && added.feature_edges == res.feature_edges);
     CHECK(add_ms * 3 < load_ms); // over x10 here
 }
+
+#include "render_cost_timing.h"
 
 // A GLB prepared (prepare_glb_span, on another thread, with no renderer) and then added is the GLB loaded: the
 // same result, drawn and picked the same. Bytes that are not a prepared GLB are refused.
@@ -4606,6 +4622,11 @@ int main() {
         std::printf("%d checks, %d failed\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (!env_text("ADACPP_TEST_ONLY_SCENES", "").empty()) {
+        run("test_cost_scenes", [&] { test_cost_scenes(*dev, env_int("ADACPP_TEST_COST_FRAMES")); });
+        std::printf("%d checks, %d failed\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     run("test_animation", [&] { test_animation(*dev); });
     run("test_feature_edge_objects", [&] { test_feature_edge_objects(*dev); });
     run("test_offset", [&] { test_offset(*dev); });
@@ -4624,6 +4645,7 @@ int main() {
     run("test_occlusion", [&] { test_occlusion(*dev); });
     run("test_line_culling", [&] { test_line_culling(*dev); });
     run("test_cost", [&] { test_cost(*dev); });
+    run("test_cost_scenes", [&] { test_cost_scenes(*dev, env_int("ADACPP_TEST_COST_FRAMES")); });
     run("test_prepared", [&] { test_prepared(*dev); });
     run("test_section_caps", [&] { test_section_caps(*dev); });
     run("test_glb_caps", [&] { test_glb_caps(*dev); });
