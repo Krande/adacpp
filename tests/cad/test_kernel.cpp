@@ -3,10 +3,13 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
 
+#include "../../src/cad/ifc_reader.h"
+#include "../../src/cadit/step/step_reader.h"
 #include "../../src/kernel/cut.h"
 #include "kernel_solids.h"
 
@@ -343,6 +346,22 @@ static void far_apart() {
     near(r.volume, 1e3 - 0.027, 1e-6, "a small cut far out");
 }
 
+// Without a tolerance a millionth of the first solid's size is taken.
+static void default_tolerance(const Kernel *k) {
+    g_test = "no tolerance given";
+    for (const double size : {1e-3, 1.0, 1e5}) {
+        const Solid block = box({0, 0, 0}, {size, size, size});
+        const auto rest = [&](double gap) { // of the block, less one that leaves `gap` of it on one side
+            return cut(k, Op::Difference, block, box({gap * size, -size, -size}, {2 * size, 3 * size, 3 * size}), {});
+        };
+        const CutResult r = rest(0.25);
+        check(r.way == (k ? Way::Exact : Way::Mesh), r.not_exact.detail);
+        near(r.volume, 0.25 * size * size * size, 1e-6, "volume");
+        if (k)
+            near(rest(1e-3).volume, 1e-3 * size * size * size, 1e-2, "a thin rest is kept");
+    }
+}
+
 static void bad_input(const Kernel *k) {
     g_test = "bad input";
     const Solid good = box({0, 0, 0}, {1, 1, 1});
@@ -352,7 +371,11 @@ static void bad_input(const Kernel *k) {
             check(!k || r.not_exact.code == code, std::string(what) + ": " + r.not_exact.detail);
         }
     };
-    refused(good, CutOptions{}, Code::BadInput, "no tolerance");
+    for (const double t : {-1e-6, std::nan(""), std::numeric_limits<double>::infinity()}) {
+        CutOptions o = options();
+        o.tolerance = t;
+        refused(good, o, Code::BadInput, "a tolerance that is no length");
+    }
     refused(Solid{}, options(), Code::BadInput, "no piece");
     refused(one({}), options(), Code::BadInput, "no face");
     Solid s = good;
@@ -367,6 +390,131 @@ static void bad_input(const Kernel *k) {
     s = moved(good, {});
     s.pieces[0].outer[0]->bounds[0].loop = nullptr;
     refused(s, options(), Code::BadInput, "an unread boundary");
+    s = moved(good, {});
+    s.pieces[0].outer[0]->surface = nullptr;
+    refused(s, options(), Code::BadInput, "no surface");
+    if (k) {
+        const auto in = k->take_in(s, 1e-6);
+        check(!in && in.error().code == Code::BadInput, "taken in without a surface");
+    }
+}
+
+// A face of a solid with flat sides: its loops' corners, the outer loop first, each round the outward normal.
+struct Flat {
+    std::vector<std::vector<Vec3>> loops;
+    Vec3 normal;
+};
+
+// An L of the height 2 and the area 12 with a square hole of the area 1 through it, off the axes: a volume of 22.
+static std::vector<Flat> bracket() {
+    const Frame at = Frame::from_axis_ref({3, -2, 5}, {1, 2, 3}, {1, 0, 0});
+    const std::vector<Vec3> outer = {{0, 0, 0}, {5, 0, 0}, {5, 2, 0}, {2, 2, 0}, {2, 3, 0}, {0, 3, 0}};
+    const std::vector<Vec3> hole = {{0.5, 1, 0}, {0.5, 2, 0}, {1.5, 2, 0}, {1.5, 1, 0}}; // clockwise
+    const auto world = [&](const Vec3 &p, double z) { return at.to_world(p.x, p.y, z); };
+    Flat top{{{}, {}}, at.z}, bottom{{{}, {}}, at.z * -1.0};
+    std::vector<Flat> faces;
+    for (const int l : {0, 1}) {
+        const std::vector<Vec3> &p = l ? hole : outer;
+        for (size_t i = 0; i < p.size(); ++i) {
+            const Vec3 &q = p[(i + 1) % p.size()], out = Vec3{q.y - p[i].y, p[i].x - q.x, 0}.normalized();
+            faces.push_back({{{world(p[i], 0), world(q, 0), world(q, 2), world(p[i], 2)}}, world(out, 0) - at.o});
+            top.loops[l].push_back(world(p[i], 2));
+            bottom.loops[l].insert(bottom.loops[l].begin(), world(p[i], 0));
+        }
+    }
+    faces.push_back(top);
+    faces.push_back(bottom);
+    return faces;
+}
+
+// The text of a file with one solid, its loops stored as polygons. `turned(i)`: loop i is stored the other way round,
+// with the orientation false. In STEP, every second plane points into the material.
+template <class F> static std::string file_with(const std::vector<Flat> &solid, bool ifc, F turned) {
+    std::string text = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n";
+    int id = 20, loops = 0;
+    const auto add = [&](const std::string &record) {
+        text += "#" + std::to_string(++id) + "=" + record + ";\n";
+        return "#" + std::to_string(id);
+    };
+    const auto triple = [&](const char *step_type, const char *ifc_type, const Vec3 &p) {
+        char xyz[100];
+        std::snprintf(xyz, sizeof xyz, "(%.15f,%.15f,%.15f)", p.x, p.y, p.z);
+        return add(ifc ? std::string(ifc_type) + "(" + xyz + ")" : std::string(step_type) + "(''," + xyz + ")");
+    };
+    const auto list = [](const std::vector<std::string> &ids) {
+        std::string l;
+        for (const std::string &i : ids)
+            l += (l.empty() ? "(" : ",") + i;
+        return l + ")";
+    };
+    std::vector<std::string> faces;
+    for (const Flat &f : solid) {
+        std::vector<std::string> bounds;
+        for (const std::vector<Vec3> &loop : f.loops) {
+            std::vector<std::string> corners;
+            for (const Vec3 &p : loop)
+                corners.push_back(triple("CARTESIAN_POINT", "IFCCARTESIANPOINT", p));
+            const bool turn = turned(loops++);
+            if (turn)
+                std::reverse(corners.begin(), corners.end());
+            const std::string poly = add((ifc ? "IFCPOLYLOOP(" : "POLY_LOOP('',") + list(corners) + ")");
+            const std::string kind = bounds.empty() ? (ifc ? "IFCFACEOUTERBOUND(" : "FACE_OUTER_BOUND('',")
+                                                    : (ifc ? "IFCFACEBOUND(" : "FACE_BOUND('',");
+            bounds.push_back(add(kind + poly + (turn ? ",.F.)" : ",.T.)")));
+        }
+        if (ifc) {
+            faces.push_back(add("IFCFACE(" + list(bounds) + ")"));
+            continue;
+        }
+        const bool inwards = faces.size() % 2;
+        const std::string o = triple("CARTESIAN_POINT", "", f.loops[0][0]),
+                          z = triple("DIRECTION", "", inwards ? f.normal * -1.0 : f.normal),
+                          x = triple("DIRECTION", "", (f.loops[0][1] - f.loops[0][0]).normalized());
+        const std::string plane = add("PLANE(''," + add("AXIS2_PLACEMENT_3D(''," + o + "," + z + "," + x + ")") + ")");
+        faces.push_back(add("ADVANCED_FACE(''," + list(bounds) + "," + plane + (inwards ? ",.F.)" : ",.T.)")));
+    }
+    const std::string shell = add((ifc ? "IFCCLOSEDSHELL(" : "CLOSED_SHELL('',") + list(faces) + ")");
+    if (ifc)
+        text += "#1=IFCBUILDINGELEMENTPROXY('0Pr0000000000000000001',$,'',$,$,$,#2,$,$);\n"
+                "#2=IFCPRODUCTDEFINITIONSHAPE($,$,(#3));\n"
+                "#3=IFCSHAPEREPRESENTATION($,'Body','Brep',(#4));\n#4=IFCFACETEDBREP(" +
+                shell + ");\n";
+    else
+        text += "#1=MANIFOLD_SOLID_BREP(''," + shell + ");\n";
+    return text + "ENDSEC;\nEND-ISO-10303-21;\n";
+}
+
+// Faces as the file readers give them: the plane of a flat face lies on the side its loops say, however they are
+// stored.
+static void read_from_files(const Kernel *k) {
+    const std::vector<Flat> faces = bracket();
+    for (const bool ifc : {true, false})
+        for (const int turned : {0, 1, 2}) {
+            g_test = std::string("flat faces from ") + (ifc ? "IFC" : "STEP") + ", their loops " +
+                     (turned == 0   ? "as they are"
+                      : turned == 1 ? "turned"
+                                    : "turned here and there");
+            const std::string text =
+                file_with(faces, ifc, [&](int i) { return turned == 2 ? i % 3 == 0 : turned == 1; });
+            const adacpp::step::StreamIndex index{std::string_view(text)};
+            const NgeomRoot root = ifc ? adacpp::ifc_read::IfcResolver(index).resolve_product(1)
+                                       : adacpp::step::Resolver(index).resolve_root(1);
+            check(root.faces.size() == faces.size(), std::to_string(root.faces.size()) + " faces read");
+            if (root.faces.size() != faces.size())
+                continue;
+            for (size_t i = 0; i < faces.size(); ++i) {
+                const auto *plane = dynamic_cast<const PlaneSurface *>(root.faces[i]->surface.get());
+                check(plane && plane->f.z.dot(faces[i].normal) * (root.faces[i]->same_sense ? 1 : -1) > 1 - 1e-9,
+                      "the normal of face " + std::to_string(i));
+            }
+            // A slot across the long arm of the L, 1 wide and 1 deep.
+            const Frame at = Frame::from_axis_ref({3, -2, 5}, {1, 2, 3}, {1, 0, 0});
+            const auto world = [&](double x, double y) { return at.to_world(x, y, 1); };
+            const Solid slot = prism({world(3, -1), world(4, -1), world(4, 4), world(3, 4)}, at.z * 2);
+            const CutResult r = cut(k, Op::Difference, one(root.faces), slot, options());
+            check(r.way == (k ? Way::Exact : Way::Mesh), r.not_exact.detail + "; " + r.failure.detail);
+            near(r.volume, 20, k ? 1e-9 : 1e-5, "volume");
+        }
 }
 
 // What the exact kernel can't take is named, and cut by mesh.
@@ -419,6 +567,53 @@ static void parts_of_closed_surfaces(const Kernel &k) {
           one({disc({3, 0, 0}, t0 * -1.0, 1, t0, false), disc(end * 3, t1, 1, t1, true),
                face(ring, {circle({3, 0, 0}, t0, 1, true), circle(end * 3, t1, 1, false)})}),
           2 * PI * PI, "a third of a ring");
+    // A bend in two halves. Its torus has a seam where they often meet: on the outside, at 0.
+    for (const double tolerance : {1e-6, 1e-4})
+        for (const double turn : {0.3, PI / 2, 5.0})
+            for (const double u : {0.0, 0.789, 3.0})
+                for (const double v : {0.0, 0.5, PI / 2, PI, 4.0})
+                    taken(k, bend(3, 1, u, turn, v), 3 * PI * turn, "a bend in two halves", tolerance);
+}
+
+// Round faces with and without a seam, in parts, seen from inside, to a tip: each valid as it is taken in, and with the
+// volume that it has.
+static void round_faces(const Kernel &k) {
+    g_test = "round faces";
+    const auto valid = [&](const Solid &s, double volume, const char *what) {
+        taken(k, s, volume, what);
+        const auto in = k.take_in(s, 1e-6);
+        if (!in)
+            return;
+        const auto f = k.finish(*in);
+        check(f && f->doubt.empty(), std::string(what) + ": not valid");
+    };
+    for (const Vec3 &axis : {Vec3{0, 0, 2}, Vec3{0, 0, -2}, Vec3{0.5, -1, 1.2}})
+        for (const double top : {0.7, 0.4}) {
+            const Vec3 o{1, 2, 3};
+            const double h = axis.norm(), all = PI * h * (0.7 * 0.7 + 0.7 * top + top * top) / 3;
+            const Solid with = round(o, axis, 0.7, top);
+            valid(with, all, "with a seam");
+            // The side as two circles, without a seam.
+            const Solid two = moved(with, {});
+            const Shell &f = two.pieces[0].outer;
+            const auto &e = f[0]->bounds[0].loop->edges;
+            f[0]->bounds = {bound({e[0]}), bound({e[2]})};
+            valid(two, all, "two circles");
+            const Solid ring = tube(o, axis, 0.9, 0.7);
+            valid(ring, PI * h * (0.81 - 0.49), "a ring");
+            // In parts: by a plane through the axis, and by one across it.
+            for (const bool whole : {true, false}) {
+                CutOptions half;
+                const Vec3 side = Frame::from_axis_ref(o, axis, {0.3, 1, 0}).x;
+                const Vec3 across = axis.cross(side) * (1 / h);
+                const Vec3 q = o - axis - across * 5;
+                const Solid tool = prism({q, q + side * 5, q + side * 5 + across * 10, q + across * 10}, axis * 3);
+                const CutResult r = cut(&k, Op::Difference, whole ? with : ring, tool, half);
+                check(r.way == CutResult::Way::Exact, "in halves: " + r.not_exact.detail);
+                if (r.way == CutResult::Way::Exact)
+                    valid(r.solid, (whole ? all : PI * h * (0.81 - 0.49)) / 2, "a half");
+            }
+        }
 }
 
 static void without_a_boundary(const Kernel &k) {
@@ -510,9 +705,12 @@ int main() {
     wrong_volumes();
     far_apart();
     bad_input(exact);
+    default_tolerance(exact);
+    read_from_files(exact);
     if (exact) {
         unsupported(*exact);
         parts_of_closed_surfaces(*exact);
+        round_faces(*exact);
         without_a_boundary(*exact);
         thin_shells(*exact);
         closed_splines(*exact);

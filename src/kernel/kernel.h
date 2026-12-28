@@ -66,6 +66,13 @@ class Shape {
     std::shared_ptr<const void> data_;
 };
 
+// A shape an operation made, and why the kernel's own check doubts it: empty if it doesn't, or was not asked.
+struct Checked {
+    Shape shape;
+    std::string doubt;
+    bool kept_split = false; // by finish: joining the faces would have changed the solid
+};
+
 // The public functions are the contract, the same for every adapter: a foreign shape is an error and no exception
 // gets out. An adapter overrides those of the private ones it can do; the others answer NotAvailable.
 class Kernel {
@@ -87,6 +94,14 @@ public:
                                         double tolerance) const;
     Outcome<double> volume(const Shape &s) const;
 
+    // a less all the tools, in one operation. Each tool is one piece, and they lie apart from each other: their boxes
+    // don't meet. Faces that one surface was split into may stay split. With `check` the result is held against what
+    // each tool should have left in it.
+    Outcome<Checked> subtract(const Shape &a, const std::vector<Shape> &tools, double tolerance, bool check) const;
+    // The last step of a series: split faces joined again, unless that changes the solid, and the whole found valid.
+    // `s` stays as it is.
+    Outcome<Checked> finish(const Shape &s) const;
+
 protected:
     template <class T> Shape wrap(T data) const {
         return Shape(this, std::make_shared<const T>(std::move(data)));
@@ -102,9 +117,12 @@ private:
     virtual Outcome<std::vector<Shape>> do_boolean(const Shape &a, const Shape &b, const std::vector<Op> &ops,
                                                    double tolerance) const;
     virtual Outcome<double> do_volume(const Shape &s) const;
+    virtual Outcome<Checked> do_subtract(const Shape &a, const std::vector<Shape> &tools, double tolerance,
+                                         bool check) const;
+    virtual Outcome<Checked> do_finish(const Shape &s) const;
 
     Error lacks(const char *what) const;
-    template <class T, class F> Outcome<T> guarded(std::initializer_list<const Shape *> shapes, F &&f) const;
+    template <class T, class F> Outcome<T> guarded(const std::vector<const Shape *> &shapes, F &&f) const;
 };
 
 // The kernel of this build for exact operations, or null. Which one is decided at link time, by the registration

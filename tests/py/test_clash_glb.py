@@ -243,6 +243,15 @@ def test_a_malformed_glb_is_an_error_with_a_reason(make, reason):
         clash.find_glb_contacts(bad)
 
 
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+def test_a_vertex_that_is_not_finite_names_its_member(value):
+    v, t = _box((1, 0, 0), (2, 1, 1))
+    v[4, 1] = value
+    glb = _write_glb([("n", {"7": _box((0, 0, 0), (1, 1, 1)), "9": (v, t)}, {})], {"7": "a", "9": "b"})
+    with pytest.raises(ValueError, match=r"member 9 \(b\): vertex \d+ is .*expected finite numbers"):
+        clash.find_glb_contacts(glb)
+
+
 def test_a_glb_that_draws_nothing_has_no_members():
     js = b'{"asset":{"version":"2.0"}}'
     js += b" " * (-len(js) % 4)

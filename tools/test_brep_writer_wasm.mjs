@@ -1,0 +1,71 @@
+// The STEP <-> IFC writer module under node: it has to write what the native module writes. The
+// files are in tests/fixtures/brep_writer (gen.py there makes them); tests/py/test_ifc_to_step_forms.py
+// holds the native module to the same ones.
+//
+// Usage: node tools/test_brep_writer_wasm.mjs [adacpp_brep_writer.js]
+
+import {createHash} from "node:crypto";
+import {readFileSync} from "node:fs";
+import {dirname, join} from "node:path";
+import {fileURLToPath, pathToFileURL} from "node:url";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const js = process.argv[2] ?? join(root, "build-wasm-brepwriter/wasm_output/adacpp_brep_writer.js");
+const fixture = (name) => readFileSync(join(root, "tests/fixtures/brep_writer", name));
+
+const told = [];
+const M = await (await import(pathToFileURL(js))).default({printErr : (line) => told.push(line)});
+
+let failures = 0;
+function check(what, ok, more = "") {
+    console.log(`${ok ? "ok  " : "FAIL"} ${what}${ok ? "" : ": " + more}`);
+    failures += !ok;
+}
+
+// The records of a file without their numbers: each one with what it refers to in place of the references, sorted.
+function records(text) {
+    const byId = new Map([...text.matchAll(/^#(\d+)=(.*);$/gm) ].map((m) => [m[1], m[2]]));
+    const full = new Map();
+    const expand = (id) => {
+        if (!full.has(id)) {
+            const whole = byId.get(id).replace(/#(\d+)/g, (_, ref) => `<${expand(ref)}>`);
+            full.set(id, createHash("sha1").update(whole).digest("hex"));
+        }
+        return full.get(id);
+    };
+    return [...byId ].map(([ id, own ]) => `${expand(id)} ${own.replace(/#\d+/g, "#")}`).sort();
+}
+const lines = (text) => text.split("\n");
+// What rounding leaves of a 0, 1E-17 or -3E-17, is up to the compiler.
+const rounded = (text) =>
+    text.replace(/-?\d+\.\d*(E[-+]?\d+)?/g, (x) => Number(x).toFixed(9).replace(/^-(0\.0+)$/, "$1"));
+
+function convert(source, target, solids, parts, run) {
+    M.FS.writeFile("/in", fixture(source));
+    const n = run("/in", "/out");
+    check(`${source}: ${solids} solids`, n === solids, `returned ${n}`);
+    const got = parts(rounded(Buffer.from(M.FS.readFile("/out")).toString("latin1")));
+    const want = parts(rounded(fixture(target).toString("latin1")));
+    const at = want.findIndex((line, i) => line !== got[i]);
+    check(`${source} -> ${target}`, at < 0 && got.length === want.length,
+          at < 0 ? `${got.length} records, not ${want.length}`
+                 : `record ${at + 1} is\n  ${got[at]}\nnot\n  ${want[at]}`);
+}
+
+// the IFC writer leaves the order of a few records to the compiler
+convert("ring.step", "ring.ifc", 1, records, (i, o) => M.stepToIfc(i, o, "IFC4X3_ADD2", 2.0, 20.0, 0));
+check("nothing to tell about faces", told.length === 0, told.join("\n"));
+
+// a round bar, a revolved solid and a boolean are written as definitions, which is told on stderr
+convert("forms.ifc", "forms.step", 10, lines, (i, o) => M.ifcToStep(i, o, 2.0, 20.0, 0));
+const notes = told.filter((line) => line.startsWith("[STEP-NOT-BREP]"));
+check("definitions are told in one line",
+      notes.length === 1 && notes[0].includes("3 of 10") &&
+          notes[0].includes("1 BOOLEAN_RESULT, 1 EXTRUDED_AREA_SOLID, 1 REVOLVED_AREA_SOLID"),
+      told.join("\n"));
+
+if (failures) {
+    console.error(`${failures} failure(s)`);
+    process.exit(1);
+}
+console.log("B-rep writer wasm checks OK");

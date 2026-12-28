@@ -7,7 +7,10 @@
 namespace adacpp::kernel {
 
 struct CutOptions {
-    // A length in the solids' unit, above 0: gaps up to it are closed, and what is thinner may vanish.
+    // A length in the solids' unit: gaps up to it are closed, and what is thinner may vanish. 0 for a millionth of
+    // the first solid's size, its box from corner to corner. That is above the rounding of a file with ten digits, and
+    // small beside what is cut. A tolerance of a ten thousandth of the size doesn't make a cut safer: a kernel then
+    // takes for touching what crosses at a small angle, and more of its results have lost a part.
     double tolerance = 0;
     // For the way by mesh, and for the check of the exact one. The track is always the one that gives closed meshes.
     ngeom::TessParams mesh;

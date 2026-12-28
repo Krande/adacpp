@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -40,5 +41,21 @@ size_t open_edges(const Solid &s);
 
 // The solid moved by `by`. Shares nothing with `s`.
 Solid moved(const Solid &s, const ngeom::Vec3 &by);
+
+// From corner to corner of the axes; empty as it starts.
+struct Box {
+    static constexpr double FAR = std::numeric_limits<double>::infinity();
+    ngeom::Vec3 low{FAR, FAR, FAR}, high{-FAR, -FAR, -FAR};
+
+    void add(const ngeom::Vec3 &p);
+    void add(const Box &b);
+    double size() const;
+    ngeom::Vec3 middle() const;
+    bool apart(const Box &b, double by) const; // further than `by`, along one of the axes
+};
+
+// A box around the solid, without meshing it: it may be larger than the solid, never smaller. A kind of surface or
+// curve that it doesn't know makes it endless.
+Box box_of(const Solid &s);
 
 } // namespace adacpp::kernel

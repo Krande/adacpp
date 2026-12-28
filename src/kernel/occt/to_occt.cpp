@@ -6,8 +6,11 @@
 #include <optional>
 
 #include <BRepAlgoAPI_Splitter.hxx>
+#include <BRepBuilderAPI_Copy.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepCheck_Analyzer.hxx>
 #include <BRep_Builder.hxx>
+#include <BRepLib.hxx>
 #include <BRep_Tool.hxx>
 #include <Geom_BSplineCurve.hxx>
 #include <Geom_BSplineSurface.hxx>
@@ -343,25 +346,10 @@ private:
         return e;
     }
 
-    // The face's surface, and whether its normal is the face's.
-    std::shared_ptr<Surface> surface(const FaceSurfaceN &f, bool &same_sense) const {
-        same_sense = f.same_sense;
-        if (!f.fit_plane_from_loop)
-            return f.surface;
-        const std::vector<Vec3> ring = f.bounds.at(0).loop->discretize(tol_, 0.35);
-        Vec3 n;
-        for (size_t i = 0; i < ring.size(); ++i)
-            n = n + (ring[i] - ring[0]).cross(ring[(i + 1) % ring.size()] - ring[0]);
-        if (!(n.norm() > 0))
-            refuse(Code::BadInput, "a face without an area");
-        same_sense = true;
-        return std::make_shared<PlaneSurface>(
-            Frame::from_axis_ref(ring[0], f.bounds[0].orientation ? n : n * -1.0, ring[1] - ring[0]));
-    }
-
     TopoDS_Shape face(const FaceSurfaceN &f) {
-        bool same_sense = true;
-        const std::shared_ptr<Surface> on = surface(f, same_sense);
+        if (!f.surface)
+            refuse(Code::BadInput, "a face without a surface");
+        const std::shared_ptr<Surface> &on = f.surface;
         const Handle(Geom_Surface) surf = surface_of(*on, tol_);
         TopoDS_Face face;
         b_.MakeFace(face, surf, Precision::Confusion());
@@ -369,17 +357,25 @@ private:
         for (const FaceBoundN &bound : f.bounds)
             if (const auto w = wire(*bound.loop, *on)) {
                 // The wire is stored as it goes round the surface's normal, not the face's.
-                b_.Add(face, bound.orientation == same_sense ? TopoDS_Shape(*w) : w->Reversed());
+                b_.Add(face, bound.orientation == f.same_sense ? TopoDS_Shape(*w) : w->Reversed());
                 bounded = true;
             }
         TopoDS_Shape out = face;
-        if (dynamic_cast<const SphereSurface *>(on.get()) || dynamic_cast<const TorusSurface *>(on.get()))
+        const bool flat = dynamic_cast<const PlaneSurface *>(on.get()),
+                   ball = dynamic_cast<const SphereSurface *>(on.get()),
+                   ring = dynamic_cast<const TorusSurface *>(on.get());
+        if (ball || (ring && !(bounded && has_its_seams(face))))
             out = on_closed_surface(surf, face);
         else if (!bounded)
             refuse(Code::BadInput, "a face without a boundary");
-        else if (!dynamic_cast<const PlaneSurface *>(on.get()))
+        else if (const TopoDS_Face round = flat || changed(face) ? TopoDS_Face() : round_face(face); !round.IsNull())
+            return f.same_sense ? TopoDS_Shape(round) : round.Reversed();
+        else if (!flat)
             out = on_curved_surface(face, !on->is_quadric());
-        return same_sense ? out : out.Reversed();
+        // Curves on the wrong side of a seam leave a face without an area, or with the rest of the surface.
+        if (!flat && !BRepCheck_Analyzer(out).IsValid())
+            refuse(Code::Failed, "a face's edges don't bound it in the parameters of its surface");
+        return f.same_sense ? out : out.Reversed();
     }
 
     std::optional<TopoDS_Wire> wire(const LoopN &loop, const Surface &on) {
@@ -391,9 +387,11 @@ private:
                     parts.push_back(line(p, q));
             }
         }
-        for (const OrientedEdgeN &e : loop.edges)
+        for (const OrientedEdgeN &e : loop.edges) {
+            vertex(pnt(e.start)); // as given, not as computed from the curve
             for (const Stretch &s : stretches(e, tol_))
                 parts.push_back(s);
+        }
         if (parts.empty())
             return std::nullopt; // a point, such as a cone's apex, or nothing
         TopoDS_Wire w;
@@ -407,9 +405,26 @@ private:
         return w;
     }
 
+    // Whether another face has had to change one of its edges.
+    bool changed(const TopoDS_Face &face) const {
+        for (TopExp_Explorer x(face, TopAbs_EDGE); x.More(); x.Next())
+            if (context_->IsRecorded(x.Current()))
+                return true;
+        return false;
+    }
+
+    // Whether the edges of a torus' face are all it needs, as its seams are among them or none runs through it. Found
+    // out on a copy: a face that doesn't come out valid has changed its edges by then.
+    bool has_its_seams(const TopoDS_Face &face) const {
+        Builder other(tol_);
+        const TopoDS_Shape copy = BRepBuilderAPI_Copy(context_->Apply(face)).Shape();
+        return BRepCheck_Analyzer(other.on_curved_surface(TopoDS::Face(copy), false)).IsValid();
+    }
+
     // The part of a whole sphere or torus that the face's edges bound. OCCT splits the whole at them, which gets
     // the seam and the poles right wherever they lie, but not a corner that is on the seam: the surface is turned
-    // to have it where no corner is to be expected.
+    // to have it where no corner is to be expected. A torus has a second seam, which can't be turned out of the way:
+    // on the outside, where a pipe's bend is often split in halves. So a torus goes this way only if it has to.
     TopoDS_Shape on_closed_surface(const Handle(Geom_Surface) & surf, const TopoDS_Face &given) {
         const TopoDS_Shape face = context_->Apply(given);
         NCollection_List<TopoDS_Shape> on, edges;
@@ -518,6 +533,10 @@ Taken to_occt(const Solid &s, double tolerance) {
             add(c, true);
         b.Add(all, solid);
     }
+    // Plane faces do without their edges' 2D curves, but OCCT then makes them anew in every operation and check.
+    for (TopExp_Explorer f(all, TopAbs_FACE); f.More(); f.Next())
+        for (TopExp_Explorer e(f.Current(), TopAbs_EDGE); e.More(); e.Next())
+            BRepLib::BuildPCurveForEdgeOnPlane(TopoDS::Edge(e.Current()), TopoDS::Face(f.Current()));
     out.shape = s.pieces.size() == 1 ? TopoDS_Shape(solid) : TopoDS_Shape(all);
     return out;
 }

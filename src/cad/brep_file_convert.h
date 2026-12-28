@@ -10,8 +10,8 @@
 //              write_ifc_file_impl
 //   IFC→STEP:  step_header_block, emit_solid_step, IfcPath2, emit_step_assembly_tree,
 //              write_ifc_to_step_impl
-// The nanobind file's remaining writers (blobs_to_ifc_impl, *_parallel_impl, write_step_file_impl,
-// step_parity_impl) call these via `using namespace adacpp::brep_convert;`.
+// The STEP->STEP writer is in step_to_step.h. The nanobind file's remaining writers (blobs_to_ifc_impl,
+// *_parallel_impl, step_parity_impl) call these via `using namespace adacpp::brep_convert;`.
 #pragma once
 
 #include <array>
@@ -32,6 +32,7 @@
 #include "mem_tune.h"
 #include "scope_guards.h"
 #include "ifc_emit.h"
+#include "ifc_outline.h"
 #include "ifc_reader.h"
 #include "ifc_transform.h"
 #include "step_emit.h"
@@ -42,15 +43,15 @@ namespace adacpp::brep_convert {
 // running id for the serial path, or to the solid's disjoint id block for the parallel path). Shared
 // by both writers. Flat solids (transforms empty) -> one IfcBuildingElementProxy; instanced solids ->
 // one IfcRepresentationMap + one IfcMappedItem+IfcCartesianTransformationOperator3D+proxy per world
-// placement (geometry shared). Appends every proxy id to `proxies`. guid_seed must be unique per
-// solid (instances use guid_seed+k; reserve a gap > max instances). Returns how many placements are left out because
-// no operator holds them (sheared or flattened): the caller reports them.
+// placement (geometry shared). Appends every proxy id to `proxies`. guid_solid must be unique per
+// solid (guid_number: a flat solid has its id 0, placement k its id 1 + k). Returns how many placements are left out
+// because no operator holds them (sheared or flattened): the caller reports them.
 using IfcPath = std::vector<std::pair<int, std::string>>; // root-first (rep_id, product_name) levels
 // The drop reason emit_solid_ifc's callers count its refused placements under.
 inline constexpr const char *IFC_PLACEMENT_REFUSED = "placement:sheared-or-flattened";
 
 inline long emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, const adacpp::ngeom::NgeomRoot &root,
-                           long sid, uint64_t guid_seed, std::vector<long> &proxies,
+                           long sid, uint64_t guid_solid, std::vector<long> &proxies,
                            std::vector<IfcPath> *proxy_paths) {
     using namespace adacpp::ifc_emit;
     std::string rep_type = "AdvancedBrep";
@@ -89,8 +90,8 @@ inline long emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
         em.emit_entity(buf, "IfcShapeRepresentation(#6,'Body','" + rep_type + "',(#" + std::to_string(solid) + "))");
     if (root.transforms.empty()) {
         long pds = em.emit_entity(buf, "IfcProductDefinitionShape($,$,(#" + std::to_string(mrep) + "))");
-        long proxy = em.emit_entity(buf, "IfcBuildingElementProxy('" + ifc_guid(guid_seed) + "',$,'" + leaf_name(0) +
-                                             "',$,$,#11,#" + std::to_string(pds) + ",$,$)");
+        long proxy = em.emit_entity(buf, "IfcBuildingElementProxy('" + ifc_guid(guid_number(guid_solid, 0)) + "',$,'" +
+                                             leaf_name(0) + "',$,$,#11,#" + std::to_string(pds) + ",$,$)");
         record(proxy, 0);
         return 0;
     }
@@ -115,8 +116,9 @@ inline long emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
         long sr = em.emit_entity(buf, "IfcShapeRepresentation(#6,'Body','MappedRepresentation',(#" +
                                           std::to_string(mi) + "))");
         long pds = em.emit_entity(buf, "IfcProductDefinitionShape($,$,(#" + std::to_string(sr) + "))");
-        long proxy = em.emit_entity(buf, "IfcBuildingElementProxy('" + ifc_guid(guid_seed + 1 + k) + "',$,'" +
-                                             leaf_name(k) + "',$,$,#11,#" + std::to_string(pds) + ",$,$)");
+        long proxy =
+            em.emit_entity(buf, "IfcBuildingElementProxy('" + ifc_guid(guid_number(guid_solid, 1 + (uint64_t) k)) +
+                                    "',$,'" + leaf_name(k) + "',$,$,#11,#" + std::to_string(pds) + ",$,$)");
         record(proxy, k);
         ++k;
     }
@@ -277,7 +279,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
         ++fs.solids_in;
         prof.solid(root.faces.size());
         size_t before = proxies.size();
-        refused += emit_solid_ifc(em, buf, root, sid, (uint64_t) fs.solids_in * 1000u, proxies, &proxy_paths);
+        refused += emit_solid_ifc(em, buf, root, sid, (uint64_t) fs.solids_in, proxies, &proxy_paths);
         if (proxies.size() > before)
             ++fs.solids_out;
         r.clear_geom_cache();
@@ -327,27 +329,39 @@ inline std::string step_header_block(double unit_scale) {
     return b;
 }
 
-// Emit one solid instance (geometry baked by `em`'s transform) as a self-contained AP242 part:
-// MANIFOLD_SOLID_BREP / EXTRUDED_AREA_SOLID -> (ADVANCED_BREP_)SHAPE_REPRESENTATION (placement #13,
-// context #9) -> PRODUCT chain -> SHAPE_DEFINITION_REPRESENTATION. Returns true if a solid was emitted.
-// Returns the leaf PRODUCT_DEFINITION id (0 on failure) so the caller can hang a NEXT_ASSEMBLY_USAGE_
-// OCCURRENCE assembly tree off it; treat nonzero as success. `rep_out` (optional) receives the id of
-// the solid's SHAPE_REPRESENTATION — the mapped-instance emitter needs it as the CDSR child rep.
-// `solids_out` (optional) receives the ids of the solid geometry items themselves (the EXTRUDED_AREA_SOLID, ...,
-// or a MANIFOLD_SOLID_BREP for each separate piece) — the presentation-colour emitter styles those items.
-inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string &buf,
-                            const adacpp::ngeom::NgeomRoot &root, long sid, long *rep_out = nullptr,
-                            std::vector<long> *solids_out = nullptr) {
-    std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : spf::text(root.id);
+// The records that make a representation the shape of a new part: PRODUCT, PRODUCT_DEFINITION_FORMATION,
+// PRODUCT_DEFINITION, PRODUCT_DEFINITION_SHAPE, SHAPE_DEFINITION_REPRESENTATION. The texts are SPF text. Returns
+// the PRODUCT_DEFINITION.
+inline long emit_step_product(adacpp::step_emit::StepBrepEmitter &em, std::string &buf, long rep,
+                              const std::string &product_id, const std::string &name,
+                              const std::string &description = "") {
+    long product = em.emit_entity(buf, "PRODUCT('" + product_id + "','" + name + "','" + description + "',(#3))");
+    long pdf = em.emit_entity(buf, "PRODUCT_DEFINITION_FORMATION('','',#" + std::to_string(product) + ")");
+    long pd = em.emit_entity(buf, "PRODUCT_DEFINITION('design','',#" + std::to_string(pdf) + ",#4)");
+    long pds = em.emit_entity(buf, "PRODUCT_DEFINITION_SHAPE('','',#" + std::to_string(pd) + ")");
+    em.emit_entity(buf, "SHAPE_DEFINITION_REPRESENTATION(#" + std::to_string(pds) + ",#" + std::to_string(rep) + ")");
+    return pd;
+}
+
+constexpr const char *STEP_BREP_REP = "ADVANCED_BREP_SHAPE_REPRESENTATION", *STEP_SHAPE_REP = "SHAPE_REPRESENTATION";
+
+// Emit the geometry of one solid (baked by `em`'s transform), named `nm` (SPF text), and return its items: the
+// EXTRUDED_AREA_SOLID, ..., or a MANIFOLD_SOLID_BREP for each separate piece. `rep_kw` receives the kind of
+// representation that holds them. None if nothing can be written: then `buf` is as before and the reason is counted.
+// `extrusion_as_brep`: write the faces of an extrusion, exact if its outlines are polygons, and not its definition.
+inline std::vector<long> emit_solid_items(adacpp::step_emit::StepBrepEmitter &em, std::string &buf,
+                                          const adacpp::ngeom::NgeomRoot &root, const std::string &nm,
+                                          const char *&rep_kw, bool extrusion_as_brep = false) {
     const size_t before = buf.size();
     long solid = 0;
     std::vector<long> solids;
-    const char *rep_kw = "ADVANCED_BREP_SHAPE_REPRESENTATION";
+    rep_kw = STEP_BREP_REP;
     if (root.extrusion) {
         bool hollow = root.extrusion->profile && root.extrusion->profile->bounds.size() > 1;
-        if (em.tf_rigid() && !hollow) { // a rotation and a move, solid profile -> native EXTRUDED_AREA_SOLID
+        if (em.tf_rigid() && !hollow &&
+            !extrusion_as_brep) { // a rotation and a move, solid profile -> native EXTRUDED_AREA_SOLID
             solid = em.emit_extrusion(buf, *root.extrusion, nm);
-            rep_kw = "SHAPE_REPRESENTATION";
+            rep_kw = STEP_SHAPE_REP;
         } else { // scale/shear/mirror or hollow profile -> bake to a B-rep (annular caps for voids)
             solid = em.emit_extrusion_swept(buf, *root.extrusion, nm);
         }
@@ -355,18 +369,18 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
         bool brep = false;
         solid = em.emit_revolve(buf, *root.revolve, nm, &brep);
         if (!brep)
-            rep_kw = "SHAPE_REPRESENTATION";
+            rep_kw = STEP_SHAPE_REP;
     } else if (root.sweep) { // disk/annulus of arcs -> SWEPT_DISK_SOLID, any other section -> a B-rep
         bool brep = false;
         solid = em.emit_sweep(buf, *root.sweep, nm, &brep);
         if (!brep)
-            rep_kw = "SHAPE_REPRESENTATION";
+            rep_kw = STEP_SHAPE_REP;
     } else if (root.sphere) { // CSG sphere primitive
         solid = em.emit_sphere(buf, *root.sphere, nm);
-        rep_kw = "SHAPE_REPRESENTATION";
+        rep_kw = STEP_SHAPE_REP;
     } else if (root.boolean) { // CSG tree (BOOLEAN_RESULT), preserved not evaluated
         solid = em.emit_boolean(buf, *root.boolean);
-        rep_kw = "SHAPE_REPRESENTATION";
+        rep_kw = STEP_SHAPE_REP;
     } else {
         solids = em.emit_faces_breps(buf, root.faces, nm);
     }
@@ -378,8 +392,30 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
         // the next solid's.
         buf.resize(before);
         em.solid_skipped(adacpp::brep_emit::skip_reason(root));
-        return 0;
     }
+    return solids;
+}
+
+// Emit one solid instance (geometry baked by `em`'s transform) as a self-contained AP242 part:
+// MANIFOLD_SOLID_BREP / EXTRUDED_AREA_SOLID -> (ADVANCED_BREP_)SHAPE_REPRESENTATION (placement #13,
+// context #9) -> PRODUCT chain -> SHAPE_DEFINITION_REPRESENTATION. Returns true if a solid was emitted.
+// Returns the leaf PRODUCT_DEFINITION id (0 on failure) so the caller can hang a NEXT_ASSEMBLY_USAGE_
+// OCCURRENCE assembly tree off it; treat nonzero as success. `rep_out` (optional) receives the id of
+// the solid's SHAPE_REPRESENTATION — the mapped-instance emitter needs it as the CDSR child rep.
+// `solids_out` (optional) receives the ids of the solid geometry items themselves (the EXTRUDED_AREA_SOLID, ...,
+// or a MANIFOLD_SOLID_BREP for each separate piece) — the presentation-colour emitter styles those items.
+// `extrusion_as_brep` as in emit_solid_items. `brep_out` (optional): whether all of them are B-reps.
+inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string &buf,
+                            const adacpp::ngeom::NgeomRoot &root, long sid, long *rep_out = nullptr,
+                            std::vector<long> *solids_out = nullptr, bool extrusion_as_brep = false,
+                            bool *brep_out = nullptr) {
+    std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : spf::text(root.id);
+    const char *rep_kw = nullptr;
+    std::vector<long> solids = emit_solid_items(em, buf, root, nm, rep_kw, extrusion_as_brep);
+    if (brep_out)
+        *brep_out = rep_kw == STEP_BREP_REP;
+    if (solids.empty())
+        return 0;
     std::string items = "(#13";
     for (const long s : solids)
         items += ",#" + std::to_string(s);
@@ -388,30 +424,43 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
     long rep = em.emit_entity(buf, std::string(rep_kw) + "('" + nm + "'," + items + "),#9)");
     if (rep_out)
         *rep_out = rep;
-    long product = em.emit_entity(buf, "PRODUCT('" + nm + "','" + nm + "','',(#3))");
-    long pdf = em.emit_entity(buf, "PRODUCT_DEFINITION_FORMATION('','',#" + std::to_string(product) + ")");
-    long pd = em.emit_entity(buf, "PRODUCT_DEFINITION('design','',#" + std::to_string(pdf) + ",#4)");
-    long pds = em.emit_entity(buf, "PRODUCT_DEFINITION_SHAPE('','',#" + std::to_string(pd) + ")");
-    em.emit_entity(buf, "SHAPE_DEFINITION_REPRESENTATION(#" + std::to_string(pds) + ",#" + std::to_string(rep) + ")");
-    return pd;
+    return emit_step_product(em, buf, rep, nm, nm);
 }
 
-// AP242 presentation colour for one geometry item: the STYLED_ITEM chain (COLOUR_RGB ->
-// FILL_AREA_STYLE_COLOUR -> ... -> PRESENTATION_STYLE_ASSIGNMENT -> STYLED_ITEM), matching adapy's
-// Python ap242_stream writer (_emit_color) so downstream consumers see the same records. Returns the
-// STYLED_ITEM id; the caller collects them for step_color_trailer.
-inline long emit_step_color(adacpp::step_emit::StepBrepEmitter &em, std::string &buf, long item_id, float r, float g,
-                            float b) {
+// AP242 presentation colour for a surface: COLOUR_RGB -> FILL_AREA_STYLE_COLOUR -> ... ->
+// PRESENTATION_STYLE_ASSIGNMENT, matching adapy's Python ap242_stream writer (_emit_color) so downstream consumers
+// see the same records. A transparent one (alpha < 1) gets a SURFACE_STYLE_RENDERING_WITH_PROPERTIES beside its
+// fill. Returns the PRESENTATION_STYLE_ASSIGNMENT, which any number of items can use.
+inline long emit_step_style(adacpp::step_emit::StepBrepEmitter &em, std::string &buf, double r, double g, double b,
+                            double alpha = 1.0) {
     using adacpp::ifc_emit::ifc_real;
     auto ref = [](long id) { return "#" + std::to_string(id); };
     long col = em.emit_entity(buf, "COLOUR_RGB(''," + ifc_real(r) + "," + ifc_real(g) + "," + ifc_real(b) + ")");
     long fac = em.emit_entity(buf, "FILL_AREA_STYLE_COLOUR(''," + ref(col) + ")");
     long fas = em.emit_entity(buf, "FILL_AREA_STYLE('',(" + ref(fac) + "))");
     long ssfa = em.emit_entity(buf, "SURFACE_STYLE_FILL_AREA(" + ref(fas) + ")");
-    long sss = em.emit_entity(buf, "SURFACE_SIDE_STYLE('',(" + ref(ssfa) + "))");
+    std::string styles = ref(ssfa);
+    if (alpha < 1.0) {
+        long t = em.emit_entity(buf, "SURFACE_STYLE_TRANSPARENT(" + ifc_real(1.0 - alpha) + ")");
+        styles += "," + ref(em.emit_entity(buf, "SURFACE_STYLE_RENDERING_WITH_PROPERTIES(.NORMAL_SHADING.," + ref(col) +
+                                                    ",(" + ref(t) + "))"));
+    }
+    long sss = em.emit_entity(buf, "SURFACE_SIDE_STYLE('',(" + styles + "))");
     long ssu = em.emit_entity(buf, "SURFACE_STYLE_USAGE(.BOTH.," + ref(sss) + ")");
-    long psa = em.emit_entity(buf, "PRESENTATION_STYLE_ASSIGNMENT((" + ref(ssu) + "))");
-    return em.emit_entity(buf, "STYLED_ITEM('color',(" + ref(psa) + ")," + ref(item_id) + ")");
+    return em.emit_entity(buf, "PRESENTATION_STYLE_ASSIGNMENT((" + ref(ssu) + "))");
+}
+
+// The STYLED_ITEM that gives a geometry item a style. Its caller collects them for step_color_trailer.
+inline long emit_step_styled(adacpp::step_emit::StepBrepEmitter &em, std::string &buf, long style, long item_id) {
+    return em.emit_entity(buf,
+                          "STYLED_ITEM('color',(#" + std::to_string(style) + "),#" + std::to_string(item_id) + ")");
+}
+
+// Both, for an item with a style of its own.
+inline long emit_step_color(adacpp::step_emit::StepBrepEmitter &em, std::string &buf, long item_id, float r, float g,
+                            float b) {
+    const long style = emit_step_style(em, buf, r, g, b);
+    return emit_step_styled(em, buf, style, item_id);
 }
 
 // The one-per-file presentation trailer over every STYLED_ITEM (context #9). No-op when empty.
@@ -426,14 +475,37 @@ inline void step_color_trailer(adacpp::step_emit::StepBrepEmitter &em, std::stri
     em.emit_entity(buf, "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION(''," + refs + ",#9)");
 }
 
+// The colours of a file: every one written once, before the first item that has it.
+class StepColours {
+public:
+    void add(adacpp::step_emit::StepBrepEmitter &em, std::string &buf, const std::array<float, 4> &rgba, long item_id) {
+        long &style = styles_[rgba];
+        if (!style) {
+            auto exact = [&](int k) { return std::round(rgba[k] * 1e6) / 1e6; }; // not a float's 0.200000003
+            style = emit_step_style(em, buf, exact(0), exact(1), exact(2), exact(3));
+        }
+        styled_.push_back(emit_step_styled(em, buf, style, item_id));
+    }
+    // After the last item.
+    void finish(adacpp::step_emit::StepBrepEmitter &em, std::string &buf) const {
+        step_color_trailer(em, buf, styled_);
+    }
+
+private:
+    std::map<std::array<float, 4>, long> styles_;
+    std::vector<long> styled_;
+};
+
 // ---------------------------------------------------------------------------------------------
-// AP242 mapped (shared-prototype) instancing for the STEP->STEP writer.
+// AP242 mapped (shared-prototype) instancing for the writer of NGEOM records, which come with world transforms only.
+// The STEP->STEP writer has the products and links of its source, and writes those (step_to_step.h).
 //
-// When a solid is placed N>1 times, the baked form serialises its full B-rep N times — on the Munin
-// crane (20,979 instances over 7,291 unique solids) that is 689k faces / ~1.7 GB where the IFC
-// writer's IfcMappedItem form needs only 300k / ~0.7 GB. The STEP counterpart chosen here is the
-// standard AP242 assembly-instancing pattern (NOT REPRESENTATION_MAP/MAPPED_ITEM), because it is
-// the exact pattern BOTH downstream native readers already parse (adapy stream_reader.py
+// When a solid is placed N>1 times, the baked form serialises its full B-rep N times. A file with many
+// placements of few solids then grows with the number of placements: at three for each solid it has more
+// than twice the faces and the bytes of the IFC writer's IfcMappedItem form, which has each solid once
+// and a small record for each placement. The STEP counterpart chosen here is the standard AP242
+// assembly-instancing pattern (NOT REPRESENTATION_MAP/MAPPED_ITEM), because it is the exact pattern
+// BOTH downstream native readers already parse (adapy stream_reader.py
 // _build_transform_map and the C++ Resolver::build_transform_map — validated against OCC to 1e-9):
 //
 //   prototype geometry  ->  ADVANCED_BREP_SHAPE_REPRESENTATION  (child rep, emitted ONCE, local frame)
@@ -491,6 +563,18 @@ inline bool step_bake_instances_forced() {
     return e && *e && *e != '0';
 }
 
+// The AXIS2_PLACEMENT_3D of a rigid placement, column-major.
+template <class T>
+long emit_step_axis(adacpp::step_emit::StepBrepEmitter &em, std::string &buf, const std::array<T, 16> &M) {
+    auto triple = [&](const char *kw, int at) {
+        using adacpp::ifc_emit::ifc_real;
+        return "#" + std::to_string(em.emit_entity(buf, std::string(kw) + "('',(" + ifc_real(M[at]) + "," +
+                                                            ifc_real(M[at + 1]) + "," + ifc_real(M[at + 2]) + "))"));
+    };
+    const std::string at = triple("CARTESIAN_POINT", 12), z = triple("DIRECTION", 8), x = triple("DIRECTION", 0);
+    return em.emit_entity(buf, "AXIS2_PLACEMENT_3D(''," + at + "," + z + "," + x + ")");
+}
+
 // Emit the per-placement reference records for a prototype already written by emit_solid_step
 // (identity transform): one AXIS2 + IDT + complex-RR + NAUO + PDS + CDSR per world transform.
 // `rep_id`/`leaf_pd` are the prototype's rep and PRODUCT_DEFINITION; `root_pd_id`/`world_rep_id`/
@@ -501,15 +585,10 @@ inline void emit_step_mapped_instances(adacpp::step_emit::StepBrepEmitter &em, s
                                        long leaf_pd, const std::string &nm, long sid,
                                        const std::vector<std::array<float, 16>> &transforms, long root_pd_id,
                                        long world_rep_id, long identity_axis_id, std::vector<long> &axis_ids_out) {
-    using adacpp::ifc_emit::ifc_real;
-    auto R = [](float v) { return ifc_real(v); };
     auto ref = [](long id) { return "#" + std::to_string(id); };
     int k = 0;
     for (const auto &T : transforms) {
-        long loc = em.emit_entity(buf, "CARTESIAN_POINT('',(" + R(T[12]) + "," + R(T[13]) + "," + R(T[14]) + "))");
-        long az = em.emit_entity(buf, "DIRECTION('',(" + R(T[8]) + "," + R(T[9]) + "," + R(T[10]) + "))");
-        long ax = em.emit_entity(buf, "DIRECTION('',(" + R(T[0]) + "," + R(T[1]) + "," + R(T[2]) + "))");
-        long axis = em.emit_entity(buf, "AXIS2_PLACEMENT_3D(''," + ref(loc) + "," + ref(az) + "," + ref(ax) + ")");
+        long axis = emit_step_axis(em, buf, T);
         long idt =
             em.emit_entity(buf, "ITEM_DEFINED_TRANSFORMATION('',''," + ref(identity_axis_id) + "," + ref(axis) + ")");
         long rr = em.emit_entity(buf, "(REPRESENTATION_RELATIONSHIP('',''," + ref(rep_id) + "," + ref(world_rep_id) +
@@ -523,6 +602,33 @@ inline void emit_step_mapped_instances(adacpp::step_emit::StepBrepEmitter &em, s
         axis_ids_out.push_back(axis);
         ++k;
     }
+}
+
+struct StepLinkText { // SPF text
+    std::string id, name, description, designator;
+};
+
+// The full occurrence of a part in an assembly: NEXT_ASSEMBLY_USAGE_OCCURRENCE + PRODUCT_DEFINITION_SHAPE +
+// ITEM_DEFINED_TRANSFORMATION + complex REPRESENTATION_RELATIONSHIP(child_rep, parent_rep) +
+// CONTEXT_DEPENDENT_SHAPE_REPRESENTATION. It places `child_axis` on `parent_axis`. A child with no representation
+// (defensive; shouldn't happen) gets the bare NEXT_ASSEMBLY_USAGE_OCCURRENCE.
+inline void emit_step_link(adacpp::step_emit::StepBrepEmitter &em, std::string &buf, const StepLinkText &text,
+                           long parent_pd, long parent_rep, long child_pd, long child_rep, long child_axis,
+                           long parent_axis) {
+    auto ref = [](long id) { return "#" + std::to_string(id); };
+    const std::string designator = text.designator.empty() ? "$" : "'" + text.designator + "'";
+    long id = em.emit_entity(buf, "NEXT_ASSEMBLY_USAGE_OCCURRENCE('" + text.id + "','" + text.name + "','" +
+                                      text.description + "'," + ref(parent_pd) + "," + ref(child_pd) + "," +
+                                      designator + ")");
+    if (!child_rep)
+        return;
+    long pds = em.emit_entity(buf, "PRODUCT_DEFINITION_SHAPE('',''," + ref(id) + ")");
+    long idt =
+        em.emit_entity(buf, "ITEM_DEFINED_TRANSFORMATION('',''," + ref(child_axis) + "," + ref(parent_axis) + ")");
+    long rr = em.emit_entity(buf, "(REPRESENTATION_RELATIONSHIP('',''," + ref(child_rep) + "," + ref(parent_rep) +
+                                      ")REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(" + ref(idt) +
+                                      ")SHAPE_REPRESENTATION_RELATIONSHIP())");
+    em.emit_entity(buf, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(" + ref(rr) + "," + ref(pds) + ")");
 }
 
 // Emit a NEXT_ASSEMBLY_USAGE_OCCURRENCE assembly tree from per-leaf (product_definition, rep,
@@ -591,28 +697,12 @@ void emit_step_assembly_tree(adacpp::step_emit::StepBrepEmitter &em, std::string
         std::string nm = level.name.empty() ? ("asm_" + std::to_string(level.id)) : spf::text(level.name);
         AsmNode n;
         n.rep = em.emit_entity(buf, "SHAPE_REPRESENTATION('" + nm + "',(" + ref(identity_axis_id) + "),#9)");
-        long product = em.emit_entity(buf, "PRODUCT('" + nm + "','" + nm + "','',(#3))");
-        long pdf = em.emit_entity(buf, "PRODUCT_DEFINITION_FORMATION('','',#" + std::to_string(product) + ")");
-        n.pd = em.emit_entity(buf, "PRODUCT_DEFINITION('design','',#" + std::to_string(pdf) + ",#4)");
-        long pds = em.emit_entity(buf, "PRODUCT_DEFINITION_SHAPE('','',#" + std::to_string(n.pd) + ")");
-        em.emit_entity(buf,
-                       "SHAPE_DEFINITION_REPRESENTATION(#" + std::to_string(pds) + ",#" + std::to_string(n.rep) + ")");
+        n.pd = emit_step_product(em, buf, n.rep, nm, nm);
         return n;
     };
-    // Full occurrence link (identity placement): NAUO + PDS + IDT + complex-RR + CDSR. A child
-    // with no representation id (defensive; shouldn't happen) gets the bare NAUO only.
-    auto nauo = [&](const AsmNode &parent, long child_pd, long child_rep, const std::string &nm) {
-        long id = em.emit_entity(buf, "NEXT_ASSEMBLY_USAGE_OCCURRENCE('','" + spf::text(nm) + "','',#" +
-                                          std::to_string(parent.pd) + "," + ref(child_pd) + ",$)");
-        if (!child_rep)
-            return;
-        long pds = em.emit_entity(buf, "PRODUCT_DEFINITION_SHAPE('',''," + ref(id) + ")");
-        long idt = em.emit_entity(buf, "ITEM_DEFINED_TRANSFORMATION('',''," + ref(identity_axis_id) + "," +
-                                           ref(identity_axis_id) + ")");
-        long rr = em.emit_entity(buf, "(REPRESENTATION_RELATIONSHIP('',''," + ref(child_rep) + "," + ref(parent.rep) +
-                                          ")REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(" + ref(idt) +
-                                          ")SHAPE_REPRESENTATION_RELATIONSHIP())");
-        em.emit_entity(buf, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(" + ref(rr) + "," + ref(pds) + ")");
+    auto link = [&](const AsmNode &parent, long child_pd, long child_rep, const std::string &nm) {
+        emit_step_link(em, buf, {"", spf::text(nm)}, parent.pd, parent.rep, child_pd, child_rep, identity_axis_id,
+                       identity_axis_id);
     };
     std::vector<int> above; // the leaf's levels, deepest first
     for (const StepAssemblyLeaves::Leaf &leaf : tree.leaves()) {
@@ -628,21 +718,45 @@ void emit_step_assembly_tree(adacpp::step_emit::StepBrepEmitter &em, std::string
             const StepAssemblyLeaves::Level &level = tree.levels()[*l];
             nodes[*l] = write_node(level);
             if (level.parent >= 0)
-                nauo(nodes[level.parent], nodes[*l].pd, nodes[*l].rep, level.name);
+                link(nodes[level.parent], nodes[*l].pd, nodes[*l].rep, level.name);
         }
-        nauo(nodes[leaf.parent], leaf.pd, leaf.rep, leaf.name);
+        link(nodes[leaf.parent], leaf.pd, leaf.rep, leaf.name);
         flush();
     }
 }
 
+struct IfcToStepStats : adacpp::ifc_emit::FileStats {
+    // The solids that are written as their definition, by its entity type: complete, but many readers open B-reps only.
+    std::map<std::string, long> not_brep;
+    // What the source has and the file hasn't, by entity type. Geometry is not here but in drop_reasons.
+    std::map<std::string, long> not_kept;
+
+    // Name on stderr what not_brep counts, for a caller that returns no dict.
+    void report_not_brep() const {
+        long n = 0;
+        std::string kinds;
+        for (const auto &[type, count] : not_brep) {
+            n += count;
+            kinds += (kinds.empty() ? "" : ", ") + std::to_string(count) + " " + type;
+        }
+        if (n)
+            std::fprintf(stderr,
+                         "[STEP-NOT-BREP] %ld of %ld solids are written as their definition, not as faces: %s\n", n,
+                         solids_out, kinds.c_str());
+    }
+};
+
 // Native IFC->STEP (AP242): IfcResolver reads each product's analytic B-rep -> ng::, then the STEP
 // emitter re-writes it (instances baked). Serial (per-product resolve is cheap; the shared
 // IfcRepresentationMap brep is re-resolved per instance = baked). Round-trip with the STEP->IFC writer.
-inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_path, const std::string &out_path,
-                                                          double deflection, double angular_deg, long max_solids) {
+// An extrusion with straight edges only is written as its faces, which is exact. Any other solid that isn't one of
+// faces already keeps its definition: its outline is a polygon here, but not in the source.
+inline IfcToStepStats write_ifc_to_step_impl(const std::string &in_path, const std::string &out_path, double deflection,
+                                             double angular_deg, long max_solids) {
     using adacpp::ngeom::NgeomRoot;
+    using adacpp::ngeom::Vec3;
     using adacpp::step_emit::StepBrepEmitter;
-    adacpp::ifc_emit::FileStats fs;
+    IfcToStepStats fs;
     adacpp::prof::StepProfiler prof("stream_ifc_to_step");
     adacpp::tune_malloc_for_streaming();
     auto idx = adacpp::step::StreamIndex::from_file(in_path);
@@ -672,6 +786,8 @@ inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_
         }
     };
     StepAssemblyLeaves leaves; // per emitted solid
+    StepColours colours;
+    IfcSource source(idx);
     for (long pid : roots) {
         NgeomRoot root = r.resolve_product(pid);
         if (root.faces.empty() && !root.extrusion && !root.revolve && !root.boolean && !root.sweep && !root.sphere) {
@@ -681,7 +797,15 @@ inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_
         ++fs.solids_in;
         prof.solid(root.faces.size());
         size_t ninst = root.transforms.empty() ? 1 : root.transforms.size();
-        bool any = false, skipped = false;
+        bool any = false, skipped = false, defined = false;
+        const std::array<float, 4> rgba{root.cr, root.cg, root.cb, root.ca};
+        const bool hollow = root.extrusion && root.extrusion->profile && root.extrusion->profile->bounds.size() > 1;
+        const bool straight = root.extrusion && !hollow && source.straight_extrusion(pid);
+        if (straight || hollow) { // the faces take the direction as it is, a definition only where it points
+            Vec3 &d = root.extrusion->direction;
+            if (const double length = d.norm(); length > 0.0 && std::abs(length - 1.0) > 1e-9)
+                d = d * (1.0 / length);
+        }
         for (size_t k = 0; k < ninst; ++k) {
             double tf[16];
             const double *tfp = nullptr;
@@ -703,10 +827,20 @@ inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_
             }
             StepBrepEmitter em(nid, tfp, deflection, angular_deg);
             long rep_id = 0;
-            long pd = emit_solid_step(em, buf, root, pid, &rep_id);
+            std::vector<long> items;
+            bool brep = true;
+            long pd = emit_solid_step(em, buf, root, pid, &rep_id, &items, straight, &brep);
+            if (!pd && straight) { // an outline that bounds no faces, e.g. one that crosses itself
+                em = StepBrepEmitter(nid, tfp, deflection, angular_deg);
+                pd = emit_solid_step(em, buf, root, pid, &rep_id, &items, false, &brep);
+            }
             if (pd) {
+                if (root.has_color)
+                    for (const long item : items)
+                        colours.add(em, buf, rgba, item);
                 nid = em.current_id();
                 any = true;
+                defined = defined || !brep;
                 leaves.add(pd, rep_id, k < root.instance_paths.size() ? &root.instance_paths[k] : nullptr);
             }
             if (pd || !skipped) { // a skipped solid's reason once, however many placements it has
@@ -716,6 +850,15 @@ inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_
         }
         if (any)
             ++fs.solids_out;
+        if (defined)
+            ++fs.not_brep[root.extrusion ? "EXTRUDED_AREA_SOLID"
+                          : root.revolve ? "REVOLVED_AREA_SOLID"
+                          : root.sweep   ? "SWEPT_DISK_SOLID"
+                          : root.sphere  ? "CSG_SOLID"
+                                         : "BOOLEAN_RESULT"];
+        if (any && root.has_color)
+            if (const long n = source.other_colours(r, pid, rgba))
+                fs.not_kept["IFCSTYLEDITEM"] += n;
         flush(false);
     }
     r.report_dropped("the STEP file", fs.products_total);
@@ -723,6 +866,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_to_step_impl(const std::string &in_
     // NAUO assembly tree over all emitted leaves (STEP counterpart of the IFC spatial tree).
     StepBrepEmitter emtree(nid, nullptr, deflection, angular_deg);
     emit_step_assembly_tree(emtree, buf, leaves, [&] { flush(false); });
+    colours.finish(emtree, buf);
     const char *foot = "ENDSEC;\nEND-ISO-10303-21;\n";
     buf += foot;
     flush(true);

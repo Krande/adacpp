@@ -130,7 +130,8 @@ std::shared_ptr<FaceSurfaceN> face_of(const TopoDS_Face &face, EdgeIds &ids) {
     }
     // A whole sphere or torus has no boundary: what OCCT bounds it with is the seam only.
     const bool closed = s.type == "sphere" || s.type == "torus";
-    if (closed && f->bounds.size() == 1 && open_edges(Solid{{Piece{{f}, {}}}}) == 0)
+    const Solid alone{{Piece{{f}, {}}}};
+    if (closed && f->bounds.size() == 1 && open_edges(alone) == 0)
         f->bounds.clear();
     return f;
 }

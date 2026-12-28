@@ -1,13 +1,14 @@
 #include "occt_kernel.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
 #include <BOPAlgo_PaveFiller.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
-#include <BRepCheck_Analyzer.hxx>
-#include <BRepGProp.hxx>
-#include <BRep_Tool.hxx>
-#include <GProp_GProps.hxx>
+#include <BRepBuilderAPI_Copy.hxx>
 #include <NCollection_List.hxx>
 #include <Precision.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
@@ -15,22 +16,12 @@
 #include <TopoDS.hxx>
 
 #include "../../occt_compat.h"
+#include "check_cut.h"
 #include "convert.h"
 
 namespace adacpp::kernel {
 
 namespace occt {
-
-double volume_of(const TopoDS_Shape &s) {
-    TopExp_Explorer v;
-    if (!s.IsNull())
-        v.Init(s, TopAbs_VERTEX);
-    if (s.IsNull() || !v.More())
-        return 0;
-    GProp_GProps p(BRep_Tool::Pnt(TopoDS::Vertex(v.Current()))); // about a point of its own: digits, far away
-    BRepGProp::VolumeProperties(s, p);
-    return p.Mass();
-}
 
 namespace {
 
@@ -44,16 +35,52 @@ template <class T, class F> Outcome<T> inside(F &&f) {
     }
 }
 
-// Faces that one surface was split into joined again, and the whole found valid.
-Taken finished(const TopoDS_Shape &raw) {
-    if (raw.IsNull() || !TopExp_Explorer(raw, TopAbs_SOLID).More())
+// Nothing where the tool fails.
+TopoDS_Shape joined(const TopoDS_Shape &raw) {
+    try {
+        // On a copy: the tool changes the shape it is given, the volume of its faces too.
+        ShapeUpgrade_UnifySameDomain unify(BRepBuilderAPI_Copy(raw, true, false).Shape(), true, true, false);
+        unify.Build();
+        return unify.Shape();
+    } catch (const Standard_Failure &) {
         return {};
-    ShapeUpgrade_UnifySameDomain unify(raw, true, true, false);
-    unify.Build();
-    if (BRepCheck_Analyzer(unify.Shape()).IsValid())
-        return {unify.Shape(), volume_of(unify.Shape())};
-    if (BRepCheck_Analyzer(raw).IsValid())
-        return {raw, volume_of(raw)};
+    }
+}
+
+bool has_solid(const TopoDS_Shape &s) {
+    return !s.IsNull() && TopExp_Explorer(s, TopAbs_SOLID).More();
+}
+
+size_t count(const TopoDS_Shape &s) {
+    size_t n = 0;
+    for (const TopAbs_ShapeEnum kind : {TopAbs_FACE, TopAbs_EDGE})
+        for (TopExp_Explorer x(s, kind); x.More(); x.Next())
+            ++n;
+    return n;
+}
+
+// Faces that one surface was split into joined again, and the whole found valid. `raw` stays as it is, and is what
+// comes back where there was nothing to join, or the joined one isn't valid or has another volume: the tool can turn
+// a solid inside out or leave one without a face, which still is a valid shape.
+struct Finished {
+    Taken taken;
+    bool kept_split = false;
+};
+Finished finished(const TopoDS_Shape &raw, double volume) {
+    constexpr double SAME = 1e-5;
+    if (!has_solid(raw))
+        return {};
+    const TopoDS_Shape s = joined(raw);
+    const bool any = s.IsNull() || count(s) != count(raw);
+    if (std::isnan(volume))
+        volume = volume_of(raw);
+    if (!any && valid(raw))
+        return {{raw, volume, nullptr}};
+    if (has_solid(s)) // where nothing was joined too: the tool mends some shapes on its way
+        if (const double v = volume_of(s); std::abs(v - volume) <= SAME * volume && valid(s))
+            return {{s, v, nullptr}};
+    if (any && valid(raw))
+        return {{raw, volume, nullptr}, true};
     throw Refusal{{Error::Code::Failed, "the result is not a valid shape"}};
 }
 
@@ -71,7 +98,52 @@ private:
         return inside<Solid>([&] { return from_occt(open<Taken>(s).shape); });
     }
     Outcome<double> do_volume(const Shape &s) const override {
-        return open<Taken>(s).volume;
+        const Taken &t = open<Taken>(s);
+        return std::isnan(t.volume) ? volume_of(t.shape) : t.volume;
+    }
+    Outcome<Checked> do_subtract(const Shape &sa, const std::vector<Shape> &tools, double tolerance,
+                                 bool check) const override {
+        return inside<Checked>([&]() -> Outcome<Checked> {
+            const Taken &a = open<Taken>(sa);
+            NCollection_List<TopoDS_Shape> from, less;
+            from.Append(a.shape);
+            std::vector<TopoDS_Shape> pieces;
+            for (const Shape &t : tools) {
+                pieces.push_back(open<Taken>(t).shape);
+                less.Append(pieces.back());
+            }
+            BRepAlgoAPI_Cut cut;
+            cut.SetArguments(from);
+            cut.SetTools(less);
+            cut.SetNonDestructive(true);
+            cut.SetRunParallel(false);
+            cut.SetToFillHistory(false);
+            if (tolerance > Precision::Confusion())
+                cut.SetFuzzyValue(tolerance);
+            cut.Build();
+            if (!cut.IsDone() || cut.HasErrors())
+                return Error{Error::Code::Failed, "the boolean reported errors"};
+            const TopoDS_Shape result = has_solid(cut.Shape()) ? cut.Shape() : TopoDS_Shape();
+            if (!check)
+                return Checked{wrap(Taken{result, std::numeric_limits<double>::quiet_NaN(), nullptr}), {}};
+            double smallest = std::isnan(a.volume) ? volume_of(a.shape) : a.volume;
+            for (const Shape &t : tools)
+                smallest = std::min(smallest, open<Taken>(t).volume);
+            return Checked{wrap(measured(result, a)), doubt(cut, a.shape, pieces, tolerance, smallest)};
+        });
+    }
+    Outcome<Checked> do_finish(const Shape &s) const override {
+        return inside<Checked>([&]() -> Outcome<Checked> {
+            const Taken &t = open<Taken>(s);
+            if (t.shape.IsNull())
+                return Checked{s, {}};
+            try {
+                Finished f = finished(t.shape, t.volume);
+                return Checked{wrap(std::move(f.taken)), {}, f.kept_split};
+            } catch (const Refusal &r) {
+                return Checked{s, r.error.detail};
+            }
+        });
     }
     Outcome<std::vector<Shape>> do_boolean(const Shape &sa, const Shape &sb, const std::vector<Op> &ops,
                                            double tolerance) const override {
@@ -93,7 +165,7 @@ private:
             const auto keep = [&](BRepAlgoAPI_BooleanOperation &&done) {
                 if (!done.IsDone() || done.HasErrors())
                     throw Refusal{{Error::Code::Failed, "the boolean reported errors"}};
-                out.push_back(wrap(finished(done.Shape())));
+                out.push_back(wrap(finished(done.Shape(), std::numeric_limits<double>::quiet_NaN()).taken));
             };
             for (const Op op : ops) {
                 if (op == Op::Union)

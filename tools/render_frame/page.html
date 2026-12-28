@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>One frame, call by call: {{TITLE}}</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --paper: #eef2f3; --sheet: #ffffff; --ink: #14222a; --soft: #4b5f69; --line: #c3ced3;
+  --host: #b0500f; --shader: #0d6f86; --fixed: #5b4bb0; --memory: #6b6a00; --mark: #14222a14;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #10191e; --sheet: #18242b; --ink: #e6eef1; --soft: #a2b4bd; --line: #33454f;
+    --host: #f0935a; --shader: #4fc0d8; --fixed: #a99cf5; --memory: #cbc552; --mark: #e6eef11f;
+  }
+}
+* { box-sizing: border-box; }
+html { scroll-padding-top: 1rem; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 1rem/1.5 system-ui, sans-serif; overflow-wrap: break-word; }
+main, header, footer { max-width: 70rem; margin: 0 auto; padding: 0 1rem; }
+main > section { margin-top: 3rem; }
+h1, h2, h3, h4, h5, p, ul, ol, dl, dd, figure { margin: 0; padding: 0; }
+ul, ol { list-style: none; }
+h1 { font-size: 1.75rem; line-height: 1.15; letter-spacing: -.02em; text-wrap: balance; }
+h2 { font-size: 1.375rem; line-height: 1.2; letter-spacing: -.01em; margin-bottom: .5rem; }
+h3 { font-size: 1.0625rem; }
+h4 { font-size: .9375rem; margin: 1.25rem 0 .375rem; }
+h5 { font-size: .9375rem; margin: 1rem 0 .25rem; }
+p { max-width: 42rem; }
+p + p { margin-top: .5rem; }
+small, .no, .why, .size, figcaption { color: var(--soft); font-size: .875rem; }
+code, .no, .n, .ticks, .facts dd { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+code { font-size: .9em; }
+a { color: inherit; text-decoration-color: var(--soft); text-underline-offset: .2em; }
+img { display: block; width: 100%; height: auto; border: 1px solid var(--line); }
+:focus-visible { outline: 3px solid var(--shader); outline-offset: 2px; }
+
+header { padding-top: 1.5rem; display: grid; gap: 1.25rem; }
+header p { margin-top: .5rem; }
+.facts { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem 1rem; }
+.facts div { display: flex; flex-direction: column-reverse; justify-content: flex-end; }
+.facts + p { margin-top: 1rem; }
+.facts dt { color: var(--soft); font-size: .875rem; line-height: 1.3; }
+.facts dd { font-size: 1.5rem; line-height: 1.2; }
+
+.words { display: grid; gap: .75rem 2rem; margin-top: 1rem; }
+.words dt { font-weight: 650; }
+
+/* the units as signals */
+.traces { position: relative; margin-top: 1rem; }
+.trace { display: grid; grid-template-columns: auto 1fr; column-gap: .5rem; font-size: .8125rem; line-height: 1.3; margin-bottom: .5rem; }
+.trace em { font-style: normal; color: var(--soft); text-align: right; }
+.trace svg { grid-column: 1 / -1; width: 100%; height: 1.25rem; display: block; }
+.area { fill: var(--c); opacity: .22; }
+.edge { fill: none; stroke: var(--c); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.ticks { display: grid; grid-template-columns: repeat(var(--n), 1fr); color: var(--soft); font-size: .6875rem; text-align: center; }
+.ticks i { font-style: normal; }
+.cursor { position: absolute; top: 0; bottom: 0; background: var(--mark); pointer-events: none; }
+.host { --c: var(--host); } .shader { --c: var(--shader); } .fixed { --c: var(--fixed); } .memory { --c: var(--memory); }
+.key { display: flex; flex-wrap: wrap; gap: .25rem 1rem; margin-top: .75rem; font-size: .875rem; }
+.key b { font-weight: 400; } .key b::before { content: ""; display: inline-block; width: .75rem; height: .75rem; margin-right: .375rem; background: var(--c); vertical-align: -.05em; }
+
+/* the timeline */
+.phase { margin-top: .75rem; background: var(--sheet); border: 1px solid var(--line); border-left: 4px solid var(--host); }
+.phase.render { border-left-color: var(--fixed); } .phase.compute { border-left-color: var(--shader); }
+.phase > summary { padding: .5rem .5rem .5rem .75rem; }
+.phase > summary img { width: 4.5rem; flex: none; }
+.phase .line { display: block; font-weight: 400; }
+.inside { padding: 0 .75rem .75rem; }
+.inside > ol { margin-top: .75rem; border-top: 1px solid var(--line); }
+.inside > ol > li { border-bottom: 1px solid var(--line); }
+.pic canvas, .lone img { display: block; width: 100%; height: auto; border: 1px solid var(--line); }
+.pic, .lone { max-width: 40rem; } .lone.small { max-width: 20rem; } .pic canvas { image-rendering: auto; }
+.inner { border-top: 1px solid var(--line); margin-top: 1rem; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; font-size: .875rem; }
+th, td { text-align: left; padding: .375rem .75rem .375rem 0; border-top: 1px solid var(--line); vertical-align: top; }
+th { color: var(--soft); font-weight: 400; } td { white-space: nowrap; } td .ref { padding: .25rem 0; white-space: normal; }
+summary { display: flex; align-items: center; gap: .75rem; min-height: 3.25rem; padding: .375rem .25rem; cursor: pointer; list-style: none; }
+summary::-webkit-details-marker { display: none; }
+summary:hover { background: var(--mark); }
+summary .n { min-width: 1.75rem; text-align: right; color: var(--soft); }
+summary .t { flex: 1; min-width: 0; font-weight: 600; line-height: 1.3; }
+summary small { display: block; font-weight: 400; }
+summary::after { content: ""; width: .5rem; height: .5rem; margin: 0 .5rem 0 .25rem; border: solid var(--soft); border-width: 0 2px 2px 0; transform: rotate(45deg); flex: none; }
+details[open] > summary::after { transform: rotate(225deg); }
+.inside details[open] { background: var(--paper); }
+.glyph { display: flex; align-items: flex-end; gap: 2px; height: 1.25rem; flex: none; }
+.glyph i { width: 3px; height: 3px; background: var(--line); }
+.glyph .s1 { height: 60%; background: var(--c); opacity: .55; } .glyph .s2 { height: 100%; background: var(--c); }
+.body { padding: .5rem .75rem 1rem; }
+.work li { border-left: 4px solid var(--c); padding: .125rem 0 .125rem .75rem; margin-bottom: .75rem; }
+.work .s1 { border-left-style: dotted; }
+.work p { margin: 0; }
+.tag { color: var(--soft); font-size: .8125rem; font-style: italic; }
+.usual { font-size: .9375rem; }
+.idle, .note { color: var(--soft); font-size: .9375rem; }
+.note { margin-top: .5rem; }
+.rows > div { display: grid; grid-template-columns: 6.75rem 1fr; gap: .75rem; padding: .375rem 0; border-top: 1px solid var(--line); }
+.rows dt { color: var(--soft); font-size: .875rem; padding-top: .1rem; }
+.rows dd { min-width: 0; }
+.same { color: var(--soft); font-size: .8125rem; font-weight: 400; }
+.binds li { position: relative; padding: 0 0 .5rem 1.5rem; border-top: 1px solid var(--line); }
+.binds b { position: absolute; left: 0; line-height: 2.75rem; color: var(--soft); font-weight: 400; }
+.binds span:not(.no) { display: block; font-size: .875rem; color: var(--soft); }
+.binds .idle .ref { color: var(--soft); }
+.ref { padding: .95rem 0; }
+.binds .ref { display: inline-flex; align-items: center; gap: .35em; min-height: 2.75rem; padding: 0; }
+.chain { font-size: .9375rem; } .chain li { padding-left: 1rem; }
+figure { margin-top: 1.25rem; } figcaption { margin-top: .375rem; }
+nav { display: flex; gap: .75rem; margin-top: 1.25rem; }
+.others ul { display: grid; gap: 0 2rem; } .others li, .others a { display: flex; flex-direction: column; justify-content: center; min-height: 3.25rem; }
+.others p { color: var(--soft); font-size: .9375rem; }
+.order { margin: .75rem 0; }
+.order ol { margin: .5rem 0 0 1.75rem; list-style: decimal; }
+.order li { padding: .125rem 0; }
+.order .none { color: var(--soft); }
+.story { counter-reset: part; margin: 1.5rem 0; display: grid; gap: 1.5rem; }
+.story li { counter-increment: part; position: relative; padding-left: 2rem; }
+.story li::before { content: counter(part); position: absolute; left: 0; font-weight: 650; color: var(--shader); }
+.story .rows { max-width: 42rem; margin-top: .5rem; }
+nav a, .jumps a { display: inline-flex; align-items: center; justify-content: center; min-width: 2.75rem; min-height: 2.75rem; padding: 0 .75rem; border: 1px solid var(--line); background: var(--paper); text-decoration: none; }
+nav a:hover, .jumps a:hover { border-color: var(--ink); }
+
+/* resources */
+.resources { display: grid; gap: 1rem; margin-top: 1rem; }
+.res { background: var(--sheet); padding: 1rem; border: 1px solid var(--line); min-width: 0; }
+.res.out { border: 2px solid var(--shader); }
+.one { margin-top: 1rem; }
+.no.on { outline: 2px solid var(--ink); outline-offset: .2rem; }
+.cells { display: flex; gap: 1px; margin: .75rem 0; }
+.cells i { flex: 1; height: .875rem; border-bottom: 2px solid var(--line); }
+.cells .write, .w { background: var(--host); } .cells .read, .rd { background: var(--shader); }
+.cells .both { background: linear-gradient(var(--host) 50%, var(--shader) 50%); }
+.cells .bound { background: repeating-linear-gradient(90deg, var(--line) 0 2px, transparent 2px 4px); }
+.jumps { display: flex; flex-wrap: wrap; gap: .375rem; align-items: center; }
+.jumps a { padding: 0 .375rem; } .jumps span { color: var(--soft); font-size: .875rem; }
+.made { padding: 0 .25rem 1rem 2.5rem; } .before details { border-bottom: 1px solid var(--line); }
+.made small { display: block; }
+.made li { padding: .25rem 0; }
+.free { display: grid; gap: 1.25rem 2rem; margin-top: 1rem; }
+.free p { margin-top: .25rem; }
+footer { margin-top: 3rem; padding-bottom: 3rem; color: var(--soft); font-size: .9375rem; }
+
+@media (min-width: 48rem) {
+  h1 { font-size: 2.5rem; }
+  .phase > summary img { width: 7rem; }
+  header { grid-template-columns: 3fr 2fr; gap: 2rem; padding-top: 2.5rem; align-items: start; }
+  header { grid-template-rows: auto 1fr; } header > img { grid-row: 1 / 3; }
+  .others { grid-column: 1 / -1; } .others ul { grid-template-columns: repeat(4, 1fr); }
+  .words, .free { grid-template-columns: 1fr 1fr; }
+  .trace { grid-template-columns: 13rem 1fr; margin-bottom: .25rem; }
+  .trace em { display: none; }
+  .trace svg { grid-column: 2; }
+  .ticks { margin-left: 13.5rem; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 2.5rem; }
+  .cols > div { min-width: 0; }
+  .resources { display: block; columns: 2; column-gap: 1rem; }
+  .res { break-inside: avoid; margin-bottom: 1rem; }
+}
+</style>
+</head>
+<body>
+<header>
+  {{PICTURE}}
+  <div>
+    <h1>One frame, call by call</h1>
+    <p><strong>{{TITLE}}.</strong> {{SCENE}}</p>
+  </div>
+  <div>{{FACTS}}</div>
+  <div class="others" role="navigation" aria-label="Other frames"><p>Four frames are explained like this. Each page is a file of its own, and the links work where the files lie side by side.</p><ul>{{OTHERS}}</ul></div>
+</header>
+<main>
+<section>
+  <h2>Words to start with</h2>
+  <dl class="words">
+    <div><dt>Frame</dt><dd>One picture, and all the work it takes to draw it.</dd></div>
+    <div><dt>CPU and GPU</dt><dd>The CPU runs the program. The GPU draws. It has its own list of work and runs behind the CPU.</dd></div>
+    <div><dt>Driver</dt><dd>The software between them. Here it stands for everything below the renderer: the WebGPU library and the graphics card's own driver.</dd></div>
+    <div><dt>Buffer and texture</dt><dd>Memory the GPU uses. A buffer is a plain row of bytes. A texture is a picture.</dd></div>
+    <div><dt>Shader</dt><dd>A small program that runs on the GPU many times at once. A vertex shader places the corners of the shapes. A fragment shader gives the covered pixels their colour.</dd></div>
+    <div><dt>Pipeline</dt><dd>The shaders of a draw together with all its fixed settings.</dd></div>
+    <div><dt>Bind group</dt><dd>Buffers and textures handed to the shaders as one set.</dd></div>
+    <div><dt>Draw</dt><dd>One call that says: run this pipeline for so many vertices. A vertex is a corner of a shape.</dd></div>
+  </dl>
+</section>
+<section>
+  <h2>Who works in which step</h2>
+  <p>Each line is one unit, each column one step of the frame. High means the unit works for that step, half high means the hardware or the driver may choose. The steps are in the order in which they take effect. The GPU's share of a step is done later, after the submit.</p>
+  <p><strong>No times are shown.</strong> All columns are equally wide, so this strip does not say how long a step takes or what it costs.</p>
+  <p class="key"><b class="host">CPU side</b><b class="shader">runs shaders</b><b class="fixed">fixed hardware</b><b class="memory">memory</b></p>
+  {{TRACES}}
+</section>
+<section>
+  <h2>The frame, step by step</h2>
+  <p>Open a pass to see its steps. Open a step to see what it is for, the picture after it, who does the work, and exactly what it was given.</p>
+  <noscript><p>The pictures after each step need JavaScript.</p></noscript>
+  {{STEPS}}
+</section>
+{{STORY}}
+<section>
+  <h2>What is written and read</h2>
+  <p>Every buffer and texture the frame uses. Several can share a name, so each has a number. The strip shows the steps from left to right. For a shader, read means that its code asks for the data somewhere. Whether a single run gets there can depend on the object.</p>
+  <p class="key"><b class="host">written</b><b class="shader">read</b></p>
+  {{RESOURCES}}
+</section>
+<section>
+  <h2>Where the hardware is free</h2>
+  <p>WebGPU says what comes out, not how. These things are usual, but not guaranteed.</p>
+  <div class="free">
+    <div><h3>Tiles on phones</h3><p>Many phone GPUs cut the picture into small tiles. They first run the vertex shader for the whole pass and note which shapes touch which tile. Then they draw tile by tile, in fast memory on the chip. So loading and storing an attachment is real traffic there, and discarding it saves that. The resolve is done as each tile is finished. Other GPUs may draw straight into the texture's own memory.</p></div>
+    <div><h3>When depth is tested</h3><p>The result must be as if the test came after the fragment shader. If the shader neither sets the depth itself nor writes to storage, the GPU may test first and save the shading. When the shader can throw fragments away, don't count on it.</p></div>
+    <div><h3>Uploads</h3><p>An upload takes effect in the order of the queue. How the bytes travel is up to the driver. Usually they go to memory that both sides can reach, and a copy on the GPU follows before the draws.</p></div>
+    <div><h3>Waiting between steps</h3><p>Where a step reads what an earlier one wrote, the GPU has to finish the writing first. WebGPU has no call to ask for that, so the driver has to see to it. Usually it puts waits in between, called barriers. They are not in the recording, so this page can't show them.</p></div>
+  </div>
+</section>
+<section class="before">
+  <h2>Made before the frame</h2>
+  <p>The frame makes none of these. They are left from the start or from earlier frames.</p>
+  {{BEFORE}}
+</section>
+</main>
+<footer>
+  <p>Made from a recording of the renderer's calls: {{ABOUT}}. The numbers, states and order come from the recording. The explanations are written by hand. The pictures after each step were made after the frame: the recorder ran each pass once more and stopped after every draw. The last one of each pass is compared with the picture of the frame itself. Another graphics card gets the same calls, but can divide the work differently.</p>
+</footer>
+<script type="application/json" id="pictures">{{PICTURES}}</script>
+<script type="application/json" id="recording">{{RECORDING}}</script>
+<script>
+const steps = document.querySelectorAll('details[data-step]'), cursor = document.querySelector('.cursor'), traces = document.querySelector('.traces');
+// The column of the step opened last, in the signals.
+function mark(step) {
+  const lane = traces.querySelector('svg').getBoundingClientRect(), box = traces.getBoundingClientRect(), width = lane.width / steps.length;
+  cursor.hidden = !step;
+  cursor.style.left = lane.left - box.left + width * (step - 1) + 'px';
+  cursor.style.width = width + 'px';
+}
+// The picture after a step: what the pass began with, and over it what each step up to this one changed. The images are
+// only decoded while a step is open.
+const pictures = JSON.parse(document.getElementById('pictures').textContent);
+const load = (src) => new Promise((done, failed) => {
+  const image = new Image();
+  image.onload = () => done(image);
+  image.onerror = failed;
+  image.src = src;
+});
+async function paint(context, id, last) {
+  const { start, same, steps } = pictures[id];
+  if (same) await paint(context, same, Infinity);
+  else context.drawImage(await load(start), 0, 0);
+  let box = null;
+  for (const [step, x, y, w, h, changed, src] of steps) {
+    if (step > last) break;
+    context.drawImage(await load(src), x, y);
+    if (step === last) box = [x, y, w, h];
+  }
+  return box;
+}
+async function draw(figure) {
+  const { pass, step, image } = figure.dataset;
+  if (image) {
+    const shown = await load(pictures[image].image);
+    shown.alt = '';
+    figure.prepend(shown);
+    return;
+  }
+  const canvas = document.createElement('canvas'), [width, height] = pictures[pass].size;
+  canvas.width = width;
+  canvas.height = height;
+  canvas.setAttribute('role', 'img');
+  canvas.setAttribute('aria-label', figure.textContent);
+  figure.prepend(canvas);
+  const context = canvas.getContext('2d'), box = await paint(context, pass, step === 'end' ? Infinity : Number(step));
+  if (box && box[2] * box[3] < width * height / 2) {
+    const line = width / 320;
+    for (const [colour, grow] of [['#fff', line * 1.5], ['#c2185b', line / 2]]) {
+      context.strokeStyle = colour;
+      context.lineWidth = line;
+      context.strokeRect(box[0] - grow - line, box[1] - grow - line, box[2] + 2 * (grow + line), box[3] + 2 * (grow + line));
+    }
+  }
+}
+for (const d of steps)
+  d.addEventListener('toggle', () => {
+    for (const figure of d.querySelectorAll('figure')) {
+      figure.querySelector('canvas, img')?.remove();
+      if (d.open) draw(figure);
+    }
+  });
+let now = 0;
+for (const d of steps)
+  d.addEventListener('toggle', () => {
+    if (d.open) now = Number(d.dataset.step);
+    else if (now === Number(d.dataset.step)) now = 0;
+    mark(now);
+  });
+addEventListener('resize', () => mark(now));
+// A link to a step opens it, also when it was followed before.
+function show(id) {
+  const to = id && document.getElementById(id);
+  if (!to) return;
+  for (let around = to.parentElement.closest('details'); around; around = around.parentElement.closest('details')) around.open = true;
+  document.querySelector('.no.on')?.classList.remove('on');
+  if (to.matches('.no')) to.classList.add('on');
+  if (to.dataset.step) to.open = true;
+  to.scrollIntoView();
+  if (to.dataset.step) to.querySelector('summary').focus({ preventScroll: true });
+}
+document.addEventListener('click', (e) => {
+  const link = e.target.closest('a[href^="#"]');
+  if (!link) return;
+  e.preventDefault();
+  history.pushState(null, '', link.hash);
+  show(link.hash.slice(1));
+});
+addEventListener('popstate', () => show(location.hash.slice(1)));
+show(location.hash.slice(1));
+</script>
+</body>
+</html>

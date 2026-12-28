@@ -119,6 +119,36 @@ inline Solid sphere(const Vec3 &o, double r) {
 inline Solid torus(const Vec3 &o, double major, double minor) {
     return one({whole(std::make_shared<TorusSurface>(Frame::from_axis_ref(o, {0, 0, 1}, {1, 0, 0}), major, minor))});
 }
+// A pipe's bend, solid: a torus from the angle `u` on by `turn`, its side in two halves that meet at `v` and opposite.
+inline Solid bend(double major, double minor, double u, double turn, double v) {
+    const Vec3 up{0, 0, 1};
+    const auto out = [](double a) { return Vec3{std::cos(a), std::sin(a), 0}; };
+    const auto on = [&](double a, double b) {
+        return out(a) * (major + minor * std::cos(b)) + up * (minor * std::sin(b));
+    };
+    const auto along = [&](double b) {
+        return std::make_shared<CircleCurve>(Frame::from_axis_ref(up * (minor * std::sin(b)), up, {1, 0, 0}),
+                                             major + minor * std::cos(b));
+    };
+    const auto across = [&](double a) {
+        return std::make_shared<CircleCurve>(Frame::from_axis_ref(out(a) * major, out(a).cross(up), out(a)), minor);
+    };
+    const double u1 = u + turn, w = v + PI;
+    const auto side = [&](double b0, double b1) {
+        return face(
+            std::make_shared<TorusSurface>(Frame::from_axis_ref({0, 0, 0}, up, {1, 0, 0}), major, minor),
+            {bound({edge(on(u, b0), on(u1, b0), along(b0)), edge(on(u1, b0), on(u1, b1), across(u1)),
+                    edge(on(u1, b1), on(u, b1), along(b1), false), edge(on(u, b1), on(u, b0), across(u), false)})});
+    };
+    const auto cap = [&](double a, bool first) {
+        const auto s = std::make_shared<PlaneSurface>(
+            Frame::from_axis_ref(out(a) * major, out(a).cross(up) * (first ? 1.0 : -1.0), out(a)));
+        const Vec3 p = on(a, v), q = on(a, w);
+        return face(s, {bound(first ? std::vector{edge(p, q, across(a)), edge(q, p, across(a))}
+                                    : std::vector{edge(p, q, across(a), false), edge(q, p, across(a), false)})});
+    };
+    return one({side(v, w), side(w, v + 2 * PI), cap(u, true), cap(u1, false)});
+}
 inline Solid with_round_cavity(Solid s, const Vec3 &o, double r) {
     s.pieces[0].cavities.push_back(
         {whole(std::make_shared<SphereSurface>(Frame::from_axis_ref(o, {0, 0, 1}, {1, 0, 0}), r), false)});

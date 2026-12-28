@@ -1,5 +1,7 @@
 #include "solid.h"
 
+#include <algorithm>
+#include <cmath>
 #include <map>
 
 #include "../geom/neutral/ngeom_bspline.h"
@@ -106,6 +108,115 @@ Solid moved(const Solid &s, const Vec3 &by) {
             m.move(c);
     }
     return out;
+}
+
+void Box::add(const Vec3 &p) {
+    low = {std::min(low.x, p.x), std::min(low.y, p.y), std::min(low.z, p.z)};
+    high = {std::max(high.x, p.x), std::max(high.y, p.y), std::max(high.z, p.z)};
+}
+void Box::add(const Box &b) {
+    low = {std::min(low.x, b.low.x), std::min(low.y, b.low.y), std::min(low.z, b.low.z)};
+    high = {std::max(high.x, b.high.x), std::max(high.y, b.high.y), std::max(high.z, b.high.z)};
+}
+double Box::size() const {
+    return low.x > high.x ? 0 : (high - low).norm();
+}
+Vec3 Box::middle() const {
+    return (low + high) * 0.5;
+}
+bool Box::apart(const Box &b, double by) const {
+    return b.low.x - high.x > by || b.low.y - high.y > by || b.low.z - high.z > by || low.x - b.high.x > by ||
+           low.y - b.high.y > by || low.z - b.high.z > by;
+}
+
+namespace {
+
+struct Boxer {
+    Box box;
+
+    void endless() {
+        box.add({-Box::FAR, -Box::FAR, -Box::FAR});
+        box.add({Box::FAR, Box::FAR, Box::FAR});
+    }
+    void around(const Vec3 &o, const Vec3 &d) {
+        box.add(o - d);
+        box.add(o + d);
+    }
+    void ellipse(const Frame &f, double a, double b) {
+        around(f.o,
+               {std::hypot(a * f.x.x, b * f.y.x), std::hypot(a * f.x.y, b * f.y.y), std::hypot(a * f.x.z, b * f.y.z)});
+    }
+    void points(const std::vector<Vec3> &p) {
+        for (const Vec3 &q : p)
+            box.add(q);
+    }
+    void curve(const Curve &c) {
+        if (const auto *k = dynamic_cast<const CircleCurve *>(&c))
+            ellipse(k->f, k->r, k->r);
+        else if (const auto *e = dynamic_cast<const EllipseCurve *>(&c))
+            ellipse(e->f, e->a1, e->a2);
+        else if (const auto *p = dynamic_cast<const PolylineCurve *>(&c))
+            points(p->pts);
+        else if (const auto *b = dynamic_cast<const BSplineCurve *>(&c))
+            points(b->ctrl);
+        else if (const auto *t = dynamic_cast<const TrimmedCurve *>(&c)) {
+            if (dynamic_cast<const LineCurve *>(t->basis.get()))
+                points({t->point(0), t->point(1)});
+            else
+                curve(*t->basis);
+        } else if (const auto *all = dynamic_cast<const CompositeCurveN *>(&c))
+            for (const auto &seg : all->segs)
+                curve(*seg.parent);
+        else // a line that nothing ends, a parabola, a hyperbola
+            endless();
+    }
+    void boundary(const FaceSurfaceN &face) {
+        for (const FaceBoundN &b : face.bounds) {
+            points(b.loop->polygon);
+            for (const OrientedEdgeN &e : b.loop->edges) {
+                points({e.start, e.end});
+                if (e.geometry && !dynamic_cast<const LineCurve *>(e.geometry.get()))
+                    curve(*e.geometry);
+            }
+        }
+    }
+    // A cone's face with a seam ends where its edges do; without one its tip may lie in it.
+    static bool has_seam(const FaceSurfaceN &face) {
+        for (const FaceBoundN &b : face.bounds)
+            for (const OrientedEdgeN &e : b.loop->edges)
+                for (const OrientedEdgeN &o : b.loop->edges)
+                    if (&e != &o && (e.start - o.end).norm() == 0 && (e.end - o.start).norm() == 0 &&
+                        (e.start - e.end).norm() > 0)
+                        return true;
+        return false;
+    }
+    void face(const FaceSurfaceN &f) {
+        const Surface *on = f.surface.get();
+        boundary(f);
+        // Every point of a face that is straight in one direction lies between two of its boundary.
+        if (dynamic_cast<const PlaneSurface *>(on) || dynamic_cast<const CylinderSurface *>(on))
+            return;
+        if (const auto *c = dynamic_cast<const ConeSurface *>(on)) {
+            if (!has_seam(f))
+                box.add(c->f.o + c->f.z * (-c->r0 / std::tan(c->semi_angle)));
+        } else if (const auto *s = dynamic_cast<const SphereSurface *>(on))
+            around(s->f.o, {s->r, s->r, s->r});
+        else if (const auto *t = dynamic_cast<const TorusSurface *>(on)) {
+            const auto wide = [&](double n) { return t->R * std::sqrt(std::max(0.0, 1 - n * n)) + t->r; };
+            around(t->f.o, {wide(t->f.z.x), wide(t->f.z.y), wide(t->f.z.z)});
+        } else if (const auto *b = dynamic_cast<const BSplineSurface *>(on))
+            points(b->ctrl);
+        else
+            endless();
+    }
+};
+
+} // namespace
+
+Box box_of(const Solid &s) {
+    Boxer b;
+    for_each_face(s, [&](const auto &f) { b.face(*f); });
+    return b.box;
 }
 
 } // namespace adacpp::kernel

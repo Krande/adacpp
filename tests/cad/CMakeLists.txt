@@ -1,5 +1,5 @@
-# The tests of src/kernel, with the same sources as the native module (test_kernel) and as a target without a CAD
-# kernel (test_kernel_none, which links no OCCT). Driven by tests/cad/run.sh.
+# The tests of src/kernel, with the same sources as the native module (test_*) and as targets without a CAD kernel
+# (test_*_none, which link no OCCT). Driven by tests/cad/run.sh.
 cmake_minimum_required(VERSION 3.20)
 project(adacpp_kernel_tests LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
@@ -40,13 +40,23 @@ target_compile_options(layer PUBLIC -g -Wall ${FLAGS})
 target_link_options(layer PUBLIC ${FLAGS})
 target_link_libraries(layer PUBLIC meshes)
 
-add_executable(test_kernel test_kernel.cpp ${KERNEL_OCCT_SOURCES})
-target_include_directories(
-    test_kernel
-    SYSTEM
-    PRIVATE ${OpenCASCADE_INCLUDE_DIR}
-)
-target_compile_options(test_kernel PRIVATE -Wno-deprecated-declarations)
-target_link_libraries(test_kernel PRIVATE layer TKBO TKShHealing)
-add_executable(test_kernel_none test_kernel.cpp ${KERNEL_NONE_SOURCES})
-target_link_libraries(test_kernel_none PRIVATE layer)
+# exact_kernel() is what the one or the other registers
+add_library(with_occt STATIC ${KERNEL_OCCT_SOURCES})
+target_include_directories(with_occt SYSTEM PRIVATE ${OpenCASCADE_INCLUDE_DIR})
+target_compile_options(with_occt PRIVATE -Wno-deprecated-declarations)
+target_link_libraries(with_occt PUBLIC layer TKBO TKShHealing)
+add_library(with_none STATIC ${KERNEL_NONE_SOURCES})
+target_link_libraries(with_none PUBLIC layer)
+
+foreach(test test_kernel test_series)
+    add_executable(${test} ${test}.cpp)
+    target_link_libraries(${test} PRIVATE with_occt)
+    add_executable(${test}_none ${test}.cpp)
+    target_link_libraries(${test}_none PRIVATE with_none)
+endforeach()
+foreach(test test_kernel test_kernel_none) # the file readers find their neighbours by name only
+    target_include_directories(
+        ${test}
+        PRIVATE ${ADACPP_ROOT}/src/geom/neutral ${ADACPP_ROOT}/src/cadit/step
+    )
+endforeach()
