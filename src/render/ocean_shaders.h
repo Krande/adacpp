@@ -156,8 +156,12 @@ fn donelanBanner(theta: f32, w: f32, wp: f32) -> f32 {
     let eps = -0.4 + 0.8393 * exp(-0.567 * log(ratio * ratio));
     beta = pow(10.0, eps);
   }
-  let sh = 1.0 / cosh(clamp(beta * theta, -20.0, 20.0));
-  return beta / (2.0 * tanh(beta * PI)) * sh * sh;
+  // sech and tanh, from exp(): what DXC makes of cosh() and tanh() comes out wrong on Windows' software adapter (a tanh
+  // of 1.9), and wgpu takes DXC wherever it finds one on the PATH.
+  let e = exp(clamp(beta * theta, -20.0, 20.0));
+  let sech = 2.0 / (e + 1.0 / e);
+  let th = 1.0 - 2.0 / (exp(2.0 * beta * PI) + 1.0);
+  return beta / (2.0 * th) * sech * sech;
 }
 fn cosSpread(theta: f32, s: f32) -> f32 {
   let q = sqrt(s + 0.25) / (2.0 * sqrt(PI));
@@ -654,7 +658,8 @@ struct VSOut {
 
 // `at`: a direction, and how far out along it (0..1, then on to 2 at the horizon; ocean_gpu.cpp's grid_mesh()).
 @vertex fn vs(@location(0) at: vec3<f32>) -> VSOut {
-  let r = U.grid.x * sinh(U.grid.y * min(at.z, 1.0)) * pow(U.sun.w, max(at.z - 1.0, 0.0));
+  let e = exp(U.grid.y * min(at.z, 1.0));
+  let r = U.grid.x * 0.5 * (e - 1.0 / e) * pow(U.sun.w, max(at.z - 1.0, 0.0)); // H sinh(k u); see donelanBanner()
   let xy = at.xy * r + U.center.xy;
   var disp = surface_disp(xy, grid_cell(xy));
   let free = disp.y;
