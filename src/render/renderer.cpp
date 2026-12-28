@@ -4635,7 +4635,7 @@ struct Renderer::Impl {
             m[15] = 1.0f;
             return m;
         };
-        const float sides[s.kLeans][2] = {{lean, 0}, {-lean, 0}, {0, lean}, {0, -lean}};
+        const float sides[][2] = {{lean, 0}, {-lean, 0}, {0, lean}, {0, -lean}};
         for (uint32_t k = 0; k < s.kLeans; ++k) {
             if (!s.frame_bufs[k])
                 s.frame_bufs[k] = make_buffer(kPresentationFrameBytes,
