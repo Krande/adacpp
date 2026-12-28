@@ -165,6 +165,41 @@ inline bool valid_bspline_weights(const std::vector<double> &weights, size_t n) 
     return true;
 }
 
+// STEP has six types of B-spline that leave their knots to the reader, as the type says what they are.
+enum class ImpliedKnots { Uniform, QuasiUniform, Bezier };
+
+struct KnotList {
+    std::vector<double> knots;
+    std::vector<long> mults; // one a knot
+};
+
+// The knots of one direction with `n` control points of `degree`, as ISO 10303-42 describes the types. The
+// spacing is always 1:
+// - uniform: every knot once, from -degree on, so that the domain starts at 0. It isn't clamped: the ends of
+//   the curve aren't its first and last control points;
+// - quasi-uniform: from 0 on, once inside and degree + 1 times at both ends;
+// - Bezier: as quasi-uniform, but `degree` times inside: one Bezier segment a span, which share their ends.
+// Empty when there are none: fewer than degree + 1 control points, or a number of them that doesn't make whole
+// Bezier segments. An empty list is one valid_bspline_direction() refuses. As the degree is below n, the lists
+// are never longer than 2 n.
+inline KnotList implied_knots(ImpliedKnots kind, long degree, size_t n) {
+    KnotList k;
+    if (degree < 1 || (unsigned long long) degree >= n)
+        return k;
+    const size_t d = (size_t) degree;
+    if (kind == ImpliedKnots::Bezier && (n - 1) % d != 0)
+        return k;
+    const bool uniform = kind == ImpliedKnots::Uniform;
+    const size_t count = uniform ? n + d + 1 : (kind == ImpliedKnots::Bezier ? (n - 1) / d : n - d) + 1;
+    k.knots.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+        k.knots.push_back((double) i - (uniform ? (double) d : 0.0));
+    k.mults.assign(count, kind == ImpliedKnots::Bezier ? degree : 1);
+    if (!uniform)
+        k.mults.front() = k.mults.back() = degree + 1;
+    return k;
+}
+
 struct BSplineCurve : Curve {
     int degree = 1;
     std::vector<Vec3> ctrl;
