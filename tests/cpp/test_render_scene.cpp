@@ -11,7 +11,8 @@
 //                             backend than the one asked for
 //   ADACPP_TEST_COST_FRAMES   a number, 2000 say: test_cost also times that many frames in each state, and prints how
 //                             they spread and what the slow ones did; and how long a start takes
-//                             (Linux and Windows)
+//                             (Linux and Windows). Then test_cost_scenes times the scenes of render_cost_scenes.h
+//   ADACPP_TEST_ONLY_SCENES   all, or a part of a name (hidden, say): only run test_cost_scenes, with those scenes
 //   ADACPP_TEST_ONLY_STARTS   1: only time starts, as the long measurement does, after a check that processes are
 //                             started, read and ended as they should be. That check needs no adapter; without one the
 //                             rest is skipped and, unless ADACPP_TEST_REQUIRE_GPU is set, nothing has failed
@@ -45,7 +46,9 @@
 #include "glb_effects.h"
 #include "glb_scene.h"
 #include "native_device.h"
+#include "render_cost_scenes.h"
 #include "renderer.h"
+#include "wgpu_work.h"
 
 #ifdef __linux__
 #include <dlfcn.h> // the calls counted by the long measurement of a frame
@@ -1721,7 +1724,8 @@ template <typename Take> void print_kind(const char *kind, const std::vector<Fra
     std::printf("\n");
 }
 
-void print_frames(const char *state, const char *how, const std::vector<FrameCost> &frames) {
+// The lines on how the frames' times spread. Returns their median.
+double print_spread(const char *state, const char *how, const std::vector<FrameCost> &frames) {
     auto ms = [](const FrameCost &f) { return f.ms; };
     auto any = [](const FrameCost &) { return true; };
     const double median = quantile(frames, 0.5, ms, any);
@@ -1746,6 +1750,12 @@ void print_frames(const char *state, const char *how, const std::vector<FrameCos
                                                     frames.begin() + std::ptrdiff_t(frames.size() * (t + 1) / 10)),
                              0.5, ms, any));
     std::printf("\n");
+    return median;
+}
+
+void print_frames(const char *state, const char *how, const std::vector<FrameCost> &frames) {
+    const double median = print_spread(state, how, frames);
+    auto slow = [&](const FrameCost &f) { return f.ms > 1.5 * median; };
     print_kind("typical", frames, [&](const FrameCost &f) { return !slow(f); });
     print_kind("slow", frames, slow);
 }
@@ -1931,12 +1941,7 @@ template <typename R> void measure_states(R &r, CostScene &scene, int frames, bo
     }
 }
 
-void measure_cost(NativeDevice &dev, Stage &s, const Bytes &glb, const GlbOptions &options, int frames) {
-    CostScene scene{dev.device(), nullptr, &dev, s.target.view()};
-    s.draw();
-    measure_states(s.r, scene, frames, false);
-
-    // Once more with the passes timed, which costs time itself: on a device of its own, as `dev` has no timestamps.
+WGPUBackendType backend_of(const NativeDevice &dev) {
     WGPUBackendType backend = WGPUBackendType_Undefined;
     const std::string &name = dev.info().backend;
     for (const auto &[text, type] :
@@ -1945,7 +1950,16 @@ void measure_cost(NativeDevice &dev, Stage &s, const Bytes &glb, const GlbOption
           std::pair{"gles", WGPUBackendType_OpenGLES}})
         if (name == text)
             backend = type;
-    const TimedDevice timed(backend);
+    return backend;
+}
+
+void measure_cost(NativeDevice &dev, Stage &s, const Bytes &glb, const GlbOptions &options, int frames) {
+    CostScene scene{dev.device(), nullptr, &dev, s.target.view()};
+    s.draw();
+    measure_states(s.r, scene, frames, false);
+
+    // Once more with the passes timed, which costs time itself: on a device of its own, as `dev` has no timestamps.
+    const TimedDevice timed(backend_of(dev));
     if (!timed.device) {
         std::printf("cost: this adapter does not time passes\n");
         return;
@@ -2701,6 +2715,8 @@ void test_cost(NativeDevice &dev) {
     CHECK(add_ms * 3 < load_ms); // over x10 here
 }
 
+#include "render_cost_timing.h"
+
 // A GLB prepared (prepare_glb_span, on another thread, with no renderer) and then added is the GLB loaded: the
 // same result, drawn and picked the same. Bytes that are not a prepared GLB are refused.
 void test_prepared(NativeDevice &dev) {
@@ -2798,24 +2814,27 @@ void test_section_caps(NativeDevice &dev) {
                                      -1, -1, 1,  1, -1, 1,  1, 1, 1,  -1, 1, 1};
     const std::vector<uint32_t> faces = {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
                                          3, 7, 6, 3, 6, 2, 0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5};
-    {
+    // Switched on and off between frames, which changes the format of the depth target: multisampled, then one
+    // sample a pixel.
+    for (const uint32_t samples : {Renderer::kSampleCount, 1u}) {
         Stage s(dev, -2, 2, -2, 2);
+        s.r.set_sample_count(samples);
         add_shape(s.r, Topology::Triangles, cube, faces, {0.5f, 0.5f, 0.5f, 1}, kUnlit | kClipped | kCapped);
         // Over the cube's left part, below the cut: a green plate, in front of the cap there.
         add_rect(s.r, -1.5f, -1.5f, -0.5f, 1.5f, 0.25f, {0, 1, 0, 1}, kUnlit | kDoubleSided);
         const float plane[4] = {0, 0, -1, 0}; // keeps z < 0
         s.r.set_clip_planes(plane, 1);
-        s.draw();
-        CHECK(s.background(0.5f, 0)); // looking into the cut solid: its inside faces are back faces
-        s.r.set_section_caps(true);
         s.r.set_section_cap_color(1, 0, 0);
-        s.draw();
-        const auto c = s.at(0.5f, 0);
-        CHECK(c[0] > 100 && c[1] < 40 && c[2] < 40); // the cap, lit
-        CHECK(s.shows(-1, 0, 0, 255, 0) && s.background(1.5f, 0));
-        s.r.set_section_caps(false);
-        s.draw();
-        CHECK(s.background(0.5f, 0) && s.shows(-1, 0, 0, 255, 0));
+        for (const bool caps : {false, true, false, true, false}) {
+            s.r.set_section_caps(caps);
+            s.draw();
+            const auto c = s.at(0.5f, 0);
+            if (caps)
+                CHECK(c[0] > 100 && c[1] < 40 && c[2] < 40); // the cap, lit
+            else
+                CHECK(s.background(0.5f, 0)); // looking into the cut solid: its inside faces are back faces
+            CHECK(s.shows(-1, 0, 0, 255, 0) && s.background(1.5f, 0));
+        }
     }
 
     // Geometry-coloured caps (alpha 0): two solids of different colours keep their own colours on the cut,
@@ -4603,6 +4622,11 @@ int main() {
         std::printf("%d checks, %d failed\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (!env_text("ADACPP_TEST_ONLY_SCENES", "").empty()) {
+        run("test_cost_scenes", [&] { test_cost_scenes(*dev, env_int("ADACPP_TEST_COST_FRAMES")); });
+        std::printf("%d checks, %d failed\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     run("test_animation", [&] { test_animation(*dev); });
     run("test_feature_edge_objects", [&] { test_feature_edge_objects(*dev); });
     run("test_offset", [&] { test_offset(*dev); });
@@ -4621,6 +4645,7 @@ int main() {
     run("test_occlusion", [&] { test_occlusion(*dev); });
     run("test_line_culling", [&] { test_line_culling(*dev); });
     run("test_cost", [&] { test_cost(*dev); });
+    run("test_cost_scenes", [&] { test_cost_scenes(*dev, env_int("ADACPP_TEST_COST_FRAMES")); });
     run("test_prepared", [&] { test_prepared(*dev); });
     run("test_section_caps", [&] { test_section_caps(*dev); });
     run("test_glb_caps", [&] { test_glb_caps(*dev); });
