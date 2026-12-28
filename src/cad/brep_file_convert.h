@@ -345,26 +345,85 @@ inline long emit_step_product(adacpp::step_emit::StepBrepEmitter &em, std::strin
 
 constexpr const char *STEP_BREP_REP = "ADVANCED_BREP_SHAPE_REPRESENTATION", *STEP_SHAPE_REP = "SHAPE_REPRESENTATION";
 
+// How a solid is written that has a definition as well as faces.
+struct StepForms {
+    // False: an extrusion as its faces, in which every reader finds a solid. True: as its definition, an
+    // EXTRUDED_AREA_SOLID, if it has no voids and its placement is a rotation and a move.
+    bool native_solids = false;
+    // Its outline is a polygon that stands for a curve in the source: no faces if there is a definition.
+    bool outline_is_approximate = false;
+    std::string why; // out: why the last solid isn't written as exact faces though they were asked for
+};
+
+// The solids of a file that aren't written as exact faces. All of them are in it, so nothing of this is a drop reason.
+struct StepFormCounts {
+    // Those written as their definition, by its entity type: many readers open B-reps only.
+    std::map<std::string, long> not_brep;
+    // Why an extrusion is a definition, has a polygon for an outline, or may not pass as a valid solid, though its
+    // exact faces were asked for.
+    std::map<std::string, long> not_exact;
+
+    void add(const StepFormCounts &o) {
+        for (const auto &[type, n] : o.not_brep)
+            not_brep[type] += n;
+        for (const auto &[why, n] : o.not_exact)
+            not_exact[why] += n;
+    }
+};
+
+// One solid's part of these counts, over all its placements.
+class StepFormOfSolid {
+public:
+    void placed(bool brep, const std::string &why) {
+        defined_ = defined_ || !brep;
+        if (why_.empty())
+            why_ = why;
+    }
+    void count(const adacpp::ngeom::NgeomRoot &root, StepFormCounts &counts) const {
+        if (defined_)
+            ++counts.not_brep[root.extrusion ? "EXTRUDED_AREA_SOLID"
+                              : root.revolve ? "REVOLVED_AREA_SOLID"
+                              : root.sweep   ? "SWEPT_DISK_SOLID"
+                              : root.sphere  ? "CSG_SOLID"
+                                             : "BOOLEAN_RESULT"];
+        if (!why_.empty())
+            ++counts.not_exact[why_];
+    }
+
+private:
+    bool defined_ = false;
+    std::string why_;
+};
+
 // Emit the geometry of one solid (baked by `em`'s transform), named `nm` (SPF text), and return its items: the
 // EXTRUDED_AREA_SOLID, ..., or a MANIFOLD_SOLID_BREP for each separate piece. `rep_kw` receives the kind of
 // representation that holds them. None if nothing can be written: then `buf` is as before and the reason is counted.
-// `extrusion_as_brep`: write the faces of an extrusion, exact if its outlines are polygons, and not its definition.
+// `forms`: which solids to write as their faces, and why some aren't.
 inline std::vector<long> emit_solid_items(adacpp::step_emit::StepBrepEmitter &em, std::string &buf,
                                           const adacpp::ngeom::NgeomRoot &root, const std::string &nm,
-                                          const char *&rep_kw, bool extrusion_as_brep = false) {
+                                          const char *&rep_kw, StepForms &forms) {
     const size_t before = buf.size();
     long solid = 0;
     std::vector<long> solids;
     rep_kw = STEP_BREP_REP;
+    forms.why.clear();
     if (root.extrusion) {
         bool hollow = root.extrusion->profile && root.extrusion->profile->bounds.size() > 1;
-        if (em.tf_rigid() && !hollow &&
-            !extrusion_as_brep) { // a rotation and a move, solid profile -> native EXTRUDED_AREA_SOLID
-            solid = em.emit_extrusion(buf, *root.extrusion, nm);
-            rep_kw = STEP_SHAPE_REP;
-        } else { // scale/shear/mirror or hollow profile -> bake to a B-rep (annular caps for voids)
-            solid = em.emit_extrusion_swept(buf, *root.extrusion, nm);
+        const char *why = forms.outline_is_approximate ? "outline-is-a-polygon" : nullptr;
+        bool define = em.tf_rigid() && !hollow && (forms.native_solids || why);
+        if (!define) {
+            const char *refused = nullptr;
+            solid = em.emit_extrusion_brep(buf, *root.extrusion, nm, refused);
+            define = refused && !solid;
+            why = refused ? refused : why;
         }
+        if (define) {
+            solid = em.emit_extrusion(buf, *root.extrusion, nm);
+            if (em.places_definitions())
+                rep_kw = STEP_SHAPE_REP;
+        }
+        if (why && !forms.native_solids)
+            forms.why = std::string("extrusion:") + why;
     } else if (root.revolve) { // a mirror or an equal scale goes into the definition, else a B-rep
         bool brep = false;
         solid = em.emit_revolve(buf, *root.revolve, nm, &brep);
@@ -404,14 +463,13 @@ inline std::vector<long> emit_solid_items(adacpp::step_emit::StepBrepEmitter &em
 // the solid's SHAPE_REPRESENTATION — the mapped-instance emitter needs it as the CDSR child rep.
 // `solids_out` (optional) receives the ids of the solid geometry items themselves (the EXTRUDED_AREA_SOLID, ...,
 // or a MANIFOLD_SOLID_BREP for each separate piece) — the presentation-colour emitter styles those items.
-// `extrusion_as_brep` as in emit_solid_items. `brep_out` (optional): whether all of them are B-reps.
+// `forms` as in emit_solid_items; `brep_out` (optional): whether all of them are B-reps.
 inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string &buf,
-                            const adacpp::ngeom::NgeomRoot &root, long sid, long *rep_out = nullptr,
-                            std::vector<long> *solids_out = nullptr, bool extrusion_as_brep = false,
-                            bool *brep_out = nullptr) {
+                            const adacpp::ngeom::NgeomRoot &root, long sid, long *rep_out,
+                            std::vector<long> *solids_out, StepForms &forms, bool *brep_out = nullptr) {
     std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : spf::text(root.id);
     const char *rep_kw = nullptr;
-    std::vector<long> solids = emit_solid_items(em, buf, root, nm, rep_kw, extrusion_as_brep);
+    std::vector<long> solids = emit_solid_items(em, buf, root, nm, rep_kw, forms);
     if (brep_out)
         *brep_out = rep_kw == STEP_BREP_REP;
     if (solids.empty())
@@ -725,9 +783,7 @@ void emit_step_assembly_tree(adacpp::step_emit::StepBrepEmitter &em, std::string
     }
 }
 
-struct IfcToStepStats : adacpp::ifc_emit::FileStats {
-    // The solids that are written as their definition, by its entity type: complete, but many readers open B-reps only.
-    std::map<std::string, long> not_brep;
+struct IfcToStepStats : adacpp::ifc_emit::FileStats, StepFormCounts {
     // What the source has and the file hasn't, by entity type. Geometry is not here but in drop_reasons.
     std::map<std::string, long> not_kept;
 
@@ -749,10 +805,11 @@ struct IfcToStepStats : adacpp::ifc_emit::FileStats {
 // Native IFC->STEP (AP242): IfcResolver reads each product's analytic B-rep -> ng::, then the STEP
 // emitter re-writes it (instances baked). Serial (per-product resolve is cheap; the shared
 // IfcRepresentationMap brep is re-resolved per instance = baked). Round-trip with the STEP->IFC writer.
-// An extrusion with straight edges only is written as its faces, which is exact. Any other solid that isn't one of
-// faces already keeps its definition: its outline is a polygon here, but not in the source.
+// An extrusion with straight edges only is written as its faces, which is exact, unless `native_solids` asks for its
+// definition. Any other solid that isn't one of faces already keeps its definition: its outline is a polygon here, but
+// not in the source.
 inline IfcToStepStats write_ifc_to_step_impl(const std::string &in_path, const std::string &out_path, double deflection,
-                                             double angular_deg, long max_solids) {
+                                             double angular_deg, long max_solids, bool native_solids = false) {
     using adacpp::ngeom::NgeomRoot;
     using adacpp::ngeom::Vec3;
     using adacpp::step_emit::StepBrepEmitter;
@@ -797,15 +854,12 @@ inline IfcToStepStats write_ifc_to_step_impl(const std::string &in_path, const s
         ++fs.solids_in;
         prof.solid(root.faces.size());
         size_t ninst = root.transforms.empty() ? 1 : root.transforms.size();
-        bool any = false, skipped = false, defined = false;
+        bool any = false, skipped = false;
+        StepFormOfSolid form;
         const std::array<float, 4> rgba{root.cr, root.cg, root.cb, root.ca};
-        const bool hollow = root.extrusion && root.extrusion->profile && root.extrusion->profile->bounds.size() > 1;
-        const bool straight = root.extrusion && !hollow && source.straight_extrusion(pid);
-        if (straight || hollow) { // the faces take the direction as it is, a definition only where it points
-            Vec3 &d = root.extrusion->direction;
-            if (const double length = d.norm(); length > 0.0 && std::abs(length - 1.0) > 1e-9)
-                d = d * (1.0 / length);
-        }
+        StepForms forms;
+        forms.native_solids = native_solids;
+        forms.outline_is_approximate = root.extrusion && !source.straight_extrusion(pid);
         for (size_t k = 0; k < ninst; ++k) {
             double tf[16];
             const double *tfp = nullptr;
@@ -829,18 +883,14 @@ inline IfcToStepStats write_ifc_to_step_impl(const std::string &in_path, const s
             long rep_id = 0;
             std::vector<long> items;
             bool brep = true;
-            long pd = emit_solid_step(em, buf, root, pid, &rep_id, &items, straight, &brep);
-            if (!pd && straight) { // an outline that bounds no faces, e.g. one that crosses itself
-                em = StepBrepEmitter(nid, tfp, deflection, angular_deg);
-                pd = emit_solid_step(em, buf, root, pid, &rep_id, &items, false, &brep);
-            }
+            long pd = emit_solid_step(em, buf, root, pid, &rep_id, &items, forms, &brep);
             if (pd) {
                 if (root.has_color)
                     for (const long item : items)
                         colours.add(em, buf, rgba, item);
                 nid = em.current_id();
                 any = true;
-                defined = defined || !brep;
+                form.placed(brep, forms.why);
                 leaves.add(pd, rep_id, k < root.instance_paths.size() ? &root.instance_paths[k] : nullptr);
             }
             if (pd || !skipped) { // a skipped solid's reason once, however many placements it has
@@ -850,12 +900,7 @@ inline IfcToStepStats write_ifc_to_step_impl(const std::string &in_path, const s
         }
         if (any)
             ++fs.solids_out;
-        if (defined)
-            ++fs.not_brep[root.extrusion ? "EXTRUDED_AREA_SOLID"
-                          : root.revolve ? "REVOLVED_AREA_SOLID"
-                          : root.sweep   ? "SWEPT_DISK_SOLID"
-                          : root.sphere  ? "CSG_SOLID"
-                                         : "BOOLEAN_RESULT"];
+        form.count(root, fs);
         if (any && root.has_color)
             if (const long n = source.other_colours(r, pid, rgba))
                 fs.not_kept["IFCSTYLEDITEM"] += n;

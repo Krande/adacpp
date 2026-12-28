@@ -159,6 +159,7 @@ import createAdacppBrepWriter from "./adacpp_brep_writer.js";
 const mod = await createAdacppBrepWriter({ locateFile: (p) => `/wasm/${p}` });
 const solids   = mod.stepToIfc("/in.stp", "/out.ifc", "IFC4X3_ADD2", 2.0, 20.0, 0); // > 0 = ok
 const products = mod.ifcToStep("/in.ifc", "/out.stp", 2.0, 20.0, 0);                // > 0 = ok
+// a sixth argument, true, writes extrusions as definitions (EXTRUDED_AREA_SOLID) and not as faces
 ```
 
 FEA load combinations, via `adacpp_fea` -- the same C++ the server's Python module (`adacpp.fea`)

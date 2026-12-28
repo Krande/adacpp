@@ -75,7 +75,7 @@ inline void renumber_into(std::string &out, const std::string &src, long offset,
     }
 }
 
-struct StepToStepStats : adacpp::ifc_emit::FileStats {
+struct StepToStepStats : adacpp::ifc_emit::FileStats, StepFormCounts {
     // What the source has and the file hasn't, by entity type: the number of its records. Geometry of the solids
     // that were read is not here but in drop_reasons.
     std::map<std::string, long> not_kept;
@@ -258,9 +258,11 @@ private:
 // its own coordinates; the products, their links with the placements, and the colours come at the end
 // (StepStructureWriter). A solid that is in no product gets one of its own. ADACPP_STEP_BAKE_INSTANCES=1 writes a
 // solid for each placement instead, in world coordinates, and no assembly.
+// `native_solids`: an extrusion that the source has as a definition stays one; else it is written as its faces.
 // nth=1 = serial. NO parse_cache_ bounding (per-worker clear_geom_cache per solid).
 inline StepToStepStats write_step_file_impl(const std::string &in_path, const std::string &out_path, double deflection,
-                                            double angular_deg, int num_threads, long max_solids) {
+                                            double angular_deg, int num_threads, long max_solids,
+                                            bool native_solids = true) {
     using adacpp::ngeom::NgeomRoot;
     using adacpp::step_emit::StepBrepEmitter;
     StepToStepStats fs;
@@ -315,6 +317,7 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
         std::FILE *fp = nullptr;
         std::string path, buf;
         adacpp::ifc_emit::EmitStats stats;
+        StepFormCounts forms;
         long solids_out = 0;
         long instances_out = 0;
         std::vector<StepStructureWriter::Item> items;
@@ -354,6 +357,7 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
             prof.solid(root.faces.size());
             ++w_solids;
             bool skipped = false;
+            StepFormOfSolid form;
             // Emit the solid under `tf` and shift its ids into a block of the file's. `node`: its product, or -1
             // to write one for it.
             auto emit = [&](const double *tf, int node) {
@@ -361,11 +365,17 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
                 StepBrepEmitter em(K, tf, deflection, angular_deg);
                 std::vector<long> ids;
                 const char *rep_kw = STEP_BREP_REP;
-                if (node < 0)
-                    emit_solid_step(em, sb, root, roots[i], nullptr, &ids);
-                else
-                    ids = emit_solid_items(em, sb, root, spf::text(r.leading_texts<1>(roots[i])[0]), rep_kw);
+                StepForms forms;
+                forms.native_solids = native_solids;
+                bool brep = true;
+                if (node < 0) {
+                    emit_solid_step(em, sb, root, roots[i], nullptr, &ids, forms, &brep);
+                } else {
+                    ids = emit_solid_items(em, sb, root, spf::text(r.leading_texts<1>(roots[i])[0]), rep_kw, forms);
+                    brep = rep_kw == STEP_BREP_REP;
+                }
                 if (!ids.empty()) {
+                    form.placed(brep, forms.why);
                     const long offset = id_counter.fetch_add(em.current_id() - K, std::memory_order_relaxed) - (K + 1);
                     renumber_into(L.buf, sb, offset, K);
                     for (const long id : ids) {
@@ -404,6 +414,7 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
             }
             if (any)
                 ++L.solids_out;
+            form.count(root, L.forms);
             r.clear_geom_cache();
             if (++local % 128 == 0)
                 adacpp::mem_trim();
@@ -441,6 +452,7 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
         fs.solids_out += L.solids_out;
         fs.instances_out += L.instances_out;
         fs.geom.add(L.stats);
+        fs.StepFormCounts::add(L.forms);
         items.insert(items.end(), L.items.begin(), L.items.end());
         styled.insert(styled.end(), L.styled.begin(), L.styled.end());
     }

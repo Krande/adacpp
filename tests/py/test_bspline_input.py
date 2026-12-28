@@ -7,6 +7,7 @@ the knots, or gigabytes reserved for one multiplicity.
 
 import json
 import pathlib
+import re
 import struct
 import subprocess
 import sys
@@ -14,7 +15,9 @@ import sys
 import numpy as np
 import pytest
 
-pytest.importorskip("adacpp.cad")
+cad = pytest.importorskip("adacpp.cad")
+
+NAMES = {".stp": "step", ".ifc": "ifc"}
 
 CONVERT = """
 import sys
@@ -129,3 +132,15 @@ def test_damaged_patch_leaves_the_other_solid(tmp_path, suffix, u):
     written, points = convert(tmp_path, suffix, u)
     assert written == 1
     np.testing.assert_allclose([points.min(axis=0), points.max(axis=0)], [[5, 0, 0], [6, 1, 0]], atol=1e-6)
+
+
+@pytest.mark.parametrize("mults", ["(4,3)", "(4,6)"])
+@pytest.mark.parametrize("source, target", [(".stp", ".stp"), (".stp", ".ifc"), (".ifc", ".stp")])
+def test_a_patch_is_written_with_its_whole_knots(tmp_path, source, target, mults):
+    """Without its last knot, or with some more, it is read as the whole one is; other readers count the knots."""
+    given, out = tmp_path / f"given{source}", tmp_path / f"written{target}"
+    write_model(given, ("3", mults, "(0.,1.)"))
+    convert_file = getattr(cad, f"stream_{NAMES[source]}_to_{NAMES[target]}")
+    convert_file(str(given), str(out))
+    (patch,) = re.findall(r"B_?SPLINE_?SURFACE_?WITH_?KNOTS\(.*\)", out.read_text().upper())
+    assert "(4,4),(4,4),(0.,1.),(0.,1.)" in patch

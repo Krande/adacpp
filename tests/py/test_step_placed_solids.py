@@ -5,7 +5,7 @@ boolean's operand, a mirrored placement was written as a half turn, and the axis
 written as a DIRECTION where the format has a VECTOR, which the reader took for +Z.
 
 Everything is measured on what is read back: by OCC where it reads the entity, else by the native reader. OCC
-transfers no EXTRUDED_AREA_SOLID, REVOLVED_AREA_SOLID or BOOLEAN_RESULT.
+transfers no REVOLVED_AREA_SOLID or BOOLEAN_RESULT.
 """
 
 import math

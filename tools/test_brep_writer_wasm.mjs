@@ -64,6 +64,15 @@ check("definitions are told in one line",
           notes[0].includes("1 BOOLEAN_RESULT, 1 EXTRUDED_AREA_SOLID, 1 REVOLVED_AREA_SOLID"),
       told.join("\n"));
 
+// the same with definitions for extrusions: the sixth argument
+M.FS.writeFile("/in", fixture("forms.ifc"));
+const n = M.ifcToStep("/in", "/out", 2.0, 20.0, 0, true);
+const native = Buffer.from(M.FS.readFile("/out")).toString("latin1");
+const definitions = (text) => (text.match(/=EXTRUDED_AREA_SOLID\(/g) ?? []).length;
+check("native solids are asked for",
+      n === 10 && definitions(native) > definitions(fixture("forms.step").toString("latin1")),
+      `${n} solids, ${definitions(native)} definitions`);
+
 if (failures) {
     console.error(`${failures} failure(s)`);
     process.exit(1);

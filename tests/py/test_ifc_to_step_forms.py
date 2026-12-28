@@ -2,7 +2,7 @@
 
 A solid's colour was read and not written, and an extrusion was written as an EXTRUDED_AREA_SOLID, in which OCC finds
 no solid, while the counts said that all solids were there. Now one with straight edges only is written as its faces;
-what still is a definition is counted in `not_brep`, as its outline is known as a polygon only.
+what still is a definition is counted in `not_brep`, as its outline is known as a polygon only (`not_exact`).
 
 The files are made here, and measured with OCC. The two in tests/fixtures/brep_writer are also converted by the browser's
 module, which has to write the same (tools/test_brep_writer_wasm.mjs).
@@ -16,7 +16,8 @@ import re
 
 import numpy as np
 import pytest
-from test_ifc_scaled_items import HEAD, Ifc
+from test_ifc_scaled_items import HEAD, Ifc, convert
+from test_ifc_scaled_items import volume as mesh_volume
 from test_step_to_step_structure import by_occt
 
 from adacpp import cad
@@ -240,7 +241,10 @@ def test_the_direction_of_an_extrusion_has_no_length(section, along, tmp_path):
     _, out = written(m, tmp_path)
     ((n, volume, _, _),) = solids(out)
     height = DEPTH * along[2] / np.linalg.norm(along)
-    assert (n, volume) == (1, pytest.approx((area(outline) - (area(hole) if hole else 0)) * height, rel=1e-6))
+    expected = (area(outline) - (area(hole) if hole else 0)) * height
+    assert (n, volume) == (1, pytest.approx(expected, rel=1e-6))
+    for fmt in ("glb", "stl"):
+        assert mesh_volume(convert(str(tmp_path / "in.ifc"), tmp_path, fmt)) == pytest.approx(expected, rel=1e-5)
 
 
 STRAIGHT_CURVES = {
@@ -325,6 +329,7 @@ def arc(m):
     return m.add(f"IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,{line})")
 
 
+POLYGON = "extrusion:outline-is-a-polygon"
 DEFINITIONS = {
     "round bar": ("EXTRUDED_AREA_SOLID", lambda m: m.extrusion(m.profile("CIRCLE", 0.5))),
     "cylinder": ("EXTRUDED_AREA_SOLID", lambda m: m.add(f"IFCRIGHTCIRCULARCYLINDER(#2,{m.size(2, 0.5)})")),
@@ -356,6 +361,7 @@ def test_a_definition_is_counted(name, tmp_path):
     stats, out = written(m, tmp_path)
     brep = name == "bent bar"  # the reader gives a polygon for its section, and that is written as faces
     assert stats["not_brep"] == ({} if brep else {kind: 1})
+    assert stats["not_exact"] == ({POLYGON: 1} if kind == "EXTRUDED_AREA_SOLID" else {})
     assert (kind in out.read_text()) == (not brep)
     assert (records(out, "COLOUR_RGB"), records(out, "STYLED_ITEM")) == (1, 1)
 
@@ -365,6 +371,26 @@ def test_an_outline_that_bounds_nothing_keeps_its_definition(tmp_path):
     m.part("part", m.extrusion(m.polygon([(0, 0), (1, 0), (2, 0)])))
     stats, out = written(m, tmp_path)
     assert stats["not_brep"] == {"EXTRUDED_AREA_SOLID": 1} and records(out, "EXTRUDED_AREA_SOLID") == 1
+    assert stats["not_exact"] == {"extrusion:degenerate-profile": 1}
+
+
+def test_a_hollow_section_with_a_polygon_for_a_circle_is_counted(tmp_path):
+    m = Model()
+    m.part("tube", m.extrusion(m.profile("CIRCLEHOLLOW", 0.5, 0.1)))
+    m.part("box", SECTIONS["hollow"][0](m), at=PLACED)
+    stats, out = written(m, tmp_path)
+    assert (stats["not_brep"], stats["not_exact"]) == ({}, {POLYGON: 1})
+    assert [n for n, *_ in solids(out)] == [1, 1]
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_native_solids(native, tmp_path):
+    m = Model()
+    m.part("part", SECTIONS["L"][0](m))
+    out = tmp_path / "out.stp"
+    stats = cad.stream_ifc_to_step(str(m.write(tmp_path / "in.ifc")), str(out), native_solids=native)
+    assert (stats["not_brep"], stats["not_exact"]) == ({"EXTRUDED_AREA_SOLID": 1} if native else {}, {})
+    assert records(out, "EXTRUDED_AREA_SOLID") == native
 
 
 # -- names -------------------------------------------------------------------------------------------------------

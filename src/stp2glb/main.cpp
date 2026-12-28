@@ -74,6 +74,7 @@ int main(int argc, char *argv[]) {
     double model_scale = 0.0;               // >0 => adaptive per-surface density (GLB paths)
     std::string spill_dir;                  // per-lane GLB spill dir; empty => private auto-removed mkdtemp
     std::string schema = "IFC4X3_ADD2";     // target IFC schema (STEP->IFC)
+    bool native_solids = false;             // IFC->STEP: definitions of extrusions, not their faces
     long max_solids = 0;                    // cap on solids/products emitted for STEP<->IFC (0 = no cap)
     std::vector<std::string> include_guids; // IFC->GLB subset: GlobalIds to stream; empty => every product
 
@@ -116,6 +117,8 @@ int main(int argc, char *argv[]) {
                    "matches nothing fails the run rather than writing an empty GLB.");
     app.add_option("--max-solids", max_solids, "Cap on solids/products emitted for STEP<->IFC (0 = no cap)")
         ->default_val(0);
+    app.add_flag("--native-solids", native_solids,
+                 "IFC->STEP: write an extrusion as its definition (EXTRUDED_AREA_SOLID), not as its faces");
     app.add_flag("--quiet", quiet, "Suppress the param echo + progress; keep errors and the final result line");
 
     CLI11_PARSE(app, argc, argv);
@@ -180,10 +183,11 @@ int main(int argc, char *argv[]) {
             count = fs.solids_out;
         } else { // IFC -> STEP
             brep = true;
-            adacpp::ifc_emit::FileStats fs =
-                adacpp::brep_convert::write_ifc_to_step_impl(input, output, deflection, angular_deg, max_solids);
+            const adacpp::brep_convert::IfcToStepStats fs = adacpp::brep_convert::write_ifc_to_step_impl(
+                input, output, deflection, angular_deg, max_solids, native_solids);
             count = fs.solids_out;
             skipped = fs.products_skipped;
+            fs.report_not_brep();
         }
     } catch (const std::exception &ex) {
         std::cerr << "Error: " << ex.what() << "\n";
