@@ -2173,35 +2173,38 @@ const ASIDE: i32 = 3; // a hit is the hardest of so many looks before and after 
 }
 )WGSL";
 
-// How far up the steel is wet: for each part of the model (what stands, and each floating structure, in the array's
-// layers) a map over its own square of the sea with, in metres from the still water's level and as the part itself
-// sees it, how high the water has just been (r: a film still runs off up to there), how high in the last minute
-// (g: damp) and what is under water now for sure (b: the small waves are not in it). All of it is worked out anew from
-// the waves of the CPU's table, at moments of the past that stay the same from frame to frame: nothing is kept.
+// How wet the steel is: for each part of the model (what stands, and each floating structure) a map over its own square
+// of the sea and up through the waves' reach, in `LEVELS` levels as the part itself sees them, one part's after the
+// other's. Each place has how long ago the water was last there, as what comes of it: r the film that runs off (1 when
+// it has just left .. 0), g how damp it still is (1 .. 0 when WINDOW seconds are over), b whether it is under water now
+// for sure (the small waves are not in it), a the first moments, when white water streams off. All of it is worked out
+// anew from the waves of the CPU's table, at whole seconds of the past and with the waves' own curve between them:
+// nothing is kept, and a wet edge does not jump from one moment to the next.
 inline constexpr const char *kOceanWetWGSL = R"WGSL(
 const WAVES: u32 = {{WAVES}}u;
-const FILM: u32 = {{FILM}}u;       // samples: the present, then the film's
-const SAMPLES: u32 = {{SAMPLES}}u; // and then the damp's
+const SAMPLES: u32 = {{SAMPLES}}u; // the present, then whole seconds back from it
+const LEVELS: u32 = {{LEVELS}}u;
+const WINDOW: f32 = {{WINDOW}};
 struct Wave {
   k: vec2<f32>,
   amp: f32,
-  now: f32,      // phase at present, at the first sample of the film and at the first of the damp
-  film: f32,
-  damp: f32,
-  film_turn: vec2<f32>, // exp(i angle) from one sample to the one before it
-  damp_turn: vec2<f32>,
-  pad: vec2<f32>,
+  omega: f32,
+  now: f32,          // its phase at present, and at the first whole second before
+  first: f32,
+  turn: vec2<f32>,   // exp(i omega 1 s)
 };
 struct WetU {
-  info: vec4<f32>,                         // x: waves in use, y: how far spray and run-up reach over the water (m)
+  info: vec4<f32>,                         // x: waves in use, y: how far spray and run-up reach over the water (m),
+                                           // z: significant wave height, w: seconds since the first whole one
   line: vec4<f32>,                         // where lineTex lies: min xy, 1 / size, how much of it there is
+  span: vec4<f32>,                         // the lowest level and the highest, from the still water (m)
   boxes: array<vec4<f32>, 4>,              // min xy, size xy; no size: there is no such part
-  drops: array<vec4<f32>, SAMPLES>,        // how much the film (x) and the damp (y) have sunk since the sample
   planes: array<vec4<f32>, 4u * SAMPLES>,  // the part's own lift (x) and slopes (yz) at the sample
+  rates: array<vec4<f32>, 4u * SAMPLES>,   // and how fast they change (1/s)
   waves: array<Wave, WAVES>,
 };
 @group(0) @binding(0) var<storage, read> W: WetU;
-@group(0) @binding(1) var wetOut: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(1) var wetOut: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(2) var lineTex: texture_2d<f32>; // kOceanWaterlineWGSL
 
 // As pile_at() of kOceanCommonWGSL, but between the texels it takes the nearest.
@@ -2216,41 +2219,90 @@ fn turned(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
   return vec2<f32>(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
 
+// The water's height between two samples, u = 0 at the older one, from the heights (x) and how fast they rise (y).
+struct Curve { h: f32, rise: f32, b: f32, c: f32 };
+fn curve(older: vec2<f32>, newer: vec2<f32>, seconds: f32) -> Curve {
+  let d = newer.x - older.x;
+  let r = vec2<f32>(older.y, newer.y) * seconds;
+  return Curve(older.x, r.x, 3.0 * d - 2.0 * r.x - r.y, r.x + r.y - 2.0 * d);
+}
+fn on(c: Curve, u: f32) -> f32 {
+  return c.h + u * (c.rise + u * (c.b + u * c.c));
+}
+
+// What is left `age` seconds after the water was there: the film, how damp it is, the white water.
+fn leaves(age: f32) -> vec3<f32> {
+  let left = clamp(1.0 - age / WINDOW, 0.0, 1.0);
+  return vec3<f32>(exp(-age / 5.0) * smoothstep(0.0, 0.3, left), left * sqrt(left), exp(-age / 1.2));
+}
+
 @compute @workgroup_size(8, 8)
 fn wet(@builtin(global_invocation_id) id: vec3<u32>) {
   let box = W.boxes[id.z];
   if (box.z <= 0.0) { return; }
-  let p = box.xy + (vec2<f32>(id.xy) + 0.5) / vec2<f32>(textureDimensions(wetOut)) * box.zw;
-  var height: array<f32, SAMPLES>;
+  let p = box.xy + (vec2<f32>(id.xy) + 0.5) / vec2<f32>(textureDimensions(wetOut).xy) * box.zw;
+  var water: array<vec2<f32>, SAMPLES>; // height and how fast it rises
   for (var i = 0u; i < u32(W.info.x); i++) {
     let w = W.waves[i];
     let at = dot(w.k, p);
-    height[0] += w.amp * cos(at + w.now);
-    var c = w.amp * vec2<f32>(cos(at + w.film), sin(at + w.film));
-    for (var s = 1u; s < FILM; s++) {
-      height[s] += c.x;
-      c = turned(c, w.film_turn);
-    }
-    c = w.amp * vec2<f32>(cos(at + w.damp), sin(at + w.damp));
-    for (var s = FILM; s < SAMPLES; s++) {
-      height[s] += c.x;
-      c = turned(c, w.damp_turn);
+    water[0] += w.amp * vec2<f32>(cos(at + w.now), w.omega * sin(at + w.now));
+    var c = w.amp * vec2<f32>(cos(at + w.first), sin(at + w.first));
+    for (var s = 1u; s < SAMPLES; s++) {
+      water[s] += vec2<f32>(c.x, w.omega * c.y);
+      c = turned(c, w.turn);
     }
   }
-  var film = -1000.0;
-  var damp = -1000.0;
-  var now = 0.0;
   let pile = pile_at(p);
   for (var s = 0u; s < SAMPLES; s++) {
-    let c = height[s] + 0.3 * W.info.z;
-    height[s] += pile * 0.5 * (c + sqrt(c * c + 0.02 * W.info.z * W.info.z));
+    let c = water[s].x + 0.3 * W.info.z;
+    let root = sqrt(c * c + 0.02 * W.info.z * W.info.z);
     let plane = W.planes[id.z * SAMPLES + s];
-    let h = height[s] - plane.x - dot(plane.yz, p);
-    if (s == 0u) { now = h; }
-    if (s < FILM) { film = max(film, h - W.drops[s].x); }
-    damp = max(damp, h - W.drops[s].y);
+    let rate = W.rates[id.z * SAMPLES + s];
+    water[s] = vec2<f32>(water[s].x + pile * 0.5 * (c + root) - plane.x - dot(plane.yz, p),
+                         water[s].y * (1.0 + pile * 0.5 * (1.0 + c / max(root, 1e-4))) - rate.x - dot(rate.yz, p));
   }
-  textureStore(wetOut, vec2<i32>(id.xy), i32(id.z), vec4<f32>(film + W.info.y, damp + 1.5 * W.info.y, now - 0.3 * W.info.z, 1.0));
+
+  // Back in time and up: the last time the water was at a level is not after the last time it was at a lower one.
+  let step = (W.span.y - W.span.x) / f32(LEVELS);
+  let ragged = 2.5 * step; // no wave ends in a line: this far above its top the steel is wet in part
+  var left: array<vec3<f32>, LEVELS>;
+  var level = 0u;
+  for (var s = 0u; s + 1u < SAMPLES && level < LEVELS; s++) {
+    let seconds = select(1.0, W.info.w, s == 0u);
+    let since = select(W.info.w + f32(s) - 1.0, 0.0, s == 0u); // since the newer end
+    let c = curve(water[s + 1u], water[s], seconds);
+    var top = select(1.0, 0.0, water[s + 1u].x > water[s].x); // where it is highest
+    if (water[s + 1u].y > 0.0 && water[s].y < 0.0) {
+      top = clamp(c.rise / max(sqrt(max(c.b * c.b - 3.0 * c.c * c.rise, 0.0)) - c.b, 1e-6), 0.0, 1.0);
+    }
+    let highest = max(on(c, top), water[s].x);
+    while (level < LEVELS) {
+      let z = W.span.x + (f32(level) + 0.5) * step - W.info.y;
+      if (z > highest) { break; }
+      var a = since;
+      if (water[s].x < z) { // it fell past the level after it was highest
+        var lo = top;
+        var hi = 1.0;
+        for (var i = 0; i < 6; i++) {
+          let mid = 0.5 * (lo + hi);
+          if (on(c, mid) >= z) { lo = mid; } else { hi = mid; }
+        }
+        a += (1.0 - 0.5 * (lo + hi)) * seconds;
+      }
+      left[level] = max(left[level], leaves(a));
+      level++;
+    }
+    for (var l = level; l < min(level + 3u, LEVELS); l++) {
+      let z = W.span.x + (f32(l) + 0.5) * step - W.info.y;
+      left[l] = max(left[l], leaves(since + (1.0 - top) * seconds) * (1.0 - smoothstep(0.0, ragged, z - highest)));
+    }
+  }
+
+  for (var l = 0u; l < LEVELS; l++) {
+    let z = W.span.x + (f32(l) + 0.5) * step;
+    let under = smoothstep(0.0, 1.0, water[0].x - 0.3 * W.info.z - z);
+    textureStore(wetOut, vec3<u32>(id.xy, id.z * LEVELS + l), vec4<f32>(left[l].xy, under, left[l].z));
+  }
 }
 )WGSL";
 

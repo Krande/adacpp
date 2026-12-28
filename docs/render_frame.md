@@ -29,7 +29,9 @@ flowchart TD
     wet --> fly["adacpp.ocean_spray_fly<br/>the spray in the air"]
     fly --> wshadow["adacpp.ocean_shadow<br/>the model from the sun, for the water"]
   end
-  wshadow --> cast["adacpp.shadow_cast<br/>the model from the sun, for the model: up to three times"]
+  wshadow --> views["adacpp.sky_views<br/>the model from all the sides that light comes from"]
+  views --> sky["adacpp.sky<br/>how much of the sky each place in and around it sees"]
+  sky --> cast["adacpp.shadow_cast<br/>the model from the sun, for the model: up to three times"]
   cast --> mirror["adacpp.ocean_reflection<br/>the model mirrored in the water"]
   mirror --> how{"many triangles?"}
   how -->|"no: culled on the CPU"| main["adacpp.main<br/>the model"]

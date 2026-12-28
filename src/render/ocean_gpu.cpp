@@ -590,16 +590,16 @@ struct Ocean::Impl {
 
     // How wet the steel is (kOceanWetWGSL).
     static constexpr uint32_t kWetWaves = 96;
-    static constexpr double kFilmStep = 0.5, kDampStep = 2.5; // seconds from one sample to the next
     struct WetWave {
-        float kx, ky, amp, now, film, damp, film_turn[2], damp_turn[2], pad[2];
+        float kx, ky, amp, omega, now, first, turn[2];
     };
     struct WetUniform {
         float info[4];
         float line[4];
+        float span[4];
         float boxes[Ocean::kWetParts][4];
-        float drops[OceanWetPart::kSamples][4];
         float planes[Ocean::kWetParts][OceanWetPart::kSamples][4];
+        float rates[Ocean::kWetParts][OceanWetPart::kSamples][4];
         WetWave waves[kWetWaves];
     };
     BufferRef wet_buf;
@@ -765,14 +765,19 @@ struct Ocean::Impl {
     void build_wet() {
         wet_buf = make_buffer(device, sizeof(WetUniform), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
                               "adacpp.ocean_wet_u");
-        wet_tex =
-            make_texture(device, Ocean::kWetSize, Ocean::kWetSize, Ocean::kWetParts, WGPUTextureFormat_RGBA16Float,
-                         WGPUTextureUsage_StorageBinding | WGPUTextureUsage_TextureBinding, "adacpp.ocean_wet");
+        WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        td.label = sv("adacpp.ocean_wet");
+        td.dimension = WGPUTextureDimension_3D;
+        td.size = {Ocean::kWetSize, Ocean::kWetSize, Ocean::kWetParts * Ocean::kWetLevels};
+        td.format = WGPUTextureFormat_RGBA16Float;
+        td.usage = WGPUTextureUsage_StorageBinding | WGPUTextureUsage_TextureBinding;
+        wet_tex.reset(wgpuDeviceCreateTexture(device, &td));
         wet_view.reset(wgpuTextureCreateView(wet_tex.get(), nullptr));
         std::string code = kOceanWetWGSL;
         replace_all(code, "{{WAVES}}", std::to_string(kWetWaves));
-        replace_all(code, "{{FILM}}", std::to_string(OceanWetPart::kFilm));
         replace_all(code, "{{SAMPLES}}", std::to_string(OceanWetPart::kSamples));
+        replace_all(code, "{{LEVELS}}", std::to_string(Ocean::kWetLevels));
+        replace_all(code, "{{WINDOW}}", std::to_string(OceanWetPart::kSamples - 2) + ".0");
         ShaderModuleRef shader = make_shader(device, code, "adacpp.ocean_wet_shader");
         WGPUComputePipelineDescriptor pd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
         pd.label = sv("adacpp.ocean_wet_pipeline");
@@ -787,6 +792,11 @@ struct Ocean::Impl {
             "adacpp.ocean_wet");
     }
 
+    // As far as a floating structure's own motion and the water that piles up against it take them.
+    std::array<float, 2> wet_span() const {
+        return {-1.0f * wave_height() - 0.5f, 1.7f * wave_height() + 1.0f};
+    }
+
     void write_wet(double time, const std::array<OceanWetPart, Ocean::kWetParts> &parts) {
         WetUniform u{};
         const auto times = Ocean::wet_times(time);
@@ -797,29 +807,23 @@ struct Ocean::Impl {
             const auto phase = [&](double t) {
                 return float(std::remainder(w.phase - w.omega * t, 2.0 * 3.14159265358979));
             };
-            const float film = float(w.omega * kFilmStep), damp = float(w.omega * kDampStep);
-            u.waves[i] = {w.kx,
-                          w.ky,
-                          w.amp,
-                          phase(time),
-                          phase(times[1]),
-                          phase(times[OceanWetPart::kFilm]),
-                          {std::cos(film), std::sin(film)},
-                          {std::cos(damp), std::sin(damp)},
-                          {}};
+            const float omega = float(w.omega);
+            u.waves[i] = {w.kx, w.ky, w.amp, omega, phase(time), phase(times[1]), {std::cos(omega), std::sin(omega)}};
             energy += 0.5 * double(w.amp) * w.amp;
         }
         u.info[0] = float(count);
         u.info[1] = float(0.3 * std::sqrt(energy)); // of the significant wave height, some 8 %
         u.info[2] = wave_height();
+        u.info[3] = float(time - times[1]);
+        const auto span = wet_span();
+        std::copy(span.begin(), span.end(), u.span);
         const auto on_water = line.place(std::min(wash(), 1.0f));
         std::copy(on_water.begin(), on_water.end(), u.line);
         for (uint32_t s = 0; s < OceanWetPart::kSamples; ++s) {
-            const float age = float(time - times[s]);
-            u.drops[s][0] = 0.2f * age + 0.05f * age * age;
-            u.drops[s][1] = 0.012f * age + 0.0006f * age * age;
-            for (uint32_t p = 0; p < Ocean::kWetParts; ++p)
+            for (uint32_t p = 0; p < Ocean::kWetParts; ++p) {
                 std::copy(parts[p].planes[s].begin(), parts[p].planes[s].end(), u.planes[p][s]);
+                std::copy(parts[p].rates[s].begin(), parts[p].rates[s].end(), u.rates[p][s]);
+            }
         }
         for (uint32_t p = 0; p < Ocean::kWetParts; ++p)
             std::copy(parts[p].box.begin(), parts[p].box.end(), u.boxes[p]);
@@ -1451,16 +1455,18 @@ WGPUTextureView Ocean::waterline_target() const {
     return impl_->line.depth_view.get();
 }
 
-// The present, the last 8 s and the last minute. All but the first are whole multiples of their step, and so the same
-// moments from frame to frame: the height of a wave that has passed does not pulse with the frames.
+// The present, and whole seconds before it, which are the same moments from frame to frame: what a wave has left does
+// not pulse with the frames.
 std::array<double, OceanWetPart::kSamples> Ocean::wet_times(double time) {
     std::array<double, OceanWetPart::kSamples> t{};
     t[0] = time;
-    for (uint32_t s = 1; s < OceanWetPart::kFilm; ++s)
-        t[s] = (std::floor(time / Impl::kFilmStep) - (s - 1.0)) * Impl::kFilmStep;
-    for (uint32_t s = OceanWetPart::kFilm; s < OceanWetPart::kSamples; ++s)
-        t[s] = (std::floor(time / Impl::kDampStep) - (s - double(OceanWetPart::kFilm))) * Impl::kDampStep;
+    for (uint32_t s = 1; s < OceanWetPart::kSamples; ++s)
+        t[s] = std::floor(time) - (s - 1.0);
     return t;
+}
+
+std::array<float, 2> Ocean::wet_span() const {
+    return impl_->wet_span();
 }
 
 void Ocean::encode_wet(WGPUCommandEncoder enc, double time, const std::array<OceanWetPart, kWetParts> &parts) {

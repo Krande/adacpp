@@ -3724,11 +3724,11 @@ void test_weathering_detail(NativeDevice &dev) {
     ap.orange_peel_strength = 0.0f; // a separate fine normal perturbation (see test_orange_peel); isolated here
     s.r.set_appearance(ap);
     s.draw();
-    // x = 2.6*1 = 2.6 (exactly on a seam gridline), y = 1.3 (a cell's own midpoint, farthest from any
-    // seam): the gridline point must read darker than the midpoint one, close up.
-    const auto near_on_seam = s.at(2.6f, 0.0f);
-    const auto near_midpoint = s.at(1.3f, 0.0f);
-    CHECK(near_on_seam[1] < near_midpoint[1] - 3);
+    // y = 1.7875 is on a weld between two rows of plates (2.6 m high, the first border 0.3125 of that below 0), and y =
+    // 1.7 is next to it, in the same dirt: the weld must read darker than what is beside it, close up.
+    const auto near_on_seam = s.at(1.0f, 1.7875f);
+    const auto near_beside = s.at(1.0f, 1.7f);
+    CHECK(near_on_seam[1] < near_beside[1] - 3);
 
     // The SAME world x/y pattern, now ~200 m from the camera: the seam/gridline difference must have
     // faded away (detail_fade -> 0), leaving the two points reading the same, not just "less different".
@@ -3741,9 +3741,9 @@ void test_weathering_detail(NativeDevice &dev) {
     fd.roughness = 0.5f;
     s.r.set_instance(far_plate, fd);
     s.draw();
-    const auto far_on_seam = s.at(2.6f, 0.0f);
-    const auto far_midpoint = s.at(1.3f, 0.0f);
-    CHECK(std::abs(far_on_seam[1] - far_midpoint[1]) <= 2);
+    const auto far_on_seam = s.at(1.0f, 1.7875f);
+    const auto far_beside = s.at(1.0f, 1.7f);
+    CHECK(std::abs(far_on_seam[1] - far_beside[1]) <= 2);
 }
 
 // Painted steel's "orange peel" (effects.h AppearanceDesc::orange_peel_strength, shaders.h's
@@ -3842,13 +3842,11 @@ void test_orange_peel(NativeDevice &dev) {
 // every colour without kVertexColorsSrgb is: sRGB #767a78 is (0.181, 0.195, 0.188) there, not the (0.463, 0.478,
 // 0.471) its hex digits read as, which would be far too light for the term.
 //
-// What the paint does show is the streaks: `weather` is at most 0.15 here and darkens the colour by half of itself. How
-// much of that a point gets hangs on the plate's own phase, a hash of where the plate is, so the test must hold for
-// every value of it: the paint may darken by anything between nothing and that bound, all channels alike. A change of
-// hue is what the rust would bring. The plates stand at several places, for as many phases.
+// What the paint does show is that it is unevenly faded and dirty. How much of that a point gets hangs on where it is,
+// so the test must hold for all of it: the paint may darken by anything between nothing and kDarkest, all channels
+// alike. A change of hue is what the rust would bring. The plates stand at several places.
 void test_weathering_unpainted_steel(NativeDevice &dev) {
-    constexpr float kStreak = 0.15f, kDarkening = 0.5f; // realistic_surface: streak * 0.15, 1 - weather * 0.5
-    constexpr float kDarkest = 1.0f - kStreak * kDarkening;
+    constexpr float kDarkest = 0.65f;
     auto linear = [](int v) {
         const float c = float(v) / 255.0f;
         return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
@@ -3899,8 +3897,8 @@ void test_weathering_unpainted_steel(NativeDevice &dev) {
         CHECK(steel_on[0] - steel_on[2] > steel_off[0] - steel_off[2] + 15);
         CHECK(steel_on[0] > steel_on[2] + 10); // red over blue: a warm cast, not just a darkening
 
-        // The paint: darker by no more than the streaks can make it, and never lighter. One level for the rounding
-        // to 8 bits of each of the two colours, one for the highlight, which the streaks make a little rougher.
+        // The paint: darker by no more than the dirt can make it, and never lighter. One level for the rounding to 8
+        // bits of each of the two colours, one for the highlight, which the dirt makes a little rougher.
         for (int k = 0; k < 3; ++k) {
             CHECK(float(paint_on[k]) >= srgb(linear(paint_off[k]) * kDarkest) - 3.0f);
             CHECK(paint_on[k] <= paint_off[k] + 2);

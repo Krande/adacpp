@@ -51,7 +51,7 @@ constexpr size_t kQuadBytes = 96;               // WGSL `Quad`
 constexpr size_t kCounters = 8;                 // cull counters, see kCullWGSL
 
 // WGSL `Frame` in the presentation mode: 3 x vec4 more, 3 for each floating group, and 5 for the wet steel
-constexpr size_t kPresentationFrameBytes = kFrameBytes + 48 + 48 * Renderer::kMaxFloatingGroups + 80;
+constexpr size_t kPresentationFrameBytes = kFrameBytes + 48 + 48 * Renderer::kMaxFloatingGroups + 80 + 32;
 static_assert(detail::Ocean::kWetParts == Renderer::kMaxFloatingGroups + 1);
 constexpr size_t kMaterialBytes = 32;                 // WGSL `SteelMaterial` (2 x vec4)
 constexpr size_t kMaterialSlots = kMaxSteelMaterials; // no "slot 0 = none" here, see kSegmentMaterial
@@ -1189,7 +1189,8 @@ struct PresentationCache : PipeSet {
     BindGroupLayoutRef shadow_layout; // group 3: the sun shadows
     // vs_shadow reads neither the environment nor the shadows: groups 0 and 1 alone.
     PipelineLayoutRef shadow_cast_pipeline_layout;
-    RenderPipelineRef shadow_cast_pipes[2]; // [1]: cut by the section planes
+    RenderPipelineRef shadow_cast_pipes[2], sky_views_pipes[2]; // [1]: cut by the section planes
+    ComputePipelineRef sky_pipe;
 
     static std::shared_ptr<PresentationCache> acquire(DeviceCache &shared) {
         std::lock_guard<std::mutex> lock(shared.mu);
@@ -1218,9 +1219,9 @@ struct PresentationCache : PipeSet {
         fd.entries = fe;
         frame_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &fd));
 
-        // Group 3: the sun shadows (ShadowU, a depth texture a cascade, a comparison sampler), and the map of how
-        // wet the steel is with its sampler.
-        WGPUBindGroupLayoutEntry se[7];
+        // Group 3: the sun shadows (ShadowU, a depth texture a cascade, a comparison sampler), the map of how wet the
+        // steel is with its sampler, and the one of how much of the sky it sees.
+        WGPUBindGroupLayoutEntry se[8];
         for (auto &e : se)
             e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         se[0].binding = 0;
@@ -1238,13 +1239,15 @@ struct PresentationCache : PipeSet {
         se[5].binding = 5;
         se[5].visibility = WGPUShaderStage_Fragment;
         se[5].texture.sampleType = WGPUTextureSampleType_Float;
-        se[5].texture.viewDimension = WGPUTextureViewDimension_2DArray;
+        se[5].texture.viewDimension = WGPUTextureViewDimension_3D;
         se[6].binding = 6;
         se[6].visibility = WGPUShaderStage_Fragment;
         se[6].sampler.type = WGPUSamplerBindingType_Filtering;
+        se[7] = se[5];
+        se[7].binding = 7;
         WGPUBindGroupLayoutDescriptor shd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
         shd.label = sv("adacpp.shadow_layout");
-        shd.entryCount = 7;
+        shd.entryCount = 8;
         shd.entries = se;
         shadow_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &shd));
 
@@ -1281,7 +1284,15 @@ struct PresentationCache : PipeSet {
     // Not reversed-Z (presentation_shaders.h's own note on why): `LessEqual` against a plain 0 = near, 1 = far depth.
     // `cut`: with a fragment stage, which leaves out what the section planes cut away.
     WGPURenderPipeline get_shadow_cast(bool cut) {
-        RenderPipelineRef &pipe = shadow_cast_pipes[cut ? 1 : 0];
+        return cast_pipeline(shadow_cast_pipes[cut ? 1 : 0], "adacpp.shadow_cast", cut ? "vs_shadow_cut" : "vs_shadow",
+                             cut ? "fs_shadow_cut" : nullptr);
+    }
+    // The same from all the sides of kSkyViewsWGSL at once.
+    WGPURenderPipeline get_sky_views(bool cut) {
+        return cast_pipeline(sky_views_pipes[cut ? 1 : 0], "adacpp.sky_views", "vs_sky", cut ? "fs_sky_cut" : nullptr);
+    }
+    WGPURenderPipeline cast_pipeline(RenderPipelineRef &pipe, const char *label, const char *vertex,
+                                     const char *fragment) {
         std::lock_guard<std::mutex> lock(mu);
         if (pipe)
             return pipe.get();
@@ -1291,10 +1302,10 @@ struct PresentationCache : PipeSet {
         ds.depthCompare = WGPUCompareFunction_LessEqual;
 
         WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        d.label = sv("adacpp.shadow_cast");
+        d.label = sv(label);
         d.layout = shadow_cast_pipeline_layout.get();
         d.vertex.module = shader.get();
-        d.vertex.entryPoint = sv(cut ? "vs_shadow_cut" : "vs_shadow");
+        d.vertex.entryPoint = sv(vertex);
         d.primitive.topology = WGPUPrimitiveTopology_TriangleList;
         d.primitive.frontFace = WGPUFrontFace_CCW;
         d.primitive.cullMode = WGPUCullMode_None;
@@ -1303,10 +1314,31 @@ struct PresentationCache : PipeSet {
         d.multisample.mask = 0xFFFFFFFFu;
         WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
         fs.module = shader.get();
-        fs.entryPoint = sv("fs_shadow_cut");
-        d.fragment = cut ? &fs : nullptr;
+        if (fragment)
+            fs.entryPoint = sv(fragment);
+        d.fragment = fragment ? &fs : nullptr;
         pipe.reset(wgpuDeviceCreateRenderPipeline(device, &d));
         return pipe.get();
+    }
+
+    // How much of the sky is seen from everywhere in and around the model (kSkyVisibilityWGSL).
+    WGPUComputePipeline get_sky() {
+        std::lock_guard<std::mutex> lock(mu);
+        if (sky_pipe)
+            return sky_pipe.get();
+        const std::string source = std::string(kSkyViewsWGSL) + kSkyVisibilityWGSL;
+        WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+        src.code = sv(source);
+        WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+        sd.nextInChain = &src.chain;
+        sd.label = sv("adacpp.sky");
+        const ShaderModuleRef module(wgpuDeviceCreateShaderModule(device, &sd));
+        WGPUComputePipelineDescriptor d = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+        d.label = sv("adacpp.sky");
+        d.compute.module = module.get();
+        d.compute.entryPoint = sv("sky");
+        sky_pipe.reset(wgpuDeviceCreateComputePipeline(device, &d));
+        return sky_pipe.get();
     }
 };
 
@@ -1708,10 +1740,21 @@ struct Renderer::Impl {
         Mat4 water_shadow_vp{};
         std::vector<float> water_shadow_planes; // and the section planes it was cut by
 
+        // How much of the sky each place in and around the model sees (encode_sky), kept from frame to frame.
+        TextureRef sky_views_tex, sky_tex;
+        TextureViewRef sky_views_view, sky_view;
+        std::array<uint32_t, 3> sky_cells{};
+        BufferRef sky_buf, sky_frame_buf, visible_sky_buf;
+        BindGroupRef sky_frame_bind, sky_bind;
+        size_t visible_cap_sky = 0;
+        bool sky_dirty = true;
+        std::vector<float> sky_planes;
+
         // The scene's buffers have been made anew: so must every bind group that holds one.
         void drop_scene_binds() {
             frame_bind_reflect.reset();
             water_shadow_frame_bind.reset();
+            sky_frame_bind.reset();
             for (auto &b : shadow_cast_frame_binds)
                 b.reset();
             for (Slice *s : slices())
@@ -2101,7 +2144,7 @@ struct Renderer::Impl {
     void scene_changed() {
         if (!mode)
             return;
-        mode->water_shadow_dirty = mode->bodies_dirty = true;
+        mode->water_shadow_dirty = mode->sky_dirty = mode->bodies_dirty = true;
         for (Presentation::Slice *s : mode->slices())
             s->dirty = true;
     }
@@ -3640,11 +3683,17 @@ struct Renderer::Impl {
             if (p == 0 || parts[p].box[2] <= 0.0f)
                 continue;
             const auto &response = mode->bodies[p - 1].response;
+            const auto plane = [&](double t) -> std::array<float, 3> {
+                const auto pose = fx::floating_pose(response, t, ocean_desc.motion);
+                return {pose.heave - pose.slope_x * response.center[0] - pose.slope_y * response.center[1],
+                        pose.slope_x, pose.slope_y};
+            };
+            constexpr double kStep = 0.05;
             for (size_t s = 0; s < times.size(); ++s) {
-                const auto pose = fx::floating_pose(response, times[s], ocean_desc.motion);
-                parts[p].planes[s] = {pose.heave - pose.slope_x * response.center[0] -
-                                          pose.slope_y * response.center[1],
-                                      pose.slope_x, pose.slope_y};
+                parts[p].planes[s] = plane(times[s]);
+                const auto before = plane(times[s] - kStep), after = plane(times[s] + kStep);
+                for (int k = 0; k < 3; ++k)
+                    parts[p].rates[s][k] = (after[k] - before[k]) / float(2.0 * kStep);
             }
         }
         mode->ocean->encode_wet(enc, time, parts);
@@ -3664,6 +3713,9 @@ struct Renderer::Impl {
         }
         f[0] = ocean_desc.wetness;
         f[1] = ocean_desc.level_z;
+        const auto span = mode->ocean->wet_span();
+        f[2] = span[0];
+        f[3] = 1.0f / (span[1] - span[0]);
     }
 
     void write_presentation_frame(WGPUBuffer buf, const float *frame, const float *floor_z = nullptr) {
@@ -3690,6 +3742,16 @@ struct Renderer::Impl {
         std::copy(tail, tail + 12, f + kFrameBytes / 4);
         write_floating(f + kFrameBytes / 4 + 12);
         write_wet(f + kFrameBytes / 4 + 12 + 12 * Renderer::kMaxFloatingGroups);
+        if (sees_sky()) {
+            const SkyGrid g = sky_grid();
+            float *sky = f + kFrameBytes / 4 + 12 + 12 * Renderer::kMaxFloatingGroups + 20;
+            for (int k = 0; k < 3; ++k) {
+                sky[k] = g.min[k];
+                sky[4 + k] = 1.0f / (float(g.cells[k]) * g.cell);
+            }
+            sky[3] = 1.3f * g.cell; // so that what the surface itself is in does not count
+            sky[7] = std::clamp(1.5f - 0.125f * g.cell, 0.0f, 1.0f); // over cells as large as that it says little
+        }
         wgpuQueueWriteBuffer(queue, buf, 0, f, sizeof(f));
     }
 
@@ -4158,12 +4220,14 @@ struct Renderer::Impl {
             sd.label = sv("adacpp.wet_sampler");
             sd.addressModeU = WGPUAddressMode_ClampToEdge;
             sd.addressModeV = WGPUAddressMode_ClampToEdge;
+            sd.addressModeW = WGPUAddressMode_ClampToEdge;
             sd.magFilter = WGPUFilterMode_Linear;
             sd.minFilter = WGPUFilterMode_Linear;
             mode->wet_sampler.reset(wgpuDeviceCreateSampler(device, &sd));
             WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
             d.label = sv("adacpp.dry");
-            d.size = {1, 1, detail::Ocean::kWetParts};
+            d.dimension = WGPUTextureDimension_3D;
+            d.size = {1, 1, 1};
             d.usage = WGPUTextureUsage_TextureBinding;
             d.format = WGPUTextureFormat_RGBA16Float;
             mode->dry_tex.reset(wgpuDeviceCreateTexture(device, &d));
@@ -4174,7 +4238,7 @@ struct Renderer::Impl {
             wet = mode->dry_view.get();
         if (mode->shadow_bind_dirty || !mode->shadow_bind || wet != mode->wet_bound) {
             mode->wet_bound = wet;
-            WGPUBindGroupEntry e[7];
+            WGPUBindGroupEntry e[8];
             for (auto &entry : e)
                 entry = WGPU_BIND_GROUP_ENTRY_INIT;
             e[0].binding = 0;
@@ -4190,10 +4254,12 @@ struct Renderer::Impl {
             e[5].textureView = wet;
             e[6].binding = 6;
             e[6].sampler = mode->wet_sampler.get();
+            e[7].binding = 7;
+            e[7].textureView = mode->sky_view ? mode->sky_view.get() : mode->dry_view.get();
             WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
             d.label = sv("adacpp.shadow_bind");
             d.layout = mode->cache->shadow_layout.get();
-            d.entryCount = 7;
+            d.entryCount = 8;
             d.entries = e;
             mode->shadow_bind.reset(wgpuDeviceCreateBindGroup(device, &d));
             mode->shadow_bind_dirty = false;
@@ -4580,7 +4646,7 @@ struct Renderer::Impl {
     }
 
     // What the last cull_view() left, with the pipeline and bind group 0 set.
-    void draw_shadow_casters(WGPURenderPassEncoder pass) {
+    void draw_shadow_casters(WGPURenderPassEncoder pass, uint32_t views = 1) {
         WGPUBindGroup bound = nullptr;
         for (uint32_t i = 0; i < tri_inst_count; ++i) {
             const Presentation::Range range = mode->ranges[i];
@@ -4590,7 +4656,7 @@ struct Renderer::Impl {
             if (bound != geom)
                 wgpuRenderPassEncoderSetBindGroup(pass, 1, geom, 0, nullptr);
             bound = geom;
-            wgpuRenderPassEncoderDraw(pass, range.count * kClusterMaxTriangles * 3, 1,
+            wgpuRenderPassEncoderDraw(pass, range.count * kClusterMaxTriangles * 3, views,
                                       range.base * kClusterMaxTriangles * 3, 0);
         }
     }
@@ -4736,6 +4802,127 @@ struct Renderer::Impl {
                               ortho);
     }
 
+    // Whether the light from around the model is less where that is in the way: with the shadows, which are the sun's.
+    bool sees_sky() const {
+        return appearance.realistic && appearance.shadows && tri_inst_count > 0 &&
+               solid_bounds()[0] < solid_bounds()[3];
+    }
+
+    // The box of cells in and around the model that encode_sky() looks from.
+    struct SkyGrid {
+        float min[3], cell;
+        uint32_t cells[3];
+    };
+    SkyGrid sky_grid() const {
+        const auto &b = solid_bounds();
+        SkyGrid g{};
+        float volume = 1.0f, longest = 0.0f;
+        for (int k = 0; k < 3; ++k) {
+            volume *= std::max(b[3 + k] - b[k], 1.0f);
+            longest = std::max(longest, b[3 + k] - b[k]);
+        }
+        g.cell = std::max({std::cbrt(volume / 700000.0f), longest / 250.0f, 0.4f});
+        for (int k = 0; k < 3; ++k) {
+            g.cells[k] = std::min(uint32_t((b[3 + k] - b[k]) / g.cell) + 5, 256u); // two more on each side
+            g.min[k] = 0.5f * (b[k] + b[3 + k] - float(g.cells[k]) * g.cell);
+        }
+        return g;
+    }
+
+    // How much of the sky each place in and around the model sees: the model drawn from 48 sides into one depth
+    // texture, then looked up from every cell. Only when the model or a section plane has moved; what floats is where
+    // it is without waves, and takes its light with it.
+    void encode_sky(WGPUCommandEncoder enc) {
+        if (!sees_sky() || (!mode->sky_dirty && clip_planes == mode->sky_planes))
+            return;
+        mode->sky_dirty = false;
+        mode->sky_planes = clip_planes;
+        const auto &b = solid_bounds();
+        const SkyGrid g = sky_grid();
+        const float radius = 0.5f * std::hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]) + 2.0f * g.cell;
+        Mat4 ball{};
+        for (int k = 0; k < 3; ++k) {
+            ball[k * 5] = 1.0f / radius;
+            ball[12 + k] = -0.5f * (b[k] + b[3 + k]) / radius;
+        }
+        ball[15] = 1.0f;
+        if (!mode->sky_frame_buf) {
+            mode->sky_frame_buf = make_buffer(kPresentationFrameBytes,
+                                              WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.sky_views_u");
+            mode->sky_buf = make_buffer(32, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.sky_u");
+        }
+        write_cast_frame(mode->sky_frame_buf.get(), ball);
+        const float u[8] = {ball[12], ball[13], ball[14], 1.0f / radius, g.min[0], g.min[1], g.min[2], g.cell};
+        wgpuQueueWriteBuffer(queue, mode->sky_buf.get(), 0, u, sizeof(u));
+
+        // All of it, whichever the side: what takes the ball to clip space with nothing outside.
+        Mat4 all = ball;
+        all[10] *= 0.5f;
+        all[14] = 0.5f * all[14] + 0.5f;
+        const float eye[3] = {0, 0, 0};
+        at_rest = true;
+        const bool made = cull_view(all, eye, true, mode->visible_sky_buf, mode->visible_cap_sky, "adacpp.visible_sky");
+        at_rest = false;
+        if (made || !mode->sky_frame_bind)
+            mode->sky_frame_bind =
+                make_scene_bind(mode->sky_frame_buf.get(), mode->visible_sky_buf.get(), "adacpp.sky_views");
+
+        WGPUComputePipeline pl = mode->cache->get_sky();
+        if (const std::array<uint32_t, 3> cells{g.cells[0], g.cells[1], g.cells[2]};
+            !mode->sky_tex || cells != mode->sky_cells) {
+            mode->sky_cells = cells;
+            WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+            if (!mode->sky_views_tex) {
+                td.label = sv("adacpp.sky_views");
+                td.size = {8 * kSkyViewSize, 6 * kSkyViewSize, 1};
+                td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+                td.format = kDepthFormat;
+                mode->sky_views_tex.reset(wgpuDeviceCreateTexture(device, &td));
+                mode->sky_views_view.reset(wgpuTextureCreateView(mode->sky_views_tex.get(), nullptr));
+            }
+            td.label = sv("adacpp.sky");
+            td.dimension = WGPUTextureDimension_3D;
+            td.size = {cells[0], cells[1], cells[2]};
+            td.usage = WGPUTextureUsage_StorageBinding | WGPUTextureUsage_TextureBinding;
+            td.format = WGPUTextureFormat_RGBA16Float;
+            mode->sky_tex.reset(wgpuDeviceCreateTexture(device, &td));
+            mode->sky_view.reset(wgpuTextureCreateView(mode->sky_tex.get(), nullptr));
+            mode->shadow_bind_dirty = true; // which holds it
+            const BindGroupLayoutRef layout(wgpuComputePipelineGetBindGroupLayout(pl, 0));
+            std::vector<WGPUBindGroupEntry> e(3, WGPU_BIND_GROUP_ENTRY_INIT);
+            e[0].buffer = mode->sky_buf.get();
+            e[0].size = 32;
+            e[1].textureView = mode->sky_views_view.get();
+            e[2].textureView = mode->sky_view.get();
+            mode->sky_bind = make_bind(layout, e, "adacpp.sky");
+        }
+
+        WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        da.view = mode->sky_views_view.get();
+        da.depthLoadOp = WGPULoadOp_Clear;
+        da.depthStoreOp = WGPUStoreOp_Store;
+        da.depthClearValue = 1.0f;
+        WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rp.label = sv("adacpp.sky_views");
+        rp.colorAttachmentCount = 0;
+        rp.depthStencilAttachment = &da;
+        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
+        wgpuRenderPassEncoderSetPipeline(pass, mode->cache->get_sky_views(!clip_planes.empty()));
+        wgpuRenderPassEncoderSetBindGroup(pass, 0, mode->sky_frame_bind.get(), 0, nullptr);
+        draw_shadow_casters(pass, 48);
+        end_pass(pass);
+
+        WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+        cd.label = sv("adacpp.sky");
+        WGPUComputePassEncoder cp = wgpuCommandEncoderBeginComputePass(enc, &cd);
+        wgpuComputePassEncoderSetPipeline(cp, pl);
+        wgpuComputePassEncoderSetBindGroup(cp, 0, mode->sky_bind.get(), 0, nullptr);
+        wgpuComputePassEncoderDispatchWorkgroups(cp, (g.cells[0] + 3) / 4, (g.cells[1] + 3) / 4, (g.cells[2] + 3) / 4);
+        wgpuComputePassEncoderEnd(cp);
+        wgpuComputePassEncoderRelease(cp);
+    }
+    static constexpr uint32_t kSkyViewSize = 320;
+
     // What the mode draws before the frame's own passes: the waves, and the views of the model from the sun, from
     // the seabed and in the water. Returns the last.
     detail::OceanReflection encode_presentation(WGPUCommandEncoder enc, const Mat4 &view_proj, const float cam[3]) {
@@ -4749,6 +4936,7 @@ struct Renderer::Impl {
             mode->ocean->encode_spray(enc, time);
             encode_water_shadow(enc, ov);
         }
+        encode_sky(enc);
         encode_shadow_pass(enc, view_proj);
         return encode_reflection_pass(enc);
     }

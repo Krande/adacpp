@@ -41,10 +41,15 @@ inline constexpr ShaderEdit kPresentationEdits[] = {
     appearance2: vec4<f32>,
     // For the floating groups 1, 2 and 3, the three rows of the matrix that takes them back there (rest_point).
     floating: array<vec4<f32>, 9>,
-    // The layers of `wet_tex`, one for what stands and one for each floating group: min xy, 1 / size xy of what each
-    // covers (0: nothing); and x = how wet steel looks (OceanDesc::wetness; 0 = dry), y = the still water's level.
+    // The parts of `wet_tex`, one for what stands and one for each floating group: min xy, 1 / size xy of what each
+    // covers (0: nothing); and x = how wet steel looks (OceanDesc::wetness; 0 = dry), y = the still water's level, z =
+    // the lowest height it has from there (m), w = 1 / how much of the height.
     wet: array<vec4<f32>, 4>,
     wet_look: vec4<f32>,
+    // The box `sky_tex` fills: its lowest corner (xyz) and 1 / size (xyz); w: how far from a surface it is looked up
+    // (m), and how much it counts (0: it is not there).
+    sky_box: vec4<f32>,
+    sky_scale: vec4<f32>,
 )WGSL"},
     {R"WGSL(    @location(7) @interpolate(flat) emissive: vec3<f32>, // linear light added after the lighting
 )WGSL",
@@ -123,8 +128,19 @@ inline constexpr ShaderEdit kPresentationEdits[] = {
      R"WGSL(// `n_spec`: the normal the specular reflection/lookup uses, separate from `n` (the diffuse irradiance
 // sample) -- orange peel (orange_peel_normal, called once in fs_main) perturbs only
 // this one, the same real-world reason a painted panel's orange peel shows as a waviness in its
-// reflections/highlights but never visibly roughens its flat, diffuse-lit colour.
-fn ibl(n: vec3<f32>, n_spec: vec3<f32>, v: vec3<f32>, diffuse: vec3<f32>, f0: vec3<f32>, rough: f32, specular: bool) -> vec3<f32> {
+// reflections/highlights but never visibly roughens its flat, diffuse-lit colour. `seen`: what the model itself
+// leaves of the light there (sky_seen).
+fn ibl(n: vec3<f32>, n_spec: vec3<f32>, v: vec3<f32>, diffuse: vec3<f32>, f0: vec3<f32>, rough: f32, specular: bool,
+       seen: vec3<f32>) -> vec3<f32> {
+)WGSL"},
+    {R"WGSL(    var c = diffuse * irr / PI;
+)WGSL",
+     R"WGSL(    // What does not see the sky sees painted steel, which gives some of the light back.
+    var c = diffuse * irr / PI * (seen.x / (1.0 - 0.5 * diffuse * (1.0 - seen.x)));
+)WGSL"},
+    {R"WGSL(        c = c + pre * fss + fms * ems * irr / PI;
+)WGSL",
+     R"WGSL(        c = c + (pre * fss + fms * ems * irr / PI) * seen.y;
 )WGSL"},
     {R"WGSL(        let ndv = clamp(dot(n, v), 1e-4, 1.0);
         let r = reflect(-v, n);
@@ -134,28 +150,27 @@ fn ibl(n: vec3<f32>, n_spec: vec3<f32>, v: vec3<f32>, diffuse: vec3<f32>, f0: ve
 )WGSL"},
     {R"WGSL(        let l = -frame.light_dir.xyz;
 )WGSL",
-     R"WGSL(        // Painted steel's own orange peel (effects.h AppearanceDesc::orange_peel_strength x in.steel.x,
-        // this segment's own SteelMaterial multiplier): `n_spec` ALONE carries it -- every specular/
-        // reflection term below reads `n_spec`, every diffuse one keeps reading the true `n` -- so it only
-        // ever shows up as a waviness in a highlight or a reflection, never as a visible roughening of the
-        // flat, diffuse-lit colour (see orange_peel_normal's own comment for why that is the real thing).
+     R"WGSL(        // The steel as it is there: its colour, how rough it is, and two normals. Every specular term below reads
+        // `n_spec`, which has the orange peel and the water's ripples in it: both show in what the steel reflects, and
+        // not in its flat, diffuse-lit colour.
         var n_spec = n;
+        var rough = clamp(in.material.y, 0.0525, 1.0);
         if (frame.appearance.w > 0.5) {
-            let peel_strength = frame.appearance2.x * in.steel.x * detail_fade_at(in.world);
-            n_spec = rest_turn(in.flags, orange_peel_normal(rest_point(in.flags, in.world),
-                                                           rest_direction(in.flags, n), peel_strength));
+            let rest = rest_point(in.flags, in.world);
+            let pixel = pixel_at(in.world);
+            var steel = realistic_surface(in.seed, rest, rest_direction(in.flags, n), rgb, rough, in.steel, pixel,
+                                          detail_fade_at(in.world));
+            steel = wet_steel(floating_group(in.flags), rest, rest_direction(in.flags, n), steel, pixel);
+            rgb = steel.rgb;
+            rough = steel.rough;
+            n = rest_turn(in.flags, steel.n);
+            n_spec = rest_turn(in.flags, steel.n_spec);
         }
         let l = -frame.light_dir.xyz;
 )WGSL"},
     {R"WGSL(        let rough = clamp(in.material.y, 0.0525, 1.0);
 )WGSL",
-     R"WGSL(        let weathered = realistic_surface(in.seed, rest_point(in.flags, in.world), rest_direction(in.flags, n), rgb,
-                                          clamp(in.material.y, 0.0525, 1.0), in.steel);
-        let wetted = wet_steel(floating_group(in.flags), rest_point(in.flags, in.world), rest_direction(in.flags, n),
-                               weathered);
-        rgb = wetted.rgb;
-        let rough = wetted.w;
-)WGSL"},
+     R"WGSL()WGSL"},
     {R"WGSL(        let irradiance = frame.params.y * clamp(dot(n, l), 0.0, 1.0);
         var out_rgb = diffuse * (frame.params.x + irradiance) / PI;
 )WGSL",
@@ -165,16 +180,21 @@ fn ibl(n: vec3<f32>, n_spec: vec3<f32>, v: vec3<f32>, diffuse: vec3<f32>, f0: ve
         // ambient sky stays its own colour, the same reason a real sunset still leaves shadows blue-ish,
         // not orange.
         let shadow = shadow_factor(in.world, n, l);
+        // The ambient light comes from the sky too, so there is most of it on a deck and little below one; and behind
+        // clouds the sun has no direction left: most of its light is the sky's.
+        let seen = sky_seen(in.flags, in.world, n, reflect(-v, n_spec));
+        let behind_clouds = 0.7 * f32(frame.sun_color_overcast.w > 0.5 && frame.sky_scale.w > 0.0);
         // Un-tinted outside realistic mode: the camera headlight is not "the sun", whatever a lighting
         // preset last left frame.sun_color_overcast at.
         let sun_tint = select(vec3<f32>(1.0), frame.sun_color_overcast.rgb, frame.appearance.w > 0.5);
-        let irradiance = frame.params.y * clamp(dot(n, l), 0.0, 1.0) * shadow * sun_tint;
-        var out_rgb = diffuse * (vec3<f32>(frame.params.x) + irradiance) / PI;
+        let irradiance = frame.params.y * clamp(dot(n, l), 0.0, 1.0) * shadow * sun_tint * (1.0 - behind_clouds);
+        let around = (frame.params.x + frame.params.y * 0.6 * behind_clouds) * seen.z;
+        var out_rgb = diffuse * (vec3<f32>(around) + irradiance) / PI;
 )WGSL"},
     {R"WGSL(brdf_ggx(l, v, n, f0, rough))WGSL", R"WGSL(brdf_ggx(l, v, n_spec, f0, rough))WGSL"},
     {R"WGSL(brdf_ggx(ld, v, n, f0, rough))WGSL", R"WGSL(brdf_ggx(ld, v, n_spec, f0, rough))WGSL"},
     {R"WGSL(ibl(n, v, diffuse, f0, rough, specular))WGSL",
-     R"WGSL(ibl(n, n_spec, v, diffuse, f0, rough, specular))WGSL"},
+     R"WGSL(ibl(n, n_spec, v, diffuse, f0, rough, specular, seen))WGSL"},
 };
 
 // The names only the presentation mode's shader has: none of them is in the normal view's (test_ocean.cpp).
@@ -302,9 +322,59 @@ struct ShadowU {
 @group(3) @binding(2) var shadow_tex1: texture_depth_2d;
 @group(3) @binding(3) var shadow_tex2: texture_depth_2d;
 @group(3) @binding(4) var shadow_samp: sampler_comparison;
-// How high the waves have wet each part of the model (ocean_shaders.h kOceanWetWGSL).
-@group(3) @binding(5) var wet_tex: texture_2d_array<f32>;
+// How wet the waves have left each part of the model (ocean_shaders.h kOceanWetWGSL).
+@group(3) @binding(5) var wet_tex: texture_3d<f32>;
 @group(3) @binding(6) var wet_samp: sampler;
+// How much of the sky is seen from each place in and around the model, as it is without waves (kSkyVisibilityWGSL).
+@group(3) @binding(7) var sky_tex: texture_3d<f32>;
+
+// How much of the light from around the model leaves for a surface: x for diffuse light, y for what it reflects in the
+// direction `r`; under a deck and in a corner there is less of both. z: the diffuse light as a share of what an open deck
+// gets, so that a wall has about half and what faces the sea next to none.
+fn sky_seen(flags: u32, world: vec3<f32>, n: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
+    if (frame.sky_scale.w <= 0.0) {
+        return vec3<f32>(1.0);
+    }
+    let up = rest_direction(flags, n);
+    let to = rest_direction(flags, r);
+    let at = (rest_point(flags, world) + up * frame.sky_box.w - frame.sky_box.xyz) * frame.sky_scale.xyz;
+    let sky = textureSampleLevel(sky_tex, wet_samp, at, 0.0);
+    // The share of what there would be on open water; the open side of a wall is half of what a reflection can see.
+    let light = max(sky.w + dot(sky.xyz, up) * 2.0 / 3.0, 0.0);
+    let diffuse = min(light / (1.0 + SKY_UP * up.z * 2.0 / 3.0), 1.0);
+    let mirrored = clamp(1.8 * (sky.w + dot(sky.xyz, to)) / max(1.0 + SKY_UP * to.z, 0.3), 0.0, 1.0);
+    let share = min(0.05 + 0.95 * light / (1.0 + SKY_UP * 2.0 / 3.0), 1.0); // some comes back from the steel around
+    return mix(vec3<f32>(1.0), vec3<f32>(diffuse, mirrored, share), frame.sky_scale.w);
+}
+
+// The model from every side the light comes from, side by side in one picture, for kSkyVisibilityWGSL: each instance of
+// a draw is one of them. frame.view_proj puts the model into the ball of radius 1.
+struct SkyVOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) flags: u32,
+    @location(1) world: vec3<f32>,
+};
+@vertex
+fn vs_sky(@builtin(vertex_index) vid: u32, @builtin(instance_index) view: u32) -> SkyVOut {
+    var out: SkyVOut;
+    let at = tri_at(vid);
+    if (at.x == NONE) {
+        out.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
+    let inst = instances[at.x];
+    out.flags = inst.flags;
+    out.world = vertex_world(inst, tri_corner(at, at.w)).xyz;
+    let seen = sky_view(view, (frame.view_proj * vec4<f32>(rest_point(inst.flags, out.world), 1.0)).xyz);
+    out.pos = vec4<f32>(2.0 * seen.x - 1.0, 1.0 - 2.0 * seen.y, seen.z, 1.0);
+    return out;
+}
+@fragment
+fn fs_sky_cut(in: SkyVOut) {
+    if (cut(in.flags, in.world)) {
+        discard;
+    }
+}
 
 fn sample_cascade(tex: texture_depth_2d, uv: vec2<f32>, depth_ref: f32) -> f32 {
   let texel = 1.0 / shadowU.params.z;
@@ -395,34 +465,51 @@ fn cell_at(p: vec3<f32>, per_metre: f32) -> vec3<i32> {
     return vec3<i32>(floor(p * per_metre + 0.3125));
 }
 
-// A thin, dark line wherever a world-space axis-aligned grid of period `spacing` is crossed, in whichever
-// 2D plane best fits this surface (the two world axes `n` leans away from least): plate panel seams and
-// their weld beads both read as this one line (a real seam IS usually welded) -- `width` the line's own
-// world-space half-width. Also returns, in .y, this cluster's own distance to the NEAREST seam (world
-// units), for chips() below to cluster near them.
-fn panel_seam(world: vec3<f32>, n: vec3<f32>, spacing: f32, width: f32) -> vec2<f32> {
-    // A face at 45 degrees is as near to one plane as to the other: the weights settle it, not the rounding of `n`.
-    let an = abs(n) * vec3<f32>(1.01, 1.0, 1.02);
-    var uv: vec2<f32>;
-    if (an.z >= an.x && an.z >= an.y) {
-        uv = world.xy;
-    } else if (an.x >= an.y) {
-        uv = world.yz;
-    } else {
-        uv = world.xz;
+// Plates and the welds between them: rows of 2.6 m, each of plates 7.8 m long, on what faces along an axis; around a
+// column only the rows. x: how much of the pixel is weld, y: how far it is to the nearest one (m), z: a number of the
+// plate's own, 0..1.
+const PLATE: vec2<f32> = vec2<f32>(7.8, 2.6);
+fn plates(p: vec3<f32>, n: vec3<f32>, pixel: f32) -> vec3<f32> {
+    let an = abs(n);
+    var at = vec2<f32>(p.x, p.z);
+    var along = smoothstep(0.96, 0.99, an.y);
+    var up = 1.0 - smoothstep(0.04, 0.12, an.z);
+    if (an.z > 0.9) {
+        at = p.xy;
+        along = smoothstep(0.96, 0.99, an.z);
+        up = along;
+    } else if (an.x > an.y) {
+        at.x = p.y;
+        along = smoothstep(0.96, 0.99, an.x);
     }
-    let f = fract(uv / spacing);
-    let cell = min(f, vec2<f32>(1.0) - f) * spacing; // distance to the nearest seam (fract = 0 or 1), each axis
-    let dist = min(cell.x, cell.y);
-    return vec2<f32>(1.0 - smoothstep(0.0, width, dist), dist);
+    let row = floor(at.y / PLATE.y + 0.3125);
+    let q = vec2<f32>(at.x / PLATE.x + 0.3125 + 0.37 * row, at.y / PLATE.y + 0.3125);
+    let f = fract(q);
+    let to = min(f, 1.0 - f) * PLATE;
+    let half = 0.012; // of a weld's width
+    let line = clamp((half + 0.5 * pixel - to) / pixel, vec2<f32>(0.0), vec2<f32>(1.0)) * min(1.0, 2.0 * half / pixel);
+    let far = vec2<f32>(1e3);
+    let near = select(far, to, vec2<f32>(along, up) > vec2<f32>(0.5));
+    return vec3<f32>(max(line.x * along, line.y * up), min(near.x, near.y),
+                     mix(0.5, cell_hash(vec3<i32>(vec2<i32>(floor(q)), i32(an.z > 0.9)), 31u), along));
 }
 
-// How much of the fine, close-up-only detail (panel seams, paint unevenness, chips, orange peel) should
-// show at `world`'s own distance from the camera: 1 under ~40 m, 0 past 200 m. Shared by realistic_surface
-// and orange_peel_normal below so both fade out at exactly the same distance.
+// How much of the close-up detail (welds, chips, orange peel) shows at `world`'s own distance from the camera: 1 under
+// ~40 m, 0 past 200 m.
 fn detail_fade_at(world: vec3<f32>) -> f32 {
     let cam_dist = length(frame.cam_pos.xyz - world);
     return 1.0 - smoothstep(40.0, 200.0, cam_dist);
+}
+
+// How large a pixel is there (m).
+fn pixel_at(world: vec3<f32>) -> f32 {
+    let zoom = length(vec3<f32>(frame.view_proj[0].y, frame.view_proj[1].y, frame.view_proj[2].y));
+    let away = select(1.0, length(frame.cam_pos.xyz - world), frame.cam_pos.w > 0.5);
+    return max(2.0 * away / max(zoom * frame.params.w, 1e-6), 1e-5);
+}
+// How well what is `size` metres large shows: 0 when it is no larger than a pixel.
+fn seen(size: f32, pixel: f32) -> f32 {
+    return smoothstep(1.0, 3.0, size / pixel);
 }
 
 // A cheap, smooth value-noise lattice (trilinear-interpolated hash corners): orange_peel_normal's own
@@ -483,191 +570,247 @@ fn orange_peel_normal(world: vec3<f32>, n: vec3<f32>, strength: f32) -> vec3<f32
 
 )WGSL"
     R"WGSL(
-// Realistic mode's "not perfect" terms (effects.h AppearanceDesc), applied to a surface's base colour and
-// roughness before lighting: `seed` (the instance's own stable bounding-sphere centre) gives every
-// instance its own small, fixed colour-value/roughness jitter, so a run of identical parts does not read
-// as flat CAD plastic; `world`/`n` give a procedural weathering term, scaled by `frame.appearance.x`
-// (0 = none, a freshly-painted look; named presets between the two are the host's own)
-// -- as paint actually weathers:
-//   - darker and rougher toward `frame.appearance.z` (the waterline) and on downward-facing undersides,
-//     tinted toward rust rather than just darkened (a real stain is coloured, not merely dimmer), in faint
-//     vertical streaks so it does not read as a flat band;
-//   - plate panel seams/weld lines (~2.6 m world-space grid) and a sparse paint chip at some of them
-//     (bare steel showing through);
-//   - paint unevenness: blotchy brightness noise at two scales (broad touch-up patches, fine grain).
-// The last two (seams/chips/unevenness -- not the waterline/underside term, which real steel still shows
-// from a distance) fade out with distance from the camera, so a far view stays clean and only a close-up
-// reads as weathered.
-// `steel`: the resolved per-fragment SteelMaterial bias (VOut.steel -- see shade_vertex_at): y multiplies
-// `weathering_strength` for this material, z multiplies the rust-coloured blend specifically, w forces
-// (0/1) or leaves (-1, the default) the bare-steel classification below instead of guessing it from
-// `rgb_in`. Returns (weathered rgb, weathered roughness). A no-op (returns the inputs unchanged) with
-// `frame.appearance.w` (the realistic-mode flag) off.
-fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: vec3<f32>, rough_in: f32,
-                     steel: vec4<f32>) -> vec4<f32> {
-    if (frame.appearance.w < 0.5) {
-        return vec4<f32>(rgb_in, rough_in);
-    }
-    let jitter_strength = frame.appearance.y;
-    // The instance's own number, from the 1/64 m cell its centre is in.
-    let part = cell_bits(cell_at(seed, 64.0), 0u);
-    let h1 = cell_hash(vec3<i32>(0), part + 1u);
-    let h2 = cell_hash(vec3<i32>(0), part + 2u);
-    let value_jitter = 1.0 + (h1 - 0.5) * 0.3 * jitter_strength;
-    let rough_jitter = (h2 - 0.5) * 0.2 * jitter_strength;
-    var rgb = rgb_in * value_jitter;
-    var rough = clamp(rough_in + rough_jitter, 0.0, 1.0);
-
-    let weathering_strength = clamp(frame.appearance.x * steel.y, 0.0, 1.0);
-    let rust_bias = steel.z;
-    if (weathering_strength > 0.0) {
-        let depth_below = frame.appearance.z - world.z; // positive below the waterline
-        let below_water = clamp(depth_below / 3.0, 0.0, 1.0); // ramps in over ~3 m under it
-        let near_water = exp(-abs(depth_below) * 0.3); // peaks right at it either side
-        let underside = clamp(-n.z, 0.0, 1.0); // a downward-facing surface
-        // Faint vertical streaks: a low-frequency wave of world xy, per-instance phase-shifted by `seed` so
-        // neighbouring identical parts do not streak in lockstep.
-        let streak = 0.5 + 0.5 * sin(world.x * 0.7 + world.y * 1.3 + h1 * 6.2831853);
-        let weather =
-            clamp(below_water * 0.6 + near_water * 0.4 + underside * 0.5 + streak * 0.15, 0.0, 1.0) * weathering_strength;
-        // A rust-coloured stain, not just a darkening: real run-off below a fixture or at the waterline
-        // picks up an orange-brown tint, strongest exactly where it would actually collect (underside/near-
-        // water) -- unchanged from before (`position_rust_amount`, its own 0.35 blend).
-        let rust_color = vec3<f32>(0.35, 0.19, 0.09);
-        let position_rust_amount = clamp(near_water * 0.7 + underside * 0.5, 0.0, 1.0) * weathering_strength * rust_bias;
-        rgb = mix(rgb * (1.0 - weather * 0.5), rust_color, position_rust_amount * 0.35);
-        rough = clamp(rough + weather * 0.3, 0.0, 1.0);
-
-        // Unpainted/bare steel has no paint film to protect it at
-        // all, so it picks up a strong rust cast everywhere, not only at the positions a painted structure's
-        // run-off would reach: a SEPARATE, much stronger layer on top of the above. `steel.w` (a segment's
-        // own SteelMaterial, Renderer::set_segment_material) says so explicitly when a material is assigned
-        // -- the host's own "Unpainted steel" preset sets SteelMaterial::unpainted, so this never has to
-        // guess. With no material (steel.w < 0, the default -- a plain vertex-coloured mesh with no material
-        // assigned) it falls back to a colour-based guess: close to grey (`greyish`, from how little its
-        // channels spread) AND dark (`darkish`) -- both measured in the LINEAR colour this fragment actually
-        // receives (GeometryDesc::colors are linear unless FLAG_COLORS_SRGB is set, so the host has
-        // decoded a paint's sRGB value already and no decode belongs here. Typical linear-light values: bare
-        // steel ~0.19, a painted mid grey ~0.37 -- the band below is comfortably between the two, not
-        // calibrated to either preset's raw, un-decoded hex fraction). A coarse per-metre mottling
-        // (`rust_patch`) keeps it blotchy (0.7..1.0: always clearly rusty, never washed out to nothing by
-        // wherever this noise happens to land), not an even wash.
-        let maxc = max(rgb_in.r, max(rgb_in.g, rgb_in.b));
-        let minc = min(rgb_in.r, min(rgb_in.g, rgb_in.b));
-        let sat = (maxc - minc) / max(maxc, 0.001);
-        let greyish = 1.0 - smoothstep(0.08, 0.22, sat);
-        let value = (rgb_in.r + rgb_in.g + rgb_in.b) / 3.0;
-        let darkish = 1.0 - smoothstep(0.20, 0.28, value);
-        let guessed_bare_steel = greyish * darkish;
-        let bare_steel_like = select(guessed_bare_steel, clamp(steel.w, 0.0, 1.0), steel.w >= 0.0);
-        let rust_patch = cell_hash(cell_at(world, 1.0), part + 3u);
-        let mottle = 0.75 + 0.25 * rust_patch;
-        // weathering_strength itself is boosted here (never past 1): bare steel has no coating holding it
-        // back, so even a moderate strength reads substantially rusted, not just a shade warmer than its
-        // mill-scale base.
-        let bare_rust_amount = bare_steel_like * clamp(weathering_strength * 1.4, 0.0, 1.0) * rust_bias;
-        rgb = mix(rgb, rust_color, clamp(bare_rust_amount, 0.0, 1.0) * 0.95 * mottle);
-        rough = clamp(rough + bare_rust_amount * 0.3, 0.0, 1.0);
-
-        // Fine surface detail: present at any distance in principle, but only worth its own cost (and only
-        // reads as anything but noise) close up -- fading it to 0 keeps a far view
-        // clean. 1 under ~40 m, 0 past 200 m.
-        let detail_fade = detail_fade_at(world);
-        if (detail_fade > 0.0) {
-            let seam = panel_seam(world, n, 2.6, 0.045);
-            let seam_mask = seam.x * weathering_strength * detail_fade;
-            rgb = rgb * (1.0 - seam_mask * 0.35);
-            rough = clamp(rough + seam_mask * 0.2, 0.0, 1.0);
-
-            // Touch-up patches: coarse (~7 m) blocky brightness AND colour variation -- a patch is a
-            // discrete repainted rectangle (not quite the same colour), not a smooth gradient, so a
-            // quantized cell (not interpolated noise) is the more faithful shape here. Grain: a finer
-            // version of the same idea, in cells of 1/32 m. Both are strong enough that
-            // a high weathering_strength clearly reads as patchy, not just a flat tint shift, a lower one is
-            // milder and one near 0 shows nothing.
-            let patch_cell = cell_at(world, 0.14);
-            let patch_noise = cell_hash(patch_cell, part + 4u);
-            let patch_tint_noise = cell_hash(patch_cell, part + 5u);
-            let grain = cell_hash(cell_at(world, 32.0), part + 6u);
-            let uneven = ((patch_noise - 0.5) * 0.4 + (grain - 0.5) * 0.14) * weathering_strength * detail_fade;
-            rgb = rgb * (1.0 + uneven);
-            // A fraction of those same patches read as an actual touch-up: tinted slightly toward rust/
-            // bare steel, not just brighter/darker.
-            let touchup = smoothstep(0.82, 0.94, patch_tint_noise) * weathering_strength * detail_fade;
-            rgb = mix(rgb, mix(rgb, rust_color, 0.5), touchup);
-
-            // Rust run-off below a seam or edge: reads as "how far below the nearest seam above this point"
-            // using world Z as the vertical axis, so only on a mostly-VERTICAL face (a wall, a leg: `vertical`,
-            // from how little of its normal points along Z) -- a horizontal deck or plate has no such seam
-            // axis to run off below at all, and skips this term entirely (0 there, not a stray streak at
-            // whatever height its own flat seam grid happens to sit at). A streak fades over within about a
-            // metre and a half, the same way real run-off does not travel far from its edge.
-            let vertical = 1.0 - abs(n.z);
-            let seam_spacing = 2.6;
-            let above_lower_seam = fract(world.z / seam_spacing) * seam_spacing;
-            let below_upper_seam = seam_spacing - above_lower_seam;
-            let seam_run_off = (1.0 - smoothstep(0.0, 1.5, below_upper_seam)) * streak * vertical;
-            let streak_amount = seam_run_off * weathering_strength * detail_fade;
-            rgb = mix(rgb, rust_color, streak_amount * 0.55);
-            rough = clamp(rough + streak_amount * 0.25, 0.0, 1.0);
-
-            // A paint chip at a seam/corner (bare steel showing through): how common one is scales with
-            // weathering_strength itself (near 0: almost never; near 1: clearly present at close range),
-            // and only within a few centimetres of a seam line (edges/corners wear first).
-            let chip_noise = cell_hash(cell_at(world, 3.0), part + 7u);
-            let chip_threshold = 1.0 - 0.09 * weathering_strength;
-            let chip = step(chip_threshold, chip_noise) * (1.0 - smoothstep(0.0, 0.3, seam.y));
-            let bare_steel = vec3<f32>(0.5, 0.5, 0.47);
-            let chip_mix = chip * weathering_strength * detail_fade;
-            rgb = mix(rgb, bare_steel, chip_mix);
-            rough = clamp(rough + chip_mix * 0.4, 0.0, 1.0);
-        }
-    }
-    return vec4<f32>(rgb, rough);
-}
-
-// Smooth noise in 0..1, of cells of the size of 1.
-fn soft_noise(p: vec3<f32>, salt: u32) -> f32 {
+// Smooth noise of cells of the size of 1: how it changes (xyz) and its value in 0..1 (w).
+fn noise_slope(p: vec3<f32>, salt: u32) -> vec4<f32> {
     let c = vec3<i32>(floor(p));
     let f = fract(p);
     let t = f * f * (3.0 - 2.0 * f);
-    var sum = 0.0;
+    let dt = 6.0 * f * (1.0 - f);
+    var sum = vec4<f32>(0.0);
     for (var i = 0; i < 8; i++) {
         let o = vec3<i32>(i & 1, (i >> 1u) & 1, (i >> 2u) & 1);
         let w = mix(1.0 - t, t, vec3<f32>(o));
-        sum += w.x * w.y * w.z * cell_hash(c + o, salt);
+        let dw = select(-dt, dt, o == vec3<i32>(1));
+        let h = cell_hash(c + o, salt);
+        sum += h * vec4<f32>(dw.x * w.y * w.z, w.x * dw.y * w.z, w.x * w.y * dw.z, w.x * w.y * w.z);
     }
     return sum;
 }
+fn soft_noise(p: vec3<f32>, salt: u32) -> f32 {
+    return noise_slope(p, salt).w;
+}
+// Most of such noise is near its middle: spread out over 0..1.
+fn spread(noise: f32) -> f32 {
+    return clamp((noise - 0.5) * 1.7 + 0.5, 0.0, 1.0);
+}
+// Where there is an `amount` (0..1) of something that comes in patches, `noise` says which: all of it at 1, nothing at 0.
+fn patchy(amount: f32, noise: f32, soft: f32) -> f32 {
+    return clamp((amount * (1.0 + soft) - noise) / soft, 0.0, 1.0);
+}
+// `n` turned by a slope, of which only what lies along the surface counts.
+fn turned_by(n: vec3<f32>, slope: vec3<f32>) -> vec3<f32> {
+    return normalize(n - slope + n * dot(n, slope));
+}
 
-// What the waves have been over is dark and glossy while the water runs off it, and stays a little darker up to where
-// they reached in the last minute. `p`, `n`: on the steel, as it is without waves. `surface`: rgb and roughness.
-fn wet_steel(group: u32, p: vec3<f32>, n: vec3<f32>, surface: vec4<f32>) -> vec4<f32> {
+// The steel at a point of the surface: its colour, how rough it is, its normal for diffuse light, and that for
+// reflections and highlights.
+struct Steel {
+    rgb: vec3<f32>,
+    rough: f32,
+    n: vec3<f32>,
+    n_spec: vec3<f32>,
+};
+
+const RUST: vec3<f32> = vec3<f32>(0.35, 0.19, 0.09);
+
+// Paint on steel that has been outside for a while (effects.h AppearanceDesc): all of it hangs on where the point is, so
+// it is the same in every frame. `p`, `n`: on the steel, as it is without waves; `seed`: the middle of its part.
+// `material`: VOut.steel, the bias of its SteelMaterial: x the orange peel, y the weathering, z the rust, w whether it is
+// bare (0, 1; -1: its colour tells). `pixel`: what a pixel covers there (m); `close`: detail_fade_at().
+// Nothing in it has an edge that is not one of the steel's own (a weld, a chip): dirt, stains and rust are smooth noise
+// of several sizes, and what is smaller than a pixel goes over into its mean.
+fn realistic_surface(seed: vec3<f32>, p: vec3<f32>, n: vec3<f32>, rgb_in: vec3<f32>, rough_in: f32,
+                     material: vec4<f32>, pixel: f32, close: f32) -> Steel {
+    // The part's own number, from the 1/64 m cell its centre is in: identical parts do not look identical.
+    let part = cell_bits(cell_at(seed, 64.0), 0u);
+    let jitter = frame.appearance.y;
+    var rgb = rgb_in * (1.0 + (cell_hash(vec3<i32>(0), part + 1u) - 0.5) * 0.3 * jitter);
+    var rough = clamp(rough_in + (cell_hash(vec3<i32>(0), part + 2u) - 0.5) * 0.2 * jitter, 0.0, 1.0);
+    var bend = vec3<f32>(0.0);
+
+    let strength = clamp(frame.appearance.x * material.y, 0.0, 1.0);
+    if (strength > 0.0) {
+        let wall = 1.0 - smoothstep(0.5, 0.9, abs(n.z)); // on what stands, dirt and rust run down
+        let plate = plates(p, n, pixel);
+
+        // No plate is flat: it gives way a little between the frames behind it, and where it was welded.
+        let dents = noise_slope(p * 1.1, 41u);
+        bend = (dents.xyz * 0.010 + noise_slope(p * 0.31, 42u).xyz * 0.006) * seen(0.9, pixel) * min(1.0, 3.0 * strength);
+
+        // Its paint has faded and picked up dirt unevenly: clouds of several metres, and from plate to plate.
+        // Rain does not reach what faces down: that is evenly dull.
+        let sheltered = smoothstep(0.3, 0.8, -n.z);
+        let clouds = (soft_noise(p * 0.17, 43u) * 0.6 + dents.w * 0.4 - 0.5) * (1.0 - 0.6 * sheltered);
+        rgb *= 1.0 + (0.45 * clouds + 0.10 * (plate.z - 0.5)) * strength;
+        rough += 0.5 * clouds * strength;
+
+        let spots = mix(0.5, soft_noise(p * 13.0, 49u), seen(0.08, pixel));
+
+        // Dirt, washed down a wall in streaks and lying in patches on a deck.
+        let streaks = soft_noise(vec3<f32>(p.xy * 2.3, p.z * mix(1.1, 0.21, wall)), 44u);
+        let fine = mix(0.5, soft_noise(vec3<f32>(p.xy * 9.0, p.z * mix(4.0, 0.45, wall)), 45u), seen(0.11, pixel));
+        let dirt = smoothstep(0.38, 0.85, streaks * 0.55 + fine * 0.25 + (clouds + 0.5) * 0.2) * strength * (1.0 - 0.75 * sheltered);
+        rgb *= mix(vec3<f32>(1.0), vec3<f32>(0.50, 0.47, 0.41), dirt);
+        rough += 0.25 * dirt;
+
+        // Around the water: a stain that reaches up in tongues, and what grows below it. Both get less over many metres,
+        // and the paint shows through everywhere: a hull that heaves out of the water shows no line on it.
+        let above = p.z - frame.appearance.z + (soft_noise(p * vec3<f32>(0.35, 0.35, 0.12), 50u) - 0.5) * 4.0 +
+                    (streaks - 0.5) * 3.0;
+        let stain = patchy(0.9 * (1.0 - smoothstep(-4.0, 7.0, above)), spread(streaks * 0.5 + fine * 0.5), 1.5);
+        let grown = patchy(0.8 * (1.0 - smoothstep(-9.0, 2.5, above)), spread(streaks * 0.3 + fine * 0.4 + spots * 0.3), 1.3);
+        let growth = mix(vec3<f32>(0.16, 0.14, 0.10), vec3<f32>(0.105, 0.112, 0.062), f32(frame.wet_look.x > 0.0));
+        rgb *= mix(vec3<f32>(1.0), vec3<f32>(0.74, 0.71, 0.60), stain * min(1.0, 1.5 * strength));
+        rgb = mix(rgb, growth * (0.6 + 0.8 * dents.w), grown * min(0.7, 1.5 * strength));
+        rough += (0.15 * stain + 0.2 * grown) * strength;
+
+        // Bare steel has nothing to protect it, and rusts all over. Its SteelMaterial says that it is bare; without one,
+        // a colour that is grey and dark does (linear light: bare steel is about 0.19, a mid-grey paint 0.37).
+        let most = max(rgb_in.r, max(rgb_in.g, rgb_in.b));
+        let grey = 1.0 - smoothstep(0.08, 0.22, (most - min(rgb_in.r, min(rgb_in.g, rgb_in.b))) / max(most, 0.001));
+        let dark = 1.0 - smoothstep(0.20, 0.28, (rgb_in.r + rgb_in.g + rgb_in.b) / 3.0);
+        let bare = select(grey * dark, clamp(material.w, 0.0, 1.0), material.w >= 0.0) *
+                   clamp(strength * 1.4, 0.0, 1.0) * material.z;
+        let mottled = clamp(0.5 + clouds + 0.8 * (fine - 0.5), 0.0, 1.0);
+        rgb = mix(rgb, RUST * (0.75 + 0.35 * mottled), clamp(bare, 0.0, 1.0) * (0.70 + 0.25 * mottled));
+        rough += 0.3 * bare;
+
+        // Where paint has come off, by a weld most of all, rust shows, and runs down from there.
+        let row = p.z / PLATE.y + 0.3125;
+        let level = floor(row);
+        let below = (1.0 - fract(row)) * PLATE.y; // from the weld above
+        let where_ = soft_noise(vec3<f32>(p.xy * 4.5, level), 46u) * 0.65 +
+                     mix(0.5, soft_noise(vec3<f32>(p.xy * 15.0, level), 47u), seen(0.07, pixel)) * 0.35;
+        let reach = 0.15 + 2.6 * pow(soft_noise(vec3<f32>(p.xy * 1.1, level), 48u), 2.0);
+        let run = smoothstep(0.80 - 0.18 * strength, 0.92 - 0.12 * strength, where_) * exp(-below / reach) * wall;
+        let flaked = smoothstep(0.86 - 0.22 * strength, 0.92 - 0.18 * strength, spots * 0.6 + dents.w * 0.4) *
+                     (0.25 + 0.75 * exp(-plate.y / 0.15)) * close;
+        let under = clamp(-n.z, 0.0, 1.0) * 0.12 * strength;
+        let rusty = clamp(max(run * 1.1, flaked * 1.4) * sqrt(strength) + under, 0.0, 0.85) * min(material.z, 1.0);
+        rgb = mix(rgb, RUST * (0.55 + 0.6 * fine), rusty);
+        rough += 0.35 * rusty;
+
+        // The welds themselves.
+        let weld = plate.x * close * min(1.0, 2.0 * strength);
+        rgb *= 1.0 - 0.38 * weld;
+        rough = clamp(rough + 0.2 * weld, 0.0, 1.0);
+    }
+    let bent = turned_by(n, bend);
+    return Steel(rgb, clamp(rough, 0.0525, 1.0), bent, orange_peel_normal(p, bent, frame.appearance2.x * material.x * close));
+}
+
+)WGSL"
+    R"WGSL(
+// What the waves have been over: a film of water runs off it, breaks up into runs and patches and dries. Paint hardly
+// gets darker by that, but it shines, and the film's ripples go down with it. While the water has just left, some of it
+// is white.
+fn wet_steel(group: u32, p: vec3<f32>, n: vec3<f32>, dry: Steel, pixel: f32) -> Steel {
     let part = frame.wet[group];
-    let above = p.z - frame.wet_look.y;
-    if (frame.wet_look.x <= 0.0 || part.z <= 0.0 || above > 30.0) {
-        return surface;
+    let look = frame.wet_look;
+    let above = p.z - look.y;
+    if (look.x <= 0.0 || part.z <= 0.0 || above > look.z + 1.0 / look.w + 2.0) {
+        return dry;
     }
-    let reached = textureSampleLevel(wet_tex, wet_samp, (p.xy - part.xy) * part.zw, group, 0.0);
-    if (above > reached.y + 2.0) {
-        return surface;
+    let sea = max(1.0 / look.w - 1.5, 0.0) / 2.7; // the significant wave height (Ocean::wet_span)
+    let wall = 1.0 - smoothstep(0.5, 0.9, abs(n.z));
+    let broad = soft_noise(vec3<f32>(p.xy * 0.7, p.z * mix(0.7, 0.22, wall)), 21u);
+    let runs = soft_noise(vec3<f32>(p.xy * 2.7, p.z * mix(2.7, 0.24, wall)), 22u);
+    let thin = mix(0.5, soft_noise(vec3<f32>(p.xy * 10.0, p.z * mix(10.0, 0.6, wall)), 23u), seen(0.1, pixel));
+    // The tops of the waves are as uneven as the water that made them, and there is less and less of it towards them:
+    // what is left is what there is from here up to some way above.
+    let uneven = ((broad - 0.5) * 0.8 + (runs - 0.5) * 0.2) * clamp(0.9 * sea, 0.4, 4.0);
+    let levels = f32(textureDimensions(wet_tex).z) * 0.25;
+    let reach = clamp(0.22 * sea, 0.15, 1.2);
+    var left = vec4<f32>(0.0);
+    for (var i = 0; i < 4; i++) {
+        let height = clamp((above + uneven + (f32(i) - 0.5) * reach - look.z) * look.w, 0.5 / levels, 1.0 - 0.5 / levels);
+        let there = textureSampleLevel(wet_tex, wet_samp,
+                                       vec3<f32>((p.xy - part.xy) * part.zw, (f32(group) + height) * 0.25), 0.0);
+        left += vec4<f32>(0.25 * there.xy, select(0.0, there.z, i == 0), 0.25 * there.w);
     }
-    // It runs down in tongues on a wall and lies in patches on a deck.
-    let upright = 1.0 - abs(n.z);
-    let tongues = soft_noise(p * vec3<f32>(2.2, 2.2, mix(2.2, 0.35, upright)), 11u) * 0.65 +
-                  soft_noise(p * vec3<f32>(7.0, 7.0, mix(7.0, 0.8, upright)), 12u) * 0.35 - 0.5;
-    let film = 1.0 - smoothstep(reached.x - 0.7, reached.x + 0.1, above + tongues * 1.6);
-    let damp = 1.0 - smoothstep(reached.y - 1.2, reached.y + 0.2, above + tongues * 1.8);
     // Under water there is no such surface: that is the water's own to draw.
-    let out_of_water = smoothstep(reached.z - 1.0, reached.z, above) * frame.wet_look.x;
-    let dark = (1.0 - 0.3 * damp * out_of_water) * (1.0 - 0.3 * film * out_of_water);
-    var rough = mix(surface.w, min(surface.w, 0.3), 0.5 * damp * out_of_water);
-    rough = mix(rough, 0.08, film * out_of_water);
-    return vec4<f32>(surface.rgb * dark, rough);
+    let here = look.x * (1.0 - left.z);
+    let film = patchy(left.x, spread(runs * 0.6 + thin * 0.4), 1.3) * here;
+    // High seas fill the air with spray: nothing near them is ever quite dry.
+    let spray = 0.5 * smoothstep(3.0, 9.0, sea) * (1.0 - smoothstep(0.0, 2.0 * sea, above));
+    let damp = patchy(max(left.y, spray), spread(broad * 0.5 + runs * 0.5), 0.9) * here;
+
+    var wet = dry;
+    wet.rgb = dry.rgb * (1.0 - 0.10 * damp) * (1.0 - 0.18 * film);
+    wet.rough = mix(mix(dry.rough, min(dry.rough, 0.32), 0.7 * damp), 0.06, film);
+    let ripple = seen(0.16, pixel) * film;
+    if (ripple > 0.0) {
+        let down = mix(0.3, 1.0, wall) * frame.fx.x;
+        let slope = noise_slope(vec3<f32>(p.xy * 6.0, p.z * mix(6.0, 1.3, wall) + 1.7 * down), 24u).xyz * vec3<f32>(1.0, 1.0, 0.25);
+        wet.n_spec = turned_by(dry.n_spec, slope * 0.12 * ripple);
+    }
+    let fresh = left.w * here * wall * smoothstep(0.7, 3.5, sea);
+    if (fresh > 0.01) {
+        let fall = vec3<f32>(p.xy * 3.6, p.z * 0.45 + 1.3 * frame.fx.x);
+        let threads = mix(0.5, soft_noise(vec3<f32>(p.xy * 12.0, p.z * 1.1 + 2.6 * frame.fx.x), 26u), seen(0.09, pixel));
+        let white = patchy(0.5 * fresh, spread(soft_noise(fall, 25u) * 0.4 + threads * 0.6), 0.7);
+        wet.rgb = mix(wet.rgb, vec3<f32>(0.62, 0.68, 0.71), 0.4 * white);
+        wet.rough = mix(wet.rough, 0.7, white);
+    }
+    return wet;
 }
 )WGSL";
 
-// The mode's shader text, still with the {{...}} tokens the renderer fills in.
+// The views of vs_sky and kSkyVisibilityWGSL: from all around but from below, for the sea gives hardly any light.
+inline constexpr const char *kSkyViewsWGSL = R"WGSL(
+const SKY_ACROSS: vec2<f32> = vec2<f32>(8.0, 6.0);
+const SKY_VIEWS: u32 = 48u;
+const SKY_UP: f32 = 1.306; // how much more light an open place gets from above than from the sides (see sky_light)
+fn sky_direction(view: u32) -> vec3<f32> {
+    let z = 1.0 - 1.25 * (f32(view) + 0.5) / f32(SKY_VIEWS);
+    let turn = 2.399963 * f32(view);
+    return vec3<f32>(sqrt(1.0 - z * z) * vec2<f32>(cos(turn), sin(turn)), z);
+}
+// The light from there: the sky's, and at the horizon it goes over into the sea's (ocean_math.cpp sky_environment).
+fn sky_light(d: vec3<f32>) -> f32 {
+    return clamp(1.0 + 4.0 * d.z, 0.0, 1.0);
+}
+// Where a point of the ball of radius 1 is in the picture of all the views (xy, 0..1), and how far (z, 0 the nearest).
+fn sky_view(view: u32, p: vec3<f32>) -> vec3<f32> {
+    let d = sky_direction(view);
+    let right = normalize(vec3<f32>(-d.y, d.x, 0.0));
+    let q = vec3<f32>(dot(right, p), dot(cross(d, right), p), dot(d, p)) * 0.495 + 0.5;
+    let tile = vec2<f32>(f32(view % u32(SKY_ACROSS.x)), f32(view / u32(SKY_ACROSS.x)));
+    return vec3<f32>((tile + q.xy) / SKY_ACROSS, 1.0 - q.z);
+}
+)WGSL";
+
+// How much of the light from around each cell of a box around the model gets, and from which side: from how many of the
+// views nothing is in front of it. w: the light, xyz: three times its mean direction; both as shares of what there is
+// where nothing stands (1, and SKY_UP upwards).
+inline constexpr const char *kSkyVisibilityWGSL = R"WGSL(
+struct SkyU {
+  ball: vec4<f32>, // what is times p + xyz: a point p in the ball of radius 1 (w: that factor)
+  box: vec4<f32>,  // the lowest corner, how large a cell is
+};
+@group(0) @binding(0) var<uniform> B: SkyU;
+@group(0) @binding(1) var views: texture_depth_2d;
+@group(0) @binding(2) var skyOut: texture_storage_3d<rgba16float, write>;
+
+@compute @workgroup_size(4, 4, 4)
+fn sky(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (any(id >= textureDimensions(skyOut))) { return; }
+  let p = (B.box.xyz + (vec3<f32>(id) + 0.5) * B.box.w) * B.ball.w + B.ball.xyz;
+  let size = vec2<f32>(textureDimensions(views));
+  var sum = vec4<f32>(0.0);
+  for (var i = 0u; i < SKY_VIEWS; i++) {
+    let at = sky_view(i, p);
+    // A cell's own size of slack would let the light through a deck: the surfaces look further away instead (sky_box.w).
+    if (at.z <= textureLoad(views, vec2<i32>(at.xy * size), 0) + 0.075 * B.box.w * B.ball.w) {
+      let d = sky_direction(i);
+      sum += sky_light(d) * vec4<f32>(3.0 * d, 1.0);
+    }
+  }
+  textureStore(skyOut, id, sum / (0.9 * f32(SKY_VIEWS)));
+}
+)WGSL";
+
+// The mode's shader text: kShaderWGSL with its edits made, then what only the mode has.
 inline std::string presentation_shader() {
     std::string text = kShaderWGSL;
     for (const ShaderEdit &e : kPresentationEdits) {
@@ -677,7 +820,7 @@ inline std::string presentation_shader() {
             throw std::logic_error("adacpp.render: the presentation shader does not fit the normal one at: " + find);
         text.replace(at, find.size(), e.replace);
     }
-    return text + kPresentationWGSL;
+    return text + kSkyViewsWGSL + kPresentationWGSL;
 }
 
 } // namespace adacpp::render

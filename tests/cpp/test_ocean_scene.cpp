@@ -968,6 +968,64 @@ void test_steel_is_wet_where_the_waves_have_been(NativeDevice &dev) {
     }
 }
 
+// The wet edge runs down the steel evenly: it is never a line, and never jumps from one picture of a film to the next.
+void test_wet_edge_moves_smoothly(NativeDevice &dev) {
+    SideStage s(dev);
+    const float up[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 9, 1};
+    for (uint32_t i : {0u, 1u}) {
+        InstanceDesc d = s.r.instance_desc(i);
+        d.color = {0.6f, 0.6f, 0.6f, 1};
+        d.flags = kDoubleSided;
+        std::copy(up, up + 16, d.model.begin());
+        s.r.set_instance(i, d);
+    }
+    s.look({0, -34, 4}, {0, 0, 4});
+    s.r.set_lighting(0.5f, 0.5f);
+    AppearanceDesc look;
+    look.realistic = true;
+    look.jitter_strength = look.weathering_strength = look.orange_peel_strength = 0.0f;
+    s.r.set_appearance(look);
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.wind_speed = 24.0f;
+    ocean.swell_hs = 8.0f;
+    ocean.swell_period = 12.0f;
+    ocean.structure_foam = 0.0f;
+    // How much darker the wet steel is, in bands of 0.4 m from 7 m above the still water down to 1.6 m above it.
+    std::array<double, 13> before{};
+    double most = 0, jump = 0, edge = 0;
+    for (int i = 90; i < 150; ++i) {
+        std::vector<uint8_t> image[2];
+        for (int wet : {0, 1}) {
+            ocean.wetness = float(wet);
+            s.r.set_ocean(ocean);
+            s.r.set_time(20.0 + i / 30.0);
+            s.draw();
+            image[wet] = s.target.read_rgba();
+        }
+        std::array<double, 13> dark{};
+        for (uint32_t y = 50; y < 76; ++y)
+            for (uint32_t x = 30; x < 62; ++x)
+                for (uint32_t c = 0; c < 3; ++c) {
+                    const size_t at = (y * Stage::kSize + x) * 4 + c;
+                    dark[(y - 50) / 2] += (int(image[0][at]) - int(image[1][at])) / 64.0;
+                }
+        for (size_t k = 0; k < dark.size(); ++k) {
+            most = std::max(most, dark[k]);
+            if (i > 90)
+                jump = std::max(jump, std::fabs(dark[k] - before[k]));
+            if (k > 0)
+                edge = std::max(edge, std::fabs(dark[k] - dark[k - 1]));
+        }
+        before = dark;
+    }
+    std::fprintf(stderr, "wet steel up to %.1f darker, %.1f more in 0.4 m, %.1f more from picture to picture\n", most,
+                 edge, jump);
+    CHECK(most > 10);
+    CHECK(edge < 10);
+    CHECK(jump < 4);
+}
+
 // The waves break white on what goes through the surface, and the foam drifts away with them: on the side they go to,
 // not on the one they come from. The four thin walls of a tube, which cover nothing from above.
 void test_foam_at_the_waterline(NativeDevice &dev) {
@@ -1815,6 +1873,7 @@ int main() {
     test_water_piles_up(*dev);
     test_floating_part_moves_with_the_waves(*dev);
     test_steel_is_wet_where_the_waves_have_been(*dev);
+    test_wet_edge_moves_smoothly(*dev);
     test_seabed(*dev);
     test_controlled_camera_keeps_the_near_water(*dev);
     test_reflection_starts_at_the_waterline(*dev);

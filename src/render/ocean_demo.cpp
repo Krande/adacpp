@@ -174,6 +174,69 @@ void build_semi(Renderer &r) {
     add(r, tube({18.0f, -20.0f, 33.0f}, {42.0f, -34.0f, 48.0f}, 0.7f), yellow, 0.2f, 0.45f, 1);
 }
 
+// A square bar of width `w` from `p` to `q`, level at its sides.
+Mesh bar(Vec p, Vec q, float w) {
+    const Vec d = unit({q[0] - p[0], q[1] - p[1], q[2] - p[2]});
+    const Vec u = unit(cross(std::fabs(d[2]) < 0.99f ? Vec{0, 0, 1} : Vec{0, 1, 0}, d));
+    const Vec v = cross(d, u);
+    Mesh m;
+    for (int side = 0; side < 6; ++side) {
+        const Vec &out = side < 2 ? u : side < 4 ? v : d;
+        const Vec &a = side < 2 ? v : side < 4 ? d : u, &b = side < 2 ? d : side < 4 ? u : v;
+        const float sign = side % 2 ? -1.0f : 1.0f;
+        const uint32_t o = uint32_t(m.positions.size() / 3);
+        for (int i = 0; i < 4; ++i) {
+            const float s = (i == 1 || i == 2 ? 0.5f : -0.5f), t = (i > 1 ? 0.5f : -0.5f);
+            for (int k = 0; k < 3; ++k) {
+                const auto part = [&](const Vec &axis, float amount) {
+                    return &axis == &d ? (amount > 0 ? q[k] : p[k]) : amount * w * axis[k];
+                };
+                float at = part(a, s) + part(b, t);
+                at += &out == &d ? (sign > 0 ? q[k] : p[k]) : 0.5f * sign * w * out[k];
+                m.positions.push_back(at);
+                m.normals.push_back(sign * out[k]);
+            }
+        }
+        if (sign > 0)
+            m.indices.insert(m.indices.end(), {o, o + 1, o + 2, o, o + 2, o + 3});
+        else
+            m.indices.insert(m.indices.end(), {o, o + 2, o + 1, o, o + 3, o + 2});
+    }
+    return m;
+}
+
+// A floating hull of square white columns on a ring of pontoons, with a deck of yellow trusses on top.
+void build_hull(Renderer &r) {
+    const std::array<float, 4> yellow{0.75f, 0.52f, 0.03f, 1}, white{0.74f, 0.75f, 0.74f, 1};
+    const std::array<float, 4> grey{0.5f, 0.52f, 0.54f, 1};
+    const float a = 28.0f;
+    for (float s : {-a, a}) {
+        add(r, box(-a - 6.0f, s - 6.0f, -20.0f, a + 6.0f, s + 6.0f, -12.0f), white, 0.0f, 0.5f, 1);
+        add(r, box(s - 6.0f, -a + 6.0f, -20.0f, s + 6.0f, a - 6.0f, -12.0f), white, 0.0f, 0.5f, 1);
+        for (float t : {-a, a})
+            add(r, box(s - 6.0f, t - 6.0f, -12.0f, s + 6.0f, t + 6.0f, 15.0f), white, 0.0f, 0.5f, 1);
+    }
+    const float low = 16.0f, high = 25.0f, end = 35.0f, bay = 10.0f;
+    auto beam = [&](Vec p, Vec q, float w) { add(r, bar(p, q, w), yellow, 0.0f, 0.5f, 1); };
+    for (int way = 0; way < 2; ++way) {
+        auto at = [&](float along, float across, float z) {
+            return way ? Vec{across, along, z} : Vec{along, across, z};
+        };
+        for (float across : {-a, -a / 3.0f, a / 3.0f, a}) {
+            for (float z : {low, high})
+                beam(at(-end, across, z), at(end, across, z), 1.0f);
+            for (int i = 0; i <= 7; ++i) {
+                const float x = -end + bay * float(i);
+                beam(at(x, across, low), at(x, across, high), 0.7f);
+                if (i < 7)
+                    beam(at(x, across, i % 2 ? low : high), at(x + bay, across, i % 2 ? high : low), 0.6f);
+            }
+        }
+    }
+    add(r, box(-end, -end, high + 0.5f, end, end, high + 0.8f), grey, 0.0f, 0.6f, 1);
+    add(r, box(-24.0f, -10.0f, high + 0.8f, 4.0f, 22.0f, high + 11.0f), white, 0.0f, 0.6f, 1);
+}
+
 bool save(const std::filesystem::path &path, std::vector<uint8_t> rgba, uint32_t w, uint32_t h) {
     if (!stbi_write_png(path.string().c_str(), int(w), int(h), 4, rgba.data(), int(w * 4))) {
         std::fprintf(stderr, "failed to write %s\n", path.string().c_str());
@@ -203,7 +266,7 @@ struct View {
     std::function<void(OceanDesc &)> ocean;
     std::function<void(AppearanceDesc &)> look = {};
     double time = 10.0;
-    bool afloat = false; // the floating platform, not the jacket
+    int model = 0; // 0 the jacket, 1 the floating platform, 2 the floating hull
 };
 
 } // namespace
@@ -356,23 +419,23 @@ int main(int argc, char **argv) {
         {"sea-fresh", {44.0f, -70.0f, 42.0f}, {-4.0f, 4.0f, 0.0f}, 45, fresh, grey_sky},
         {"sea-storm", {44.0f, -76.0f, 32.0f}, {-4.0f, 4.0f, 4.0f}, 50, storm, grey_sky},
         {"sea-storm-low", {50.0f, -60.0f, 14.0f}, {0.0f, 0.0f, 6.0f}, 50, storm, grey_sky},
-        {"sea-storm-semi", {90.0f, -140.0f, 22.0f}, {0.0f, 0.0f, 8.0f}, 45, storm, grey_sky, 10.0, true},
+        {"sea-storm-semi", {90.0f, -140.0f, 22.0f}, {0.0f, 0.0f, 8.0f}, 45, storm, grey_sky, 10.0, 1},
         // Spray, some seconds apart.
         {"spray-a", {50.0f, -60.0f, 14.0f}, {0.0f, 0.0f, 6.0f}, 40, storm, grey_sky, 10.8},
         {"spray-b", {50.0f, -60.0f, 14.0f}, {0.0f, 0.0f, 6.0f}, 40, storm, grey_sky, 11.6},
         {"spray-c", {50.0f, -60.0f, 14.0f}, {0.0f, 0.0f, 6.0f}, 40, storm, grey_sky, 12.4},
-        {"spray-semi-a", {90.0f, -110.0f, 22.0f}, {0.0f, 0.0f, 8.0f}, 40, storm, grey_sky, 10.8, true},
-        {"spray-semi-b", {90.0f, -110.0f, 22.0f}, {0.0f, 0.0f, 8.0f}, 40, storm, grey_sky, 11.6, true},
-        {"spray-semi-c", {90.0f, -110.0f, 22.0f}, {0.0f, 0.0f, 8.0f}, 40, storm, grey_sky, 12.4, true},
+        {"spray-semi-a", {90.0f, -110.0f, 22.0f}, {0.0f, 0.0f, 8.0f}, 40, storm, grey_sky, 10.8, 1},
+        {"spray-semi-b", {90.0f, -110.0f, 22.0f}, {0.0f, 0.0f, 8.0f}, 40, storm, grey_sky, 11.6, 1},
+        {"spray-semi-c", {90.0f, -110.0f, 22.0f}, {0.0f, 0.0f, 8.0f}, 40, storm, grey_sky, 12.4, 1},
         // The water that piles up against a wide column, and the free wave.
-        {"pile", {-62.0f, -52.0f, 13.0f}, {-19.0f, -20.0f, 4.0f}, 40, storm, grey_sky, 6.2, true},
-        {"pile-free", {-62.0f, -52.0f, 13.0f}, {-19.0f, -20.0f, 4.0f}, 40, [&](OceanDesc &o) { storm(o); o.structure_foam = 0.0f; }, grey_sky, 6.2, true},
+        {"pile", {-62.0f, -52.0f, 13.0f}, {-19.0f, -20.0f, 4.0f}, 40, storm, grey_sky, 6.2, 1},
+        {"pile-free", {-62.0f, -52.0f, 13.0f}, {-19.0f, -20.0f, 4.0f}, 40, [&](OceanDesc &o) { storm(o); o.structure_foam = 0.0f; }, grey_sky, 6.2, 1},
         // From where the waves come from.
-        {"spray-hit-a", {-62.0f, -66.0f, 15.0f}, {-8.0f, -8.0f, 7.0f}, 45, storm, grey_sky, 9.4, true},
-        {"spray-hit-b", {-62.0f, -66.0f, 15.0f}, {-8.0f, -8.0f, 7.0f}, 45, storm, grey_sky, 10.8, true},
+        {"spray-hit-a", {-62.0f, -66.0f, 15.0f}, {-8.0f, -8.0f, 7.0f}, 45, storm, grey_sky, 9.4, 1},
+        {"spray-hit-b", {-62.0f, -66.0f, 15.0f}, {-8.0f, -8.0f, 7.0f}, 45, storm, grey_sky, 10.8, 1},
         // At slender braces, from both sides.
-        {"spray-brace-a", {-30.0f, -56.0f, 9.0f}, {-2.0f, -20.0f, 4.0f}, 45, storm, grey_sky, 9.0, true},
-        {"spray-brace-b", {30.0f, 62.0f, 10.0f}, {0.0f, 20.0f, 4.0f}, 45, storm, grey_sky, 11.0, true},
+        {"spray-brace-a", {-30.0f, -56.0f, 9.0f}, {-2.0f, -20.0f, 4.0f}, 45, storm, grey_sky, 9.0, 1},
+        {"spray-brace-b", {30.0f, 62.0f, 10.0f}, {0.0f, 20.0f, 4.0f}, 45, storm, grey_sky, 11.0, 1},
         {"boat-nobed", boat, boat_at, 50, [](OceanDesc &o) { o.seabed = false; }},
         // The foam where the waves break on the legs: close, from above and in a rough sea, and without it.
         {"foam-leg", leg, leg_at, 50, [](OceanDesc &o) { o.quality = OceanQuality::High; }},
@@ -396,7 +459,13 @@ int main(int argc, char **argv) {
          }},
         {"wet-day", {21.0f, -27.0f, 3.5f}, {11.0f, -11.0f, 1.5f}, 40, {}},
         {"wet-calm", {21.0f, -27.0f, 3.5f}, {11.0f, -11.0f, 1.5f}, 40, calm},
-        {"wet-semi", {44.0f, -62.0f, 9.0f}, {16.0f, -20.0f, 4.0f}, 45, rough, broken, 14.0, true},
+        {"wet-semi", {44.0f, -62.0f, 9.0f}, {16.0f, -20.0f, 4.0f}, 45, rough, broken, 14.0, 1},
+        // Painted steel, dry and wet: the hull in a storm from far and near, below its deck, and on a fine day.
+        {"hull-storm", {105.0f, -120.0f, 19.0f}, {0.0f, 0.0f, 10.0f}, 45, storm, grey_sky, 8.0, 2},
+        {"hull-column", {62.0f, -78.0f, 14.0f}, {27.0f, -27.0f, 6.0f}, 45, storm, grey_sky, 8.0, 2},
+        {"hull-under", {48.0f, -56.0f, 9.0f}, {0.0f, 0.0f, 17.0f}, 55, rough, grey_sky, 8.0, 2},
+        {"hull-day", {105.0f, -120.0f, 25.0f}, {0.0f, 0.0f, 10.0f}, 45, {}, broken, 8.0, 2},
+        {"hull-near", {44.0f, -52.0f, 10.0f}, {30.0f, -30.0f, 7.0f}, 50, {}, broken, 8.0, 2},
         // Clouds: over the horizon, over the platform, down on their shadows, in the evening, under a grey sky.
         {"clouds-far", {0.0f, -400.0f, 40.0f}, {0.0f, 0.0f, 90.0f}, 60, {}, broken},
         {"clouds-few",
@@ -435,28 +504,30 @@ int main(int argc, char **argv) {
          }},
         {"clouds-up", {17.0f, -24.0f, -7.0f}, {6.0f, -6.0f, 1.0f}, 60, calm, broken},
         // The floating platform on the waves, some seconds apart; held still; and in an ordinary sea.
-        {"float-a", semi, semi_at, 45, rough, broken, 10.0, true},
-        {"float-b", semi, semi_at, 45, rough, broken, 14.0, true},
-        {"float-c", semi, semi_at, 45, rough, broken, 18.0, true},
+        {"float-a", semi, semi_at, 45, rough, broken, 10.0, 1},
+        {"float-b", semi, semi_at, 45, rough, broken, 14.0, 1},
+        {"float-c", semi, semi_at, 45, rough, broken, 18.0, 1},
         {"float-still", semi, semi_at, 45,
          [&](OceanDesc &o) {
              rough(o);
              o.motion = 0.0f;
          },
-         broken, 10.0, true},
-        {"float-day", {58.0f, -72.0f, 14.0f}, {4.0f, -4.0f, 4.0f}, 50, {}, broken, 10.0, true},
-        {"float-under", {8.0f, -46.0f, -9.0f}, {22.0f, 0.0f, -10.0f}, 60, calm, {}, 10.0, true},
+         broken, 10.0, 1},
+        {"float-day", {58.0f, -72.0f, 14.0f}, {4.0f, -4.0f, 4.0f}, 50, {}, broken, 10.0, 1},
+        {"float-under", {8.0f, -46.0f, -9.0f}, {22.0f, 0.0f, -10.0f}, 60, calm, {}, 10.0, 1},
     };
     try {
         std::filesystem::create_directories(out);
         NativeDevice dev(backend);
         std::fprintf(stderr, "adapter: %s (%s)\n", dev.info().device.c_str(), dev.info().backend.c_str());
-        Renderer jacket(dev.device(), OffscreenTarget::kFormat), platform(dev.device(), OffscreenTarget::kFormat);
+        Renderer jacket(dev.device(), OffscreenTarget::kFormat), platform(dev.device(), OffscreenTarget::kFormat),
+            hull(dev.device(), OffscreenTarget::kFormat);
         build_jacket(jacket);
         build_semi(platform);
+        build_hull(hull);
         PostSettings post;
         post.hdr = true;
-        for (Renderer *r : {&jacket, &platform}) {
+        for (Renderer *r : {&jacket, &platform, &hull}) {
             r->set_presentation_mode(true);
             r->set_lighting(1.2f, 1.0f);
             r->set_post(post);
@@ -468,7 +539,7 @@ int main(int argc, char **argv) {
         for (const View &v : views) {
             if (!wanted(v.name))
                 continue;
-            Renderer &r = v.afloat ? platform : jacket;
+            Renderer &r = v.model == 2 ? hull : v.model == 1 ? platform : jacket;
             const Camera cam =
                 look_at(v.eye.data(), v.target.data(), {0, 0, 1}, v.fov, float(w) / float(h), r.bounds());
             r.set_camera(cam.view.data(), cam.proj.data(), false);

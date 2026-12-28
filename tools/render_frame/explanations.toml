@@ -183,9 +183,9 @@ drawn darker and hollowed out there."""
 [pass."adacpp.ocean_wet"]
 line = "Works out how far up the steel is wet."
 text = """
-For each place around the model, it works out how high the water has just been there, and how high in the last minute. \
-It does not remember this from earlier frames: it works the waves of those moments out again. The steel is drawn wet \
-or damp up to these heights."""
+For each place around the model and each height, it works out how long ago the water has last been there. It does not \
+remember this from earlier frames: it works the waves of the last minute out again. The steel is drawn as wet as the \
+water has left it, and dries bit by bit."""
 
 [pass."adacpp.ocean_line (render)"]
 line = "Looks at a thin slice of the model at the level of the water."
@@ -229,6 +229,19 @@ line = "The model as the sun sees it, for shadows in the water."
 text = """
 It draws the model from where the sun stands and keeps only the depth. A point of the water that lies farther from the \
 sun than this depth is in the shadow of the model. The picture is kept until something changes."""
+
+[pass."adacpp.sky_views"]
+line = "The model from all the sides that light comes from."
+text = """
+The sky lights the model from everywhere, not only from where the sun is. So this draws the model from 48 sides into \
+one picture, side by side, and keeps only the depth. It is done again only when the model changes."""
+
+[pass."adacpp.sky"]
+line = "Works out how much of the sky each place sees."
+text = """
+It lays a grid of cells over the model. For each cell it looks in the 48 pictures whether something stands between the \
+cell and that side of the sky. Under a deck or inside a framework there is much in the way, and the steel is drawn \
+darker there."""
 
 [pass."adacpp.shadow_cast"]
 line = "The model as the sun sees it, for shadows on the model."
@@ -486,8 +499,8 @@ text = "For each point of the seabed, it looks at many points of the slice aroun
 [pipeline."adacpp.ocean_wet_pipeline"]
 title = "Wet steel"
 text = """
-For each place around the model, it adds up the largest waves at moments of the last minute and keeps the highest \
-level."""
+For each place around the model, it adds up the largest waves at moments of the last minute. From that it works out \
+when the water was last at each height."""
 
 [pipeline."adacpp.ocean_solid_pipeline"]
 title = "Fill the hollows"
@@ -508,6 +521,16 @@ text = "It splits the slice into squares and notes at most one point of the outl
 [pipeline."adacpp.ocean_spray_fly_pipeline"]
 title = "Spray in the air"
 text = "It writes one box for each sheet of water and each cloud of mist that is in the air, and how many there are."
+
+[pipeline."adacpp.sky_views"]
+title = "Depth only, from 48 sides"
+text = """
+Draws each triangle 48 times, once into the picture of each side."""
+
+[pipeline."adacpp.sky"]
+title = "How much of the sky is seen"
+text = """
+For each cell of a grid, it compares how far away the cell is with the picture of each of the 48 sides."""
 
 [pipeline."adacpp.shadow_cast"]
 title = "Depth only"
@@ -668,8 +691,16 @@ text = "The runs of a workgroup share the adding up of one column."
 [entry."adacpp.ocean_foot_shader/main"]
 text = "One run makes one point of the marks."
 
+[entry.sky]
+text = "One run looks from one cell of the grid to all 48 sides."
+
+[entry.vs_sky]
+item = "cluster"
+text = "One run places one corner of a triangle in the picture of one side."
+instance = "side"
+
 [entry.wet]
-text = "One run works out how high the water has been at one place."
+text = "One run works out how long ago the water has been at each height of one place."
 
 [entry."adacpp.ocean_solid_shader/main"]
 text = "One run fills one point of the slice."
@@ -884,6 +915,15 @@ text = "Where each sheet of water and cloud of mist is, how large it is and how 
 [buffer."adacpp.ocean_spray_args"]
 text = "How many boxes of spray to draw. The GPU writes this number, and the draw reads it from here."
 
+[buffer."adacpp.sky_views_u"]
+text = "Where the model is and how large, for the pictures from 48 sides."
+
+[buffer."adacpp.sky_u"]
+text = "Where the grid is, and how large its cells are."
+
+[buffer."adacpp.visible_sky"]
+text = "The clusters for the pictures from 48 sides: all of them."
+
 [buffer."adacpp.ocean_shadow_u"]
 text = "The view from the sun, for the shadow in the water."
 
@@ -984,8 +1024,14 @@ text = "How much of the sun the clouds let through, for each place on the water 
 
 [texture."adacpp.ocean_wet"]
 text = """
-How high the steel is wet and damp around the model. What stands and each floating structure have a layer of their \
-own."""
+How wet and how damp the steel is around the model, at each height. What stands and each floating structure have a \
+part of their own."""
+
+[texture."adacpp.sky_views"]
+text = "How far away the nearest part of the model is, from each of 48 sides, side by side."
+
+[texture."adacpp.sky"]
+text = "How much of the light around the model gets to each cell of a grid, and from which side."
 
 [texture."adacpp.ocean_shadow"]
 text = "How far from the sun the nearest part of the model is, for the shadow in the water."
@@ -1077,7 +1123,10 @@ text = "Slice in, filled slice out"
 text = "Slices in, foam out"
 
 [layout."of adacpp.ocean_wet_pipeline"]
-text = "Waves in, wet heights out"
+text = "Waves in, how wet it is out"
+
+[layout."of adacpp.sky"]
+text = "Pictures from 48 sides in, light out"
 
 [layout."adacpp.ocean_spray_layout"]
 text = "What the drawing of the spray reads"
@@ -1133,6 +1182,6 @@ labels = [
 ]
 entries = [
     "dome", "shade", "cs_brdf", "cs_irradiance", "cs_prefilter", "fs_composite", "fs_down", "fs_pick", "fs_pick_corner",
-    "fs_prefilter", "fs_shadow_cut", "fs_up", "vs_full", "vs_shadow_cut", "vs_tri_corners", "vs_tri_pick",
+    "fs_prefilter", "fs_shadow_cut", "fs_sky_cut", "fs_up", "vs_full", "vs_shadow_cut", "vs_tri_corners", "vs_tri_pick",
     "vs_wide_pick",
 ]
