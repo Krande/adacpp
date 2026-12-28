@@ -211,10 +211,17 @@ def order_errors(document: str, objects: list[dict], frame: list[dict]) -> list[
     )
     errors = []
     names, at = [n[0] for n in passes if len(n) == 2], 0
+    boxes = dict(re.findall(r'(\w+)\["(.*?)<br/>', document))
+    again = {
+        (boxes.get(a), boxes.get(b))
+        for a, b in re.findall(r'^ *(\w+) -->\|"three times"\| (\w+)$', document, re.MULTILINE)
+    }
     groups = [set(re.split(r",\s*", n[1])) for n in draws]
     group, pipe = 0, None
     for call in frame:
         if call["call"] in ("beginRenderPass", "beginComputePass"):
+            if (names[at], call["label"]) in again:
+                at = names.index(call["label"])
             if call["label"] not in names[at:]:
                 errors.append(f"the pass {call['label']} is missing or comes earlier in the overview")
                 continue
@@ -274,6 +281,9 @@ def test_another_order_is_seen():
     assert any("blend" in e or "cap" in e for e in order_errors(turned, *mixed))
     large = frame_of(EXPLAIN / "render-frame-large.html")
     assert any("early" in e for e in order_errors(OVERVIEW.replace('early["early<', 'early["first<'), *large))
+    sea = frame_of(EXPLAIN / "render-frame-sea.html")
+    once = OVERVIEW.replace('find -->|"three times"| crest', "")
+    assert any("adacpp.ocean_crest" in e for e in order_errors(once, *sea))
 
 
 def test_what_a_shader_does_with_its_bindings():

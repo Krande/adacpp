@@ -22,8 +22,9 @@ flowchart TD
     rows --> cols["adacpp.ocean_fft_cols<br/>and along the columns"]
     cols --> foot["adacpp.ocean_foot<br/>what stands on the seabed"]
     foot --> line["adacpp.ocean_line<br/>what goes through the surface, for the foam and the water that piles up"]
-    line --> crest["adacpp.ocean_crest<br/>what stands in the way of the crests: three times, higher each time"]
-    crest --> find["adacpp.ocean_spray_find<br/>where the waves hit it, after each of these"]
+    line --> crest["adacpp.ocean_crest<br/>what stands in the way of the crests, higher each time"]
+    crest --> find["adacpp.ocean_spray_find<br/>where the waves hit it"]
+    find -->|"three times"| crest
     find --> wet["adacpp.ocean_wet<br/>how far up the steel is wet"]
     wet --> fly["adacpp.ocean_spray_fly<br/>the spray in the air"]
     fly --> wshadow["adacpp.ocean_shadow<br/>the model from the sun, for the water"]
