@@ -68,6 +68,14 @@ struct OceanSky {
     float cloud_cover_high = 0.0f;
 };
 
+// A part of the model that moves as one -- what stands on the seabed, or one floating structure -- for the map of how
+// wet its steel is (Ocean::encode_wet).
+struct OceanWetPart {
+    static constexpr uint32_t kFilm = 17, kSamples = 41; // the present and the last 8 s, and with the last minute
+    std::array<float, 4> box{}; // min x, min y, size x, size y (m), where it is without waves; no size: there is none
+    std::array<std::array<float, 3>, kSamples> planes{}; // at each of wet_times(): its lift at x = y = 0, its slopes
+};
+
 class Ocean {
 public:
     // `frame_layout` (group 0, the Frame uniform) and `env_layout` (the renderer's group 2, Environment::
@@ -116,6 +124,13 @@ public:
 
     // The sun's view of the model (a kShadowSize square of 32-bit float depth, 1 = nothing there), for its shadow
     // on the water, in it and on the seabed: the caller draws it with OceanView::shadow_vp. Kept between frames.
+    // The map of how high the steel of each part of the model is wet (kOceanWetWGSL): a layer a part, `kWetSize`
+    // texels across its box. The view stays the same as long as the ocean lives; null before it is first on.
+    static constexpr uint32_t kWetSize = 64, kWetParts = 4;
+    static std::array<double, OceanWetPart::kSamples> wet_times(double time);
+    void encode_wet(WGPUCommandEncoder enc, double time, const std::array<OceanWetPart, kWetParts> &parts);
+    WGPUTextureView wet_view() const;
+
     static constexpr uint32_t kShadowSize = 2048;
     WGPUTextureView shadow_target() const;
 

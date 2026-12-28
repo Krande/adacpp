@@ -316,6 +316,7 @@ struct Ocean::Impl {
         build_slice(foot, kFootprintSize, kFootMaskSize, kOceanFootprintWGSL, "adacpp.ocean_foot");
         build_slice(line, kWaterlineSize, kWaterlineMaskSize, kOceanWaterlineWGSL, "adacpp.ocean_line");
         build_clouds();
+        build_wet();
         build_scene_layout(); // before build_ocean_layout(): the ocean pipeline's layout references it
         build_ocean_layout();
         build_sky_layout();
@@ -524,6 +525,84 @@ struct Ocean::Impl {
         };
         image(dome_tex, dome_view, dome_bind, dome_pl.get(), "adacpp.ocean_cloud_dome");
         image(shade_tex, shade_view, shade_bind, shade_pl.get(), "adacpp.ocean_cloud_shade");
+    }
+
+    // How wet the steel is (kOceanWetWGSL).
+    static constexpr uint32_t kWetWaves = 96;
+    static constexpr double kFilmStep = 0.5, kDampStep = 2.5; // seconds from one sample to the next
+    struct WetWave {
+        float kx, ky, amp, now, film, damp, film_turn[2], damp_turn[2], pad[2];
+    };
+    struct WetUniform {
+        float info[4];
+        float boxes[Ocean::kWetParts][4];
+        float drops[OceanWetPart::kSamples][4];
+        float planes[Ocean::kWetParts][OceanWetPart::kSamples][4];
+        WetWave waves[kWetWaves];
+    };
+    BufferRef wet_buf;
+    ComputePipelineRef wet_pl;
+    TextureRef wet_tex;
+    TextureViewRef wet_view;
+    BindGroupRef wet_bind;
+
+    void build_wet() {
+        wet_buf = make_buffer(device, sizeof(WetUniform), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
+                              "adacpp.ocean_wet_u");
+        wet_tex =
+            make_texture(device, Ocean::kWetSize, Ocean::kWetSize, Ocean::kWetParts, WGPUTextureFormat_RGBA16Float,
+                         WGPUTextureUsage_StorageBinding | WGPUTextureUsage_TextureBinding, "adacpp.ocean_wet");
+        wet_view.reset(wgpuTextureCreateView(wet_tex.get(), nullptr));
+        std::string code = kOceanWetWGSL;
+        replace_all(code, "{{WAVES}}", std::to_string(kWetWaves));
+        replace_all(code, "{{FILM}}", std::to_string(OceanWetPart::kFilm));
+        replace_all(code, "{{SAMPLES}}", std::to_string(OceanWetPart::kSamples));
+        ShaderModuleRef shader = make_shader(device, code, "adacpp.ocean_wet_shader");
+        WGPUComputePipelineDescriptor pd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+        pd.label = sv("adacpp.ocean_wet_pipeline");
+        pd.layout = nullptr;
+        pd.compute.module = shader.get();
+        pd.compute.entryPoint = sv("wet");
+        wet_pl.reset(wgpuDeviceCreateComputePipeline(device, &pd));
+        BindGroupLayoutRef layout(wgpuComputePipelineGetBindGroupLayout(wet_pl.get(), 0));
+        wet_bind = make_bind(device, layout.get(), {buffer_entry(0, wet_buf.get()), view_entry(1, wet_view.get())},
+                             "adacpp.ocean_wet");
+    }
+
+    void write_wet(double time, const std::array<OceanWetPart, Ocean::kWetParts> &parts) {
+        WetUniform u{};
+        const auto times = Ocean::wet_times(time);
+        const size_t count = std::min<size_t>(waves.size(), kWetWaves);
+        double energy = 0.0;
+        for (size_t i = 0; i < count; ++i) {
+            const fx::OceanWave &w = waves[i];
+            const auto phase = [&](double t) {
+                return float(std::remainder(w.phase - w.omega * t, 2.0 * 3.14159265358979));
+            };
+            const float film = float(w.omega * kFilmStep), damp = float(w.omega * kDampStep);
+            u.waves[i] = {w.kx,
+                          w.ky,
+                          w.amp,
+                          phase(time),
+                          phase(times[1]),
+                          phase(times[OceanWetPart::kFilm]),
+                          {std::cos(film), std::sin(film)},
+                          {std::cos(damp), std::sin(damp)},
+                          {}};
+            energy += 0.5 * double(w.amp) * w.amp;
+        }
+        u.info[0] = float(count);
+        u.info[1] = float(0.3 * std::sqrt(energy)); // of the significant wave height, some 8 %
+        for (uint32_t s = 0; s < OceanWetPart::kSamples; ++s) {
+            const float age = float(time - times[s]);
+            u.drops[s][0] = 0.2f * age + 0.05f * age * age;
+            u.drops[s][1] = 0.012f * age + 0.0006f * age * age;
+            for (uint32_t p = 0; p < Ocean::kWetParts; ++p)
+                std::copy(parts[p].planes[s].begin(), parts[p].planes[s].end(), u.planes[p][s]);
+        }
+        for (uint32_t p = 0; p < Ocean::kWetParts; ++p)
+            std::copy(parts[p].box.begin(), parts[p].box.end(), u.boxes[p]);
+        wgpuQueueWriteBuffer(queue, wet_buf.get(), 0, &u, sizeof(u));
     }
 
     void write_cloud_uniform(double time) {
@@ -1115,6 +1194,37 @@ WGPUTextureView Ocean::footprint_target() const {
 
 WGPUTextureView Ocean::waterline_target() const {
     return impl_->line.depth_view.get();
+}
+
+// The present, the last 8 s and the last minute. All but the first are whole multiples of their step, and so the same
+// moments from frame to frame: the height of a wave that has passed does not pulse with the frames.
+std::array<double, OceanWetPart::kSamples> Ocean::wet_times(double time) {
+    std::array<double, OceanWetPart::kSamples> t{};
+    t[0] = time;
+    for (uint32_t s = 1; s < OceanWetPart::kFilm; ++s)
+        t[s] = (std::floor(time / Impl::kFilmStep) - (s - 1.0)) * Impl::kFilmStep;
+    for (uint32_t s = OceanWetPart::kFilm; s < OceanWetPart::kSamples; ++s)
+        t[s] = (std::floor(time / Impl::kDampStep) - (s - double(OceanWetPart::kFilm))) * Impl::kDampStep;
+    return t;
+}
+
+void Ocean::encode_wet(WGPUCommandEncoder enc, double time, const std::array<OceanWetPart, kWetParts> &parts) {
+    auto &im = *impl_;
+    if (!enabled() || !im.sim_built)
+        return;
+    im.write_wet(time, parts);
+    WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+    cd.label = sv("adacpp.ocean_wet");
+    WGPUComputePassEncoder cp = wgpuCommandEncoderBeginComputePass(enc, &cd);
+    wgpuComputePassEncoderSetPipeline(cp, im.wet_pl.get());
+    wgpuComputePassEncoderSetBindGroup(cp, 0, im.wet_bind.get(), 0, nullptr);
+    wgpuComputePassEncoderDispatchWorkgroups(cp, kWetSize / 8, kWetSize / 8, kWetParts);
+    wgpuComputePassEncoderEnd(cp);
+    wgpuComputePassEncoderRelease(cp);
+}
+
+WGPUTextureView Ocean::wet_view() const {
+    return impl_->wet_view.get();
 }
 
 WGPUTextureView Ocean::shadow_target() const {

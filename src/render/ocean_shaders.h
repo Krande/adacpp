@@ -1501,6 +1501,74 @@ inline constexpr const char *kOceanWaterlineWGSL = R"WGSL(
 }
 )WGSL";
 
+// How far up the steel is wet: for each part of the model (what stands, and each floating structure, in the array's
+// layers) a map over its own square of the sea with, in metres from the still water's level and as the part itself
+// sees it, how high the water has just been (r: a film still runs off up to there), how high in the last minute
+// (g: damp) and how high it is now (b). All of it is worked out anew from the waves of the CPU's table, at moments of
+// the past that stay the same from frame to frame: nothing is kept.
+inline constexpr const char *kOceanWetWGSL = R"WGSL(
+const WAVES: u32 = {{WAVES}}u;
+const FILM: u32 = {{FILM}}u;       // samples: the present, then the film's
+const SAMPLES: u32 = {{SAMPLES}}u; // and then the damp's
+struct Wave {
+  k: vec2<f32>,
+  amp: f32,
+  now: f32,      // phase at present, at the first sample of the film and at the first of the damp
+  film: f32,
+  damp: f32,
+  film_turn: vec2<f32>, // exp(i angle) from one sample to the one before it
+  damp_turn: vec2<f32>,
+  pad: vec2<f32>,
+};
+struct WetU {
+  info: vec4<f32>,                         // x: waves in use, y: how far spray and run-up reach over the water (m)
+  boxes: array<vec4<f32>, 4>,              // min xy, size xy; no size: there is no such part
+  drops: array<vec4<f32>, SAMPLES>,        // how much the film (x) and the damp (y) have sunk since the sample
+  planes: array<vec4<f32>, 4u * SAMPLES>,  // the part's own lift (x) and slopes (yz) at the sample
+  waves: array<Wave, WAVES>,
+};
+@group(0) @binding(0) var<storage, read> W: WetU;
+@group(0) @binding(1) var wetOut: texture_storage_2d_array<rgba16float, write>;
+
+fn turned(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+  return vec2<f32>(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+@compute @workgroup_size(8, 8)
+fn wet(@builtin(global_invocation_id) id: vec3<u32>) {
+  let box = W.boxes[id.z];
+  if (box.z <= 0.0) { return; }
+  let p = box.xy + (vec2<f32>(id.xy) + 0.5) / vec2<f32>(textureDimensions(wetOut)) * box.zw;
+  var height: array<f32, SAMPLES>;
+  for (var i = 0u; i < u32(W.info.x); i++) {
+    let w = W.waves[i];
+    let at = dot(w.k, p);
+    height[0] += w.amp * cos(at + w.now);
+    var c = w.amp * vec2<f32>(cos(at + w.film), sin(at + w.film));
+    for (var s = 1u; s < FILM; s++) {
+      height[s] += c.x;
+      c = turned(c, w.film_turn);
+    }
+    c = w.amp * vec2<f32>(cos(at + w.damp), sin(at + w.damp));
+    for (var s = FILM; s < SAMPLES; s++) {
+      height[s] += c.x;
+      c = turned(c, w.damp_turn);
+    }
+  }
+  var film = -1000.0;
+  var damp = -1000.0;
+  var now = 0.0;
+  for (var s = 0u; s < SAMPLES; s++) {
+    let plane = W.planes[id.z * SAMPLES + s];
+    let h = height[s] - plane.x - dot(plane.yz, p);
+    if (s == 0u) { now = h; }
+    if (s < FILM) { film = max(film, h - W.drops[s].x); }
+    damp = max(damp, h - W.drops[s].y);
+  }
+  textureStore(wetOut, vec2<i32>(id.xy), i32(id.z), vec4<f32>(film + W.info.y, damp + 1.5 * W.info.y, now, 1.0));
+}
+)WGSL";
+
 // The sky as the background while the ocean is on, for a PERSPECTIVE camera (new, not from web-ocean,
 // which builds its own atmosphere for this instead -- see this file's top comment): a fullscreen triangle
 // whose vertex shader hands each corner a world-space view ray (reconstructed from the camera's basis and

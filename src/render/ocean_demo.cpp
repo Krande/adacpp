@@ -330,6 +330,19 @@ int main(int argc, char **argv) {
         {"foam-above", {36.0f, -44.0f, 34.0f}, {4.0f, -4.0f, 0.0f}, 45, {}},
         {"foam-rough", {30.0f, -36.0f, 9.0f}, {0.0f, 0.0f, 2.0f}, 55, rough},
         {"foam-calm", leg, leg_at, 50, calm},
+        // Steel the waves have been over: a leg, the same dry, and the floating platform's columns.
+        {"wet-leg", {21.0f, -27.0f, 3.5f}, {11.0f, -11.0f, 1.5f}, 40, rough},
+        {"wet-off",
+         {21.0f, -27.0f, 3.5f},
+         {11.0f, -11.0f, 1.5f},
+         40,
+         [&](OceanDesc &o) {
+             rough(o);
+             o.wetness = 0.0f;
+         }},
+        {"wet-day", {21.0f, -27.0f, 3.5f}, {11.0f, -11.0f, 1.5f}, 40, {}},
+        {"wet-calm", {21.0f, -27.0f, 3.5f}, {11.0f, -11.0f, 1.5f}, 40, calm},
+        {"wet-semi", {44.0f, -62.0f, 9.0f}, {16.0f, -20.0f, 4.0f}, 45, rough, broken, 14.0, true},
         // Clouds: over the horizon, over the platform, down on their shadows, in the evening, under a grey sky.
         {"clouds-far", {0.0f, -400.0f, 40.0f}, {0.0f, 0.0f, 90.0f}, 60, {}, broken},
         {"clouds-few",

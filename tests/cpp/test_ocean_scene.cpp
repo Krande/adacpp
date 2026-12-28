@@ -907,6 +907,66 @@ void test_clouds(NativeDevice &dev) {
     CHECK(image(0, 0, false, true) == image(1, 1, false, true));
 }
 
+// Steel is dark where the waves have just been, on what stands and on what floats, and dry well above them; what it
+// shows at a time does not depend on what was drawn before.
+void test_steel_is_wet_where_the_waves_have_been(NativeDevice &dev) {
+    for (uint32_t floating : {0u, 1u}) {
+        SideStage s(dev); // red to the left, yellow to the right
+        const float up[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 9, 1};
+        for (uint32_t i : {0u, 1u}) {
+            InstanceDesc d = s.r.instance_desc(i);
+            d.color = {0.4f, 0.4f, 0.4f, 1};
+            d.flags = kDoubleSided;
+            std::copy(up, up + 16, d.model.begin()); // from 3 m under the surface to 7 m above it
+            s.r.set_instance(i, d);
+            s.r.set_instance_floating(i, floating);
+        }
+        s.look({0, -34, 4}, {0, 0, 4});
+        s.r.set_lighting(0.5f, 0.5f);
+        AppearanceDesc look;
+        look.realistic = true;
+        look.jitter_strength = look.weathering_strength = look.orange_peel_strength = 0.0f;
+        s.r.set_appearance(look);
+        OceanDesc ocean;
+        ocean.enabled = true;
+        ocean.wind_speed = 10.0f;
+        ocean.structure_foam = 0.0f;
+        auto image = [&](float wetness, double time) {
+            ocean.wetness = wetness;
+            s.r.set_ocean(ocean);
+            s.r.set_time(time);
+            s.draw();
+            return s.target.read_rgba();
+        };
+        // How much darker the wet steel is, in rows of the picture from `from` to `to`, on both plates.
+        const auto wet = image(1.0f, 20.0), dry = image(0.0f, 20.0), half = image(0.5f, 20.0);
+        auto darker = [&](const std::vector<uint8_t> &a, const std::vector<uint8_t> &b, uint32_t from, uint32_t to) {
+            double sum = 0;
+            for (uint32_t y = from; y < to; ++y)
+                for (uint32_t x = 40; x < 60; ++x)
+                    for (uint32_t c = 0; c < 3; ++c)
+                        sum += int(b[(y * Stage::kSize + x) * 4 + c]) - int(a[(y * Stage::kSize + x) * 4 + c]);
+            return sum / (20.0 * (to - from));
+        };
+        // The front plate is 28 m away: 4.9 pixels a metre, z = 4 in row 64. Its top is in row 49.
+        const uint32_t water = 84;
+        std::fprintf(stderr, "%s steel at the water %.1f darker, half wet %.1f, near its top %.2f\n",
+                     floating ? "floating" : "standing", darker(wet, dry, water - 5, water),
+                     darker(half, dry, water - 5, water), darker(wet, dry, 50, 58));
+        // So small a thing goes up and down with the waves: they hardly wash over it.
+        CHECK(darker(wet, dry, water - 5, water) > (floating ? 1.5 : 15.0));
+        CHECK(darker(half, dry, water - 5, water) > 0.25 * darker(wet, dry, water - 5, water));
+        CHECK(darker(half, dry, water - 5, water) < 0.85 * darker(wet, dry, water - 5, water));
+        CHECK(darker(wet, dry, 50, 58) == 0.0);
+
+        image(1.0f, 47.0);
+        CHECK(image(1.0f, 20.0) == wet);
+        look.realistic = false;
+        s.r.set_appearance(look);
+        CHECK(image(1.0f, 20.0) == image(0.0f, 20.0));
+    }
+}
+
 // The waves break white on what goes through the surface, and the foam drifts away with them: on the side they go to,
 // not on the one they come from. A thin upright wall, which covers nothing from above.
 void test_foam_at_the_waterline(NativeDevice &dev) {
@@ -1604,6 +1664,7 @@ int main() {
     test_clouds(*dev);
     test_foam_at_the_waterline(*dev);
     test_floating_part_moves_with_the_waves(*dev);
+    test_steel_is_wet_where_the_waves_have_been(*dev);
     test_seabed(*dev);
     test_controlled_camera_keeps_the_near_water(*dev);
     test_reflection_starts_at_the_waterline(*dev);

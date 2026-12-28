@@ -41,6 +41,10 @@ inline constexpr ShaderEdit kPresentationEdits[] = {
     appearance2: vec4<f32>,
     // For the floating groups 1, 2 and 3, the three rows of the matrix that takes them back there (rest_point).
     floating: array<vec4<f32>, 9>,
+    // The layers of `wet_tex`, one for what stands and one for each floating group: min xy, 1 / size xy of what each
+    // covers (0: nothing); and x = how wet steel looks (OceanDesc::wetness; 0 = dry), y = the still water's level.
+    wet: array<vec4<f32>, 4>,
+    wet_look: vec4<f32>,
 )WGSL"},
     {R"WGSL(    @location(7) @interpolate(flat) emissive: vec3<f32>, // linear light added after the lighting
 )WGSL",
@@ -147,8 +151,10 @@ fn ibl(n: vec3<f32>, n_spec: vec3<f32>, v: vec3<f32>, diffuse: vec3<f32>, f0: ve
 )WGSL",
      R"WGSL(        let weathered = realistic_surface(in.seed, rest_point(in.flags, in.world), rest_direction(in.flags, n), rgb,
                                           clamp(in.material.y, 0.0525, 1.0), in.steel);
-        rgb = weathered.rgb;
-        let rough = weathered.w;
+        let wetted = wet_steel(floating_group(in.flags), rest_point(in.flags, in.world), rest_direction(in.flags, n),
+                               weathered);
+        rgb = wetted.rgb;
+        let rough = wetted.w;
 )WGSL"},
     {R"WGSL(        let irradiance = frame.params.y * clamp(dot(n, l), 0.0, 1.0);
         var out_rgb = diffuse * (frame.params.x + irradiance) / PI;
@@ -296,6 +302,9 @@ struct ShadowU {
 @group(3) @binding(2) var shadow_tex1: texture_depth_2d;
 @group(3) @binding(3) var shadow_tex2: texture_depth_2d;
 @group(3) @binding(4) var shadow_samp: sampler_comparison;
+// How high the waves have wet each part of the model (ocean_shaders.h kOceanWetWGSL).
+@group(3) @binding(5) var wet_tex: texture_2d_array<f32>;
+@group(3) @binding(6) var wet_samp: sampler;
 
 fn sample_cascade(tex: texture_depth_2d, uv: vec2<f32>, depth_ref: f32) -> f32 {
   let texel = 1.0 / shadowU.params.z;
@@ -615,6 +624,46 @@ fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: ve
         }
     }
     return vec4<f32>(rgb, rough);
+}
+
+// Smooth noise in 0..1, of cells of the size of 1.
+fn soft_noise(p: vec3<f32>, salt: u32) -> f32 {
+    let c = vec3<i32>(floor(p));
+    let f = fract(p);
+    let t = f * f * (3.0 - 2.0 * f);
+    var sum = 0.0;
+    for (var i = 0; i < 8; i++) {
+        let o = vec3<i32>(i & 1, (i >> 1u) & 1, (i >> 2u) & 1);
+        let w = mix(1.0 - t, t, vec3<f32>(o));
+        sum += w.x * w.y * w.z * cell_hash(c + o, salt);
+    }
+    return sum;
+}
+
+// What the waves have been over is dark and glossy while the water runs off it, and stays a little darker up to where
+// they reached in the last minute. `p`, `n`: on the steel, as it is without waves. `surface`: rgb and roughness.
+fn wet_steel(group: u32, p: vec3<f32>, n: vec3<f32>, surface: vec4<f32>) -> vec4<f32> {
+    let part = frame.wet[group];
+    let above = p.z - frame.wet_look.y;
+    if (frame.wet_look.x <= 0.0 || part.z <= 0.0 || above > 30.0) {
+        return surface;
+    }
+    let reached = textureSampleLevel(wet_tex, wet_samp, (p.xy - part.xy) * part.zw, group, 0.0);
+    if (above > reached.y + 2.0) {
+        return surface;
+    }
+    // It runs down in tongues on a wall and lies in patches on a deck.
+    let upright = 1.0 - abs(n.z);
+    let tongues = soft_noise(p * vec3<f32>(2.2, 2.2, mix(2.2, 0.35, upright)), 11u) * 0.65 +
+                  soft_noise(p * vec3<f32>(7.0, 7.0, mix(7.0, 0.8, upright)), 12u) * 0.35 - 0.5;
+    let film = 1.0 - smoothstep(reached.x - 0.7, reached.x + 0.1, above + tongues * 1.6);
+    let damp = 1.0 - smoothstep(reached.y - 1.2, reached.y + 0.2, above + tongues * 1.8);
+    // Under water there is no such surface: that is the water's own to draw.
+    let out_of_water = smoothstep(reached.z - 1.2, reached.z - 0.1, above) * frame.wet_look.x;
+    let dark = (1.0 - 0.3 * damp * out_of_water) * (1.0 - 0.3 * film * out_of_water);
+    var rough = mix(surface.w, min(surface.w, 0.3), 0.5 * damp * out_of_water);
+    rough = mix(rough, 0.08, film * out_of_water);
+    return vec4<f32>(surface.rgb * dark, rough);
 }
 )WGSL";
 

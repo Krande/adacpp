@@ -50,8 +50,9 @@ constexpr size_t kSpriteFrameBytes = 240;       // WGSL `SpriteFrame`
 constexpr size_t kQuadBytes = 96;               // WGSL `Quad`
 constexpr size_t kCounters = 8;                 // cull counters, see kCullWGSL
 
-// WGSL `Frame` in the presentation mode: 3 x vec4 more, and 3 for each floating group
-constexpr size_t kPresentationFrameBytes = kFrameBytes + 48 + 48 * Renderer::kMaxFloatingGroups;
+// WGSL `Frame` in the presentation mode: 3 x vec4 more, 3 for each floating group, and 5 for the wet steel
+constexpr size_t kPresentationFrameBytes = kFrameBytes + 48 + 48 * Renderer::kMaxFloatingGroups + 80;
+static_assert(detail::Ocean::kWetParts == Renderer::kMaxFloatingGroups + 1);
 constexpr size_t kMaterialBytes = 32;                 // WGSL `SteelMaterial` (2 x vec4)
 constexpr size_t kMaterialSlots = kMaxSteelMaterials; // no "slot 0 = none" here, see kSegmentMaterial
 
@@ -1217,10 +1218,11 @@ struct PresentationCache : PipeSet {
         fd.entries = fe;
         frame_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &fd));
 
-        // Group 3: the sun shadows (ShadowU, a depth texture a cascade, a comparison sampler).
-        WGPUBindGroupLayoutEntry se[5] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
-                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
-                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+        // Group 3: the sun shadows (ShadowU, a depth texture a cascade, a comparison sampler), and the map of how
+        // wet the steel is with its sampler.
+        WGPUBindGroupLayoutEntry se[7];
+        for (auto &e : se)
+            e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         se[0].binding = 0;
         se[0].visibility = WGPUShaderStage_Fragment;
         se[0].buffer.type = WGPUBufferBindingType_Uniform;
@@ -1233,9 +1235,16 @@ struct PresentationCache : PipeSet {
         se[4].binding = 4;
         se[4].visibility = WGPUShaderStage_Fragment;
         se[4].sampler.type = WGPUSamplerBindingType_Comparison;
+        se[5].binding = 5;
+        se[5].visibility = WGPUShaderStage_Fragment;
+        se[5].texture.sampleType = WGPUTextureSampleType_Float;
+        se[5].texture.viewDimension = WGPUTextureViewDimension_2DArray;
+        se[6].binding = 6;
+        se[6].visibility = WGPUShaderStage_Fragment;
+        se[6].sampler.type = WGPUSamplerBindingType_Filtering;
         WGPUBindGroupLayoutDescriptor shd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
         shd.label = sv("adacpp.shadow_layout");
-        shd.entryCount = 5;
+        shd.entryCount = 7;
         shd.entries = se;
         shadow_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &shd));
 
@@ -1619,10 +1628,12 @@ struct Renderer::Impl {
         struct Body {
             fx::FloatingResponse response;
             Mat4 pose{}, inverse{};
+            std::array<float, 6> box{}; // its bounds without waves
         };
         std::array<Body, Renderer::kMaxFloatingGroups> bodies;
         std::array<float, 3> reach{};
         bool bodies_dirty = true;
+        bool moving = false; // this frame, the waves move what floats
         double posed_time = 0.0;
 
         // The opaque scene resolved to one sample, for the water to look through. `ocean_views` counts the views
@@ -1659,6 +1670,11 @@ struct Renderer::Impl {
         BindGroupRef shadow_cast_frame_binds[kShadowCascades];
         BufferRef shadow_sample_buf; // group 3's ShadowU uniform
         SamplerRef shadow_sampler;
+        // The map of how wet the steel is, and the one bound: a dry stand-in until there is an ocean.
+        SamplerRef wet_sampler;
+        TextureRef dry_tex;
+        TextureViewRef dry_view;
+        WGPUTextureView wet_bound = nullptr;
         BindGroupRef shadow_bind; // group 3, rebuilt only when the shadow textures themselves are (re)built
         bool shadow_bind_dirty = true;
 
@@ -3044,6 +3060,7 @@ struct Renderer::Impl {
             if (at.points.empty()) // nothing goes through the surface: all of it is under water
                 at.points = {{b[0], b[1], 1}, {b[3], b[1], 1}, {b[0], b[4], 1}, {b[3], b[4], 1}};
             body.response = fx::floating_response(at, mode->ocean->waves());
+            body.box = b;
 
             // 3.5 standard deviations: a wave train this long hardly ever has more.
             double heave = 0, sx = 0, sy = 0;
@@ -3114,6 +3131,8 @@ struct Renderer::Impl {
         const bool any = std::any_of(order.begin(), order.end(), [](const Instance *i) { return i->floating != 0; });
         const bool on = any && ocean_on() && ocean_desc.motion > 0.0f;
         bool posed = false;
+        if (mode)
+            mode->moving = on;
         if (on) {
             const bool rebuild = mode->bodies_dirty || instances_dirty;
             if (rebuild)
@@ -3581,6 +3600,59 @@ struct Renderer::Impl {
     // The mode's frame block: `frame` as the normal view has it, lit by the sun instead of from the camera while the
     // appearance is realistic, and what the mode's shader has after it. `floor_z`: nothing below it is drawn (the
     // reflection's own frame).
+    bool steel_gets_wet() const {
+        return ocean_on() && appearance.realistic && ocean_desc.wetness > 0.0f;
+    }
+
+    // World xy the wet steel's map covers for what stands (0) and each floating group: min and size, or no size.
+    std::array<float, 4> wet_box(uint32_t part) const {
+        const auto afloat = [&](uint32_t p) { return mode->moving && !mode->bodies[p - 1].response.terms.empty(); };
+        bool any = false;
+        for (uint32_t p = 1; p < detail::Ocean::kWetParts; ++p)
+            any = any || afloat(p);
+        const auto &all = solid_bounds();
+        const auto &b = part ? mode->bodies[part - 1].box : any ? mode->standing : all;
+        if ((part && !afloat(part)) || !(b[0] <= b[3]) || !std::isfinite(b[3] - b[0]))
+            return {};
+        return {b[0] - 1.0f, b[1] - 1.0f, b[3] - b[0] + 2.0f, b[4] - b[1] + 2.0f};
+    }
+
+    void encode_wet(WGPUCommandEncoder enc) {
+        if (!steel_gets_wet())
+            return;
+        std::array<detail::OceanWetPart, detail::Ocean::kWetParts> parts;
+        const auto times = detail::Ocean::wet_times(time);
+        for (uint32_t p = 0; p < parts.size(); ++p) {
+            parts[p].box = wet_box(p);
+            if (p == 0 || parts[p].box[2] <= 0.0f)
+                continue;
+            const auto &response = mode->bodies[p - 1].response;
+            for (size_t s = 0; s < times.size(); ++s) {
+                const auto pose = fx::floating_pose(response, times[s], ocean_desc.motion);
+                parts[p].planes[s] = {pose.heave - pose.slope_x * response.center[0] -
+                                          pose.slope_y * response.center[1],
+                                      pose.slope_x, pose.slope_y};
+            }
+        }
+        mode->ocean->encode_wet(enc, time, parts);
+    }
+
+    void write_wet(float *f) const {
+        if (!steel_gets_wet())
+            return;
+        for (uint32_t p = 0; p < detail::Ocean::kWetParts; ++p, f += 4) {
+            const auto b = wet_box(p);
+            if (b[2] > 0.0f) {
+                f[0] = b[0];
+                f[1] = b[1];
+                f[2] = 1.0f / b[2];
+                f[3] = 1.0f / b[3];
+            }
+        }
+        f[0] = ocean_desc.wetness;
+        f[1] = ocean_desc.level_z;
+    }
+
     void write_presentation_frame(WGPUBuffer buf, const float *frame, const float *floor_z = nullptr) {
         float f[kPresentationFrameBytes / 4] = {};
         std::memcpy(f, frame, kFrameBytes);
@@ -3604,6 +3676,7 @@ struct Renderer::Impl {
                                 0.0f};
         std::copy(tail, tail + 12, f + kFrameBytes / 4);
         write_floating(f + kFrameBytes / 4 + 12);
+        write_wet(f + kFrameBytes / 4 + 12 + 12 * Renderer::kMaxFloatingGroups);
         wgpuQueueWriteBuffer(queue, buf, 0, f, sizeof(f));
     }
 
@@ -4067,10 +4140,30 @@ struct Renderer::Impl {
             sd.compare = WGPUCompareFunction_LessEqual;
             mode->shadow_sampler.reset(wgpuDeviceCreateSampler(device, &sd));
         }
-        if (mode->shadow_bind_dirty || !mode->shadow_bind) {
-            WGPUBindGroupEntry e[5] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
-                                       WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
-                                       WGPU_BIND_GROUP_ENTRY_INIT};
+        if (!mode->wet_sampler) {
+            WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+            sd.label = sv("adacpp.wet_sampler");
+            sd.addressModeU = WGPUAddressMode_ClampToEdge;
+            sd.addressModeV = WGPUAddressMode_ClampToEdge;
+            sd.magFilter = WGPUFilterMode_Linear;
+            sd.minFilter = WGPUFilterMode_Linear;
+            mode->wet_sampler.reset(wgpuDeviceCreateSampler(device, &sd));
+            WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
+            d.label = sv("adacpp.dry");
+            d.size = {1, 1, detail::Ocean::kWetParts};
+            d.usage = WGPUTextureUsage_TextureBinding;
+            d.format = WGPUTextureFormat_RGBA16Float;
+            mode->dry_tex.reset(wgpuDeviceCreateTexture(device, &d));
+            mode->dry_view.reset(wgpuTextureCreateView(mode->dry_tex.get(), nullptr));
+        }
+        WGPUTextureView wet = mode->ocean ? mode->ocean->wet_view() : nullptr;
+        if (!wet)
+            wet = mode->dry_view.get();
+        if (mode->shadow_bind_dirty || !mode->shadow_bind || wet != mode->wet_bound) {
+            mode->wet_bound = wet;
+            WGPUBindGroupEntry e[7];
+            for (auto &entry : e)
+                entry = WGPU_BIND_GROUP_ENTRY_INIT;
             e[0].binding = 0;
             e[0].buffer = mode->shadow_sample_buf.get();
             e[0].size = wgpuBufferGetSize(mode->shadow_sample_buf.get());
@@ -4080,10 +4173,14 @@ struct Renderer::Impl {
             }
             e[4].binding = 4;
             e[4].sampler = mode->shadow_sampler.get();
+            e[5].binding = 5;
+            e[5].textureView = wet;
+            e[6].binding = 6;
+            e[6].sampler = mode->wet_sampler.get();
             WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
             d.label = sv("adacpp.shadow_bind");
             d.layout = mode->cache->shadow_layout.get();
-            d.entryCount = 5;
+            d.entryCount = 7;
             d.entries = e;
             mode->shadow_bind.reset(wgpuDeviceCreateBindGroup(device, &d));
             mode->shadow_bind_dirty = false;
@@ -4629,6 +4726,7 @@ struct Renderer::Impl {
             const detail::OceanSky sky{appearance.sun_elevation, appearance.sun_azimuth, appearance.sun_color,
                                        appearance.overcast,      appearance.cloud_cover, appearance.cloud_cover_high};
             mode->ocean->simulate(enc, time, ov, sky);
+            encode_wet(enc);
             encode_ocean_slices(enc, ov.seabed_z);
             encode_water_shadow(enc, ov);
         }
