@@ -433,6 +433,26 @@ struct LoopN {
     }
 };
 
+// The plane of a closed polygon: through the mean of its corners, its normal (Newell) on the side from
+// which the corners run counter-clockwise. Null for fewer than three corners or no area. Every corner
+// counts, so neither corners on one line nor a concave outline mislead it, and a bent polygon gets the
+// plane it is seen largest from. The sums are taken about a corner: about the origin, the products of
+// large coordinates would round away the area of a small face.
+inline std::shared_ptr<PlaneSurface> plane_of_polygon(const std::vector<Vec3> &pts) {
+    if (pts.size() < 3)
+        return nullptr;
+    const Vec3 o = pts[0];
+    Vec3 n{0, 0, 0}, c{0, 0, 0};
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const Vec3 a = pts[i] - o, b = pts[i + 1 < pts.size() ? i + 1 : 0] - o;
+        n = n + a.cross(b);
+        c = c + a;
+    }
+    if (!(n.norm() >= 1e-12))
+        return nullptr;
+    return std::make_shared<PlaneSurface>(Frame::from_axis_ref(o + c * (1.0 / pts.size()), n, Vec3{1, 0, 0}));
+}
+
 struct FaceBoundN {
     std::shared_ptr<LoopN> loop;
     bool orientation = true; // false => reverse the loop's winding relative to the face
@@ -446,10 +466,6 @@ struct FaceSurfaceN {
     // caller requests per-face clickable regions (TessParams.capture_face_ranges) — lets the viewer
     // report the exact source id of a clicked face. Costs nothing otherwise.
     int64_t src_id = 0;
-    // The `surface` is a PLACEHOLDER identity plane (a plain IfcFace / explicit face-set polygon whose
-    // real 3D plane is only implied by its boundary points). The tessellator must fit the plane from
-    // the 3D loop up front — otherwise the poly projects flat onto the z=0 placeholder plane.
-    bool fit_plane_from_loop = false;
     // Per-face presentation colour (STEP OVER_RIDING_STYLED_ITEM -> COLOUR_RGB, keyed on this face's
     // ADVANCED_FACE #id). Mirrors NgeomRoot's per-solid colour. has_color=false => the face inherits the
     // owning solid's base colour. Populated by the native STEP reader (step_reader.h face()); the neutral
