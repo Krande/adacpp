@@ -162,7 +162,7 @@ def test_step_to_step(name, num_threads, tmp_path):
     out = tmp_path / "out.stp"
     src = _step_file(tmp_path, _encode(name), _encode("asm " + name))
     cad.stream_step_to_step(str(src), str(out), num_threads=num_threads)
-    assert _names_of(out, "PRODUCT", 1) == {name}
+    assert _names_of(out, "PRODUCT", 1) == {name, "asm " + name}
     assert _read_step(out)[0] == {name}
 
 
@@ -170,9 +170,11 @@ def test_step_to_step(name, num_threads, tmp_path):
 def test_step_to_step_instances(name, tmp_path):
     out = tmp_path / "out.stp"
     src = _step_file(tmp_path, _encode(name), "asm", placements=(0.0, 10.0))
+    text = re.sub(r"'occ\d'", lambda _: f"'{_encode(name)}'", src.read_text(encoding="utf-8"))
+    src.write_text(text, encoding="utf-8", newline="\n")
     assert cad.stream_step_to_step(str(src), str(out))["instances_out"] == 2
     assert _names_of(out, "NEXT_ASSEMBLY_USAGE_OCCURRENCE", 1) == {name}
-    assert _names_of(out, "PRODUCT", 1) == {name, "model"}
+    assert _names_of(out, "PRODUCT", 1) == {name, "asm"}
 
 
 @names

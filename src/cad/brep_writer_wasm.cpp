@@ -35,9 +35,10 @@ long step_to_ifc(const std::string &in_path, const std::string &out_path, const 
 long ifc_to_step(const std::string &in_path, const std::string &out_path, double deflection, double angular_deg,
                  long max_solids) {
     return adacpp::guard_failure_code("ifcToStep", 0, [&] {
-        return (long) adacpp::brep_convert::write_ifc_to_step_impl(in_path, out_path, deflection, angular_deg,
-                                                                   max_solids)
-            .solids_out;
+        const adacpp::brep_convert::IfcToStepStats fs =
+            adacpp::brep_convert::write_ifc_to_step_impl(in_path, out_path, deflection, angular_deg, max_solids);
+        fs.report_not_brep();
+        return fs.solids_out;
     });
 }
 

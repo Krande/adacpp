@@ -1,0 +1,79 @@
+[
+  {
+    "id": "render-frame-small",
+    "title": "One frame of the renderer, call by call",
+    "sentence": "Every WebGPU call the renderer makes to draw one frame of a small model, in order, with what each one reads and writes and why.",
+    "file": "docs/explain/render-frame-small.html",
+    "system": "renderer",
+    "files": [
+      "src/render/renderer.cpp",
+      "src/render/shaders.h"
+    ],
+    "symbols": [
+      "Renderer::render",
+      "begin_pass",
+      "Drawer::tri",
+      "vs_tri",
+      "fs_main"
+    ]
+  },
+  {
+    "id": "render-frame-large",
+    "title": "One frame culled on the GPU, call by call",
+    "sentence": "How the renderer draws a model of over two million triangles: two culling passes, the depth pyramid between them, and draws whose size only the GPU knows.",
+    "file": "docs/explain/render-frame-large.html",
+    "system": "renderer",
+    "files": [
+      "src/render/renderer.cpp",
+      "src/render/shaders.h"
+    ],
+    "symbols": [
+      "encode_gpu_culled",
+      "write_args_template",
+      "cs_early",
+      "hzb_reduce",
+      "cs_late"
+    ]
+  },
+  {
+    "id": "render-frame-mixed",
+    "title": "One frame with see-through parts, cut faces and overlays",
+    "sentence": "The fixed order inside the main pass, draw by draw: solid, cut open, see-through, particles, pictures, what is on top, and sprites.",
+    "file": "docs/explain/render-frame-mixed.html",
+    "system": "renderer",
+    "files": [
+      "src/render/renderer.cpp",
+      "src/render/shaders.h",
+      "src/render/effects_shaders.h"
+    ],
+    "symbols": [
+      "encode_cpu_culled",
+      "draw_caps",
+      "Drawer::blended",
+      "Drawer::on_top",
+      "draw_sprites",
+      "vs_particle"
+    ]
+  },
+  {
+    "id": "render-frame-sea",
+    "title": "One frame of a model in the sea, call by call",
+    "sentence": "Waves worked out on the GPU, shadows and a mirrored view of the model, and the water drawn over it, in thirteen passes.",
+    "file": "docs/explain/render-frame-sea.html",
+    "system": "renderer",
+    "files": [
+      "src/render/renderer.cpp",
+      "src/render/ocean_gpu.cpp",
+      "src/render/ocean_shaders.h",
+      "src/render/presentation_shaders.h"
+    ],
+    "symbols": [
+      "encode_presentation",
+      "encode_ocean",
+      "encode_ocean_footprint",
+      "Ocean::simulate",
+      "Ocean::encode_footprint",
+      "vs_shadow"
+    ]
+  }
+]

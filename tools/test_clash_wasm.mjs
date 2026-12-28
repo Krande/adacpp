@@ -297,5 +297,24 @@ const short = Module.findConvexContacts(new Float64Array(3), new Uint32Array([ 0
                                         new Uint32Array([ 0, 0 ]), 0.01, 1e-6, 1e-3, true);
 check("offsets past the arrays are an error", typeof short.error === "string", short.error);
 
+{
+    const boxes = fixture.cases[0].meshes;
+    const run = (vertex, value, margin, hull) => {
+        const [v, vOff, t, tOff] = soup(boxes);
+        if (vertex !== null)
+            v[3 * (vOff[1] + vertex) + 1] = value; // a vertex of mesh 1
+        return Module.findConvexContacts(v, vOff, t, tOff, margin, 1e-6, 1e-3, hull);
+    };
+    for (const hull of [true, false]) {
+        for (const value of [NaN, Infinity]) {
+            const r = run(2, value, 0.01, hull);
+            check(`hull=${hull}: a ${value} vertex is an error`, /mesh 1: vertex 2 is/.test(r.error), r.error);
+        }
+        const margin = run(null, 0, NaN, hull);
+        check(`hull=${hull}: a NaN margin is an error`, /security_margin is nan/.test(margin.error), margin.error);
+        check(`hull=${hull}: the module still measures after an error`, !run(null, 0, 0.01, hull).error);
+    }
+}
+
 console.log(failures ? `${failures} FAILED` : "all ok");
 process.exit(failures ? 1 : 0);
