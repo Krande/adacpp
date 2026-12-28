@@ -1,5 +1,26 @@
 # What tests/cpp/render_frame.cpp needs: the recorder's calls on top of those of ADACPP_RENDER_WRAPPED_CALLS, the check
-# that no call of the renderer goes unrecorded, and the tool itself. Included by src/render/CMakeLists.txt.
+# that no call of the renderer goes unrecorded, and the tool itself; and the calls that test_render_scene.cpp counts. Included by src/render/CMakeLists.txt.
+
+# Wrapped by wgpu_work.h, which counts the draws and the memory of the scenes the scene test times.
+if(TARGET adacpp_render_scene_test)
+    set(_wrap
+        wgpuBufferRelease
+        wgpuDeviceCreateBuffer
+        wgpuDeviceCreateRenderPipeline
+        wgpuDeviceCreateTexture
+        wgpuRenderPassEncoderDraw
+        wgpuRenderPassEncoderDrawIndexed
+        wgpuRenderPassEncoderDrawIndirect
+        wgpuRenderPassEncoderSetPipeline
+        wgpuTextureRelease
+    )
+    list(TRANSFORM _wrap PREPEND "LINKER:--wrap=")
+    target_link_options(adacpp_render_scene_test PRIVATE ${_wrap})
+    target_compile_definitions(
+        adacpp_render_scene_test
+        PRIVATE ADACPP_TEST_WGPU_WORK
+    )
+endif()
 
 # Wrapped by wgpu_frame_record.h alone.
 set(ADACPP_RENDER_RECORDED_CALLS

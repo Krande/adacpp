@@ -41,9 +41,7 @@ on:
     branches: [main]
 
 permissions:
-  id-token: write
-  contents: write
-  pull-requests: read
+  contents: read
 
 # One release at a time, and never cancel one: a queued run for a later merge
 # must still get its turn. Pushes with nothing to release skip in seconds.
@@ -53,17 +51,20 @@ concurrency:
 
 jobs:
   tag:
+    permissions:
+      contents: write # creates the GitHub release; the commit and tag are pushed with the deploy key
+      pull-requests: read # finds the merged pull request of the pushed commit
     name: Tag release
     runs-on: ubuntu-latest
     steps:
       - name: Checkout main (full history; deploy-key auth so the tag push triggers CI)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.ref_name }}   # main's tip, so a queued run sits on the last release
           fetch-depth: 0
           ssh-key: ${{ secrets.SOURCE_KEY }}
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
