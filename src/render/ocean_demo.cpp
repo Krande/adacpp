@@ -241,6 +241,11 @@ int main(int argc, char **argv) {
         a.cloud_cover = 0.5f;
         a.cloud_cover_high = 0.4f;
     };
+    auto rough = [](OceanDesc &o) {
+        o.wind_speed = 17.0f;
+        o.swell_hs = 3.5f;
+        o.swell_period = 11.0f;
+    };
     const View views[] = {
         {"off-boat", boat, boat_at, 50, [](OceanDesc &o) { o.enabled = false; }},
         {"boat", boat, boat_at, 50, {}},
@@ -294,6 +299,16 @@ int main(int argc, char **argv) {
              o.patch_size = 760.0f;
          }},
         {"boat-nobed", boat, boat_at, 50, [](OceanDesc &o) { o.seabed = false; }},
+        // The foam where the waves break on the legs: close, from above and in a rough sea, and without it.
+        {"foam-leg", leg, leg_at, 50, [](OceanDesc &o) { o.quality = OceanQuality::High; }},
+        {"foam-off", leg, leg_at, 50,
+         [](OceanDesc &o) {
+             o.quality = OceanQuality::High;
+             o.structure_foam = 0.0f;
+         }},
+        {"foam-above", {36.0f, -44.0f, 34.0f}, {4.0f, -4.0f, 0.0f}, 45, {}},
+        {"foam-rough", {30.0f, -36.0f, 9.0f}, {0.0f, 0.0f, 2.0f}, 55, rough},
+        {"foam-calm", leg, leg_at, 50, calm},
         // Clouds: over the horizon, over the platform, down on their shadows, in the evening, under a grey sky.
         {"clouds-far", {0.0f, -400.0f, 40.0f}, {0.0f, 0.0f, 90.0f}, 60, {}, broken},
         {"clouds-few",

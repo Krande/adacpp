@@ -424,6 +424,8 @@ struct OceanU {
   box_lo:    vec4<f32>,  // the model's bounds, world; lo.x > hi.x: no model
   box_hi:    vec4<f32>,
   cloud:     vec4<f32>,  // cloudShade's square: min.xy (m), 1 / size, w: 1 = there are clouds
+  line:      vec4<f32>,  // lineTex's square: min.xy (m), 1 / size, w: how much foam there is on it
+  waves:     vec4<f32>,  // significant wave height (m), y: how far a wave folds (its Jacobian) when it breaks, zw unused
 };
 @group(1) @binding(0) var<uniform> U: OceanU;
 @group(1) @binding(1) var dispTex: texture_2d_array<f32>;
@@ -436,6 +438,7 @@ struct OceanU {
 @group(1) @binding(8) var shadowSamp: sampler_comparison;
 @group(1) @binding(9) var cloudDome: texture_2d<f32>;  // kOceanCloudPassWGSL
 @group(1) @binding(10) var cloudShade: texture_2d<f32>;
+@group(1) @binding(11) var lineTex: texture_2d<f32>;   // kOceanWaterlineWGSL
 
 // Image-based lighting (effects_gpu.h's Environment, shared with the main pipeline's group 2 -- the
 // SAME slot number, and the same bind group object; see ocean_gpu.h's constructor comment for why):
@@ -807,6 +810,17 @@ fn mirrored_model(s: vec3<f32>, V: vec3<f32>, sl: vec2<f32>, rough: f32) -> vec4
   return sum / 3.0014; // the sum of the weights
 }
 
+// The foam where the waves break on the model, at the world point `xy` with the water `height` over its level: most
+// of it against the steel and as a crest goes by, torn off and drifting away in the lee.
+fn wash(xy: vec2<f32>, height: f32) -> f32 {
+  let uv = (xy - U.line.xy) * U.line.z;
+  if (U.line.w <= 0.0 || any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { return 0.0; }
+  let m = textureSampleLevel(lineTex, sampR, vec2<f32>(uv.x, 1.0 - uv.y), 0.0).rgb; // drawn with +y up
+  let crest = clamp(0.5 + height / max(U.waves.x, 0.2), 0.0, 1.2);
+  let foam = m.x * (0.6 + 0.6 * crest) + m.y * (0.2 + 0.35 * crest) + m.z * (0.45 + 0.2 * crest);
+  return U.line.w * min(foam, 1.15);
+}
+
 @fragment fn fs(in: VSOut, @builtin(front_facing) from_above: bool) -> @location(0) vec4<f32> {
   let xy = in.xy;
   // The cutaway takes the surface away on the viewer's side. From below it is the volume (kOceanVolumeWGSL)
@@ -881,8 +895,8 @@ fn mirrored_model(s: vec3<f32>, V: vec3<f32>, sl: vec2<f32>, rough: f32) -> vec4
   // texture so it is not a flat wash. The fold has to be fairly severe (J well below 1, a crest actually
   // overtaking itself) before any foam shows, so whitecaps stay scattered instead of a flat wash over the
   // whole, merely choppy, surface.
-  let fresh = clamp((0.55 - J) * 4.0, 0.0, 1.0);
-  let cover = clamp(fresh * U.misc.w, 0.0, 1.5);
+  let fresh = clamp((U.waves.y - J) * 4.0, 0.0, 1.0);
+  let cover = clamp(fresh * U.misc.w + wash(in.rel.xy + F.cam_pos.xy, in.height), 0.0, 1.5);
   let pat = foamPattern(xy, U.center.w);
   let fw = fwidth(pat) + 0.03;
   let fm = smoothstep(1.0 - cover - fw, 1.0 - cover + fw, pat);
@@ -1434,10 +1448,11 @@ inline constexpr const char *kOceanCloudPassWGSL = R"WGSL(
 // What stands on (or goes through) the seabed, seen from straight above and spread out: the depth map is the
 // model's slice at the seabed (renderer.cpp's encode_ocean_footprint), 1 where there is nothing. r: what is
 // close by (the dark line of contact), g: within the scour hole's few metres.
-inline constexpr const char *kOceanFootprintWGSL = R"WGSL(
+// kOceanSliceWGSL is what both begin with; kOceanWaterlineWGSL does the same for the slice at the water's level.
+inline constexpr const char *kOceanSliceWGSL = R"WGSL(
 @group(0) @binding(0) var slice: texture_depth_2d;
 @group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(2) var<uniform> P: vec4<f32>; // x: metres per texel of `slice`
+@group(0) @binding(2) var<uniform> P: vec4<f32>; // x: metres per texel of `slice`, yz: the way the waves go (unit)
 
 fn around(at: vec2<f32>, radius: f32, taps: i32) -> f32 {
   let size = vec2<i32>(textureDimensions(slice));
@@ -1453,12 +1468,36 @@ fn around(at: vec2<f32>, radius: f32, taps: i32) -> f32 {
   }
   return s / w;
 }
+)WGSL";
 
+inline constexpr const char *kOceanFootprintWGSL = R"WGSL(
 @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let at = (vec2<f32>(id.xy) + 0.5) * vec2<f32>(textureDimensions(slice)) / vec2<f32>(textureDimensions(dst));
   let near = around(at, max(0.9 / P.x, 1.5), 32);
   let wide = around(at, max(3.2 / P.x, 3.0), 96);
   textureStore(dst, id.xy, vec4<f32>(clamp(near * 2.0, 0.0, 1.0), clamp(wide * 5.0, 0.0, 1.0), 0.0, 1.0));
+}
+)WGSL";
+
+// Where the waves break on what goes through the surface: x close to it, y in a ring some metres wide, z in the lee
+// of it, where the water it stirred up drifts away.
+inline constexpr const char *kOceanWaterlineWGSL = R"WGSL(
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let size = vec2<i32>(textureDimensions(slice));
+  let at = (vec2<f32>(id.xy) + 0.5) * vec2<f32>(size) / vec2<f32>(textureDimensions(dst));
+  let near = around(at, max(1.1 / P.x, 1.5), 48);
+  let wide = around(at, max(4.5 / P.x, 3.0), 96);
+  // Back against the waves, in a wedge that widens: what is there sent its foam here, less the further it has come.
+  let back = vec2<f32>(-P.y, P.z); // +y is up in the slice
+  var lee = 0.0;
+  for (var i = 0; i < 128; i++) {
+    let along = (f32(i) + 0.5) / 128.0;
+    let d = along * 20.0;
+    let side = (fract(f32(i) * 0.618034) - 0.5) * (0.8 + 0.22 * d);
+    let q = vec2<i32>(floor(at + (back * d + vec2<f32>(-back.y, back.x) * side) / P.x));
+    if (all(q >= vec2<i32>(0)) && all(q < size) && textureLoad(slice, q, 0) < 1.0) { lee += 1.0 - along; }
+  }
+  textureStore(dst, id.xy, vec4<f32>(clamp(vec3<f32>(near * 2.5, wide * 4.0, lee / 9.0), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
 }
 )WGSL";
 

@@ -1645,13 +1645,17 @@ struct Renderer::Impl {
         BindGroupRef shadow_bind; // group 3, rebuilt only when the shadow textures themselves are (re)built
         bool shadow_bind_dirty = true;
 
-        // What stands on the seabed (encode_ocean_footprint).
-        static constexpr uint32_t kFootprintLeans = 4;
-        BufferRef foot_frame_bufs[kFootprintLeans], visible_foot_buf;
-        BindGroupRef foot_frame_binds[kFootprintLeans];
-        size_t visible_cap_foot = 0;
-        bool footprint_dirty = true;
-        float footprint_bed = 0.0f;
+        // A level slice through the model (encode_ocean_slice): what stands on the seabed, and what goes through
+        // the water's surface.
+        struct Slice {
+            static constexpr uint32_t kLeans = 4;
+            BufferRef frame_bufs[kLeans], visible_buf;
+            BindGroupRef frame_binds[kLeans];
+            size_t visible_cap = 0;
+            bool dirty = true;
+            float z = 0.0f;
+            std::string label;
+        } foot{.label = "adacpp.ocean_foot"}, waterline{.label = "adacpp.ocean_line"};
 
         // The model's shadow on the water (encode_water_shadow), kept from frame to frame.
         BufferRef water_shadow_frame_buf, visible_water_shadow_buf;
@@ -1667,12 +1671,12 @@ struct Renderer::Impl {
             water_shadow_frame_bind.reset();
             for (auto &b : shadow_cast_frame_binds)
                 b.reset();
-            for (auto &b : foot_frame_binds)
-                b.reset();
+            for (Slice *s : {&foot, &waterline})
+                for (auto &b : s->frame_binds)
+                    b.reset();
         }
     };
     static constexpr uint32_t kShadowCascades = Presentation::kShadowCascades;
-    static constexpr uint32_t kFootprintLeans = Presentation::kFootprintLeans;
     std::unique_ptr<Presentation> mode; // null: the mode is off
     PipeSet *pipes = nullptr;           // the scene's pipelines: the device cache's own, or the mode's
 
@@ -1961,6 +1965,7 @@ struct Renderer::Impl {
         const bool was_on = mode->ocean_on;
         mode->ocean_on = ocean_desc.enabled;
         mode->ocean->set_desc(ocean_desc);
+        mode->waterline.dirty = true; // its foam drifts with the waves
         if (mode->ocean_on && !was_on)
             take_over_sky();
         else if (!mode->ocean_on && was_on)
@@ -2046,7 +2051,7 @@ struct Renderer::Impl {
     // The scene's structure, placing or visibility has changed: what the mode keeps of it from frame to frame is old.
     void scene_changed() {
         if (mode)
-            mode->footprint_dirty = mode->water_shadow_dirty = true;
+            mode->foot.dirty = mode->waterline.dirty = mode->water_shadow_dirty = true;
     }
 
     // Packs the SteelMaterial table (effects.h) into the WGSL `SteelMaterial` layout: x/y/z = colour (linear
@@ -4294,75 +4299,91 @@ struct Renderer::Impl {
         }
     }
 
-    // What stands on or goes through the seabed, for the hollows the ocean draws around it: the model's slice
-    // there, seen from straight above, into the ocean's own target. A wall that stands upright covers nothing
-    // from above, so it is drawn leaning a couple of texels to each of the four sides. Only when the model or
-    // the seabed has moved.
-    void encode_ocean_footprint(WGPUCommandEncoder enc, float bed) {
-        if (!mode->ocean->seabed_drawn() || (!mode->footprint_dirty && bed == mode->footprint_bed))
-            return;
-        mode->footprint_dirty = false;
-        mode->footprint_bed = bed;
-        constexpr float kAbove = 0.8f, kBelow = 1.0f; // metres of the slice over and under the seabed
+    // What stands on or goes through the seabed, for the hollows the ocean draws around it, and what goes through
+    // the water's surface, for the foam there: the model's slices at those levels, seen from straight above, into
+    // the ocean's own targets. A wall that stands upright covers nothing from above, so it is drawn leaning a
+    // couple of texels to each of the four sides. Only when the model or the level has moved.
+    void encode_ocean_slices(WGPUCommandEncoder enc, float bed) {
+        auto &o = *mode->ocean;
+        auto place = [&](Presentation::Slice &s, float z, float above, float below, float margin, uint32_t texels,
+                         WGPUTextureView target, void (detail::Ocean::*made)(WGPUCommandEncoder, float, float, float)) {
+            if (!s.dirty && z == s.z)
+                return;
+            s.dirty = false;
+            s.z = z;
+            float min[2] = {0, 0}, size = 0;
+            encode_ocean_slice(enc, s, above, below, margin, texels, target, min, size);
+            (o.*made)(enc, min[0], min[1], size);
+        };
+        if (o.seabed_drawn()) // the margin: room for the hollows at the edges
+            place(mode->foot, bed, 0.8f, 1.0f, 6.0f, detail::Ocean::kFootprintSize, o.footprint_target(),
+                  &detail::Ocean::encode_footprint);
+        if (o.desc().structure_foam > 0.0f)
+            place(mode->waterline, o.desc().level_z, 0.5f, 0.5f, detail::Ocean::kWaterlineMargin,
+                  detail::Ocean::kWaterlineSize, o.waterline_target(), &detail::Ocean::encode_waterline);
+    }
+    // Draws the model from `above` over s.z down to `below` it into the depth texture `target`; the square of
+    // the world it covers is [min, min + size], size 0 = the model does not reach there.
+    void encode_ocean_slice(WGPUCommandEncoder enc, Presentation::Slice &s, float above, float below, float margin,
+                            uint32_t texels, WGPUTextureView target, float min[2], float &size) {
+        const float z = s.z;
         const auto &b = solid_bounds();
-        if (tri_inst_count == 0 || b[2] > bed + kAbove || b[5] < bed - kBelow) {
-            mode->ocean->encode_footprint(enc, 0, 0, 0);
+        if (tri_inst_count == 0 || b[2] > z + above || b[5] < z - below)
             return;
-        }
-        const float size = std::max(b[3] - b[0], b[4] - b[1]) + 12.0f; // room for the hollows at the edges
+        size = std::max(b[3] - b[0], b[4] - b[1]) + 2.0f * margin;
         const float cx = 0.5f * (b[0] + b[3]), cy = 0.5f * (b[1] + b[4]);
-        const float lean = std::max(2.5f * size / float(detail::Ocean::kFootprintSize), 0.15f) / kAbove;
+        min[0] = cx - 0.5f * size;
+        min[1] = cy - 0.5f * size;
+        const float lean = std::max(2.5f * size / float(texels), 0.15f) / above;
         // As the shadow maps: not reversed, the near side (the top of the slice) at 0.
         auto slice = [&](float half, float lean_x, float lean_y) {
             Mat4 m{};
             m[0] = m[5] = 1.0f / half;
             m[8] = lean_x / half;
             m[9] = lean_y / half;
-            m[10] = -1.0f / (kAbove + kBelow);
-            m[12] = -(cx + lean_x * bed) / half;
-            m[13] = -(cy + lean_y * bed) / half;
-            m[14] = (bed + kAbove) / (kAbove + kBelow);
+            m[10] = -1.0f / (above + below);
+            m[12] = -(cx + lean_x * z) / half;
+            m[13] = -(cy + lean_y * z) / half;
+            m[14] = (z + above) / (above + below);
             m[15] = 1.0f;
             return m;
         };
-        const float sides[kFootprintLeans][2] = {{lean, 0}, {-lean, 0}, {0, lean}, {0, -lean}};
-        for (uint32_t k = 0; k < kFootprintLeans; ++k) {
-            if (!mode->foot_frame_bufs[k])
-                mode->foot_frame_bufs[k] =
+        const float sides[s.kLeans][2] = {{lean, 0}, {-lean, 0}, {0, lean}, {0, -lean}};
+        for (uint32_t k = 0; k < s.kLeans; ++k) {
+            if (!s.frame_bufs[k])
+                s.frame_bufs[k] =
                     make_buffer(kPresentationFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst,
-                                "adacpp.ocean_foot_frame");
+                                (s.label + "_frame").c_str());
             float frame[kPresentationFrameBytes / 4] = {};
             const Mat4 vp = slice(0.5f * size, sides[k][0], sides[k][1]);
             std::memcpy(frame, vp.data(), 64);
-            wgpuQueueWriteBuffer(queue, mode->foot_frame_bufs[k].get(), 0, frame, sizeof(frame));
+            wgpuQueueWriteBuffer(queue, s.frame_bufs[k].get(), 0, frame, sizeof(frame));
         }
 
-        const Mat4 all = slice(0.5f * size + lean * (kAbove + kBelow), 0, 0);
-        const float above[3] = {cx, cy, bed + kAbove};
-        const bool made =
-            cull_view(all, above, true, mode->visible_foot_buf, mode->visible_cap_foot, "adacpp.visible_foot");
+        const Mat4 all = slice(0.5f * size + lean * (above + below), 0, 0);
+        const float eye[3] = {cx, cy, z + above};
+        const bool made = cull_view(all, eye, true, s.visible_buf, s.visible_cap, (s.label + "_visible").c_str());
 
         WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-        da.view = mode->ocean->footprint_target();
+        da.view = target;
         da.depthLoadOp = WGPULoadOp_Clear;
         da.depthStoreOp = WGPUStoreOp_Store;
         da.depthClearValue = 1.0f;
         WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-        rp.label = sv("adacpp.ocean_foot");
+        rp.label = sv(s.label.c_str());
         rp.colorAttachmentCount = 0;
         rp.depthStencilAttachment = &da;
         WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
         // Not cut by the section planes: a member hollows the sand it stands in, also with its top taken off.
         wgpuRenderPassEncoderSetPipeline(pass, mode->cache->get_shadow_cast(false));
-        for (uint32_t k = 0; k < kFootprintLeans; ++k) {
-            if (made || !mode->foot_frame_binds[k])
-                mode->foot_frame_binds[k] = make_scene_bind(mode->foot_frame_bufs[k].get(),
-                                                            mode->visible_foot_buf.get(), "adacpp.ocean_foot_frame");
-            wgpuRenderPassEncoderSetBindGroup(pass, 0, mode->foot_frame_binds[k].get(), 0, nullptr);
+        for (uint32_t k = 0; k < s.kLeans; ++k) {
+            if (made || !s.frame_binds[k])
+                s.frame_binds[k] =
+                    make_scene_bind(s.frame_bufs[k].get(), s.visible_buf.get(), (s.label + "_frame").c_str());
+            wgpuRenderPassEncoderSetBindGroup(pass, 0, s.frame_binds[k].get(), 0, nullptr);
             draw_shadow_casters(pass);
         }
         end_pass(pass);
-        mode->ocean->encode_footprint(enc, cx - 0.5f * size, cy - 0.5f * size, size);
     }
 
     // The sea, once the opaque model is drawn in `pass`: the seabed, which is like more of that model, at the end of
@@ -4417,7 +4438,7 @@ struct Renderer::Impl {
             const detail::OceanSky sky{appearance.sun_elevation, appearance.sun_azimuth, appearance.sun_color,
                                        appearance.overcast,      appearance.cloud_cover, appearance.cloud_cover_high};
             mode->ocean->simulate(enc, time, ov, sky);
-            encode_ocean_footprint(enc, ov.seabed_z);
+            encode_ocean_slices(enc, ov.seabed_z);
             encode_water_shadow(enc, ov);
         }
         encode_shadow_pass(enc, view_proj);

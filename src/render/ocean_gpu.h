@@ -106,6 +106,14 @@ public:
     WGPUTextureView footprint_target() const;
     void encode_footprint(WGPUCommandEncoder enc, float min_x, float min_y, float size);
 
+    // The same for the model's slice at the water's level, for the foam around it: kWaterlineSize square, and with
+    // kWaterlineMargin metres of water around the model for that to drift away in. It holds for the direction
+    // the waves have when it is made.
+    static constexpr uint32_t kWaterlineSize = 1024;
+    static constexpr float kWaterlineMargin = 21.0f;
+    WGPUTextureView waterline_target() const;
+    void encode_waterline(WGPUCommandEncoder enc, float min_x, float min_y, float size);
+
     // The sun's view of the model (a kShadowSize square of 32-bit float depth, 1 = nothing there), for its shadow
     // on the water, in it and on the seabed: the caller draws it with OceanView::shadow_vp. Kept between frames.
     static constexpr uint32_t kShadowSize = 2048;

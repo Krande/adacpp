@@ -821,6 +821,47 @@ void test_clouds(NativeDevice &dev) {
     CHECK(image(0, 0, false, true) == image(1, 1, false, true));
 }
 
+// The waves break white on what goes through the surface, and the foam drifts away with them: on the side they go to,
+// not on the one they come from. A thin upright wall, which covers nothing from above.
+void test_foam_at_the_waterline(NativeDevice &dev) {
+    auto image = [&](float foam, float direction, float bottom) {
+        Stage s(dev, 32.0f);
+        add_quad(s.r, {0, -3, bottom, 0, 3, bottom, 0, 3, 6, 0, -3, 6}, {0.5f, 0.5f, 0.5f, 1});
+        OceanDesc ocean;
+        ocean.enabled = true;
+        ocean.seabed = ocean.shadows = ocean.reflections = false;
+        ocean.wind_speed = 16.0f;
+        ocean.wind_direction = ocean.swell_direction = 1.0f; // turned after the first picture
+        ocean.structure_foam = foam;
+        s.r.set_ocean(ocean);
+        s.r.set_time(3.0);
+        s.draw();
+        ocean.wind_direction = ocean.swell_direction = direction;
+        s.r.set_ocean(ocean);
+        s.draw();
+        return s.target.read_rgba();
+    };
+    // Mean brightness of a square of the picture, in metres from its middle; two pixels a metre.
+    auto mean = [](const std::vector<uint8_t> &image, int x0, int x1, int y0, int y1) {
+        double sum = 0;
+        for (int y = 64 - 2 * y1; y < 64 - 2 * y0; ++y)
+            for (int x = 64 + 2 * x0; x < 64 + 2 * x1; ++x)
+                sum += image[(size_t(y) * Stage::kSize + x) * 4];
+        return sum / (4.0 * (x1 - x0) * (y1 - y0));
+    };
+    const auto with = image(1, 0, -3), without = image(0, 0, -3);
+    auto more = [&](int x0, int x1, int y0, int y1) {
+        return mean(with, x0, x1, y0, y1) - mean(without, x0, x1, y0, y1);
+    };
+    std::fprintf(stderr, "foam at the wall %.1f, in its lee %.1f, on the other side %.1f\n", more(-2, 2, -3, 3),
+                 more(4, 10, -4, 4), more(-10, -4, -4, 4));
+    CHECK(more(-2, 2, -3, 3) > 15);
+    CHECK(more(4, 10, -4, 4) > 4 * std::fabs(more(-10, -4, -4, 4)) + 1);
+    CHECK(std::fabs(more(-32, -24, -32, 32)) < 0.01 && std::fabs(more(-32, 32, 20, 32)) < 0.01);
+    // Out of the water there is nothing to break on.
+    CHECK(image(1, 0, 3) == image(0, 0, 3));
+}
+
 void test_seabed(NativeDevice &dev) {
     // A thin upright wall, from `bottom` to over the water: seen from straight above it covers nothing. Another
     // one, all over the water, puts it off the middle of the model.
@@ -1475,6 +1516,7 @@ int main() {
     test_far_plane_does_not_end_the_sea(*dev);
     test_cpu_knows_the_gpus_waves(*dev);
     test_clouds(*dev);
+    test_foam_at_the_waterline(*dev);
     test_seabed(*dev);
     test_controlled_camera_keeps_the_near_water(*dev);
     test_reflection_starts_at_the_waterline(*dev);
