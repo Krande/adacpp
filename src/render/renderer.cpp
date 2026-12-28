@@ -3102,7 +3102,7 @@ struct Renderer::Impl {
             return std::clamp(int((v - lo) / std::max(hi - lo, 1e-3f) * kSide), 0, kSide - 1);
         };
         for (const auto &p : points) {
-            auto &c = cells[size_t(cell(p[1], b[1], b[4]) * kSide + cell(p[0], b[0], b[3]))];
+            auto &c = cells[size_t(cell(p[1], b[1], b[4])) * kSide + size_t(cell(p[0], b[0], b[3]))];
             c[0] += double(p[0]) * p[2];
             c[1] += double(p[1]) * p[2];
             c[2] += p[2];

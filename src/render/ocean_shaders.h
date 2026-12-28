@@ -1889,6 +1889,32 @@ fn full_at(at: vec2<f32>) -> f32 {
 // tube the water just goes round.
 // Both follow kOceanSliceWGSL and kOceanFilledWGSL.
 inline constexpr const char *kOceanWaterlineWGSL = R"WGSL(
+// 1 where the steel at the point `q` goes up through the surface, less where it lies in it: the waves wash over a bar
+// like that and only break on what stands. The slice is a metre thick, so its depths are metres.
+fn stands(q: vec2<i32>) -> f32 {
+  if (any(q < vec2<i32>(0)) || any(q >= vec2<i32>(textureDimensions(slice)))) { return 0.0; }
+  let z = textureLoad(slice, q, 0);
+  if (z >= 1.0) { return 0.0; }
+  // A wall is drawn leaning (encode_ocean_slice()), so it goes up this much from one texel to the next.
+  let step = 0.5 * P.x / max(2.5 * P.x, 0.15);
+  for (var i = 0; i < 4; i++) {
+    let way = vec2<i32>(i32(i == 0) - i32(i == 1), i32(i == 2) - i32(i == 3));
+    let next = textureLoad(slice, clamp(q + way, vec2<i32>(0), vec2<i32>(textureDimensions(slice)) - 1), 0);
+    if (next < 1.0 && abs(next - z) > 0.85 * step) { return 1.0; }
+  }
+  return 0.1;
+}
+fn stands_around(at: vec2<f32>, radius: f32, taps: i32) -> f32 {
+  var s = 0.0;
+  var w = 0.0;
+  for (var i = 0; i < taps; i++) {
+    let r = sqrt((f32(i) + 0.5) / f32(taps));
+    let a = f32(i) * 2.399963;
+    w += 1.0 - r * r;
+    s += (1.0 - r * r) * stands(vec2<i32>(floor(at + vec2<f32>(cos(a), sin(a)) * r * radius)));
+  }
+  return s / w;
+}
 // How much more steel there is within `radius` ahead, along the waves, than back.
 fn ahead_of(at: vec2<f32>, along: vec2<f32>, radius: f32) -> f32 {
   var s = 0.0;
@@ -1903,8 +1929,8 @@ fn ahead_of(at: vec2<f32>, along: vec2<f32>, radius: f32) -> f32 {
 @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let size = vec2<i32>(textureDimensions(slice));
   let at = (vec2<f32>(id.xy) + 0.5) * vec2<f32>(size) / vec2<f32>(textureDimensions(dst));
-  let near = around(at, max((0.9 + 0.3 * P.w) / P.x, 1.5), 64);
-  let wide = around(at, max(9.0 / P.x, 3.0), 160);
+  let near = stands_around(at, max((0.9 + 0.3 * P.w) / P.x, 1.5), 64);
+  let wide = stands_around(at, max(9.0 / P.x, 3.0), 160);
   // Back against the waves, in a wedge that widens: what is there sent its foam here, less the further it has come.
   let back = vec2<f32>(-P.y, P.z); // +y is up in the slice
   var lee = 0.0;
@@ -1912,8 +1938,7 @@ fn ahead_of(at: vec2<f32>, along: vec2<f32>, radius: f32) -> f32 {
     let along = (f32(i) + 0.5) / 128.0;
     let d = along * 40.0;
     let side = (fract(f32(i) * 0.618034) - 0.5) * (0.8 + 0.22 * d);
-    let q = vec2<i32>(floor(at + (back * d + vec2<f32>(-back.y, back.x) * side) / P.x));
-    if (all(q >= vec2<i32>(0)) && all(q < size) && textureLoad(slice, q, 0) < 1.0) { lee += 1.0 - along; }
+    lee += (1.0 - along) * stands(vec2<i32>(floor(at + (back * d + vec2<f32>(-back.y, back.x) * side) / P.x)));
   }
   let pile = 0.2 * ahead_of(at, -back, 3.0) + 0.5 * ahead_of(at, -back, 8.0) + 0.3 * ahead_of(at, -back, 18.0);
   textureStore(dst, id.xy, vec4<f32>(clamp(vec3<f32>(sqrt(near * 5.0), sqrt(wide * 3.0), lee / 10.0), vec3<f32>(0.0), vec3<f32>(1.0)), pile));

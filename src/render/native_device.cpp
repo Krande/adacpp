@@ -195,6 +195,7 @@ std::vector<uint8_t> read_texels(NativeDevice &dev, WGPUTexture texture, uint32_
 
     bool done = false;
     WGPUMapAsyncStatus status = WGPUMapAsyncStatus_Error;
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): webgpu.h's own initializer
     WGPUBufferMapCallbackInfo mcb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     mcb.mode = WGPUCallbackMode_AllowProcessEvents;
     mcb.callback = [](WGPUMapAsyncStatus s, WGPUStringView, void *ud1, void *ud2) {

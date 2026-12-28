@@ -1146,7 +1146,7 @@ void test_foam_goes_with_the_wind(NativeDevice &dev) {
         double sum = 0;
         for (size_t k = 0; k < image.size(); k += 4)
             sum += image[k];
-        return sum / (image.size() / 4);
+        return sum * 4.0 / double(image.size());
     };
     const double calm = white(4.0f), fresh = white(12.0f), storm = white(26.0f);
     std::fprintf(stderr, "the sea's red: %.1f in a light wind, %.1f in a fresh one, %.1f in a storm\n", calm, fresh,
