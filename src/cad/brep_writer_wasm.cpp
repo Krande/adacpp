@@ -20,31 +20,41 @@
 
 namespace {
 
+// Both tell on stderr (Module.printErr) what is missing in the file they wrote: see report_left_out.
+
 // STEP → IFC. schema = "IFC4X3_ADD2" | "IFC4". Returns the number of solids written (>0 success,
 // 0 = nothing emitted / I/O error). deflection/angular_deg only affect face-set fallbacks.
 long step_to_ifc(const std::string &in_path, const std::string &out_path, const std::string &schema, double deflection,
                  double angular_deg, long max_solids) {
     return adacpp::guard_failure_code("stepToIfc", 0, [&] {
-        return (long) adacpp::brep_convert::write_ifc_file_impl(in_path, out_path, schema, deflection, angular_deg,
-                                                                max_solids)
-            .solids_out;
+        const adacpp::ifc_emit::FileStats fs =
+            adacpp::brep_convert::write_ifc_file_impl(in_path, out_path, schema, deflection, angular_deg, max_solids);
+        adacpp::brep_convert::report_left_out(fs);
+        return fs.solids_out;
     });
 }
 
-// IFC → STEP (AP242). Returns the number of products written (>0 success, 0 = nothing / I/O error).
-long ifc_to_step(const std::string &in_path, const std::string &out_path, double deflection, double angular_deg,
-                 long max_solids) {
+// IFC → STEP (AP242). native_solids: an extrusion as its definition, not as its faces. Returns the number of products
+// written (>0 success, 0 = nothing / I/O error).
+long ifc_to_step_as(const std::string &in_path, const std::string &out_path, double deflection, double angular_deg,
+                    long max_solids, bool native_solids) {
     return adacpp::guard_failure_code("ifcToStep", 0, [&] {
-        const adacpp::brep_convert::IfcToStepStats fs =
-            adacpp::brep_convert::write_ifc_to_step_impl(in_path, out_path, deflection, angular_deg, max_solids);
+        const adacpp::brep_convert::IfcToStepStats fs = adacpp::brep_convert::write_ifc_to_step_impl(
+            in_path, out_path, deflection, angular_deg, max_solids, native_solids);
         fs.report_not_brep();
+        adacpp::brep_convert::report_left_out(fs, fs.not_kept);
         return fs.solids_out;
     });
+}
+long ifc_to_step(const std::string &in_path, const std::string &out_path, double deflection, double angular_deg,
+                 long max_solids) {
+    return ifc_to_step_as(in_path, out_path, deflection, angular_deg, max_solids, false);
 }
 
 } // namespace
 
 EMSCRIPTEN_BINDINGS(adacpp_brep_writer) {
     emscripten::function("stepToIfc", &step_to_ifc);
-    emscripten::function("ifcToStep", &ifc_to_step);
+    emscripten::function("ifcToStep", &ifc_to_step); // the two differ by the number of their arguments
+    emscripten::function("ifcToStep", &ifc_to_step_as);
 }

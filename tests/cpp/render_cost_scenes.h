@@ -305,9 +305,45 @@ inline Scene mixed() {
     return s;
 }
 
-constexpr int kScenes = 4;
+// Single small parts, boxes and hexagonal ones, the boxes turned every way about z, spread through a block of space and
+// seen from so far that each covers a few pixels: most of their edges are at a width where the renderer draws them
+// see-through, several over each other in a pixel, and next to nothing is hidden for the culling to leave out.
+inline Scene small_parts() {
+    Scene s;
+    s.name = "small parts far away";
+    s.meshes.resize(2);
+    s.meshes[0].color = {0.55f, 0.55f, 0.58f};
+    s.meshes[1].color = {0.6f, 0.35f, 0.1f};
+    constexpr int kLong = 64, kDeep = 44, kHigh = 40; // a part a metre, each somewhere in its own cubic metre
+    uint32_t state = 1;
+    auto number = [&] { // 0..1, the next of a fixed sequence
+        state = state * 1664525u + 1013904223u;
+        return float(state >> 16) / 65536.0f;
+    };
+    for (int k = 0; k < kHigh; ++k)
+        for (int j = 0; j < kDeep; ++j)
+            for (int i = 0; i < kLong; ++i) {
+                const float x = float(i) - kLong * 0.5f + 0.7f * number(),
+                            y = float(j) - kDeep * 0.5f + 0.7f * number();
+                const Vec3 at{x, y, float(k) + 0.7f * number()};
+                const float size = 0.12f + 0.16f * number(), turn = 6.2831853f * number();
+                if ((i + j + k) % 2)
+                    s.meshes[0].box(at, {size * std::cos(turn), size * std::sin(turn), 0},
+                                    {-size * std::sin(turn), size * std::cos(turn), 0}, {0, 0, size});
+                else
+                    s.meshes[1].turned(at, {{size * 0.7f, 0.0f}, {size * 0.7f, size}}, 6);
+            }
+    s.at_rest = {{34, -84, 52}, {0, 0, 19}, 40.0f};
+    return s;
+}
+
+constexpr int kScenes = 5;
 inline Scene make(int index) {
-    return index == 0 ? short_edges() : index == 1 ? dense_lines() : index == 2 ? hidden_lines() : mixed();
+    return index == 0   ? short_edges()
+           : index == 1 ? dense_lines()
+           : index == 2 ? hidden_lines()
+           : index == 3 ? mixed()
+                        : small_parts();
 }
 
 // The scene as a GLB: a node, a mesh and a material for each of its colours.

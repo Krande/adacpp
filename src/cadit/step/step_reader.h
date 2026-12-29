@@ -17,6 +17,8 @@
 // Mixed-unit files (mm/cm/metre contexts in one file) are handled via per-representation rep_factor
 // (rep_scale/global_scale), baked into placement translations + each solid's rotation block — so a
 // metre-context part in an mm file is sized correctly instead of collapsing 1000x.
+// A B-spline may leave its knots to its type (UNIFORM_, QUASI_UNIFORM_, BEZIER_ .._CURVE and .._SURFACE): they are
+// worked out (ngeom_bspline.h implied_knots), and one that has none is refused like any damaged B-spline.
 #pragma once
 
 #include <algorithm>
@@ -26,6 +28,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -111,6 +114,19 @@ inline bool is_identity(const Mat4 &m, double tol = 1e-12) {
 }
 } // namespace mat4
 
+// Empty a map that is filled and emptied again for every solid. clear() costs the number of buckets and keeps
+// them, so a map that once held a whole model's metadata, or one very large solid, would make every later solid
+// pay for that. Here a table much larger than what it held is given back: what this costs follows from the
+// solid just read alone. Like clear(), it invalidates every pointer into the map.
+template <class Map> void clear_working_map(Map &m) {
+    constexpr size_t KEEP = 1024; // buckets that are cheap to clear and save small solids the growing
+    // 8 isn't critical: only well above the 1 to 3 buckets an entry that growing leaves, so a table in use stays
+    if (m.bucket_count() > KEEP && m.bucket_count() / 8 > m.size())
+        Map().swap(m);
+    else
+        m.clear();
+}
+
 // Entity ids grouped by the types the resolver scans wholesale (roots + the metadata entities).
 struct TypeLists {
     std::vector<long> roots;  // MANIFOLD_SOLID_BREP / SHELL_BASED_SURFACE_MODEL
@@ -121,6 +137,8 @@ struct TypeLists {
     std::vector<long> sdr;    // SHAPE_DEFINITION_REPRESENTATION
     std::vector<long> nauo;   // NEXT_ASSEMBLY_USAGE_OCCURRENCE (product-tree assembly)
     std::vector<long> units;  // unit complex records / SI_UNIT / CONVERSION_BASED_UNIT
+    // Complex records of no kind that a file has many of (see is_common_complex_name). Only the scan fills this.
+    std::vector<long> complexes;
 };
 
 // The products of a file as it links them, and where each solid belongs. A product that is used several times is
@@ -149,6 +167,15 @@ struct ProductStructure {
 // free, so the first sub-record's name is enough to classify the whole record as a unit.
 inline bool is_unit_subtype_name(std::string_view n) {
     return n.size() > 5 && n.substr(n.size() - 5) == "_UNIT";
+}
+
+// True for the first sub-record name of a complex record that is a context, a relation, or a rational B-spline: what
+// a file may have by the thousand.
+inline bool is_common_complex_name(std::string_view n) {
+    constexpr std::string_view CONTEXT = "REPRESENTATION_CONTEXT";
+    return n == "BOUNDED_CURVE" || n == "BOUNDED_SURFACE" || n.substr(0, 9) == "B_SPLINE_" ||
+           n.substr(0, 18) == "RATIONAL_B_SPLINE_" || n.substr(0, 27) == "REPRESENTATION_RELATIONSHIP" ||
+           (n.size() >= CONTEXT.size() && n.substr(n.size() - CONTEXT.size()) == CONTEXT);
 }
 
 // Position of the terminating unquoted ';' within `s` (string/comment aware), or s.size() if none
@@ -386,14 +413,15 @@ public:
     // Persist the offset index + type lists (file-backed mode only) so another process or wasm
     // instance can open the same source with from_saved() instead of scanning it again: N browser
     // workers then pay ONE scan, not N. Returns false for an in-memory index or a write error.
+    // A change of what is written here needs a new kMagic in both step_glb_shard.h and ifc_glb_shard.h.
     bool save(binio::Out &o) const {
         if (fd_ < 0)
             return false;
         o.u64(fsize_);
         o.vec(ids);
         o.vec(offs);
-        for (const std::vector<long> *v :
-             {&lists.roots, &lists.styled, &lists.absr, &lists.srr, &lists.cdsr, &lists.sdr, &lists.nauo, &lists.units})
+        for (const std::vector<long> *v : {&lists.roots, &lists.styled, &lists.absr, &lists.srr, &lists.cdsr,
+                                           &lists.sdr, &lists.nauo, &lists.units, &lists.complexes})
             o.vec(*v);
         o.vec(types);
         o.vec(type_names);
@@ -407,7 +435,7 @@ public:
         in.vec(si.ids);
         in.vec(si.offs);
         for (std::vector<long> *v : {&si.lists.roots, &si.lists.styled, &si.lists.absr, &si.lists.srr, &si.lists.cdsr,
-                                     &si.lists.sdr, &si.lists.nauo, &si.lists.units})
+                                     &si.lists.sdr, &si.lists.nauo, &si.lists.units, &si.lists.complexes})
             in.vec(*v);
         in.vec(si.types);
         in.vec(si.type_names);
@@ -530,6 +558,8 @@ private:
             type_names.clear();
         else
             types.reserve(index.size());
+        if (type_names.empty() && !type_overflow_) // complex records only: they have code 0 too
+            type_names.emplace_back();
         for (const Rec &r : index) {
             ids.push_back(r.id);
             offs.push_back(r.off);
@@ -537,6 +567,7 @@ private:
                 types.push_back(r.type);
         }
         type_codes_.clear();
+        list_of_code_.assign(1, nullptr);
         std::sort(lists.roots.begin(), lists.roots.end()); // deterministic output order
         prune_boolean_operands();
     }
@@ -566,22 +597,30 @@ private:
     };
     // scan-time only (owned keys: type_names reallocates); transparent so a lookup doesn't allocate
     std::unordered_map<std::string, uint16_t, SvHash, std::equal_to<>> type_codes_;
+    std::vector<std::vector<long> *> list_of_code_{nullptr}; // scan-time only, see classify
     bool type_overflow_ = false;
 
-    // A BOOLEAN_RESULT's operands are themselves solid entities (extrusion/revolve/nested boolean) and
-    // were classified as roots — drop them so only the top-level CSG tree is a root (else the operands
-    // tessellate standalone alongside the boolean). Cheap substring gate so boolean-free files pay ~0.
+    // The operands of a BOOLEAN_RESULT and the tree of a CSG_SOLID are themselves solid entities (extrusion/revolve/
+    // sphere/nested boolean) and were classified as roots — drop them so only the top-level CSG tree is a root (else
+    // the operands tessellate standalone alongside the boolean). A file without either pays nothing.
     void prune_boolean_operands() {
+        const auto has_operands = [](std::string_view type) { return type == "BOOLEAN_RESULT" || type == "CSG_SOLID"; };
+        if (!type_overflow_ && std::none_of(type_names.begin(), type_names.end(), has_operands))
+            return;
         std::unordered_set<long> operands;
         std::string sc;
         for (long id : lists.roots) {
-            std::string_view sv = statement_bytes(id, sc);
-            if (sv.find("BOOLEAN_RESULT") == std::string_view::npos)
+            if (has_types() && !has_operands(type_name(id)))
                 continue;
-            std::string bytes(sv);
+            const std::string bytes(statement_bytes(id, sc));
             Instance ins;
-            if (!parse_statement(bytes, ins) || ins.type != "BOOLEAN_RESULT")
+            if (!parse_statement(bytes, ins) || !has_operands(ins.type))
                 continue;
+            if (ins.type == "CSG_SOLID") {
+                if (ins.args.size() > 1 && ins.args[1].is_ref())
+                    operands.insert(ins.args[1].i);
+                continue;
+            }
             if (ins.args.size() > 2 && ins.args[2].is_ref()) // ('',op,first,second)
                 operands.insert(ins.args[2].i);
             if (ins.args.size() > 3 && ins.args[3].is_ref())
@@ -756,40 +795,53 @@ private:
             // collect every unit complex: all of its sub-records are *_UNIT types.
             if (is_unit_subtype_name(sub0))
                 lists.units.push_back(id);
+            else if (!is_common_complex_name(sub0))
+                lists.complexes.push_back(id);
             return;
         }
         const char *t0 = p;
         while (p < end && (std::isalnum((unsigned char) *p) || *p == '_'))
             ++p;
         std::string_view t(t0, p - t0);
-        index.back().type = type_code(t);
+        const uint16_t code = type_code(t);
+        index.back().type = code;
+        // The answer is kept for each type: nearly all records are of the types that belong to no list.
+        if (code >= list_of_code_.size())
+            list_of_code_.push_back(list_for(t));
+        if (std::vector<long> *list = code ? list_of_code_[code] : list_for(t))
+            list->push_back(id);
+    }
+    // The list that the records of a type go to; null for most.
+    std::vector<long> *list_for(std::string_view t) {
         if (t == "MANIFOLD_SOLID_BREP" || t == "SHELL_BASED_SURFACE_MODEL" || t == "BREP_WITH_VOIDS" ||
             t == "EXTRUDED_AREA_SOLID" || t == "REVOLVED_AREA_SOLID" || t == "SWEPT_DISK_SOLID" ||
-            t == "BOOLEAN_RESULT")
-            lists.roots.push_back(id);
-        else if (t == "STYLED_ITEM" || t == "OVER_RIDING_STYLED_ITEM")
+            t == "BOOLEAN_RESULT" || t == "EXTRUDED_FACE_SOLID" || t == "REVOLVED_FACE_SOLID" || t == "SPHERE" ||
+            t == "CSG_SOLID")
+            return &lists.roots;
+        if (t == "STYLED_ITEM" || t == "OVER_RIDING_STYLED_ITEM")
             // OVER_RIDING_STYLED_ITEM is a STYLED_ITEM subtype (extra 4th over-ridden-style arg,
             // harmlessly ignored by build_colour_map). AP214 per-face styling emits it in bulk
             // (this robot file: 33 STYLED_ITEM + 3748 OVER_RIDING_STYLED_ITEM), so dropping it here
             // discarded 99% of the presentation colours.
-            lists.styled.push_back(id);
-        else if (t == "ADVANCED_BREP_SHAPE_REPRESENTATION" || t == "SHAPE_REPRESENTATION" ||
-                 t == "MANIFOLD_SURFACE_SHAPE_REPRESENTATION" || t == "FACETED_BREP_SHAPE_REPRESENTATION" ||
-                 t == "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION")
+            return &lists.styled;
+        if (t == "ADVANCED_BREP_SHAPE_REPRESENTATION" || t == "SHAPE_REPRESENTATION" ||
+            t == "MANIFOLD_SURFACE_SHAPE_REPRESENTATION" || t == "FACETED_BREP_SHAPE_REPRESENTATION" ||
+            t == "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION")
             // Every rep type that can carry geometry roots — OCC writes shell models under a
             // plain SHAPE_REPRESENTATION. build_transform_map classifies geometry reps vs
             // placement reps by whether the items actually contain roots.
-            lists.absr.push_back(id);
-        else if (t == "SHAPE_REPRESENTATION_RELATIONSHIP")
-            lists.srr.push_back(id);
-        else if (t == "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
-            lists.cdsr.push_back(id);
-        else if (t == "SHAPE_DEFINITION_REPRESENTATION")
-            lists.sdr.push_back(id);
-        else if (t == "NEXT_ASSEMBLY_USAGE_OCCURRENCE")
-            lists.nauo.push_back(id);
-        else if (t == "SI_UNIT" || t == "CONVERSION_BASED_UNIT")
-            lists.units.push_back(id);
+            return &lists.absr;
+        if (t == "SHAPE_REPRESENTATION_RELATIONSHIP")
+            return &lists.srr;
+        if (t == "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
+            return &lists.cdsr;
+        if (t == "SHAPE_DEFINITION_REPRESENTATION")
+            return &lists.sdr;
+        if (t == "NEXT_ASSEMBLY_USAGE_OCCURRENCE")
+            return &lists.nauo;
+        if (t == "SI_UNIT" || t == "CONVERSION_BASED_UNIT")
+            return &lists.units;
+        return nullptr;
     }
 
     std::string_view buf_; // in-memory mode (view; may point into owned_ for inflated gzip input)
@@ -1041,6 +1093,8 @@ public:
         if (!in || in->args.size() < 2)
             return root;
         root.id = solid_name(in, sid);
+        unread_.clear();
+        item_depth_ = 0;
         // Collect the shell ids FIRST, then build — `shell_into` may clear parse_cache_ (the
         // bounded giant-shell path), which frees `in` itself. Iterating `in->args` *while* calling
         // shell_into would dereference a freed `in` on the 2nd+ shell (BREP_WITH_VOIDS voids /
@@ -1056,6 +1110,16 @@ public:
         } else if (in->type == "REVOLVED_AREA_SOLID") {
             root.revolve = build_revolve(in); // ('', #profile, #position, #axis1, angle)
             in = nullptr;
+        } else if (in->type == "EXTRUDED_FACE_SOLID" || in->type == "REVOLVED_FACE_SOLID" || in->type == "SPHERE" ||
+                   in->type == "CSG_SOLID") {
+            ng::SolidItemN it = build_solid_item(sid);
+            in = nullptr;
+            root.extrusion = std::move(it.extrusion);
+            root.revolve = std::move(it.revolve);
+            root.sweep = std::move(it.sweep);
+            root.boolean = std::move(it.boolean);
+            root.sphere = std::move(it.sphere);
+            root.faces = std::move(it.faces);
         } else if (in->type == "SWEPT_DISK_SOLID") {
             root.sweep = build_swept_disk(in); // ('', #directrix, radius, inner, start, end)
             in = nullptr;
@@ -1083,6 +1147,8 @@ public:
             for (long shid : shell_ids)
                 shell_into(shid, root.faces);
         } // end B-rep branch
+        root.unread = std::move(unread_);
+        unread_.clear();
         auto cit = colour_map_.find(sid); // STYLED_ITEM colour usually targets the solid root
         if (cit != colour_map_.end()) {
             root.has_color = true;
@@ -1167,7 +1233,8 @@ public:
             if (const std::vector<Value> *bs = sub(s, "B_SPLINE_SURFACE"))
                 if (bs->size() > 2 && (*bs)[2].kind == Kind::List)
                     grid = &(*bs)[2];
-        } else if (s->type == "B_SPLINE_SURFACE_WITH_KNOTS" && s->args.size() > 3 && s->args[3].kind == Kind::List) {
+        } else if ((s->type == "B_SPLINE_SURFACE_WITH_KNOTS" || implied_surface_knots(s->type)) && s->args.size() > 3 &&
+                   s->args[3].kind == Kind::List) {
             grid = &s->args[3];
         }
         if (!grid || grid->items.empty())
@@ -1237,13 +1304,25 @@ public:
     double unit_scale() const {
         return unit_scale_;
     }
+    // Note which of these records are read from now on: the ones that the solids consist of. `ids` must outlive this.
+    void watch(const std::unordered_set<long> &ids) {
+        watched_ = ids.empty() ? nullptr : &ids;
+    }
+    const std::unordered_set<long> &met() const {
+        return met_;
+    }
     // Free the per-solid working set (parsed instances + geometry caches). Maps are retained.
     void clear_geom_cache() {
-        parse_cache_.clear();
-        surf_cache_.clear();
-        unusable_.clear();
-        curve_cache_.clear();
-        face_cache_.clear();
+        clear_working_map(parse_cache_);
+        clear_working_map(surf_cache_);
+        clear_working_map(unusable_);
+        clear_working_map(curve_cache_);
+        clear_working_map(face_cache_);
+    }
+    // The buckets of the per-solid working set: what the next clear_geom_cache() has to visit at most.
+    size_t geom_cache_buckets() const {
+        return parse_cache_.bucket_count() + surf_cache_.bucket_count() + unusable_.bucket_count() +
+               curve_cache_.bucket_count() + face_cache_.bucket_count();
     }
 
 private:
@@ -1258,7 +1337,8 @@ private:
             }
             std::string_view t = in->type;
             if (t == "MANIFOLD_SOLID_BREP" || t == "SHELL_BASED_SURFACE_MODEL" || t == "EXTRUDED_AREA_SOLID" ||
-                t == "REVOLVED_AREA_SOLID" || t == "SWEPT_DISK_SOLID")
+                t == "REVOLVED_AREA_SOLID" || t == "SWEPT_DISK_SOLID" || t == "EXTRUDED_FACE_SOLID" ||
+                t == "REVOLVED_FACE_SOLID" || t == "SPHERE")
                 tl.roots.push_back(id);
             else if (t == "STYLED_ITEM" || t == "OVER_RIDING_STYLED_ITEM")
                 // See the streaming classifier: OVER_RIDING_STYLED_ITEM is the per-face styling subtype.
@@ -1353,6 +1433,8 @@ private:
             std::string_view stmt = idx_->statement_bytes(id, pread_scratch_);
             if (stmt.empty())
                 return nullptr;
+            if (watched_ && watched_->count(id))
+                met_.insert(id);
             Parsed &slot = parse_cache_[id]; // stable node: bytes + inst stay put
             slot.bytes.assign(stmt.data(), stmt.size());
             try {
@@ -1368,6 +1450,10 @@ private:
         auto it = m_->find(id);
         return it == m_->end() ? nullptr : it->second;
     }
+    const std::unordered_set<long> *watched_ = nullptr; // see watch()
+    std::unordered_set<long> met_;
+    std::string unread_;        // why resolve_root made nothing of the record, see unread()
+    int item_depth_ = 0;        // of build_solid_item
     std::string pread_scratch_; // reusable per-statement pread buffer (file mode)
 
     // A Part-21 boolean enum is .T. / .F.; anything but explicit F is true (matches the readers).
@@ -1455,8 +1541,12 @@ private:
         const Instance *in = inst(id);
         if (!in || in->args.size() < 2)
             return {};
-        if (in->type == "VERTEX_POINT" && in->args[1].is_ref())
-            return point(in->args[1].i);
+        if (in->type == "VERTEX_POINT" && in->args[1].is_ref()) {
+            // One step only: a damaged file can have a vertex that names itself.
+            in = inst(in->args[1].i);
+            if (!in || in->args.size() < 2)
+                return {};
+        }
         return vec3_of(in->args[1]);
     }
 
@@ -1533,17 +1623,389 @@ private:
         return prof;
     }
 
+    // -- the area that a solid of the schema sweeps: a face or a bounded surface in a plane, placed anywhere --
+
+    // Note why a solid isn't read; the first reason counts, as what follows is often its consequence.
+    std::nullptr_t unread(std::string why) {
+        if (unread_.empty())
+            unread_ = std::move(why);
+        return nullptr;
+    }
+
+    struct Area {
+        ng::Frame frame;                               // of its plane
+        std::vector<std::shared_ptr<ng::LoopN>> loops; // in the coordinates of the representation
+    };
+
+    static void turn_round(std::vector<ng::OrientedEdgeN> &edges) {
+        std::reverse(edges.begin(), edges.end());
+        for (ng::OrientedEdgeN &e : edges) {
+            e.orientation = !e.orientation;
+            std::swap(e.start, e.end);
+        }
+    }
+    static ng::OrientedEdgeN edge_between(const ng::Vec3 &a, const ng::Vec3 &b, std::shared_ptr<ng::Curve> curve = {},
+                                          bool same_sense = true) {
+        ng::OrientedEdgeN e;
+        e.start = e.e_start = a;
+        e.end = e.e_end = b;
+        e.geometry = std::move(curve);
+        e.same_sense = same_sense;
+        e.orientation = true;
+        return e;
+    }
+
+    // The 3D curve under the records that say on which surface it lies.
+    const Instance *curve_in_space(long id) {
+        const Instance *in = inst(id);
+        for (int k = 0; k < 8 && in && !in->complex; ++k) {
+            if ((in->type != "SURFACE_CURVE" && in->type != "SEAM_CURVE" && in->type != "INTERSECTION_CURVE") ||
+                in->args.size() < 2 || !in->args[1].is_ref())
+                return in;
+            in = inst(in->args[1].i);
+        }
+        return in;
+    }
+
+    // One end of a TRIMMED_CURVE: ( #point and/or PARAMETER_VALUE(t) ), the parameter in the file's angle unit.
+    bool trim_end(const Value &trim, const Instance *basis, const ng::Curve *curve, bool by_parameter, ng::Vec3 &out) {
+        if (trim.kind != Kind::List)
+            return false;
+        const Value *at = nullptr;
+        std::optional<double> t;
+        for (size_t i = 0; i < trim.items.size(); ++i) {
+            const Value &v = trim.items[i];
+            if (v.is_ref())
+                at = &v;
+            else if (v.kind == Kind::Keyword && i + 1 < trim.items.size() && trim.items[i + 1].kind == Kind::List &&
+                     trim.items[i + 1].items.size() == 1)
+                t = trim.items[i + 1].items[0].as_double();
+        }
+        if (at && !(by_parameter && t)) {
+            out = point(at->i);
+            return true;
+        }
+        if (!t)
+            return false;
+        if (curve) {
+            const bool angle = basis->type == "CIRCLE" || basis->type == "ELLIPSE";
+            out = curve->point(angle ? *t * angle_scale_ : *t);
+            return true;
+        }
+        const Instance *along = basis->args.size() > 2 && basis->args[2].is_ref() ? inst(basis->args[2].i) : nullptr;
+        if (!along || along->args.size() < 3 || !along->args[1].is_ref() || !basis->args[1].is_ref())
+            return false;
+        out = point(basis->args[1].i) + point(along->args[1].i).normalized() * (along->args[2].as_double() * *t);
+        return true;
+    }
+
+    // Append the edges of a curve with two ends, or of a closed one, in its own direction. False for another curve.
+    bool edges_of_curve(long id, std::vector<ng::OrientedEdgeN> &out, int depth = 0) {
+        const Instance *in = curve_in_space(id);
+        if (!in || depth > 8)
+            return false;
+        const std::vector<Value> *segments = in->complex ? sub(in, "COMPOSITE_CURVE") : nullptr;
+        size_t at = 0;
+        if (!in->complex && (in->type == "COMPOSITE_CURVE" || in->type == "COMPOSITE_CURVE_ON_SURFACE" ||
+                             in->type == "BOUNDARY_CURVE" || in->type == "OUTER_BOUNDARY_CURVE")) {
+            segments = &in->args;
+            at = 1; // after the name
+        }
+        if (segments) {
+            if (segments->size() <= at || (*segments)[at].kind != Kind::List)
+                return false;
+            for (const Value &v : (*segments)[at].items) {
+                const Instance *s = v.is_ref() ? inst(v.i) : nullptr; // (transition, same_sense, #curve)
+                const std::vector<Value> *args = !s           ? nullptr
+                                                 : s->complex ? sub(s, "COMPOSITE_CURVE_SEGMENT")
+                                                              : &s->args;
+                std::vector<ng::OrientedEdgeN> part;
+                if (!args || args->size() < 3 || !(*args)[2].is_ref() || !edges_of_curve((*args)[2].i, part, depth + 1))
+                    return false;
+                if (!enum_true((*args)[1]))
+                    turn_round(part);
+                out.insert(out.end(), part.begin(), part.end());
+            }
+            return true;
+        }
+        if (!in->complex && in->type == "POLYLINE") {
+            if (in->args.size() < 2 || in->args[1].kind != Kind::List)
+                return false;
+            const std::vector<Value> &points = in->args[1].items;
+            for (size_t i = 0; i + 1 < points.size(); ++i)
+                out.push_back(edge_between(point(points[i].i), point(points[i + 1].i)));
+            return points.size() > 1;
+        }
+        if (!in->complex && in->type == "TRIMMED_CURVE") { // (name, #basis, (end), (end), sense, master)
+            const std::vector<Value> &a = in->args;
+            const Instance *basis = a.size() > 4 && a[1].is_ref() ? curve_in_space(a[1].i) : nullptr;
+            const std::shared_ptr<ng::Curve> g = basis ? curve(basis->id) : nullptr;
+            if (!basis || (!g && (basis->complex || basis->type != "LINE")))
+                return false;
+            const bool by_parameter = a.size() > 5 && a[5].kind == Kind::Enum && a[5].s == "PARAMETER";
+            ng::Vec3 from, to;
+            if (!trim_end(a[2], basis, g.get(), by_parameter, from) ||
+                !trim_end(a[3], basis, g.get(), by_parameter, to))
+                return false;
+            out.push_back(edge_between(from, to, g, enum_true(a[4])));
+            return true;
+        }
+        const std::shared_ptr<ng::Curve> g = curve(in->id);
+        if (!g)
+            return false;
+        double lo = 0, hi = 0, period = 0;
+        bool periodic = false;
+        g->range(lo, hi, periodic, period);
+        const ng::Vec3 from = g->point(lo);
+        out.push_back(edge_between(from, dynamic_cast<const ng::BSplineCurve *>(g.get()) ? g->point(hi) : from, g));
+        return true;
+    }
+
+    // CURVE_BOUNDED_SURFACE('',#plane,(#boundary,...),implicit_outer), or FACE_SURFACE('',(#bound,...),#plane,sense).
+    std::optional<Area> area_of(long id, const std::string &solid) {
+        const auto no = [&](const char *why) {
+            unread(solid + why);
+            return std::nullopt;
+        };
+        const Instance *in = inst(id);
+        const bool bounded = in && in->type == "CURVE_BOUNDED_SURFACE";
+        if (!bounded && !(in && (in->type == "FACE_SURFACE" || in->type == "ADVANCED_FACE")))
+            return no(":area-of-another-kind");
+        if (in->args.size() < 4 || !in->args[bounded ? 1 : 2].is_ref() || in->args[bounded ? 2 : 1].kind != Kind::List)
+            return no(":area-incomplete");
+        const Instance *plane = inst(in->args[bounded ? 1 : 2].i);
+        if (!plane || plane->type != "PLANE" || plane->args.size() < 2 || !plane->args[1].is_ref())
+            return no(":area-not-flat");
+        Area area;
+        area.frame = placement(plane->args[1].i);
+        if (bounded && enum_flag_true(in->args[3])) // the plane's own edge, which it hasn't got
+            return no(":area-without-outline");
+        for (const Value &v : in->args[bounded ? 2 : 1].items) {
+            auto lp = std::make_shared<ng::LoopN>();
+            if (bounded) {
+                if (!v.is_ref() || !edges_of_curve(v.i, lp->edges))
+                    return no(":outline-of-another-curve");
+            } else {
+                const Instance *bound = v.is_ref() ? inst(v.i) : nullptr;
+                if (!bound || bound->args.size() < 2 || !bound->args[1].is_ref())
+                    return no(":area-incomplete");
+                lp = loop(bound->args[1].i);
+                const Instance *own = inst(bound->args[1].i);
+                for (size_t k = 0; k < lp->edges.size(); ++k)
+                    if (!lp->edges[k].geometry && !is_straight(own->args[1].items[k].i))
+                        return no(":outline-of-another-curve");
+            }
+            area.loops.push_back(std::move(lp));
+        }
+        if (area.loops.empty())
+            return no(":area-without-outline");
+        return area;
+    }
+    // Whether an ORIENTED_EDGE that has no curve in memory is a straight line in the file.
+    bool is_straight(long oriented) {
+        const Instance *in = inst(oriented);
+        in = in && in->args.size() > 3 && in->args[3].is_ref() ? inst(in->args[3].i) : nullptr;
+        in = in && in->type == "EDGE_CURVE" && in->args.size() > 3 && in->args[3].is_ref()
+                 ? curve_in_space(in->args[3].i)
+                 : nullptr;
+        return in && !in->complex && in->type == "LINE";
+    }
+
+    // The area as a profile in its frame's x and y: its outline first and counter-clockwise, the holes clockwise.
+    std::shared_ptr<ng::FaceSurfaceN> profile_of(const Area &area, const std::string &solid) {
+        const ng::Frame &f = area.frame;
+        const auto turn = [&](const ng::Vec3 &d) { return ng::Vec3{d.dot(f.x), d.dot(f.y), d.dot(f.z)}; };
+        double off = 0, size = 0; // the furthest point from the plane, and from the first point
+        std::optional<ng::Vec3> first;
+        const auto flat = [&](const ng::Vec3 &p) {
+            const ng::Vec3 q = f.to_local(p);
+            first = first ? first : q;
+            off = std::max(off, std::abs(q.z));
+            size = std::max(size, (q - *first).norm());
+            return ng::Vec3{q.x, q.y, 0};
+        };
+        const auto conic = [&](const ng::Frame &c) {
+            ng::Frame r;
+            r.o = f.to_local(c.o);
+            off = std::max(off, std::abs(r.o.z));
+            r.o.z = 0;
+            r.x = turn(c.x);
+            r.y = turn(c.y);
+            r.z = turn(c.z);
+            return r;
+        };
+        struct Loop {
+            std::shared_ptr<ng::LoopN> loop;
+            double area;
+        };
+        std::vector<Loop> loops;
+        for (const std::shared_ptr<ng::LoopN> &source : area.loops) {
+            auto lp = std::make_shared<ng::LoopN>(*source);
+            bool straight = true;
+            for (ng::Vec3 &p : lp->polygon)
+                p = flat(p);
+            for (ng::OrientedEdgeN &e : lp->edges) {
+                e.edge_id = -1;
+                for (ng::Vec3 *p : {&e.start, &e.end, &e.e_start, &e.e_end})
+                    *p = flat(*p);
+                if (!e.geometry)
+                    continue;
+                straight = false;
+                const ng::Frame *plane = nullptr;
+                if (const auto *c = dynamic_cast<const ng::CircleCurve *>(e.geometry.get())) {
+                    plane = &c->f;
+                    e.geometry = std::make_shared<ng::CircleCurve>(conic(c->f), c->r);
+                } else if (const auto *el = dynamic_cast<const ng::EllipseCurve *>(e.geometry.get())) {
+                    plane = &el->f;
+                    e.geometry = std::make_shared<ng::EllipseCurve>(conic(el->f), el->a1, el->a2);
+                } else if (const auto *b = dynamic_cast<const ng::BSplineCurve *>(e.geometry.get())) {
+                    auto moved = std::make_shared<ng::BSplineCurve>(*b);
+                    for (ng::Vec3 &p : moved->ctrl)
+                        p = flat(p);
+                    e.geometry = std::move(moved);
+                } else {
+                    return unread(solid + ":outline-of-another-curve");
+                }
+                if (plane && std::abs(plane->z.dot(f.z)) < 1 - 1e-9)
+                    return unread(solid + ":outline-off-its-plane");
+            }
+            for (size_t k = 0; k < lp->edges.size(); ++k) {
+                const double gap = (lp->edges[k].end - lp->edges[(k + 1) % lp->edges.size()].start).norm();
+                if (gap > 1e-4 * size)
+                    return unread(solid + ":outline-open");
+            }
+            std::vector<ng::Vec3> corners = lp->discretize(0.0, ng::PI / 32);
+            if (corners.size() > 1 && (corners.front() - corners.back()).norm() < 1e-9)
+                corners.pop_back();
+            for (const ng::Vec3 &p : corners)
+                size = std::max(size, (p - corners.front()).norm());
+            double twice = 0;
+            for (size_t i = 1; i + 1 < corners.size(); ++i)
+                twice += (corners[i] - corners[0]).cross(corners[i + 1] - corners[0]).z;
+            if (std::abs(twice) <= 1e-12 * size * size)
+                return unread(solid + ":outline-without-area");
+            if (straight) {
+                lp->is_poly = true;
+                lp->edges.clear();
+                lp->polygon = std::move(corners);
+            }
+            loops.push_back({std::move(lp), twice});
+        }
+        if (off > 1e-5 * size)
+            return unread(solid + ":outline-off-its-plane");
+        const auto outline = std::max_element(loops.begin(), loops.end(), [](const Loop &a, const Loop &b) {
+            return std::abs(a.area) < std::abs(b.area);
+        });
+        std::rotate(loops.begin(), outline, outline + 1);
+        auto profile = std::make_shared<ng::FaceSurfaceN>();
+        profile->surface = std::make_shared<ng::PlaneSurface>(ng::Frame{});
+        profile->same_sense = true;
+        for (size_t i = 0; i < loops.size(); ++i) {
+            if ((loops[i].area > 0) != (i == 0)) {
+                std::reverse(loops[i].loop->polygon.begin(), loops[i].loop->polygon.end());
+                turn_round(loops[i].loop->edges);
+            }
+            ng::FaceBoundN bound;
+            bound.loop = std::move(loops[i].loop);
+            bound.orientation = true;
+            profile->bounds.push_back(std::move(bound));
+        }
+        return profile;
+    }
+
+    // EXTRUDED_AREA_SOLID and EXTRUDED_FACE_SOLID as the schema has them: ('', #area, #direction, depth), all of it in
+    // the coordinates of the representation.
+    std::shared_ptr<ng::ExtrusionN> extrusion_of_area(const Instance *in) {
+        if (in->args.size() != 4 || !in->args[1].is_ref() || !in->args[2].is_ref())
+            return unread("extrusion:attributes");
+        const std::vector<Value> &a = in->args;
+        std::optional<Area> area = area_of(a[1].i, "extrusion");
+        if (!area)
+            return nullptr;
+        auto ex = std::make_shared<ng::ExtrusionN>();
+        const ng::Vec3 along = ng::pointing_along(point(a[2].i));
+        ex->depth = a[3].as_double();
+        ng::Frame &f = area->frame;
+        if (!(ex->depth > 0) || std::abs(along.dot(f.z)) < 1e-9)
+            return unread("extrusion:no-height");
+        if (along.dot(f.z) < 0) { // up the plane's z, as extrusions are stated
+            f.z = f.z * -1.0;
+            f.y = f.y * -1.0;
+        }
+        ex->profile = profile_of(*area, "extrusion");
+        if (!ex->profile)
+            return nullptr;
+        ex->frame = f;
+        ex->direction = {along.dot(f.x), along.dot(f.y), along.dot(f.z)};
+        return ex;
+    }
+    // REVOLVED_AREA_SOLID and REVOLVED_FACE_SOLID as the schema has them: ('', #area, #axis1, angle).
+    std::shared_ptr<ng::RevolveN> revolve_of_area(const Instance *in) {
+        if (in->args.size() != 4 || !in->args[1].is_ref() || !in->args[2].is_ref())
+            return unread("revolve:attributes");
+        const std::vector<Value> &a = in->args;
+        const std::optional<Area> area = area_of(a[1].i, "revolve");
+        if (!area)
+            return nullptr;
+        auto rv = std::make_shared<ng::RevolveN>();
+        rv->profile = profile_of(*area, "revolve");
+        if (!rv->profile)
+            return nullptr;
+        const ng::Frame &f = area->frame;
+        rv->frame = f;
+        rv->angle = a[3].as_double() * angle_scale_;
+        if (!(rv->angle > 1e-9))
+            return unread("revolve:no-angle");
+        if (!read_axis(a[2].i, *rv))
+            return unread("revolve:no-axis");
+        rv->axis_origin = f.to_local(rv->axis_origin);
+        const ng::Vec3 d = rv->axis_dir.normalized();
+        rv->axis_dir = {d.dot(f.x), d.dot(f.y), d.dot(f.z)};
+        // the axis lies in the plane of the area, and the area on one side of it
+        double left = 0, right = 0;
+        const ng::Vec3 across{0.0 - rv->axis_dir.y, rv->axis_dir.x, 0};
+        for (const ng::Vec3 &p : rv->profile->bounds[0].loop->discretize(0.0, ng::PI / 32)) {
+            left = std::max(left, (p - rv->axis_origin).dot(across));
+            right = std::max(right, (rv->axis_origin - p).dot(across));
+        }
+        const double size = std::max(left, right);
+        if (std::abs(rv->axis_dir.z) > 1e-6 || std::abs(rv->axis_origin.z) > 1e-5 * size)
+            return unread("revolve:axis-off-its-plane");
+        if (std::min(left, right) > 1e-5 * size)
+            return unread("revolve:area-across-its-axis");
+        return rv;
+    }
+    // AXIS1_PLACEMENT('',#origin,#direction)
+    bool read_axis(long id, ng::RevolveN &rv) {
+        const Instance *ax = inst(id);
+        if (!ax || ax->args.size() < 2 || !ax->args[1].is_ref())
+            return false;
+        rv.axis_origin = point(ax->args[1].i);
+        rv.axis_dir = ax->args.size() > 2 && ax->args[2].is_ref() ? point(ax->args[2].i) : ng::Vec3{0, 0, 1};
+        return rv.axis_dir.norm() > 0;
+    }
+
+    // Files have two forms of EXTRUDED_AREA_SOLID and REVOLVED_AREA_SOLID, whatever schema their header names: the
+    // schema's own, of four attributes over a bounded surface, and one like that of IFC, of five over a profile
+    // definition, with a position that the profile and the direction or the axis are local to.
+    static bool has_position(const Instance *in) {
+        return in->args.size() >= 5;
+    }
+
     // EXTRUDED_AREA_SOLID('', #profile, #position, #dir, depth) -> ng::ExtrusionN (null if no profile).
     std::shared_ptr<ng::ExtrusionN> build_extrusion(const Instance *in) {
-        if (!in || in->args.size() < 5)
+        if (!in)
             return nullptr;
+        if (!has_position(in))
+            return extrusion_of_area(in);
         auto prof = profile_from_step(in->args[1].is_ref() ? in->args[1].i : 0);
         if (!prof)
-            return nullptr;
+            return unread("extrusion:profile-of-another-kind");
         auto ex = std::make_shared<ng::ExtrusionN>();
         ex->profile = prof;
         ex->frame = in->args[2].is_ref() ? placement(in->args[2].i) : ng::Frame{};
-        ex->direction = in->args[3].is_ref() ? point(in->args[3].i) : ng::Vec3{0, 0, 1}; // DIRECTION via point()
+        if (in->args[3].is_ref())
+            ex->direction = ng::pointing_along(point(in->args[3].i)); // DIRECTION via point()
         ex->depth = in->args[4].as_double();
         return ex;
     }
@@ -1568,11 +2030,13 @@ private:
 
     // REVOLVED_AREA_SOLID('', #profile, #position, #axis1, angle) -> ng::RevolveN (null if no profile).
     std::shared_ptr<ng::RevolveN> build_revolve(const Instance *in) {
-        if (!in || in->args.size() < 5)
+        if (!in)
             return nullptr;
+        if (!has_position(in))
+            return revolve_of_area(in);
         auto prof = profile_from_step(in->args[1].is_ref() ? in->args[1].i : 0);
         if (!prof)
-            return nullptr;
+            return unread("revolve:profile-of-another-kind");
         auto rv = std::make_shared<ng::RevolveN>();
         rv->profile = prof;
         rv->frame = in->args[2].is_ref() ? placement(in->args[2].i) : ng::Frame{};
@@ -1580,18 +2044,44 @@ private:
         rv->axis_origin =
             (ax && ax->args.size() > 1 && ax->args[1].is_ref()) ? point(ax->args[1].i) : ng::Vec3{0, 0, 0};
         rv->axis_dir = (ax && ax->args.size() > 2 && ax->args[2].is_ref()) ? point(ax->args[2].i) : ng::Vec3{0, 0, 1};
-        rv->angle = in->args[4].as_double();
+        rv->angle = in->args[4].as_double() * angle_scale_;
         return rv;
     }
 
-    // A BOOLEAN_RESULT operand (#id) -> ng::SolidItemN (extrusion / revolve / nested boolean / brep).
+    // SPHERE('', radius, #centre)
+    std::shared_ptr<ng::SphereN> build_sphere(const Instance *in) {
+        if (in->args.size() < 3 || !(in->args[1].as_double() > 0) || !in->args[2].is_ref())
+            return unread("sphere:attributes");
+        auto sp = std::make_shared<ng::SphereN>();
+        sp->radius = in->args[1].as_double();
+        sp->frame.o = point(in->args[2].i);
+        return sp;
+    }
+
+    // A BOOLEAN_RESULT operand (#id) -> ng::SolidItemN (extrusion / revolve / sphere / nested boolean / brep).
     ng::SolidItemN build_solid_item(long id) {
-        ng::SolidItemN it;
         const Instance *in = inst(id);
-        if (!in)
-            return it;
+        if (!in || item_depth_ >= 200) { // no file nests them so deep but one that goes round in a circle
+            unread("solid:operand-missing");
+            return {};
+        }
+        ++item_depth_;
+        ng::SolidItemN it = solid_item_of(in);
+        --item_depth_;
+        return it;
+    }
+    ng::SolidItemN solid_item_of(const Instance *in) {
+        ng::SolidItemN it;
+        if (in->type == "CSG_SOLID") // ('', #tree)
+            return build_solid_item(in->args.size() > 1 && in->args[1].is_ref() ? in->args[1].i : 0);
         if (in->type == "EXTRUDED_AREA_SOLID")
             it.extrusion = build_extrusion(in);
+        else if (in->type == "EXTRUDED_FACE_SOLID")
+            it.extrusion = extrusion_of_area(in);
+        else if (in->type == "REVOLVED_FACE_SOLID")
+            it.revolve = revolve_of_area(in);
+        else if (in->type == "SPHERE")
+            it.sphere = build_sphere(in);
         else if (in->type == "REVOLVED_AREA_SOLID")
             it.revolve = build_revolve(in);
         else if (in->type == "SWEPT_DISK_SOLID")
@@ -1614,6 +2104,8 @@ private:
                     return it;
             for (const long shell : shells)
                 shell_into(shell, it.faces);
+        } else {
+            unread("not-read:" + (in->complex ? "COMPLEX_RECORD" : std::string(in->type)));
         }
         return it;
     }
@@ -1627,7 +2119,7 @@ private:
         bn->a = build_solid_item(in->args[2].is_ref() ? in->args[2].i : 0);
         bn->b = build_solid_item(in->args[3].is_ref() ? in->args[3].i : 0);
         auto ok = [](const ng::SolidItemN &it) {
-            return it.extrusion || it.revolve || it.boolean || !it.faces.empty();
+            return it.extrusion || it.revolve || it.sweep || it.sphere || it.boolean || !it.faces.empty();
         };
         if (!ok(bn->a) || !ok(bn->b))
             return nullptr;
@@ -1674,31 +2166,74 @@ private:
         return nullptr;
     }
 
+    // The types whose name says what their knots are; none for any other name.
+    static std::optional<ng::ImpliedKnots> implied_curve_knots(std::string_view type) {
+        if (type == "QUASI_UNIFORM_CURVE")
+            return ng::ImpliedKnots::QuasiUniform;
+        if (type == "UNIFORM_CURVE")
+            return ng::ImpliedKnots::Uniform;
+        if (type == "BEZIER_CURVE")
+            return ng::ImpliedKnots::Bezier;
+        return std::nullopt;
+    }
+    static std::optional<ng::ImpliedKnots> implied_surface_knots(std::string_view type) {
+        if (type == "QUASI_UNIFORM_SURFACE")
+            return ng::ImpliedKnots::QuasiUniform;
+        if (type == "UNIFORM_SURFACE")
+            return ng::ImpliedKnots::Uniform;
+        if (type == "BEZIER_SURFACE")
+            return ng::ImpliedKnots::Bezier;
+        return std::nullopt;
+    }
+    // The one such type among the sub-records of a complex instance; none when there are two, which contradict
+    // each other.
+    template <class ByName>
+    static std::optional<ng::ImpliedKnots> implied_knots_of(const Instance *in, ByName by_name) {
+        std::optional<ng::ImpliedKnots> found;
+        for (const auto &[n, a] : in->subs)
+            if (const std::optional<ng::ImpliedKnots> kind = by_name(n)) {
+                if (found && *found != *kind)
+                    return std::nullopt;
+                found = kind;
+            }
+        return found;
+    }
+    // Simple records of a B-spline with neither knots nor a type that implies them. The schemas forbid the first
+    // two (WR1 of b_spline_curve and b_spline_surface) and don't have the third, a name from drafts of the format.
+    static bool knotless_curve(std::string_view type) {
+        return type == "B_SPLINE_CURVE" || type == "RATIONAL_B_SPLINE_CURVE" || type == "PIECEWISE_BEZIER_CURVE";
+    }
+    static bool knotless_surface(std::string_view type) {
+        return type == "B_SPLINE_SURFACE" || type == "RATIONAL_B_SPLINE_SURFACE" || type == "PIECEWISE_BEZIER_SURFACE";
+    }
+
     // Build a BSplineCurve from raw Part-21 args; null, and in unusable_, when it is refused (see
-    // make_bspline_curve). closed is forced false to match ngeom_decode.h
-    // (the decoder reads B_SPLINE_CURVE.closed_curve but ignores it for evaluation).
-    std::shared_ptr<ng::Curve> build_bspline_curve(long id, long deg, const Value &cp, const Value &mults,
-                                                   const Value &knots, const Value *weights) {
+    // make_bspline_curve). `knots_of` gives the knots for the number of control points. closed is forced false to
+    // match ngeom_decode.h (the decoder reads B_SPLINE_CURVE.closed_curve but ignores it for evaluation).
+    template <class KnotsOf>
+    std::shared_ptr<ng::Curve> build_bspline_curve(long id, long deg, const Value &cp, KnotsOf knots_of,
+                                                   const Value *weights) {
         std::vector<double> w;
         if (weights)
             w = reals(*weights);
-        auto c =
-            ng::make_bspline_curve(deg, control_points(cp), reals(knots), ints(mults), weights ? &w : nullptr, false);
+        std::vector<ng::Vec3> ctrl = control_points(cp);
+        const ng::KnotList k = knots_of(ctrl.size());
+        auto c = ng::make_bspline_curve(deg, std::move(ctrl), k.knots, k.mults, weights ? &w : nullptr, false);
         if (!c)
             unusable_.insert(id);
         return c;
     }
 
     // Build a BSplineSurface from raw Part-21 args, or null, and in unusable_, when it is refused (grid = list of
-    // u-rows of control-point refs; optional weights = same-shaped grid of reals). u_closed/v_closed (the
-    // B_SPLINE_SURFACE Part-21 enum flags) MUST be honoured: a closed/periodic surface (e.g. a hose, whose u knot
-    // vector is non-clamped with end multiplicity < degree+1) covers a full u/v period, so the tessellator has to
-    // unwrap the seam. Dropping them routes the face through the generic (non-periodic) path, which tears the tube at
-    // the u=umin/umax seam. See ngeom_bspline.h BSplineSurface::point (period wrap).
+    // u-rows of control-point refs; optional weights = same-shaped grid of reals; the knots as for a curve, u and
+    // v). u_closed/v_closed (the B_SPLINE_SURFACE Part-21 enum flags) MUST be honoured: a closed/periodic surface
+    // (e.g. a hose, whose u knot vector is non-clamped with end multiplicity < degree+1) covers a full u/v period,
+    // so the tessellator has to unwrap the seam. Dropping them routes the face through the generic (non-periodic)
+    // path, which tears the tube at the u=umin/umax seam. See ngeom_bspline.h BSplineSurface::point (period wrap).
+    template <class UKnotsOf, class VKnotsOf>
     std::shared_ptr<ng::Surface> build_bspline_surface(long id, long u_deg, long v_deg, const Value &grid,
-                                                       const Value &u_mults, const Value &v_mults, const Value &u_knots,
-                                                       const Value &v_knots, const Value *weights,
-                                                       bool u_closed = false, bool v_closed = false) {
+                                                       UKnotsOf u_knots_of, VKnotsOf v_knots_of, const Value *weights,
+                                                       bool u_closed, bool v_closed) {
         std::vector<std::vector<ng::Vec3>> ctrl;
         if (grid.kind == Kind::List) {
             ctrl.reserve(grid.items.size());
@@ -1714,37 +2249,73 @@ private:
                     w[iu].resize(ctrl[iu].size());
             }
         }
-        auto s = ng::make_bspline_surface(u_deg, v_deg, ctrl, reals(u_knots), ints(u_mults), reals(v_knots),
-                                          ints(v_mults), weights ? &w : nullptr, u_closed, v_closed);
+        const ng::KnotList u = u_knots_of(ctrl.size()), v = v_knots_of(ctrl.empty() ? 0 : ctrl[0].size());
+        auto s = ng::make_bspline_surface(u_deg, v_deg, ctrl, u.knots, u.mults, v.knots, v.mults,
+                                          weights ? &w : nullptr, u_closed, v_closed);
         if (!s)
             unusable_.insert(id);
         return s;
     }
+    // The two kinds of `knots_of`: the knots a record writes, and those its type implies.
+    static auto written(const Value &mults, const Value &knots) {
+        return [&mults, &knots](size_t) { return ng::KnotList{reals(knots), ints(mults)}; };
+    }
+    static auto implied(ng::ImpliedKnots kind, long degree) {
+        return [kind, degree](size_t n) { return ng::implied_knots(kind, degree, n); };
+    }
 
-    // A rational B-spline is a complex record splitting data across sub-types: B_SPLINE_SURFACE
-    // (degrees, grid, flags), B_SPLINE_SURFACE_WITH_KNOTS (mults, knots), RATIONAL_B_SPLINE_SURFACE
-    // (weights). Sub args have NO leading name string. Same shape for curves.
+    // The weights of a rational B-spline's sub-record `rat`; null only for a B-spline that has no such record. One
+    // without arguments gives a value that is no list: no weights at all, which is refused like one too few.
+    static const Value *weights_of(const std::vector<Value> *rat) {
+        static const Value none;
+        return !rat ? nullptr : rat->empty() ? &none : &(*rat)[0];
+    }
+
+    // A rational B-spline is a complex record splitting data across sub-types, in any order: B_SPLINE_SURFACE
+    // (degrees, grid, flags), B_SPLINE_SURFACE_WITH_KNOTS (mults, knots) or a type that implies the knots and
+    // has no arguments, RATIONAL_B_SPLINE_SURFACE (weights). Sub args have NO leading name string. Same shape
+    // for curves. A B-spline whose knots are neither written nor implied is refused.
     std::shared_ptr<ng::Surface> bspline_surface_complex(const Instance *in) {
         const auto *bs = sub(in, "B_SPLINE_SURFACE");
         const auto *bk = sub(in, "B_SPLINE_SURFACE_WITH_KNOTS");
         const auto *rat = sub(in, "RATIONAL_B_SPLINE_SURFACE");
-        if (!bs || !bk || bs->size() < 3 || bk->size() < 4)
+        if (!bs)
             return nullptr;
+        // Written knots count, whatever a type beside them would imply: they are the file's own numbers.
+        const auto kind = bk ? std::nullopt : implied_knots_of(in, implied_surface_knots);
+        if (bs->size() < 3 || (bk ? bk->size() < 4 : !kind)) {
+            unusable_.insert(in->id);
+            return nullptr;
+        }
         // B_SPLINE_SURFACE sub-args (no leading name): 0=u_deg,1=v_deg,2=grid,3=surface_form,
         // 4=u_closed,5=v_closed,6=self_intersect.
+        const long id = in->id, u_deg = (*bs)[0].i, v_deg = (*bs)[1].i;
+        const Value &grid = (*bs)[2], *weights = weights_of(rat);
         bool u_closed = bs->size() > 4 && enum_flag_true((*bs)[4]);
         bool v_closed = bs->size() > 5 && enum_flag_true((*bs)[5]);
-        return build_bspline_surface(in->id, (*bs)[0].i, (*bs)[1].i, (*bs)[2], (*bk)[0], (*bk)[1], (*bk)[2], (*bk)[3],
-                                     (rat && !rat->empty()) ? &(*rat)[0] : nullptr, u_closed, v_closed);
+        if (kind)
+            return build_bspline_surface(id, u_deg, v_deg, grid, implied(*kind, u_deg), implied(*kind, v_deg), weights,
+                                         u_closed, v_closed);
+        return build_bspline_surface(id, u_deg, v_deg, grid, written((*bk)[0], (*bk)[2]), written((*bk)[1], (*bk)[3]),
+                                     weights, u_closed, v_closed);
     }
     std::shared_ptr<ng::Curve> bspline_curve_complex(const Instance *in) {
         const auto *bc = sub(in, "B_SPLINE_CURVE");
         const auto *bk = sub(in, "B_SPLINE_CURVE_WITH_KNOTS");
         const auto *rat = sub(in, "RATIONAL_B_SPLINE_CURVE");
-        if (!bc || !bk || bc->size() < 2 || bk->size() < 2)
+        if (!bc)
             return nullptr;
-        return build_bspline_curve(in->id, (*bc)[0].i, (*bc)[1], (*bk)[0], (*bk)[1],
-                                   (rat && !rat->empty()) ? &(*rat)[0] : nullptr);
+        // Written knots count, whatever a type beside them would imply: they are the file's own numbers.
+        const auto kind = bk ? std::nullopt : implied_knots_of(in, implied_curve_knots);
+        if (bc->size() < 2 || (bk ? bk->size() < 2 : !kind)) {
+            unusable_.insert(in->id);
+            return nullptr;
+        }
+        const long id = in->id, deg = (*bc)[0].i;
+        const Value *weights = weights_of(rat);
+        if (kind)
+            return build_bspline_curve(id, deg, (*bc)[1], implied(*kind, deg), weights);
+        return build_bspline_curve(id, deg, (*bc)[1], written((*bk)[0], (*bk)[1]), weights);
     }
 
     // Analytic + B-spline surfaces. Analytic entities are `(name, #position, <params...>)` with
@@ -1765,9 +2336,9 @@ private:
         return curve(id);
     }
 
-    // #position an AXIS2_PLACEMENT_3D; B_SPLINE_SURFACE_WITH_KNOTS and rational complex records
-    // carry their own data. Swept surfaces (SURFACE_OF_LINEAR_EXTRUSION / SURFACE_OF_REVOLUTION)
-    // carry a profile curve + a sweep vector/axis instead of a placement.
+    // #position an AXIS2_PLACEMENT_3D; B_SPLINE_SURFACE_WITH_KNOTS, the types with implied knots and
+    // rational complex records carry their own data. Swept surfaces (SURFACE_OF_LINEAR_EXTRUSION /
+    // SURFACE_OF_REVOLUTION) carry a profile curve + a sweep vector/axis instead of a placement.
     std::shared_ptr<ng::Surface> surface(long id) {
         auto c = surf_cache_.find(id);
         if (c != surf_cache_.end())
@@ -1781,9 +2352,16 @@ private:
             if (t == "B_SPLINE_SURFACE_WITH_KNOTS" && in->args.size() >= 12)
                 // args: 0=name,1=u_deg,2=v_deg,3=grid,4=form,5=u_closed,6=v_closed,7=self_int,
                 // 8=u_mults,9=v_mults,10=u_knots,11=v_knots.
-                s = build_bspline_surface(id, in->args[1].i, in->args[2].i, in->args[3], in->args[8], in->args[9],
-                                          in->args[10], in->args[11], nullptr, enum_flag_true(in->args[5]),
+                s = build_bspline_surface(id, in->args[1].i, in->args[2].i, in->args[3],
+                                          written(in->args[8], in->args[10]), written(in->args[9], in->args[11]),
+                                          nullptr, enum_flag_true(in->args[5]), enum_flag_true(in->args[6]));
+            else if (const auto kind = implied_surface_knots(t); kind && in->args.size() >= 7)
+                // the same without args 8 to 11
+                s = build_bspline_surface(id, in->args[1].i, in->args[2].i, in->args[3], implied(*kind, in->args[1].i),
+                                          implied(*kind, in->args[2].i), nullptr, enum_flag_true(in->args[5]),
                                           enum_flag_true(in->args[6]));
+            else if (kind || t == "B_SPLINE_SURFACE_WITH_KNOTS" || knotless_surface(t))
+                unusable_.insert(id); // cut short, or without knots
             else if (t == "SURFACE_OF_LINEAR_EXTRUSION" && in->args.size() >= 3 && in->args[1].is_ref() &&
                      in->args[2].is_ref()) {
                 // SURFACE_OF_LINEAR_EXTRUSION('',#swept_curve,#VECTOR('',#dir,depth))
@@ -1837,9 +2415,9 @@ private:
         return s;
     }
 
-    // Edge geometry. CIRCLE/ELLIPSE -> conic curves; B_SPLINE_CURVE_WITH_KNOTS + rational complex
-    // records -> B-spline curves; LINE (and anything unsupported) -> null, so the edge discretizes
-    // straight through its endpoints (matches the Python serializer's geom=-1 for Line).
+    // Edge geometry. CIRCLE/ELLIPSE -> conic curves; B_SPLINE_CURVE_WITH_KNOTS, the types with implied
+    // knots and rational complex records -> B-spline curves; LINE (and anything unsupported) -> null, so the edge
+    // discretizes straight through its endpoints (matches the Python serializer's geom=-1 for Line).
     std::shared_ptr<ng::Curve> curve(long id) {
         auto c = curve_cache_.find(id);
         if (c != curve_cache_.end())
@@ -1851,7 +2429,11 @@ private:
         } else if (in) {
             std::string_view t = in->type;
             if (t == "B_SPLINE_CURVE_WITH_KNOTS" && in->args.size() >= 8)
-                cv = build_bspline_curve(id, in->args[1].i, in->args[2], in->args[6], in->args[7], nullptr);
+                cv = build_bspline_curve(id, in->args[1].i, in->args[2], written(in->args[6], in->args[7]), nullptr);
+            else if (const auto kind = implied_curve_knots(t); kind && in->args.size() >= 3)
+                cv = build_bspline_curve(id, in->args[1].i, in->args[2], implied(*kind, in->args[1].i), nullptr);
+            else if (kind || t == "B_SPLINE_CURVE_WITH_KNOTS" || knotless_curve(t))
+                unusable_.insert(id); // cut short, or without knots
             else if ((t == "SURFACE_CURVE" || t == "SEAM_CURVE" || t == "INTERSECTION_CURVE") && in->args.size() >= 2 &&
                      in->args[1].is_ref()) {
                 // Curve-on-surface wrapper: ('',#curve_3d,(#pcurve,...),master). Unwrap to the 3D
@@ -2037,8 +2619,10 @@ private:
                 shell_into(in->args[2].i, out, turned != (in->args.size() > 3 && !enum_true(in->args[3])));
             return;
         }
-        if (in->type != "CLOSED_SHELL" && in->type != "OPEN_SHELL")
+        if (in->type != "CLOSED_SHELL" && in->type != "OPEN_SHELL") {
+            met_.erase(id); // nothing of it is read
             return;
+        }
         if (in->args.size() > 1 && in->args[1].kind == Kind::List) {
             if (face_lo_ != 0 || face_hi_ != (size_t) -1) {
                 // Face window (set_face_window): build only the faces whose running index falls in it.

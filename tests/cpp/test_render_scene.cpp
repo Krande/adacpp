@@ -11,7 +11,8 @@
 //                             backend than the one asked for
 //   ADACPP_TEST_COST_FRAMES   a number, 2000 say: test_cost also times that many frames in each state, and prints how
 //                             they spread and what the slow ones did; and how long a start takes
-//                             (Linux and Windows). Then test_cost_scenes times the scenes of render_cost_scenes.h
+//                             (Linux and Windows). Then test_cost_scenes times the scenes of render_cost_scenes.h,
+//                             and a summary of these is printed before all the other times
 //   ADACPP_TEST_ONLY_SCENES   all, or a part of a name (hidden, say): only run test_cost_scenes, with those scenes
 //   ADACPP_TEST_ONLY_STARTS   1: only time starts, as the long measurement does, after a check that processes are
 //                             started, read and ended as they should be. That check needs no adapter; without one the
@@ -25,6 +26,7 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -81,10 +83,50 @@ namespace {
 
 int failures = 0, checks = 0;
 
+// The lines of the long measurement. Those said while they are held come out after the summary of the scenes
+// (render_cost_timing.h), so that what shows only the beginning of an output shows that. A failed check and an
+// exception release them; a program that is killed takes them with it.
+struct HeldLines {
+    bool holding = false;
+    std::string text;
+
+    void release() {
+        holding = false;
+        std::fputs(text.c_str(), stdout);
+        text.clear();
+    }
+} held_lines;
+
+// printf, but for the holding.
+#ifdef __GNUC__
+[[gnu::format(printf, 1, 2)]]
+#endif
+void say(const char *format, ...) {
+    va_list values;
+    va_start(values, format);
+    if (held_lines.holding) {
+        va_list again;
+        va_copy(again, values);
+        const int length = std::vsnprintf(nullptr, 0, format, again);
+        va_end(again);
+        if (length > 0) {
+            std::string &text = held_lines.text;
+            const size_t before = text.size();
+            text.resize(before + size_t(length) + 1); // and the 0 at the end
+            std::vsnprintf(&text[before], size_t(length) + 1, format, values);
+            text.pop_back();
+        }
+    } else {
+        std::vprintf(format, values);
+    }
+    va_end(values);
+}
+
 void check(bool ok, const char *what, int line) {
     ++checks;
     if (!ok) {
         ++failures;
+        held_lines.release();
         std::fprintf(stderr, "FAILED line %d: %s\n", line, what);
     }
 }
@@ -1691,41 +1733,41 @@ template <typename Take> void print_kind(const char *kind, const std::vector<Fra
     if (n == 0)
         return;
     auto mid = [&](auto &&of) { return quantile(frames, 0.5, of, take); };
-    std::printf("cost:   %s (%d): encode %.3f, submit %.3f, wait %.3f ms", kind, int(n),
-                mid([](const FrameCost &f) { return f.encode_ms; }),
-                mid([](const FrameCost &f) { return f.submit_ms; }), mid([](const FrameCost &f) { return f.wait_ms; }));
+    say("cost:   %s (%d): encode %.3f, submit %.3f, wait %.3f ms", kind, int(n),
+        mid([](const FrameCost &f) { return f.encode_ms; }), mid([](const FrameCost &f) { return f.submit_ms; }),
+        mid([](const FrameCost &f) { return f.wait_ms; }));
     if (kCountsMade)
-        std::printf("; made %.0f buffers, %.0f textures, %.0f pipelines, %.0f bind groups, %.0f bytes written",
-                    mid([](const FrameCost &f) { return double(f.made.buffers); }),
-                    mid([](const FrameCost &f) { return double(f.made.textures); }),
-                    mid([](const FrameCost &f) { return double(f.made.pipelines); }),
-                    mid([](const FrameCost &f) { return double(f.made.bind_groups); }),
-                    mid([](const FrameCost &f) { return double(f.made.written); }));
-    std::printf("; %.0f draws", mid([](const FrameCost &f) { return double(f.draws); }));
+        say("; made %.0f buffers, %.0f textures, %.0f pipelines, %.0f bind groups, %.0f bytes written",
+            mid([](const FrameCost &f) { return double(f.made.buffers); }),
+            mid([](const FrameCost &f) { return double(f.made.textures); }),
+            mid([](const FrameCost &f) { return double(f.made.pipelines); }),
+            mid([](const FrameCost &f) { return double(f.made.bind_groups); }),
+            mid([](const FrameCost &f) { return double(f.made.written); }));
+    say("; %.0f draws", mid([](const FrameCost &f) { return double(f.draws); }));
     auto counted = [&](const FrameCost &f) { return f.counted && take(f); };
     if (std::any_of(frames.begin(), frames.end(), counted))
-        std::printf(", %.0f triangles, %.0f edge chunks",
-                    quantile(
-                        frames, 0.5, [](const FrameCost &f) { return double(f.triangles); }, counted),
-                    quantile(frames, 0.5, [](const FrameCost &f) { return double(f.line_chunks); }, counted));
-    std::printf("\n");
+        say(", %.0f triangles, %.0f edge chunks",
+            quantile(
+                frames, 0.5, [](const FrameCost &f) { return double(f.triangles); }, counted),
+            quantile(frames, 0.5, [](const FrameCost &f) { return double(f.line_chunks); }, counted));
+    say("\n");
     // The passes, where they were timed: by name, in the order they run.
     auto timed = [&](const FrameCost &f) { return !f.passes.empty() && take(f); };
     const auto first = std::find_if(frames.begin(), frames.end(), timed);
     if (first == frames.end())
         return;
-    std::printf("cost:     on the GPU %.3f ms:",
-                quantile(frames, 0.5, [](const FrameCost &f) { return f.gpu_span_ms; }, timed));
+    say("cost:     on the GPU %.3f ms:",
+        quantile(frames, 0.5, [](const FrameCost &f) { return f.gpu_span_ms; }, timed));
     for (size_t i = 0; i < first->passes.size(); ++i)
-        std::printf(" %s %.3f", first->passes[i].first.c_str(),
-                    quantile(
-                        frames, 0.5, [&](const FrameCost &f) { return i < f.passes.size() ? f.passes[i].second : 0.0; },
-                        timed));
-    std::printf("\n");
+        say(" %s %.3f", first->passes[i].first.c_str(),
+            quantile(
+                frames, 0.5, [&](const FrameCost &f) { return i < f.passes.size() ? f.passes[i].second : 0.0; },
+                timed));
+    say("\n");
 }
 
-// The lines on how the frames' times spread. Returns their median.
-double print_spread(const char *state, const char *how, const std::vector<FrameCost> &frames) {
+// One line on how the frames' times spread. Returns their median.
+double print_times(const char *state, const char *how, const std::vector<FrameCost> &frames) {
     auto ms = [](const FrameCost &f) { return f.ms; };
     auto any = [](const FrameCost &) { return true; };
     const double median = quantile(frames, 0.5, ms, any);
@@ -1737,19 +1779,24 @@ double print_spread(const char *state, const char *how, const std::vector<FrameC
         runs += run == 1;
         longest = std::max(longest, run);
     }
-    std::printf("cost: %s, %s: %d frames, median %.3f, p95 %.3f, p99 %.3f, max %.3f ms; over 1.5 x the median: %d "
-                "(%.2f %%) in %d runs, the longest %d\n",
-                state, how, int(frames.size()), median, quantile(frames, 0.95, ms, any),
-                quantile(frames, 0.99, ms, any), quantile(frames, 1, ms, any), count,
-                100.0 * count / double(frames.size()), runs, longest);
+    say("cost: %s, %s: %d frames, median %.3f, p95 %.3f, p99 %.3f, max %.3f ms; over 1.5 x the median: %d "
+        "(%.2f %%) in %d runs, the longest %d\n",
+        state, how, int(frames.size()), median, quantile(frames, 0.95, ms, any), quantile(frames, 0.99, ms, any),
+        quantile(frames, 1, ms, any), count, 100.0 * count / double(frames.size()), runs, longest);
+    return median;
+}
+
+// And one on how they change with time.
+double print_spread(const char *state, const char *how, const std::vector<FrameCost> &frames) {
+    const double median = print_times(state, how, frames);
     // A slow state that lasts shows here, not above: it moves the median itself.
-    std::printf("cost:   the median of each tenth:");
+    say("cost:   the median of each tenth:");
     for (size_t t = 0; t < 10 && frames.size() >= 10; ++t)
-        std::printf(" %.3f",
-                    quantile(std::vector<FrameCost>(frames.begin() + std::ptrdiff_t(frames.size() * t / 10),
-                                                    frames.begin() + std::ptrdiff_t(frames.size() * (t + 1) / 10)),
-                             0.5, ms, any));
-    std::printf("\n");
+        say(" %.3f", quantile(
+                         std::vector<FrameCost>(frames.begin() + std::ptrdiff_t(frames.size() * t / 10),
+                                                frames.begin() + std::ptrdiff_t(frames.size() * (t + 1) / 10)),
+                         0.5, [](const FrameCost &f) { return f.ms; }, [](const FrameCost &) { return true; }));
+    say("\n");
     return median;
 }
 
@@ -1961,7 +2008,7 @@ void measure_cost(NativeDevice &dev, Stage &s, const Bytes &glb, const GlbOption
     // Once more with the passes timed, which costs time itself: on a device of its own, as `dev` has no timestamps.
     const TimedDevice timed(backend_of(dev));
     if (!timed.device) {
-        std::printf("cost: this adapter does not time passes\n");
+        say("cost: this adapter does not time passes\n");
         return;
     }
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -2375,11 +2422,11 @@ struct Starts {
                 others += line + "\n";
         }
         if (!ended.problem.empty() || took.empty()) {
-            std::printf("cost: start, %s, %s: not measured (%s)\n", shader_cache, which.c_str(),
-                        ended.problem.empty() ? "it printed no times" : ended.problem.c_str());
+            say("cost: start, %s, %s: not measured (%s)\n", shader_cache, which.c_str(),
+                ended.problem.empty() ? "it printed no times" : ended.problem.c_str());
             std::istringstream printed(ended.printed);
             for (std::string line; std::getline(printed, line);)
-                std::printf("cost:   it printed: %s\n", line.c_str());
+                say("cost:   it printed: %s\n", line.c_str());
             return;
         }
         ++measured;
@@ -2394,16 +2441,16 @@ struct Starts {
     }
     void print() {
         if (steps.empty())
-            std::printf("cost: start, %s: not measured\n", shader_cache);
+            say("cost: start, %s: not measured\n", shader_cache);
         for (Step &s : steps) {
             std::sort(s.ms.begin(), s.ms.end());
             std::sort(s.pipelines.begin(), s.pipelines.end());
-            std::printf("cost: start, %s, %s: %d runs, median %.3f, lowest %.3f, highest %.3f ms", shader_cache,
-                        s.name.c_str(), int(s.ms.size()), s.ms[s.ms.size() / 2], s.ms.front(), s.ms.back());
+            say("cost: start, %s, %s: %d runs, median %.3f, lowest %.3f, highest %.3f ms", shader_cache, s.name.c_str(),
+                int(s.ms.size()), s.ms[s.ms.size() / 2], s.ms.front(), s.ms.back());
             if (const double made_here = s.pipelines[s.pipelines.size() / 2]; made_here >= 0)
-                std::printf("; made %.0f pipelines\n", made_here);
+                say("; made %.0f pipelines\n", made_here);
             else
-                std::printf("; pipelines not counted\n");
+                say("; pipelines not counted\n");
         }
     }
 };
@@ -2490,7 +2537,7 @@ void test_processes() {
 
 void measure_starts() {
     if (!kRunsProcesses) {
-        std::printf("cost: start: not measured on this system\n");
+        say("cost: start: not measured on this system\n");
         return;
     }
     const TemporaryFolder folder;
@@ -2498,8 +2545,7 @@ void measure_starts() {
     auto one = [&](Starts &starts, const std::filesystem::path &cache, int run) {
         const std::string which = "run " + std::to_string(run);
         if (too_long >= 2) { // and so would the rest: a minute each
-            std::printf("cost: start, %s, %s: not measured (two before it were killed)\n", starts.shader_cache,
-                        which.c_str());
+            say("cost: start, %s, %s: not measured (two before it were killed)\n", starts.shader_cache, which.c_str());
             return;
         }
         const Ended ended = run_start(cache);
@@ -2523,15 +2569,15 @@ void measure_starts() {
         empty.print();
         filled.print();
         const Files files = files_in(folder.path);
-        std::printf("cost: start, shader cache: the driver wrote %d files, %llu bytes, into the folders given\n",
-                    files.count, files.bytes);
+        say("cost: start, shader cache: the driver wrote %d files, %llu bytes, into the folders given\n", files.count,
+            files.bytes);
         return;
     }
-    std::printf(first.measured
-                    ? "cost: start, shader cache: the driver did not use the folder given, so an empty and a filled "
-                      "cache cannot be told apart\n"
-                    : "cost: start, shader cache: not known whether the driver uses the folder given, as the first run "
-                      "was not measured\n");
+    say(first.measured
+            ? "cost: start, shader cache: the driver did not use the folder given, so an empty and a filled "
+              "cache cannot be told apart\n"
+            : "cost: start, shader cache: not known whether the driver uses the folder given, as the first run "
+              "was not measured\n");
     Starts as_it_is{"shader cache as this computer has it", {}};
     for (int run = 1; run <= 5; ++run)
         one(as_it_is, {}, run);
@@ -2690,6 +2736,7 @@ void test_cost(NativeDevice &dev) {
         s.r.set_edge_lod(48);
     }
     if (const int frames = env_int("ADACPP_TEST_COST_FRAMES"); frames > 0) {
+        held_lines.holding = true; // until test_cost_scenes has its summary
         measure_cost(dev, s, glb, options, frames);
         measure_starts();
     }
@@ -2710,7 +2757,7 @@ void test_cost(NativeDevice &dev) {
     const GlbLoadResult added = load_prepared_glb(two.r, prepared.data(), prepared.size());
     dev.wait_idle();
     const double add_ms = ms_since(t1);
-    std::printf("cost: prepared elsewhere, added in %.0f ms (a load: x%.1f)\n", add_ms, load_ms / add_ms);
+    say("cost: prepared elsewhere, added in %.0f ms (a load: x%.1f)\n", add_ms, load_ms / add_ms);
     CHECK(added.triangles == res.triangles && added.feature_edges == res.feature_edges);
     CHECK(add_ms * 3 < load_ms); // over x10 here
 }
@@ -4561,14 +4608,15 @@ template <typename Test> void run(const char *name, Test &&test) {
     try {
         test();
     } catch (const std::exception &e) {
+        held_lines.release();
         std::fprintf(stderr, "FAILED: %s threw: %s\n", name, e.what());
         ++checks;
         ++failures;
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const int failed = failures - failures_before;
-    std::printf("%s: %s, %d checks, %d failed, %.2f s\n", name, failed ? "failed" : "passed", checks - checks_before,
-                failed, seconds);
+    say("%s: %s, %d checks, %d failed, %.2f s\n", name, failed ? "failed" : "passed", checks - checks_before, failed,
+        seconds);
 }
 
 } // namespace
@@ -4690,6 +4738,7 @@ int main() {
         run("test_edges_under_plate (plain device)", [&] { test_edges_under_plate(plain); });
         run("test_underlay (plain device)", [&] { test_underlay(plain, true); });
     }
+    held_lines.release(); // nothing is left, unless test_cost_scenes did not get to its summary
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

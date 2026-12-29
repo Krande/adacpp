@@ -88,6 +88,14 @@ template <class Shard, class Single> int run(const std::string &model, const fs:
     }
     Shard garbage(model, bad, 2.0, 20.0);
     check("garbage index", garbage.root_count() == -1);
+    {
+        std::ifstream in(idx, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(in)), {});
+        bytes[7] = '2'; // the mark of the layout before this one, which has a list less
+        std::ofstream(bad, std::ios::binary).write(bytes.data(), (std::streamsize) bytes.size());
+    }
+    Shard older(model, bad, 2.0, 20.0);
+    check("index of an older layout", older.root_count() == -1);
     return failures;
 }
 

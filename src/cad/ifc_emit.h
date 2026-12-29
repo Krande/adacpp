@@ -91,6 +91,27 @@ struct EmitStats {
         ++reasons;
         ++drop_reasons[why];
     }
+    // Of a solid that isn't written: one reason for all of it, the most frequent, however many of its faces or
+    // operands have one, so that the solids that are left out can be counted by these.
+    EmitStats of_one_left_out() const {
+        EmitStats o = *this;
+        std::string why;
+        long most = 0;
+        for (const auto &[reason, n] : drop_reasons)
+            if (n > most || (n == most && reason < why)) {
+                why = reason;
+                most = n;
+            }
+        o.drop_reasons.clear();
+        o.reasons = 0;
+        if (most)
+            o.count(why, 1);
+        return o;
+    }
+    void count(const std::string &why, long n) {
+        reasons += n;
+        drop_reasons[why] += n;
+    }
     void add(const EmitStats &o) {
         faces_in += o.faces_in;
         faces_out += o.faces_out;
@@ -577,7 +598,7 @@ private:
             cps.push_back(pt(out, p));
         std::vector<double> knots;
         std::vector<int> mults;
-        compact_knots(c.U, knots, mults);
+        compact_knots(ngeom::complete_knots(c.U, c.ctrl.size(), c.degree), knots, mults);
         std::string common = std::to_string(c.degree) + "," + refs(cps) + ",.UNSPECIFIED.," + ifc_bool(c.closed) +
                              ",.F.," + ilist(mults) + "," + rlist(knots) + ",.UNSPECIFIED.";
         if (!c.weights.empty())
@@ -689,8 +710,8 @@ private:
         grid += ")";
         std::vector<double> uk, vk;
         std::vector<int> um, vm;
-        compact_knots(s.Uu, uk, um);
-        compact_knots(s.Uv, vk, vm);
+        compact_knots(ngeom::complete_knots(s.Uu, s.nu, s.u_degree), uk, um);
+        compact_knots(ngeom::complete_knots(s.Uv, s.nv, s.v_degree), vk, vm);
         std::string common = std::to_string(s.u_degree) + "," + std::to_string(s.v_degree) + "," + grid +
                              ",.UNSPECIFIED.," + ifc_bool(s.u_closed) + "," + ifc_bool(s.v_closed) + ",.F.," +
                              ilist(um) + "," + ilist(vm) + "," + rlist(uk) + "," + rlist(vk) + ",.UNSPECIFIED.";

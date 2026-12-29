@@ -589,7 +589,7 @@ inline NgeomDoc decode(const uint8_t *data, size_t n) {
             auto ex = std::make_shared<ExtrusionN>();
             ex->profile = face_at(r.i32()); // profile FACE_SURFACE
             ex->frame = frame_at(r.i32());  // PLACEMENT3
-            ex->direction = r.vec3();
+            ex->direction = pointing_along(r.vec3());
             ex->depth = r.f64();
             slot.extrusion = ex;
             break;
