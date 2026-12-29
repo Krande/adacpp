@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../geom/neutral/ngeom_math.h"
+#include "../geom/neutral/ngeom_outline.h" // has_arcs
 #include "../geom/neutral/ngeom_topology.h"
 #include "ifc_transform.h"
 #include "solid_form.h" // revolve_angle
@@ -56,20 +57,78 @@ inline Mat4 inverse(const Mat4 &m) {
     return {r0.x, r1.x, r2.x, 0, r0.y, r1.y, r2.y, 0, r0.z, r1.z, r2.z, 0, -r0.dot(t), -r1.dot(t), -r2.dot(t), 1};
 }
 
-// `profile` with every outline point p at o + p.x * x + p.y * y, in the profile's plane.
-inline std::shared_ptr<ngeom::FaceSurfaceN> map_profile(const ngeom::FaceSurfaceN &profile, const Vec3 &x,
-                                                        const Vec3 &y, const Vec3 &o = {}) {
-    auto out = std::make_shared<ngeom::FaceSurfaceN>(profile);
-    for (ngeom::FaceBoundN &b : out->bounds) {
-        if (!b.loop)
-            continue;
-        auto loop = std::make_shared<ngeom::LoopN>();
-        loop->is_poly = true;
-        loop->polygon = b.loop->discretize(0.0, ngeom::PI / 32);
-        for (Vec3 &p : loop->polygon)
-            p = {o.x + x.x * p.x + y.x * p.y, o.y + x.y * p.x + y.y * p.y, 0};
-        b.loop = std::move(loop);
+// An edge on a circle or an ellipse in a profile's plane where `linear` and the move `o` take it: on a circle again if
+// they keep it round, else on an ellipse. Null for any other curve.
+inline std::shared_ptr<ngeom::Curve> map_conic(const ngeom::Curve *g, const Vec3 &x, const Vec3 &y, const Vec3 &o) {
+    auto turn = [&](const Vec3 &v) { return Vec3{x.x * v.x + y.x * v.y, x.y * v.x + y.y * v.y, 0}; };
+    const auto *c = dynamic_cast<const ngeom::CircleCurve *>(g);
+    const auto *e = dynamic_cast<const ngeom::EllipseCurve *>(g);
+    if (!c && !e)
+        return nullptr;
+    const Frame &f = c ? c->f : e->f;
+    if (std::abs(std::abs(f.z.z) - 1) > 1e-9) // not in the profile's plane
+        return nullptr;
+    Vec3 p = turn(f.x * (c ? c->r : e->a1)), q = turn(f.y * (c ? c->r : e->a2)); // conjugate semi-axes
+    const double pp = p.dot(p), qq = q.dot(q), pq = p.dot(q);
+    Frame to;
+    to.o = turn(f.o) + o;
+    to.z = {0, 0, p.cross(q).z < 0 ? -1.0 : 1.0};
+    const bool round = std::abs(std::sqrt(pp / qq) - 1) <= ifc_transform::TOLERANCE &&
+                       std::abs(pq) <= ifc_transform::TOLERANCE * std::sqrt(pp * qq);
+    if (!round) { // the semi-axes that are square to each other: p cos t + q sin t is longest or shortest there
+        const double t = 0.5 * std::atan2(2 * pq, pp - qq);
+        const Vec3 a = p * std::cos(t) + q * std::sin(t), b = q * std::cos(t) - p * std::sin(t);
+        p = a;
+        q = b;
     }
+    to.x = p.normalized();
+    to.y = to.z.cross(to.x);
+    if (round)
+        return std::make_shared<ngeom::CircleCurve>(to, std::sqrt(std::abs(p.cross(q).z)));
+    return std::make_shared<ngeom::EllipseCurve>(to, p.norm(), q.norm());
+}
+// `loop` with every point p at p.x * x + p.y * y + o, in the profile's plane. Lines, circles and ellipses stay curves;
+// a loop with any other curve becomes a polygon.
+inline std::shared_ptr<ngeom::LoopN> map_loop(const ngeom::LoopN &loop, const Vec3 &x, const Vec3 &y, const Vec3 &o) {
+    auto at = [&](const Vec3 &p) { return Vec3{x.x * p.x + y.x * p.y + o.x, x.y * p.x + y.y * p.y + o.y, 0}; };
+    auto out = std::make_shared<ngeom::LoopN>();
+    for (const ngeom::OrientedEdgeN &e : loop.edges) {
+        if (loop.is_poly)
+            break;
+        ngeom::OrientedEdgeN r;
+        r.start = at(e.start);
+        r.end = at(e.end);
+        r.e_start = at(e.e_start);
+        r.e_end = at(e.e_end);
+        r.same_sense = e.same_sense;
+        r.orientation = e.orientation;
+        r.edge_id = e.edge_id;
+        if (e.geometry && !dynamic_cast<const ngeom::LineCurve *>(e.geometry.get())) {
+            r.geometry = map_conic(e.geometry.get(), x, y, o);
+            if (!r.geometry) {
+                out->edges.clear();
+                break;
+            }
+        }
+        out->edges.push_back(std::move(r));
+    }
+    if (out->edges.empty()) {
+        out->is_poly = true;
+        out->polygon = loop.discretize(0.0, ngeom::PI / 32);
+        for (Vec3 &p : out->polygon)
+            p = at(p);
+    }
+    return out;
+}
+inline void map_loops(ngeom::FaceSurfaceN &profile, const Vec3 &x, const Vec3 &y, const Vec3 &o = {}) {
+    for (ngeom::FaceBoundN &b : profile.bounds)
+        if (b.loop)
+            b.loop = map_loop(*b.loop, x, y, o);
+}
+inline std::shared_ptr<ngeom::FaceSurfaceN> map_profile(const ngeom::FaceSurfaceN &profile, const Vec3 &x,
+                                                        const Vec3 &y) {
+    auto out = std::make_shared<ngeom::FaceSurfaceN>(profile);
+    map_loops(*out, x, y);
     return out;
 }
 
@@ -104,7 +163,18 @@ inline std::shared_ptr<ngeom::SweepN> revolve_as_sweep(const ngeom::RevolveN &rv
     };
     auto sw = std::make_shared<ngeom::SweepN>();
     sw->frame = rv.frame;
-    sw->profile = map_profile(*rv.profile, {1, 0, 0}, {0, 1, 0}, lead * -1.0);
+    sw->curves_as_polygons = ngeom::has_arcs(*rv.profile);
+    auto profile = std::make_shared<ngeom::FaceSurfaceN>(*rv.profile);
+    for (ngeom::FaceBoundN &b : profile->bounds)
+        if (b.loop) { // a polygon: no writer takes a curved section round a bend
+            auto loop = std::make_shared<ngeom::LoopN>();
+            loop->is_poly = true;
+            loop->polygon = b.loop->discretize(0.0, ngeom::PI / 32);
+            for (Vec3 &p : loop->polygon)
+                p = {p.x - lead.x, p.y - lead.y, 0};
+            b.loop = std::move(loop);
+        }
+    sw->profile = std::move(profile);
     for (int j = 0; j <= n; ++j) {
         const double a = angle == full && j == n ? 0.0 : angle * j / n; // a full turn ends where it began, exactly
         sw->origin.push_back(rv.axis_origin + turned(lead - rv.axis_origin, a));
@@ -170,6 +240,7 @@ inline bool transform(const ngeom::SolidItemN &it, const Mat4 &m, ngeom::SolidIt
         if (!sw || !sw->profile)
             return false;
         auto r = std::make_shared<ngeom::SweepN>(*sw);
+        r->curves_as_polygons = sw->curves_as_polygons || (!similar && sw->disk_radius > 0);
         r->disk_radius *= similar ? k : 0; // no disk any more
         r->disk_inner *= similar ? k : 0;
         const Frame &f = sw->frame;

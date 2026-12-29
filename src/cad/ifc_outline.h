@@ -1,6 +1,5 @@
-// What the solids read from an IFC file no longer tell: the reader makes a polygon of every outline and a single colour
-// of every product, so whether an outline is one in the source, and whether all items have that colour, is looked up in
-// the source's own records.
+// What the solids read from an IFC file no longer tell: the reader gives every product a single colour, so whether all
+// its items have that one is looked up in the source's own records.
 #pragma once
 
 #include <array>
@@ -19,17 +18,6 @@ namespace adacpp::brep_convert {
 class IfcSource {
 public:
     explicit IfcSource(const adacpp::step::StreamIndex &idx) : idx_(idx) {}
-
-    // Whether the product's body is an extrusion, or several, whose outlines consist of straight lines. False for all
-    // that isn't known to be that.
-    bool straight_extrusion(long product) {
-        const std::vector<long> items = body_items(product);
-        bool all = !items.empty();
-        for (const long i : items)
-            all = all && straight_solid(i);
-        records_.clear();
-        return all;
-    }
 
     // How many items of the product have a colour that isn't `rgba`.
     long other_colours(adacpp::ifc_read::IfcResolver &r, long product, const std::array<float, 4> &rgba) {
@@ -80,14 +68,6 @@ private:
                     out.push_back(e.i);
         return out;
     }
-    // Whether the arguments from `k` up to `end` are absent or 0.
-    static bool nothing(const Instance *in, size_t k, size_t end) {
-        for (; k < in->args.size() && k < end; ++k)
-            if (!in->args[k].is_null() && in->args[k].kind != Kind::Star &&
-                !((in->args[k].kind == Kind::Real || in->args[k].kind == Kind::Int) && in->args[k].as_double() == 0.0))
-                return false;
-        return true;
-    }
 
     // The items of the representations that the reader takes for the body.
     std::vector<long> body_items(long product) {
@@ -105,72 +85,6 @@ private:
     }
     std::vector<long> mapped_items(const Instance *item) {
         return refs(record(ref(record(ref(item, 0)), 1)), 3);
-    }
-
-    bool straight_solid(long id, int depth = 0) {
-        const Instance *in = record(id);
-        if (depth > DEEPEST)
-            return false;
-        if (is(in, "IFCMAPPEDITEM")) {
-            const std::vector<long> items = mapped_items(in);
-            bool all = !items.empty();
-            for (const long i : items)
-                all = all && straight_solid(i, depth + 1);
-            return all;
-        }
-        if (is(in, "IFCCSGSOLID"))
-            return straight_solid(ref(in, 0), depth + 1);
-        return is(in, "IFCBLOCK") || (is(in, "IFCEXTRUDEDAREASOLID") && straight_profile(ref(in, 0)));
-    }
-    bool straight_profile(long id, int depth = 0) {
-        const Instance *in = record(id);
-        if (depth > DEEPEST)
-            return false;
-        if (is(in, "IFCRECTANGLEPROFILEDEF"))
-            return true;
-        // these have their radii, and the slopes that the reader leaves out, after their widths
-        if (is(in, "IFCROUNDEDRECTANGLEPROFILEDEF"))
-            return nothing(in, 5, 6);
-        if (is(in, "IFCISHAPEPROFILEDEF") || is(in, "IFCUSHAPEPROFILEDEF"))
-            return nothing(in, 7, 10);
-        if (is(in, "IFCTSHAPEPROFILEDEF"))
-            return nothing(in, 7, 12);
-        if (is(in, "IFCRECTANGLEHOLLOWPROFILEDEF"))
-            return nothing(in, 6, 8);
-        if (is(in, "IFCDERIVEDPROFILEDEF"))
-            return straight_profile(ref(in, 2), depth + 1);
-        if (is(in, "IFCARBITRARYCLOSEDPROFILEDEF"))
-            return straight_curve(ref(in, 2));
-        if (is(in, "IFCARBITRARYPROFILEDEFWITHVOIDS")) {
-            bool all = straight_curve(ref(in, 2));
-            for (const long hole : refs(in, 3))
-                all = all && straight_curve(hole);
-            return all;
-        }
-        return false;
-    }
-    bool straight_curve(long id, int depth = 0) {
-        const Instance *in = record(id);
-        if (depth > DEEPEST)
-            return false;
-        if (is(in, "IFCPOLYLINE"))
-            return true;
-        if (is(in, "IFCINDEXEDPOLYCURVE")) {
-            const Value *segments = arg(in, 1);
-            if (segments && segments->is_list())
-                for (const Value &s : segments->items)
-                    if (s.kind == Kind::Keyword && !adacpp::ifc_read::iequals(s.s, "IFCLINEINDEX"))
-                        return false;
-            return true;
-        }
-        if (is(in, "IFCCOMPOSITECURVE")) {
-            const std::vector<long> segments = refs(in, 0);
-            bool all = !segments.empty();
-            for (const long s : segments)
-                all = all && straight_curve(ref(record(s), 2), depth + 1);
-            return all;
-        }
-        return is(in, "IFCTRIMMEDCURVE") && is(record(ref(in, 0)), "IFCLINE");
     }
 
     long other_colours_of(adacpp::ifc_read::IfcResolver &r, long item, const std::array<float, 4> &rgba,

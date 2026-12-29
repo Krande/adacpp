@@ -516,10 +516,12 @@ struct SweepN {
     std::vector<Vec3> origin;              // per-station directrix point (local)
     std::vector<Vec3> dir_x;               // per-station profile local-x axis in 3D (fixed-ref "up")
     std::vector<Vec3> dir_y;               // per-station profile local-y axis in 3D (lateral)
-    // Set when the section stands for a disk (inner 0) or an annulus of these radii about the path, read
-    // from a file's swept disk: the profile is then a polygon to mesh. 0: the profile is the section.
+    // Set when the section is a disk (inner 0) or an annulus of these radii about the path, read from a file. The
+    // profile then has the circles, or polygons that stand for them.
     // Which writers use them: swept_disk (solid_form.h).
     double disk_radius = 0, disk_inner = 0;
+    // The profile's polygons stand for outlines with curves, which are known no more.
+    bool curves_as_polygons = false;
 };
 
 struct BooleanN; // fwd (recursive)

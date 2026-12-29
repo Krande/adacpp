@@ -69,7 +69,7 @@ PARTS = """
 #60=IFCSHELLBASEDSURFACEMODEL((#58));
 #61=IFCAXIS2PLACEMENT2D(#62,$);
 #62=IFCCARTESIANPOINT((0.,0.));
-#63=IFCCIRCLE(#61,0.2);
+#63=IFCELLIPSE(#61,0.2,0.1);
 #64=IFCCARTESIANPOINT((-0.5,-0.5));
 #65=IFCCARTESIANPOINT((0.5,-0.5));
 #66=IFCCARTESIANPOINT((0.5,0.5));
@@ -171,7 +171,7 @@ LOSSES = {
     "disk then shell": ([30, 60], "several solids", None),
     "shell then disk": ([60, 30], "several solids", None),
     "face on an unread surface": ([59], "unreadable IFCRECTANGULARTRIMMEDSURFACE (#55)", 100.0),
-    "hole of an unread curve": ([70], "unreadable IFCCIRCLE (#63)", BOX_AREA),
+    "hole of an unread curve": ([70], "unreadable IFCELLIPSE (#63)", BOX_AREA),
     "holes of an indexed face": ([73], "the holes of a polygonal face (#72)", 100.0),
     "end of a swept path": ([79], "unreadable IFCTRIMMEDCURVE (#74)", None),
 }

@@ -27,6 +27,8 @@ for t in test_analytic test_bspline test_decode test_weld; do
     g++ -std=c++20 -O2 -Wall $INC "tests/ngeom/$t.cpp" -o "$obj/$t"
     "$obj/$t"
 done
+g++ -std=c++20 -O2 -Wall $INC -I src/cad tests/ngeom/test_outline.cpp -o "$obj/test_outline"
+"$obj/test_outline"
 # ngeom_glb pulls ngeom_meshopt (the inline meshopt option) -> link the meshopt impl
 g++ -std=c++20 -O2 -Wall $INC -I third_party/meshoptimizer/src tests/ngeom/test_ngeom_glb.cpp "$obj/mo"/*.o \
     -o "$obj/test_ngeom_glb"
