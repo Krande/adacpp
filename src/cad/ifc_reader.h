@@ -1566,9 +1566,13 @@ public:
     // Drop the statement/surface caches — called between products by the streaming
     // per-product consumer (IfcNgeomStream) so memory stays bounded on large files.
     void clear_cache() {
-        cache_.clear();
-        surf_cache_.clear();
+        adacpp::step::clear_working_map(cache_);
+        adacpp::step::clear_working_map(surf_cache_);
         recent_.clear();
+    }
+    // The buckets of those caches: what the next clear_cache() has to visit at most.
+    size_t cache_buckets() const {
+        return cache_.bucket_count() + surf_cache_.bucket_count();
     }
 
     // Bound cache_ MID-product for a huge single-product shell: drop the parsed Part-21 statements

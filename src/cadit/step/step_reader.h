@@ -114,6 +114,19 @@ inline bool is_identity(const Mat4 &m, double tol = 1e-12) {
 }
 } // namespace mat4
 
+// Empty a map that is filled and emptied again for every solid. clear() costs the number of buckets and keeps
+// them, so a map that once held a whole model's metadata, or one very large solid, would make every later solid
+// pay for that. Here a table much larger than what it held is given back: what this costs follows from the
+// solid just read alone. Like clear(), it invalidates every pointer into the map.
+template <class Map> void clear_working_map(Map &m) {
+    constexpr size_t KEEP = 1024; // buckets that are cheap to clear and save small solids the growing
+    // 8 isn't critical: only well above the 1 to 3 buckets an entry that growing leaves, so a table in use stays
+    if (m.bucket_count() > KEEP && m.bucket_count() / 8 > m.size())
+        Map().swap(m);
+    else
+        m.clear();
+}
+
 // Entity ids grouped by the types the resolver scans wholesale (roots + the metadata entities).
 struct TypeLists {
     std::vector<long> roots;  // MANIFOLD_SOLID_BREP / SHELL_BASED_SURFACE_MODEL
@@ -1300,11 +1313,16 @@ public:
     }
     // Free the per-solid working set (parsed instances + geometry caches). Maps are retained.
     void clear_geom_cache() {
-        parse_cache_.clear();
-        surf_cache_.clear();
-        unusable_.clear();
-        curve_cache_.clear();
-        face_cache_.clear();
+        clear_working_map(parse_cache_);
+        clear_working_map(surf_cache_);
+        clear_working_map(unusable_);
+        clear_working_map(curve_cache_);
+        clear_working_map(face_cache_);
+    }
+    // The buckets of the per-solid working set: what the next clear_geom_cache() has to visit at most.
+    size_t geom_cache_buckets() const {
+        return parse_cache_.bucket_count() + surf_cache_.bucket_count() + unusable_.bucket_count() +
+               curve_cache_.bucket_count() + face_cache_.bucket_count();
     }
 
 private:
