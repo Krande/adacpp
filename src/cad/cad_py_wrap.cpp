@@ -642,6 +642,9 @@ public:
             prof_.note("resolve_encode_ms", work_ms_);
         }
     }
+    size_t cache_buckets() const {
+        return r_->geom_cache_buckets();
+    }
     nb::tuple next() {
         using namespace adacpp::ngeom;
         // Zero cost when profiling is off: one bool test, no clock reads.
@@ -966,6 +969,9 @@ public:
     }
     long products_skipped() const {
         return skipped_;
+    }
+    size_t cache_buckets() const {
+        return r_->cache_buckets();
     }
     nb::tuple next() {
         using namespace adacpp::ngeom;
@@ -7809,7 +7815,9 @@ void cad_module(nb::module_ &m) {
              "with bounded memory (offset index + one solid) — the from_step hydrate path's large-file "
              "counterpart to stream_step_to_ngeom (which full-parses).")
         .def("__iter__", [](nb::object self) { return self; })
-        .def("__next__", &StepNgeomStream::next);
+        .def("__next__", &StepNgeomStream::next)
+        .def_prop_ro("_cache_buckets", &StepNgeomStream::cache_buckets,
+                     "Buckets the reader's per-solid caches have now: what emptying them after the next solid costs.");
 
     nb::class_<IfcNgeomStream>(m, "IfcNgeomStream")
         .def(nb::init<const std::string &>(), "path"_a,
@@ -7820,6 +7828,8 @@ void cad_module(nb::module_ &m) {
              ".products_skipped. v1 carries no colour and no spatial hierarchy.")
         .def("__iter__", [](nb::object self) { return self; })
         .def("__next__", &IfcNgeomStream::next)
+        .def_prop_ro("_cache_buckets", &IfcNgeomStream::cache_buckets,
+                     "Buckets the reader's per-product caches have now: what emptying them after the next one costs.")
         .def_prop_ro("unit_scale", &IfcNgeomStream::unit_scale)
         .def_prop_ro("products_total", &IfcNgeomStream::products_total)
         .def_prop_ro("products_skipped", &IfcNgeomStream::products_skipped);
