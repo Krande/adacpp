@@ -2137,6 +2137,7 @@ ShapeHandle non_manifold_merge_impl(const std::vector<ShapeHandle> &shapes, doub
         builder.SetGlue(BOPAlgo_GlueShift); // coincident faces collapse to one shared face
     if (tolerance > 0.0)
         builder.SetFuzzyValue(tolerance);
+    builder.SetToFillHistory(false); // only the shape is returned; see imprint_planar_faces_impl for what it costs
     builder.Perform();
     if (builder.HasErrors())
         throw std::runtime_error("non_manifold_merge: BOPAlgo_Builder reported errors");
@@ -2146,7 +2147,7 @@ ShapeHandle non_manifold_merge_impl(const std::vector<ShapeHandle> &shapes, doub
 // General-Fuse a set of planar outlines against each other and against
 // `imprint_curves`, returning the merged topology as plain data.
 //
-// Unlike non_manifold_merge this keeps the Modified() history, which is what
+// Unlike non_manifold_merge this reads the splits of each argument, which is what
 // maps an input outline to the faces it became — the caller needs that to name
 // the faces a plate resolves to. Imprint curves (beam axes) split a face along
 // their line where they lie on it, and drop a vertex where they merely cross
@@ -2335,6 +2336,9 @@ ImprintResult imprint_planar_faces_impl(const std::vector<std::vector<std::array
         if (tolerance > 0.0)
             builder.SetFuzzyValue(tolerance);
         builder.SetRunParallel(Standard_True);
+        // The history also lists what each edge and face generated, by a search through all edge-edge and
+        // edge-face contacts for each of them: quadratic in the number of plates. Images() has the splits.
+        builder.SetToFillHistory(false);
         builder.Perform();
         if (builder.HasErrors())
             throw std::runtime_error("imprint_planar_faces: BOPAlgo_Builder reported errors");
@@ -2421,19 +2425,12 @@ ImprintResult imprint_planar_faces_impl(const std::vector<std::vector<std::array
     // survives as a free edge, which bounds nothing and is deliberately absent.
     auto history = [&](const TopoDS_Shape &shape, const TopTools_IndexedMapOfShape &index_map) {
         std::vector<int> got;
-        if (!fused) {
-            if (index_map.Contains(shape))
-                got.push_back(index_map.FindIndex(shape) - 1);
-            return got;
-        }
-        const TopTools_ListOfShape &mods = builder.Modified(shape);
-        if (!mods.IsEmpty()) {
-            for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next())
+        if (const TopTools_ListOfShape *splits = builder.Images().Seek(shape)) // none when nothing was fused
+            for (TopTools_ListOfShape::Iterator it(*splits); it.More(); it.Next())
                 if (index_map.Contains(it.Value()))
                     got.push_back(index_map.FindIndex(it.Value()) - 1);
-        } else if (!builder.IsDeleted(shape) && index_map.Contains(shape)) {
+        if (got.empty() && index_map.Contains(shape))
             got.push_back(index_map.FindIndex(shape) - 1); // untouched: passes through as itself
-        }
         return got;
     };
     out.sources.reserve(inputs.size());
