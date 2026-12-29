@@ -4739,10 +4739,11 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
             // ── STEP: mirror write_step_file_impl — geometry once, instances = placements, or one
             // baked part per instance ──
             bool any = false;
+            StepForms forms;
             if (!bake_forced) {
                 sb.clear();
                 StepBrepEmitter ems(13, nullptr, deflection, angular_deg);
-                if (emit_solid_step(ems, sb, root, roots[i])) {
+                if (emit_solid_step(ems, sb, root, roots[i], nullptr, nullptr, forms)) {
                     any = true;
                     LS.instances += (long) std::max<size_t>(1, root.transforms.size());
                 }
@@ -4771,7 +4772,7 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
                     }
                     sb.clear();
                     StepBrepEmitter ems(13, tfp, deflection, angular_deg);
-                    if (emit_solid_step(ems, sb, root, roots[i])) {
+                    if (emit_solid_step(ems, sb, root, roots[i], nullptr, nullptr, forms)) {
                         any = true;
                         ++LS.instances;
                         LS.geom.add(ems.stats());
@@ -5573,11 +5574,12 @@ template <class Rec> static void apply_record_meta(adacpp::ngeom::NgeomRoot &roo
 // prototype + per-placement NAUO/CDSR references (write_step_file_impl's pattern), everything else
 // baked per instance — then the NAUO assembly tree from the record paths, the mapped-instance root
 // block (SPF statement order is irrelevant, so it can trail its references), and the colour trailer.
-static adacpp::ifc_emit::FileStats stream_ngeom_to_step_impl(nb::iterable records, const std::string &out_path,
-                                                             double unit_scale, double deflection, double angular_deg) {
+struct NgeomToStepStats : adacpp::ifc_emit::FileStats, StepFormCounts {};
+static NgeomToStepStats stream_ngeom_to_step_impl(nb::iterable records, const std::string &out_path, double unit_scale,
+                                                  double deflection, double angular_deg, bool native_solids) {
     using adacpp::ngeom::NgeomRoot;
     using adacpp::step_emit::StepBrepEmitter;
-    adacpp::ifc_emit::FileStats fs;
+    NgeomToStepStats fs;
     fs.unit_scale = unit_scale;
     std::FILE *fp = std::fopen(out_path.c_str(), "wb");
     if (!fp)
@@ -5613,11 +5615,14 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_step_impl(nb::iterable record
             apply_record_meta(root, rec);
             std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : adacpp::spf::text(root.id);
             bool any = false;
+            StepForms forms;
+            forms.native_solids = native_solids;
+            StepFormOfSolid form;
             if (!bake_forced && step_mapped_eligible(root)) {
                 StepBrepEmitter em(nid, nullptr, deflection, angular_deg);
                 long rep_id = 0;
                 std::vector<long> solid_ids;
-                long pd = emit_solid_step(em, buf, root, sid, &rep_id, &solid_ids);
+                long pd = emit_solid_step(em, buf, root, sid, &rep_id, &solid_ids, forms);
                 if (pd) {
                     emit_step_mapped_instances(em, buf, rep_id, pd, nm, sid, root.transforms, ROOT_PD, WORLD_REP,
                                                IDENTITY_AXIS, world_axes);
@@ -5655,8 +5660,10 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_step_impl(nb::iterable record
                     StepBrepEmitter em(nid, tfp, deflection, angular_deg);
                     long rep_id = 0;
                     std::vector<long> solid_ids;
-                    long pd = emit_solid_step(em, buf, root, sid, &rep_id, &solid_ids);
+                    bool brep = true;
+                    long pd = emit_solid_step(em, buf, root, sid, &rep_id, &solid_ids, forms, &brep);
                     if (pd) {
+                        form.placed(brep, forms.why);
                         if (root.has_color)
                             for (const long id : solid_ids)
                                 styled.push_back(emit_step_color(em, buf, id, root.cr, root.cg, root.cb));
@@ -5671,6 +5678,7 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_step_impl(nb::iterable record
                     }
                 }
             }
+            form.count(root, fs);
             if (any)
                 ++fs.solids_out;
             else
@@ -6393,6 +6401,17 @@ static nb::dict shell_notes_dict(const adacpp::ifc_emit::EmitStats &geom) {
     for (const auto &[what, n] : geom.shell_notes)
         notes[what.c_str()] = n;
     return notes;
+}
+
+// The two counts of StepFormCounts, for the stats dict of every STEP writer.
+static void add_form_counts(nb::dict &d, const StepFormCounts &forms) {
+    nb::dict not_brep, not_exact;
+    for (const auto &[type, n] : forms.not_brep)
+        not_brep[type.c_str()] = n;
+    for (const auto &[why, n] : forms.not_exact)
+        not_exact[why.c_str()] = n;
+    d["not_brep"] = not_brep;
+    d["not_exact"] = not_exact;
 }
 
 // The shared stats dict for the two NGEOM-record writers (mirrors stream_step_to_step's audit).
@@ -7303,15 +7322,17 @@ void cad_module(nb::module_ &m) {
     // iterable, one blob decoded + emitted + released at a time (bounded memory).
     m.def(
         "stream_ngeom_to_step",
-        [](nb::iterable records, const std::string &out_path, double unit_scale, double deflection,
-           double angular_deg) -> nb::dict {
-            const adacpp::ifc_emit::FileStats fs =
-                stream_ngeom_to_step_impl(records, out_path, unit_scale, deflection, angular_deg);
+        [](nb::iterable records, const std::string &out_path, double unit_scale, double deflection, double angular_deg,
+           bool native_solids) -> nb::dict {
+            const NgeomToStepStats fs =
+                stream_ngeom_to_step_impl(records, out_path, unit_scale, deflection, angular_deg, native_solids);
             nb::dict d = ngeom_emit_stats_dict(fs);
+            add_form_counts(d, fs);
             d["shell_notes"] = shell_notes_dict(fs.geom);
             return d;
         },
         "records"_a, "out_path"_a, "unit_scale"_a = 1.0, "deflection"_a = 2.0, "angular_deg"_a = 20.0,
+        "native_solids"_a = false,
         "Native AP242 STEP writer from a stream of NGEOM records. Each record is a sequence "
         "(name, blob[, color_rgba[, transforms[, paths]]]): name (str|None) overrides the blob's root "
         "id; blob is one NGEOM buffer (adapy serialize_geometries); color_rgba is 4 floats (alpha<0 or "
@@ -7327,7 +7348,16 @@ void cad_module(nb::module_ &m) {
         "counts what is missing from the file; shell_notes, face sets that are written but whose shells do not "
         "close, as {'shell:open' | 'shell:edge-of-more-than-two-faces' | 'shell:faces-turned-against-each-other': "
         "count}, and as 'shell:nesting-unknown' solids of which a shell may be a cavity, but its faces don't tell, so "
-        "that it is written as a solid of its own. Both are empty for a clean run.");
+        "that it is written as a solid of its own. Both are empty for a clean run.\n\n"
+        "An extrusion is written as its faces, a closed B-rep: planes, cylinders for arcs, surfaces of linear "
+        "extrusion "
+        "for ellipses, splines and arcs that the direction isn't square to. native_solids=True writes the definition "
+        "instead, an EXTRUDED_AREA_SOLID over a polygon, if it has no voids and its placement is a rotation and a "
+        "move; CAD kernels find no solid in that. not_brep counts the solids that are written as a definition, by its "
+        "type, e.g. {'REVOLVED_AREA_SOLID': 1}: they are complete, but many readers open B-reps only. not_exact counts "
+        "why extrusions aren't exact faces though these were asked for, e.g. {'extrusion:outlines-cross': 1} for one "
+        "that crosses itself or its hole; and as 'extrusion:outlines-touch' those with a slit or a corner on a side, "
+        "which have their faces, but may not pass as valid.");
 
     m.def(
         "stream_ngeom_to_ifc",
@@ -7508,9 +7538,9 @@ void cad_module(nb::module_ &m) {
     m.def(
         "stream_step_to_step",
         [](const std::string &in_path, const std::string &out_path, double deflection, double angular_deg,
-           long max_solids, int num_threads) -> nb::dict {
-            const StepToStepStats fs =
-                write_step_file_impl(in_path, out_path, deflection, angular_deg, num_threads, max_solids);
+           long max_solids, int num_threads, bool native_solids) -> nb::dict {
+            const StepToStepStats fs = write_step_file_impl(in_path, out_path, deflection, angular_deg, num_threads,
+                                                            max_solids, native_solids);
             nb::dict d;
             d["solids_in"] = fs.solids_in;
             d["solids_out"] = fs.solids_out;
@@ -7531,23 +7561,46 @@ void cad_module(nb::module_ &m) {
             for (const auto &[type, n] : fs.not_kept)
                 not_kept[type.c_str()] = n;
             d["not_kept"] = not_kept;
+            add_form_counts(d, fs);
             return d;
         },
         "in_path"_a, "out_path"_a, "deflection"_a = 2.0, "angular_deg"_a = 20.0, "max_solids"_a = 0,
-        "num_threads"_a = 0,
+        "num_threads"_a = 0, "native_solids"_a = false,
         "Native parallel STEP->STEP (AP242), no OCC: each solid's analytic B-rep is written once, in the coordinates "
         "of its product, with the products, links and placements of the source above it: a part or an assembly that is "
         "used several times stays shared. Kept: the id, name and description of a product, those and the reference "
         "designator of a link, the name of a solid, and the surface colour and transparency of a solid and of a "
         "single face. A solid in no product gets one of its own, with its name, or its record number if it has "
         "none.\n\n"
-        "Returns the losslessness audit dict (instances_out = placed occurrences). drop_reasons counts geometry of the "
-        "solids that is missing; shell_notes is as in stream_ngeom_to_step; not_kept counts what else the source has "
-        "and the file hasn't, by entity type: PRODUCT and NEXT_ASSEMBLY_USAGE_OCCURRENCE (no solid below them, or a "
-        "link in a circle), STYLED_ITEM (on anything but a written solid or face, without a colour, or a second style "
-        "of the same item), geometry that isn't read as a solid (MAPPED_ITEM, FACETED_BREP, tessellated and "
-        "curve sets, ...), layers, invisibility, colours of a single occurrence, properties, dimensions, tolerances, "
-        "annotations, documents, approvals. A type that only occurs in a complex record isn't counted.\n"
+        "Read are B-reps, extrusions and revolved solids over a face or a bounded surface in a plane, or over a "
+        "profile "
+        "definition with a position, round bars along a polyline, spheres, and booleans and CSG solids of these. An "
+        "extrusion is written as its exact faces, in which CAD kernels find a solid; native_solids, not_brep and "
+        "not_exact are as in stream_ngeom_to_step.\n\n"
+        "Returns the losslessness audit dict (instances_out = placed occurrences). shell_notes is as in "
+        "stream_ngeom_to_step.\n"
+        "drop_reasons counts solids and parts of solids. Each solid that is left out has one reason there, whatever "
+        "its "
+        "type, and counts in solids_in: 'not-read:<type>' for a type that isn't read, also one that this library "
+        "doesn't "
+        "know, 'not-read:MAPPED_ITEM' for an occurrence of a solid that a mapped item places, "
+        "'extrusion:area-not-flat' "
+        "and the like for a form of it that isn't read. So solids_in is solids_out and these reasons together. A solid "
+        "that is written but lacks faces counts in solids_out, and has a reason for each of these faces as well "
+        "('face:no-bounds', 'surface:null', ...).\n"
+        "not_kept counts what is no solid, by entity type: PRODUCT and NEXT_ASSEMBLY_USAGE_OCCURRENCE (no solid below "
+        "them, or a link in a circle), STYLED_ITEM (on anything but a written solid or face, without a colour, or a "
+        "second style of the same item), layers, invisibility, colours of a single occurrence, properties, dimensions, "
+        "tolerances, annotations, documents, approvals, features (SHAPE_ASPECT and its subtypes), presentation areas "
+        "and "
+        "draughting models, and every point, curve, wire frame, surface, mesh without a volume and value that a "
+        "representation lists or that looks like such an item. An item whose type and form don't tell what it is "
+        "counts "
+        "as a solid. What a written solid consists of isn't counted, nor placements, nor the values of a property that "
+        "is "
+        "counted. A complex record counts under the names of its parts, joined by '+'. With max_solids, types that "
+        "aren't "
+        "read are not looked for.\n"
         "Never kept, and not counted: the header of the file (author, time, ...), the names of faces, edges and "
         "surfaces, versions and categories of products, the units (the file has one length unit, that of the first "
         "representation, and radians) and the stated uncertainty.\n\n"
@@ -7600,9 +7653,9 @@ void cad_module(nb::module_ &m) {
     m.def(
         "stream_ifc_to_step",
         [](const std::string &in_path, const std::string &out_path, double deflection, double angular_deg,
-           long max_solids) -> nb::dict {
+           long max_solids, bool native_solids) -> nb::dict {
             const adacpp::brep_convert::IfcToStepStats fs =
-                write_ifc_to_step_impl(in_path, out_path, deflection, angular_deg, max_solids);
+                write_ifc_to_step_impl(in_path, out_path, deflection, angular_deg, max_solids, native_solids);
             nb::dict d;
             d["solids_in"] = fs.solids_in;
             d["solids_out"] = fs.solids_out;
@@ -7620,22 +7673,23 @@ void cad_module(nb::module_ &m) {
                 reasons[k.c_str()] = v;
             d["drop_reasons"] = reasons;
             d["shell_notes"] = shell_notes_dict(fs.geom);
-            nb::dict not_brep, not_kept;
-            for (const auto &[type, n] : fs.not_brep)
-                not_brep[type.c_str()] = n;
+            nb::dict not_kept;
             for (const auto &[type, n] : fs.not_kept)
                 not_kept[type.c_str()] = n;
-            d["not_brep"] = not_brep;
             d["not_kept"] = not_kept;
+            add_form_counts(d, fs);
             return d;
         },
         "in_path"_a, "out_path"_a, "deflection"_a = 2.0, "angular_deg"_a = 20.0, "max_solids"_a = 0,
+        "native_solids"_a = false,
         "Native IFC->STEP (AP242): read an IFC advanced-B-rep file (IfcAdvancedBrep + analytic "
         "surfaces/curves + IfcMappedItem instancing) and re-export as STEP MANIFOLD_SOLID_BREP parts with their "
         "colours, no OCC. An extrusion whose outlines are straight lines becomes a B-rep too, other solids keep their "
         "definition. Returns the losslessness audit dict (shell_notes as in stream_ngeom_to_step). not_brep counts the "
         "solids that are written as a definition, by its type, e.g. {'EXTRUDED_AREA_SOLID': 1}: they are complete, "
-        "but many readers open B-reps only. not_kept counts what isn't geometry and is missing, by type, e.g. "
+        "but many readers open B-reps only. native_solids and not_exact are as in stream_ngeom_to_step; "
+        "'extrusion:outline-is-a-polygon' is one with a curved outline, of which only a polygon is read. not_kept "
+        "counts what isn't geometry and is missing, by type, e.g. "
         "{'IFCSTYLEDITEM': 1} for a second colour in one product.");
 
     m.def("stream_step_to_meshes", &stream_step_to_meshes_impl, "path"_a, "pipeline"_a = "libtess2",

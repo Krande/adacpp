@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <utility>
@@ -165,13 +166,18 @@ public:
         return all;
     }
 
-    // Emit an extruded-area solid -> EXTRUDED_AREA_SOLID id (0 on failure). The instance transform is
-    // baked into the Position (world frame = tf_ o ex.frame); the 2D profile points + the local extrude
+    // Emit an extruded-area solid as its definition -> EXTRUDED_AREA_SOLID id (0 on failure). The instance
+    // transform is baked into the Position (world frame = tf_ o ex.frame); the 2D profile points + the local extrude
     // direction are emitted relative to Position, matching the ng:: extrusion tessellation. A mirror or a
-    // scale, which no Position carries, goes into the definition; any other placement gives a B-rep.
+    // scale, which no Position carries, goes into the definition; any other placement gives a B-rep. The profile is
+    // the form IFC has, which few readers of STEP know: emit_extrusion_brep writes what all of them read. A curved
+    // outline becomes a polygon here.
     long emit_extrusion(std::string &out, const ExtrusionN &ex, const std::string &name = "") {
-        if (!placement_.similar)
-            return emit_extrusion_swept(out, ex, name);
+        if (!placement_.similar) {
+            const char *why = nullptr;
+            const long brep = emit_extrusion_brep(out, ex, name, why);
+            return why && !brep ? emit_extrusion_swept(out, ex, name) : brep;
+        }
         const long prof = area_profile(out, ex.profile.get());
         if (!prof)
             return 0;
@@ -278,8 +284,53 @@ public:
         return placement_.similar && !placement_.mirrored && placement_.scale == 1.0;
     }
 
-    // An extrusion under any placement, as the B-rep of a sweep along its one straight step: the faces come
-    // from the placed points, and face outwards whatever the placement's hand (sweep_brep.h).
+    // An extrusion under any placement, as the closed B-rep of a sweep along its one straight step: the faces come
+    // from the placed outlines, and face outwards whatever the placement's hand (sweep_brep.h). They are exact: planes,
+    // and cylinders or surfaces of linear extrusion where an outline is curved. 0, with the reason in `why` and nothing
+    // written, if the outlines have another kind of curve or bound no area; the caller counts it. With a reason as well
+    // as an id, the outlines touch themselves: the faces are exact, but the solid may not pass as valid. A void without
+    // an outline is counted here as in area_profile, and `why` stays null.
+    long emit_extrusion_brep(std::string &out, const ExtrusionN &ex, const std::string &name, const char *&why) {
+        why = nullptr;
+        std::vector<brep_emit::Outline> outlines;
+        for (size_t i = 0; ex.profile && i < ex.profile->bounds.size(); ++i) {
+            const LoopN *loop = ex.profile->bounds[i].loop.get();
+            brep_emit::ExactOutline o = loop ? brep_emit::exact_outline(*loop) : brep_emit::ExactOutline{};
+            if (o.outline.empty()) {
+                if (o.reason && std::string(o.reason) != "degenerate-profile") {
+                    why = o.reason;
+                    return 0;
+                }
+                if (i == 0)
+                    break;
+                stats_.skip("profile:void-not-written");
+                return 0;
+            }
+            outlines.push_back(std::move(o.outline));
+        }
+        if (outlines.empty()) {
+            why = "degenerate-profile";
+            return 0;
+        }
+        const brep_emit::OutlineFault fault = brep_emit::outline_fault(outlines);
+        why = fault.reason;
+        if (!fault.area)
+            return 0;
+        SweepN sw;
+        sw.frame = ex.frame;
+        sw.origin = {Vec3{0, 0, 0}, ex.direction * ex.depth};
+        sw.dir_x.assign(2, Vec3{1, 0, 0});
+        sw.dir_y.assign(2, Vec3{0, 1, 0});
+        const brep_emit::SweepBrep s = brep_emit::sweep_brep(sw, tf_, std::move(outlines));
+        if (s.faces.empty()) {
+            why = s.reason ? s.reason : "sweep:no-faces";
+            if (const char *colon = std::strchr(why, ':'))
+                why = colon + 1;
+            return 0;
+        }
+        return emit_sweep_brep(out, s, name);
+    }
+    // The same for what emit_extrusion_brep refuses: its outlines as polygons, whatever they bound.
     long emit_extrusion_swept(std::string &out, const ExtrusionN &ex, const std::string &name) {
         std::vector<std::vector<Vec3>> rings = profile_rings(ex.profile.get());
         if (rings.empty())
@@ -296,6 +347,11 @@ public:
             return 0;
         }
         return emit_sweep_brep(out, s, name);
+    }
+
+    // Whether emit_extrusion writes a definition under this placement.
+    bool places_definitions() const {
+        return placement_.similar;
     }
 
 private:
@@ -521,10 +577,16 @@ private:
             compact_knots(b.knots, values, mults);
             knots.emplace_back(ilist(mults), rlist(values));
         }
+        std::vector<long> curves; // of the edges
         for (const SweepBrep::Edge &e : s.edges) {
             long curve = 0;
             if (e.kind == SweepBrep::EdgeKind::Circle) {
                 curve = emit(out, "CIRCLE(''," + ref(axis2_raw(e.f)) + "," + ifc_real(e.r) + ")");
+            } else if (e.kind == SweepBrep::EdgeKind::Ellipse) {
+                curve =
+                    emit(out, "ELLIPSE(''," + ref(axis2_raw(e.f)) + "," + ifc_real(e.r) + "," + ifc_real(e.r2) + ")");
+            } else if (e.kind == SweepBrep::EdgeKind::Curve) {
+                curve = bspline_curve(out, s.curves[e.curve], true);
             } else if (e.kind == SweepBrep::EdgeKind::Spline) {
                 const int basis = s.rows[e.row].basis;
                 curve = emit(out, "B_SPLINE_CURVE_WITH_KNOTS(''," + std::to_string(s.bases[basis].degree) + "," +
@@ -537,6 +599,7 @@ private:
             }
             edges.push_back(emit(out, "EDGE_CURVE(''," + ref(vertices[e.v0]) + "," + ref(vertices[e.v1]) + "," +
                                           ref(curve) + ",.T.)"));
+            curves.push_back(curve);
             ++stats_.edges_analytic;
         }
         for (const SweepBrep::Face &f : s.faces) {
@@ -548,6 +611,10 @@ private:
                     emit(out, "B_SPLINE_SURFACE_WITH_KNOTS('',1," + std::to_string(s.bases[a.basis].degree) + ",(" +
                                   nets[f.row_a] + "," + nets[f.row_b] + "),.UNSPECIFIED.,.F.,.F.,.F.,(2,2)," +
                                   knots[a.basis].first + ",(0.,1.)," + knots[a.basis].second + ",.UNSPECIFIED.)");
+            } else if (f.kind == SweepBrep::FaceKind::Extruded) {
+                const long d = dir_raw(out, f.along.normalized());
+                const long v = emit(out, "VECTOR(''," + ref(d) + "," + ifc_real(f.along.norm()) + ")");
+                surface = emit(out, "SURFACE_OF_LINEAR_EXTRUSION(''," + ref(curves[f.swept]) + "," + ref(v) + ")");
             } else {
                 const std::string at = "(''," + ref(axis2_raw(f.f));
                 if (f.kind == SweepBrep::FaceKind::Plane)
@@ -655,14 +722,14 @@ private:
     }
 
     // -- curves --------------------------------------------------------------
-    long bspline_curve(std::string &out, const BSplineCurve &c) {
+    long bspline_curve(std::string &out, const BSplineCurve &c, bool placed = false) { // `placed`: tf_ is in its points
         std::vector<long> cps;
         cps.reserve(c.ctrl.size());
         for (const auto &p : c.ctrl)
-            cps.push_back(pt(out, p));
+            cps.push_back(placed ? pt_raw(out, p) : pt(out, p));
         std::vector<double> knots;
         std::vector<int> mults;
-        compact_knots(c.U, knots, mults);
+        compact_knots(ngeom::complete_knots(c.U, c.ctrl.size(), c.degree), knots, mults);
         std::string cpr = refs(cps);
         if (!c.weights.empty()) {
             // AIM rational complex-instance form (sub-records carry no '' name).
@@ -784,8 +851,8 @@ private:
         grid += ")";
         std::vector<double> uk, vk;
         std::vector<int> um, vm;
-        compact_knots(s.Uu, uk, um);
-        compact_knots(s.Uv, vk, vm);
+        compact_knots(ngeom::complete_knots(s.Uu, s.nu, s.u_degree), uk, um);
+        compact_knots(ngeom::complete_knots(s.Uv, s.nv, s.v_degree), vk, vm);
         std::string deg = std::to_string(s.u_degree) + "," + std::to_string(s.v_degree);
         std::string flags = ".UNSPECIFIED.," + std::string(ifc_bool(s.u_closed)) + "," + ifc_bool(s.v_closed) + ",.F.";
         std::string knots = ilist(um) + "," + ilist(vm) + "," + rlist(uk) + "," + rlist(vk) + ",.UNSPECIFIED.";

@@ -32,7 +32,7 @@ struct SceneView {
 // Each scene at rest and moving. The two whose cost lies in how many pixels and samples their lines and faces cover, or
 // in how much is hidden, at rest at a larger size too: at rest has four times the samples, so there size tells most.
 // The one close up has few faces and lines however large the picture is, and the mixed one is bound by its vertices.
-const std::array<SceneView, 10> kSceneViews{{
+const std::array<SceneView, 12> kSceneViews{{
     {0, 1920, 1080, false, {8, 5000, 2}},
     {0, 1920, 1080, true},
     {1, 1920, 1080, false, {8, 21400, 2}},
@@ -43,6 +43,8 @@ const std::array<SceneView, 10> kSceneViews{{
     {2, 2736, 1824, false},
     {3, 1920, 1080, false, {6, 0, 12}},
     {3, 1920, 1080, true},
+    {4, 1920, 1080, false, {8, 27700, 2}},
+    {4, 1920, 1080, true},
 }};
 
 std::string name_of(const cost_scenes::Scene &scene, const SceneView &view) {
@@ -101,12 +103,56 @@ struct LoadedScene {
         r.render(target, view.width, view.height);
         ++on.drawn;
     }
+    // The vertices of the indirect draws wgpu_work::line_args holds, from the arguments the GPU drew them with.
+    uint64_t indirect_vertices() {
+        const std::vector<std::pair<WGPUBuffer, uint64_t>> draws = std::move(wgpu_work::line_args);
+        wgpu_work::line_args.clear();
+        if (draws.empty())
+            return 0;
+        WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
+        d.size = draws.size() * 16;
+        d.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+        const BufferRef copy(wgpuDeviceCreateBuffer(on.device, &d));
+        const WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(on.device, nullptr);
+        for (size_t i = 0; i < draws.size(); ++i)
+            wgpuCommandEncoderCopyBufferToBuffer(encoder, draws[i].first, draws[i].second, copy.get(), i * 16, 16);
+        const WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, nullptr);
+        const WGPUQueue queue = wgpuDeviceGetQueue(on.device);
+        wgpuQueueSubmit(queue, 1, &commands);
+        wgpuQueueRelease(queue);
+        wgpuCommandBufferRelease(commands);
+        wgpuCommandEncoderRelease(encoder);
+        int mapped = 0; // 1: it can be read, -1: it failed
+        // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): the mode is set below
+        WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+        cb.mode = WGPUCallbackMode_AllowProcessEvents;
+        cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void *out, void *) {
+            *static_cast<int *>(out) = status == WGPUMapAsyncStatus_Success ? 1 : -1;
+        };
+        cb.userdata1 = &mapped;
+        wgpuBufferMapAsync(copy.get(), WGPUMapMode_Read, 0, d.size, cb);
+        while (!mapped)
+            on.events();
+        CHECK(mapped == 1);
+        if (mapped != 1)
+            return 0;
+        uint64_t vertices = 0;
+        const auto *args = static_cast<const uint32_t *>(wgpuBufferGetConstMappedRange(copy.get(), 0, d.size));
+        for (size_t i = 0; i < draws.size(); ++i) // vertices, instances, the first of both
+            vertices += uint64_t(args[i * 4]) * args[i * 4 + 1];
+        wgpuBufferUnmap(copy.get());
+        return vertices;
+    }
     // Draws the view from `step` of its path and counts what that took.
     SceneCounts count(const SceneView &view, WGPUTextureView target, int step) {
         r.set_sample_count(view.moving ? 1 : Renderer::kSampleCount);
         wgpu_work::now = {};
+        wgpu_work::line_args.clear();
+        wgpu_work::keep_args = true;
         draw(view, target, step);
+        wgpu_work::keep_args = false;
         const wgpu_work::Work work = wgpu_work::now;
+        const uint64_t indirect = indirect_vertices();
         SceneCounts n;
         bool done = false;
         r.read_cull_stats([&](const RenderStats &st) {
@@ -117,14 +163,18 @@ struct LoadedScene {
             n.chunks = st.line_chunks_drawn;
             n.chunks_far = st.line_chunks_far;
             n.chunks_total = st.gpu_culled ? st.line_chunks_total : 0;
-            n.line_vertices = st.line_vertices_drawn + work.line_vertices;
+            n.line_vertices = st.line_vertices_drawn;
             done = true;
         });
         while (!done)
             on.events();
         n.line_draws = work.line_draws;
-        if (wgpu_work::kCounted)
+        if (wgpu_work::kCounted) {
             CHECK(work.draws == n.draws); // the renderer counts all it draws
+            // What the edges were drawn with, not what the renderer says of it: it keeps that count apart.
+            CHECK(!n.gpu_culled || n.line_vertices == indirect + work.line_vertices);
+            n.line_vertices = indirect + work.line_vertices;
+        }
         return n;
     }
 };
@@ -181,7 +231,20 @@ void print_runs(const std::string &name, const char *kind, const char *each, con
     print_each(each, ms);
 }
 
-constexpr int kRounds = 8;
+// How much of each scene is measured, by its index: here is where to cut when it takes too long. In each of the two
+// passes a view draws about rounds x (3 x frames + 8) + frames frames.
+struct SceneRuns {
+    int rounds; // at most, of each view
+    int frames; // in a round, of each kind of measurement: 8 or 16, the first of the camera's path
+    int loads;  // in the second pass, each a first frame timed; the first pass loads once
+};
+constexpr std::array<SceneRuns, cost_scenes::kScenes> kSceneRuns{{
+    {8, 16, 3}, // short edges close up
+    {8, 16, 3}, // dense lines far away
+    {8, 16, 3}, // hidden lines behind plates
+    {8, 16, 3}, // mixed parts
+    {4, 16, 1}, // small parts far away
+}};
 
 // One view, in rounds, each of which runs the first `steps` of the camera's path through once for every kind of
 // measurement, so that all kinds, and the edges shown and hidden, meet the same positions and the same state of the
@@ -298,10 +361,6 @@ void measure_view(LoadedScene &s, const SceneView &view, const std::string &name
 }
 
 void measure_scenes(NativeDevice &dev, int frames) {
-    // At most eight rounds of the whole path, 128 frames of each kind, however many more are asked for. Fewer asked
-    // for, as a software adapter needs it: fewer rounds; under one round's frames, rounds of half the path.
-    const int steps = frames < cost_scenes::kPathSteps ? cost_scenes::kPathSteps / 2 : cost_scenes::kPathSteps;
-    const int rounds = std::clamp(frames / steps, 1, kRounds);
     const TimedDevice timed(backend_of(dev));
     const bool passes = timed.device != nullptr;
     if (!passes)
@@ -310,6 +369,7 @@ void measure_scenes(NativeDevice &dev, int frames) {
                                     : CostScene{dev.device(), nullptr, &dev, nullptr};
     {
         const Renderer pipelines(device.device, OffscreenTarget::kFormat); // keeps those made between the loads
+        std::array<std::vector<double>, cost_scenes::kScenes> first;       // ms, of each load that is counted
         // All of it twice, one after the other: a GPU that warms up or changes its clock shows between the two.
         for (const char *again : {"", ", later"})
             for (int index = 0; index < cost_scenes::kScenes; ++index) {
@@ -320,16 +380,21 @@ void measure_scenes(NativeDevice &dev, int frames) {
                 const Bytes glb = cost_scenes::glb(scene);
                 std::unique_ptr<LoadedScene> s;
                 const bool later = *again != 0;
+                // At most what kSceneRuns says, however many frames are asked for. Fewer asked for, as a software
+                // adapter needs it: fewer rounds; under 16 frames, rounds of 8.
+                const SceneRuns &runs = kSceneRuns[size_t(index)];
+                const int steps = frames < 16 ? 8 : runs.frames;
+                const int rounds = std::clamp(frames / steps, 1, runs.rounds);
                 for (const SceneView &view : kSceneViews) {
                     if (view.scene != index)
                         continue;
                     const std::string name = name_of(scene, view);
                     if (!s) {
-                        // From the model handed over to its first frame drawn, three times. Only the second time
-                        // round: the first load makes the pipelines too, and loading is most of what this all takes.
-                        std::vector<double> first;
+                        // From the model handed over to its first frame drawn. The first time round counts only where
+                        // a scene is loaded once each time: earlier scenes have made the pipelines by then.
+                        const bool counts = later || runs.loads == 1;
                         const SceneTarget target(device.device, view.width, view.height);
-                        for (int run = 0; run < (later ? 3 : 1); ++run) {
+                        for (int run = 0; run < (later ? runs.loads : 1); ++run) {
                             s.reset();
                             device.wait();
                             s = std::make_unique<LoadedScene>(scene, device);
@@ -337,10 +402,11 @@ void measure_scenes(NativeDevice &dev, int frames) {
                             s->load(glb);
                             s->draw(view, target.view.get(), 0);
                             device.wait();
-                            first.push_back(ms_since(t0));
+                            if (counts)
+                                first[index].push_back(ms_since(t0));
                         }
                         if (later)
-                            print_runs(name, "first frame", "first frame, each run", first);
+                            print_runs(name, "first frame", "first frame, each run", first[index]);
                     }
                     measure_view(*s, view, name + again, steps, rounds, passes);
                 }

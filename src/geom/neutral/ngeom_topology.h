@@ -483,9 +483,16 @@ struct ConnectedFaceSetN {
 struct ExtrusionN {
     std::shared_ptr<FaceSurfaceN> profile; // planar profile face (local XY, z=0)
     Frame frame;                           // placement of the swept solid
-    Vec3 direction{0, 0, 1};               // local extrusion direction
-    double depth = 0;
+    Vec3 direction{0, 0, 1};               // local extrusion direction, of unit length (pointing_along)
+    double depth = 0;                      // the length of the solid along it
 };
+// The direction of an extrusion, as every reader sets it. STEP, IFC and the NGEOM records only say where it points, at
+// any length, while the depth is how far the solid goes. One of unit length keeps its very numbers, and one of no
+// length stays that, which is an extrusion without a solid.
+inline Vec3 pointing_along(const Vec3 &d) {
+    const double length = d.norm();
+    return length > 0 && std::abs(length - 1) > 1e-9 ? d * (1 / length) : d;
+}
 
 // A revolved-area solid: a planar profile face revolved about (axis_origin,
 // axis_dir) by `angle`, then placed by `frame`. Meshed via OCC MakeRevol
@@ -563,6 +570,8 @@ struct NgeomRoot {
     // reference kernel also refuses). Distinguishes "intentionally empty" from "unsupported": the
     // stream must NOT count these as products_skipped (they'd else drive a pointless OCC fallback).
     bool recognized_empty = false;
+    // Why the reader made no solid of the record, e.g. "extrusion:area-not-flat"; empty if it gave no reason.
+    std::string unread;
     // Presentation colour (STYLED_ITEM -> COLOUR_RGB), populated by the native STEP reader; the
     // NGEOM byte decoder leaves has_color=false (colour travels out-of-band on that path).
     bool has_color = false;

@@ -2623,7 +2623,8 @@ private:
             auto ex = std::make_shared<ExtrusionN>();
             ex->profile = prof;
             ex->frame = (in->args.size() > 1 && in->args[1].is_ref()) ? axis2(in->args[1].i) : Frame{};
-            ex->direction = (in->args.size() > 2 && in->args[2].is_ref()) ? dir(in->args[2].i) : Vec3{0, 0, 1};
+            if (in->args.size() > 2 && in->args[2].is_ref())
+                ex->direction = pointing_along(dir(in->args[2].i));
             ex->depth = in->args.size() > 3 ? in->args[3].as_double() : 0.0;
             out.extrusion = ex;
         } else if (iequals(t, "IFCREVOLVEDAREASOLID")) {
