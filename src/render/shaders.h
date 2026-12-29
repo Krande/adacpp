@@ -1682,7 +1682,8 @@ fn fs_quad(in: QOut) -> @location(0) vec4<f32> {
 //   args       drawIndirect args per instance (vertex count, 1, vis_base x CLUSTER_VERTS, 0)
 //   counters   early clusters, early triangles, late clusters, late triangles, occluded clusters, line
 //              chunks drawn, of them far edge chunks (plain lines)
-inline constexpr const char *kCullWGSL = R"WGSL(
+inline constexpr const char *kCullWGSL =
+    R"WGSL(
 struct Instance {
     model: mat4x4<f32>,
     color: vec4<f32>,
@@ -1886,7 +1887,9 @@ var<workgroup> wg_clusters: atomic<u32>;
 var<workgroup> wg_tris: atomic<u32>;
 var<workgroup> wg_occluded: atomic<u32>;
 
-// The vertices one chunk of a culled line instance is drawn with: Impl::line_verts in renderer.cpp.
+)WGSL"
+    // (One raw string is limited to 16 KiB by some compilers: the rest of it follows.)
+    R"WGSL(// The vertices one chunk of a culled line instance is drawn with: Impl::line_verts in renderer.cpp.
 fn line_chunk_verts(inst: Instance) -> u32 {
     if ((inst.flags & FLAG_LINE_EDGE) != 0u) {
         return LINE_CHUNK * select(2u, 12u, inst.material.x > 1.0); // vs_edge_line_culled / vs_edge_culled

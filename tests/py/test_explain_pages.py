@@ -28,6 +28,13 @@ INDEX = json.loads((EXPLAIN / "index.json").read_text(encoding="utf-8"))
 WORDS = tomllib.loads((ROOT / "tools" / "render_frame" / "explanations.toml").read_text(encoding="utf-8"))
 OVERVIEW = (ROOT / "docs" / "render_frame.md").read_text(encoding="utf-8")
 MAX_BYTES = 3 * 1024 * 1024
+# MSVC refuses a longer string literal (error C2026); adjacent ones may be longer together.
+MAX_LITERAL = 16380
+# Comments, raw strings, strings and characters of C++, whichever comes first: a quote in a comment starts no string.
+LITERALS = re.compile(
+    r"""//[^\n]*|/\*.*?\*/|R"(?P<end>\w*)\((?P<raw>.*?)\)(?P=end)"|"(?P<text>(?:\\.|[^"\\\n])*)"|'(?:\\.|[^'\\\n])+'""",
+    re.DOTALL,
+)
 # What makes a browser fetch something: an attribute, or CSS, or a script. Links to click on (a href) load nothing.
 LOADS = re.compile(
     r"""<(?!a\s)[a-z]+\b[^>]*?\s(?:src|srcset|href|data|poster|action|xlink:href)\s*=\s*(?!["']?(?:data:|\#))"""
@@ -97,6 +104,17 @@ def coverage_errors(files: dict[str, str], words: dict = WORDS) -> list[str]:
             for n in sorted((with_text[kind] | without[kind]) - found)
         ]
         errors += [f"the {kind} {n!r} is explained and unexplained" for n in sorted(with_text[kind] & without[kind])]
+    return errors
+
+
+def literals_too_long(files: dict[str, str]) -> list[str]:
+    errors = []
+    for name, text in files.items():
+        for found in LITERALS.finditer(text):
+            size = len((found["raw"] or found["text"] or "").encode())
+            if size > MAX_LITERAL:
+                line = text.count("\n", 0, found.start()) + 1
+                errors.append(f"{name}:{line}: a string literal of {size} bytes, over {MAX_LITERAL}: split it in two")
     return errors
 
 
@@ -175,6 +193,19 @@ def test_a_text_left_over_is_seen(renderer):
         "the label 'adacpp.gone' of explanations.toml is not in src/render",
         "the entry point 'fs_gone' of explanations.toml is not in src/render",
     ]
+
+
+def test_no_string_is_too_long_for_msvc(renderer):
+    assert literals_too_long(renderer) == []
+
+
+def test_a_string_too_long_is_seen():
+    most, over = "x" * MAX_LITERAL, "x" * (MAX_LITERAL + 1)
+    fine = f"""// don't stop at a "quote\nauto a = R"W({most})W"\n    // more\n    R"W({most})W";\n"""
+    assert literals_too_long({"a.h": fine}) == []
+    for literal in (f'R"W({over})W"', f'"{over}"'):
+        error = f"a.h:5: a string literal of {len(over)} bytes, over {MAX_LITERAL}: split it in two"
+        assert literals_too_long({"a.h": f"{fine}auto b = {literal};"}) == [error]
 
 
 def frame_with(passes: dict[str, list[str]]) -> tuple[list[dict], list[dict]]:
