@@ -29,17 +29,29 @@ ALWAYS = (".github/", "pixi.toml", "pixi.lock", "tools/ci_changes.py")
 # tests/cpp has others too.
 RENDER_ONLY = (
     "src/render/",
+    "tests/cpp/check_recordings.py",
+    "tests/cpp/check_render_calls.cmake",
+    "tests/cpp/render_cost_scenes.h",
+    "tests/cpp/render_cost_timing.h",
+    "tests/cpp/render_frame.cmake",
+    "tests/cpp/render_frame.cpp",
+    "tests/cpp/render_frame_scenes.h",
     "tests/cpp/test_camera_controller.cpp",
+    "tests/cpp/test_glb_damaged.cpp",
     "tests/cpp/test_ocean.cpp",
     "tests/cpp/test_ocean_scene.cpp",
     "tests/cpp/test_presentation_mode.cpp",
     "tests/cpp/test_render_effects.cpp",
     "tests/cpp/test_render_scene.cpp",
     "tests/cpp/wgpu_calls.h",
+    "tests/cpp/wgpu_frame_record.h",
+    "tests/cpp/wgpu_frame_steps.h",
+    "tests/cpp/wgpu_work.h",
     "third_party/dejavu/",
     "third_party/stb/",
     "tools/build_render_wasm.sh",
     "tools/gen_overlay_fonts.py",
+    "tools/render_frame/",
 )
 TEXT = ("CHANGELOG.md", "docs/")
 
@@ -64,13 +76,13 @@ IRRELEVANT = {
         "src/cad/",
         "src/cadit/",
         "src/clash/",
-        "src/diff/",
         "src/fea/",
         "src/fem/",
         "src/frontend/",
         "src/geom/",
         "src/geom2d/",
         "src/helpers/",
+        "src/kernel/",
         "src/occt_compat.h",
         "src/stp2glb/",
         "src/visit/",
@@ -96,10 +108,11 @@ IRRELEVANT = {
 }
 
 # Files that name a path of the other project without using it in a job that can be left out: the package jobs, which build
-# both and always run, clang-tidy's script, and this one. pixi.toml has the tasks of both, and is in ALWAYS.
+# both and always run, clang-tidy's script, this one, a header that says in a comment who includes it, and a test that the
+# lint job runs for every pull request (test-sources in pixi.toml). pixi.toml has the tasks of both, and is in ALWAYS.
 MAY_NAME = {
     "main": (".github/", "conda/", "pixi.toml", "tools/tidy_diff.py", "tests/py/test_tidy_diff.py")
-    + ("tools/ci_changes.py", "tests/py/test_ci_changes.py"),
+    + ("tools/ci_changes.py", "tests/py/test_ci_changes.py", "src/diff/glb_checks.h", "tests/py/test_explain_pages.py"),
     "render": (),
 }
 

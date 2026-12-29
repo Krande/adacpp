@@ -19,7 +19,6 @@ concurrency:
 
 permissions:
   contents: read
-  packages: read
 
 env:
   CROOT_DIR: /home/runner/work/build
@@ -29,6 +28,9 @@ env:
 jobs:
 
   build_test:
+    permissions:
+      contents: read
+      packages: read # pulls the prebuilt base images
     name: ada-cpp-test
     runs-on: ubuntu-latest
     defaults:
@@ -45,7 +47,7 @@ jobs:
       EM_COMPILER_WRAPPER: ${{ github.workspace }}/.pixi/envs/ccache/bin/ccache
     steps:
       # For a pull request this is its merge with main, as the workflow itself is: the two must fit together.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0  # the merge base, for the changed files
           filter: blob:none
@@ -62,7 +64,7 @@ jobs:
         if: steps.changes.outputs.run != 'false'
         run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         if: steps.changes.outputs.run != 'false'
         with:
           pixi-version: v0.68.0
@@ -80,7 +82,7 @@ jobs:
       - name: restore the compiler cache
         id: ccache
         if: steps.changes.outputs.run != 'false'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ccache-wasm-${{ hashFiles('pixi.lock') }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'src/**', '!src/render/**', 'third_party/**') }}
@@ -163,6 +165,7 @@ jobs:
           "pixi run -e wasm wbuild-clash"
           "pixi run -e wasm wbuild-stepglb"
           "pixi run -e wasm wbuild-ifcglb"
+          "pixi run -e wasm wbuild-brepwriter"
           "pixi run -e wasm wbuild-fea"
           "pixi run -e wasm wbuild-glbdiff"
           "pixi run -e wasm wbuild-geom2d"
@@ -189,6 +192,12 @@ jobs:
         if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm test-ifc-clash-wasm
 
+      # The STEP <-> IFC writer: it has to write what the native module writes, from the files that tests/py holds that one to.
+      # Then malformed files, for this module and for the STEP and IFC ones built above: an error value, never a trap.
+      - name: build + test the B-rep writer embind module, and malformed STEP/IFC
+        if: steps.changes.outputs.run != 'false'
+        run: pixi run -e wasm test-brepwriter-wasm
+
       # The expander the browser uses to replay prepared section tables. Header-only core, so this
       # is the cheapest module in the set to build and there is no excuse for it to go untested.
       - name: build + smoke-test the extrusion expander embind module
@@ -209,7 +218,7 @@ jobs:
 
       - name: upload the adacpp_meshq module (for the viewer's mesh inspector)
         if: steps.changes.outputs.run != 'false'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: adacpp_meshq-wasm
           path: |
@@ -270,7 +279,7 @@ jobs:
       # Only for sources that have none yet: a release, or a change of tests or text, would store a copy of what is there.
       - name: save the compiler cache
         if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ${{ steps.ccache.outputs.cache-primary-key }}

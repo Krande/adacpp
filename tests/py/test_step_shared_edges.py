@@ -617,6 +617,25 @@ def test_cavities_and_pieces(kind, write, tmp_path):
     assert all(sorted(u) == [False, True] for u in edge_uses(path))
 
 
+def ball_with_a_seam(g, outwards):
+    """A whole sphere as many files have it: its only edge goes from pole to pole, and its loop up and down again."""
+    centre = (1.5, 1.5, 1.5)
+    meridian = g.add(CIRCLE, struct.pack("<id", g.placement3(centre, (0, -1, 0)), 1.0))
+    seam = curve_edge(g, (1.5, 1.5, 0.5), (1.5, 1.5, 2.5), meridian)
+    surface = g.add(SPHERE, struct.pack("<id", g.placement3(centre), 1.0))
+    return [face(g, surface, [edge_loop(g, [use(g, seam), use(g, seam, 0)])], outwards)]
+
+
+@pytest.mark.parametrize("write", [through_records, through_step], ids=["records", "step"])
+@pytest.mark.parametrize("outwards", [1, 0], ids=["outwards", "inwards"])
+def test_a_ball_with_a_seam_is_a_cavity(outwards, write, tmp_path):
+    """Its faces looking inwards, the ball was a solid of its own, which filled the cavity."""
+    _, path = write(tmp_path, solid(lambda g: box(g, size=3.0), lambda g: ball_with_a_seam(g, outwards)))
+    assert path.read_text().count("=BREP_WITH_VOIDS(") == 1
+    solids, faces, _, volume = opened(path)
+    assert (solids, faces, volume) == (1, 7, pytest.approx(27 - BALL, rel=1e-6))
+
+
 def through_one_shell(tmp_path, blob):
     """STEP to STEP, from a source whose only shell has the faces of all shells."""
     _, first = through_records(tmp_path, blob)

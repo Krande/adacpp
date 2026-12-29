@@ -22,6 +22,9 @@ env:
   ARTIFACTS_DIR: /home/runner/work/artifacts
   PKG_DIR: linux-64
 
+permissions:
+  contents: read
+
 jobs:
 
   build_test:
@@ -47,7 +50,7 @@ jobs:
       CMAKE_CXX_COMPILER_LAUNCHER: ${{ github.workspace }}/.pixi/envs/ccache/bin/ccache
     steps:
       # For a pull request this is its merge with main, as the workflow itself is: the two must fit together.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0  # the merge base, for the changed files
           filter: blob:none
@@ -64,7 +67,7 @@ jobs:
         if: steps.changes.outputs.run != 'false'
         run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         if: steps.changes.outputs.run != 'false'
         with:
           pixi-version: latest
@@ -75,7 +78,7 @@ jobs:
       - name: restore the compiler cache
         id: ccache
         if: steps.changes.outputs.run != 'false'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ccache-${{ matrix.env }}-${{ hashFiles('pixi.lock') }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'src/**', '!src/render/**', 'third_party/**') }}
@@ -104,7 +107,7 @@ jobs:
       # Only for sources that have none yet: a release, or a change of tests or text, would store a copy of what is there.
       - name: save the compiler cache
         if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ${{ steps.ccache.outputs.cache-primary-key }}
@@ -123,6 +126,8 @@ jobs:
       #           truncated and unsupported GLBs
       - name: C++ unit tests (FEA kernels, geom2d, face decomposition, GLB reader + diff)
         if: steps.changes.outputs.run != 'false'
+        env:
+          JOBS: 4  # for cad, which builds the kernel layer: by far the longest, and most of the time the only one left
         run: >-
           pixi run -e ${{ matrix.env }} bash tools/side_by_side.sh
           "bash tests/diff/run.sh -fsanitize=address,undefined"

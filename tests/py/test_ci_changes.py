@@ -140,9 +140,9 @@ def test_the_lists_fit_the_sources(sources):
     "path, text, found",
     [
         # src/render starts to use something its list calls irrelevant.
-        ("src/render/renderer.cpp", '#include "glb_reader.h"\n', "includes src/diff/glb_reader.h"),
+        ("src/render/renderer.cpp", '#include "convex_contact.h"\n', "includes src/clash/convex_contact.h"),
         ("src/render/renderer.cpp", '#include "../fea/fea_model.h"\n', "includes src/fea/fea_model.h"),
-        ("src/render/CMakeLists.txt", "set(X ${ADACPP_ROOT}/src/diff/glb_diff.cpp)\n", "takes src/diff/glb_diff.cpp"),
+        ("src/render/CMakeLists.txt", "set(X ${ADACPP_ROOT}/src/geom2d/geom2d.cpp)\n", "takes src/geom2d/geom2d.cpp"),
         ("src/render/CMakeLists.txt", "include(${ADACPP_ROOT}/cmake/deps_manifold.cmake)\n", "takes cmake/deps_mani"),
         ("src/render/CMakeLists.txt", "add_test(NAME x COMMAND y ${ADACPP_ROOT}/files/my_test.ifc)\n", "takes files/"),
         ("tests/cpp/test_render_scene.cpp", 'auto f = "tests/fixtures/clash/glb_case.glb";\n', "names tests/fixtures"),

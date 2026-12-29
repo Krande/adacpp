@@ -385,6 +385,107 @@ def test_extract_cell_topology_cylinder_and_shared_curved_face():
     assert len(p0) == 2 and len(p1) == 2
 
 
+def _assert_flat_faces_probed_right(topo):
+    """For convex cells: the solid lies on the side of each flat face that faces the cell's centre."""
+    checked = 0
+    for cell in topo["cells"]:
+        centre = (np.array(cell["bbox"][:3]) + np.array(cell["bbox"][3:])) / 2.0
+        for fid in cell["faces"]:
+            face = topo["faces"][fid]
+            if face["surface"] != "plane":
+                continue
+            along_is_inside = bool(np.dot(face["normal"], centre - np.array(face["centroid"])) > 0.0)
+            assert cell["probes"][str(fid)] == [along_is_inside, not along_is_inside]
+            checked += 1
+    return checked
+
+
+@pytest.mark.parametrize("offset", [0.0, 100.0])
+@pytest.mark.parametrize("side", [1.0, 1e-3, 5e-4, 1e-4, 1e-5])
+def test_cell_topology_probes_of_small_cubes(side, offset):
+    cube = _translate(cad.make_box(side, side, side), offset, -offset, offset)
+    topo, _ = cad.extract_cell_topology([cube])
+    assert _assert_flat_faces_probed_right(topo) == 6
+
+
+# The last two are far from the origin for their size, where the curved face is the hard one.
+@pytest.mark.parametrize("size, offset", [(1.0, 0.0), (1e-4, 0.0), (1e-5, 0.0), (1e-5, 1e4), (5e-6, 100.0)])
+def test_cell_topology_probes_of_small_cylinders(size, offset):
+    cyl = _translate(cad.make_cylinder(size / 2.0, size), offset, 2.0 * offset, -offset)
+    topo, _ = cad.extract_cell_topology([cyl])
+    assert _assert_flat_faces_probed_right(topo) == 2
+
+
+@pytest.mark.parametrize("side", [1.0, 5e-4, 1e-4, 1e-5])
+def test_cell_topology_probes_of_small_cells_sharing_a_face(side):
+    boxes = [_translate(cad.make_box(side, side, side), x * side, 0.0, 0.0) for x in (0.0, 1.0)]
+    cells, _ = cad.general_fuse(boxes)
+    topo, _ = cad.extract_cell_topology(cells)
+    assert _assert_flat_faces_probed_right(topo) == 12
+
+    (shared,) = set(topo["cells"][0]["faces"]) & set(topo["cells"][1]["faces"])
+    first, second = (cell["probes"][str(shared)] for cell in topo["cells"])
+    assert first == second[::-1]
+
+
+def test_cell_topology_probes_of_a_thin_cell():
+    topo, _ = cad.extract_cell_topology([cad.make_box(1.0, 1.0, 5e-4)])
+    assert _assert_flat_faces_probed_right(topo) == 6
+
+
+def test_cell_topology_probes_with_a_small_step():
+    # A small step on a large cell needs the smaller tolerance as well.
+    topo, _ = cad.extract_cell_topology([cad.make_box(1.0, 1.0, 1e-5)], probe_rel=1e-8)
+    assert _assert_flat_faces_probed_right(topo) == 6
+
+
+@pytest.mark.parametrize("radius, samples", [(1.0, 0), (2.5e-7, 16)])
+def test_cell_topology_face_without_a_normal_has_no_normal_key(radius, samples):
+    # No normal is sampled when none is asked for, or when the face is too small to be meshed.
+    # Such a face has no side to step to, and the missing key tells it from a probed one.
+    topo, _ = cad.extract_cell_topology([cad.make_cylinder(radius, 2.0 * radius)], normal_samples=samples)
+    (curved,) = [f for f in topo["faces"] if f["surface"] == "cylinder"]
+    assert "normal" not in curved and "normals" not in curved
+    along, against = topo["cells"][0]["probes"][str(curved["id"])]
+    assert along == against
+    assert _assert_flat_faces_probed_right(topo) == 2
+
+
+def _rotated_and_moved(shape, angle: float, offset: float):
+    c, s = math.cos(angle), math.sin(angle)
+    matrix = [c, -s * c, s * s, offset, s, c * c, -c * s, -offset, 0.0, s, c, 0.5 * offset]
+    return cad.transform(shape, matrix, True)
+
+
+@pytest.mark.parametrize("probe_rel", [0.0, 1e-18])
+@pytest.mark.parametrize("side", [1e-4, 3e-3, 1.0, 50.0])
+def test_cell_topology_probes_without_a_step_are_on_the_face(side, probe_rel):
+    # Without a step, or with one lost in the coordinates, both probes are the centroid itself. It is
+    # on the face, although it is rounded.
+    boxes = [
+        _rotated_and_moved(cad.make_box(side, 1.3 * side, 0.7 * side), 0.3 + 0.37 * i, 3.1 * i * side)
+        for i in range(12)
+    ]
+    topo, _ = cad.extract_cell_topology(boxes, probe_rel=probe_rel)
+    probes = [pair for cell in topo["cells"] for pair in cell["probes"].values()]
+    assert probes == [[True, True]] * 72
+
+
+@pytest.mark.parametrize("width, radius", [(1.5e-3, 2.0), (2e-3, 4.25), (3e-3, 9.5)])
+def test_cell_topology_centroid_just_off_a_face_without_a_normal(width, radius):
+    # A block with one side hollowed by a wide cylinder: the centroid of that face is about 4e-8
+    # outside the solid, which is still on the face within 1e-7.
+    tool = _translate(cad.make_cylinder(radius, 0.02), 0.0, -radius, -0.01)
+    cell = cad.boolean("DIFFERENCE", cad.make_box(width, 2.0 * width, width), tool)
+    topo, _ = cad.extract_cell_topology([cell], normal_samples=0)
+    (curved,) = [f for f in topo["faces"] if f["surface"] == "cylinder"]
+    assert "normal" not in curved
+    x, y, _z = curved["centroid"]
+    assert 3e-8 < radius - math.hypot(x, y + radius) < 5e-8
+    assert topo["cells"][0]["probes"][str(curved["id"])] == [True, True]
+    assert _assert_flat_faces_probed_right(topo) == 5
+
+
 def test_extract_cell_topology_empty_and_validation():
     topo, eh = cad.extract_cell_topology([])
     assert topo == {

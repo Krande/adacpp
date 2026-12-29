@@ -1,0 +1,402 @@
+// The scenes of render_cost_scenes.h in test_render_scene.cpp: what a frame of each may cost at most, counted, always;
+// and with ADACPP_TEST_COST_FRAMES set, how long it takes. Included by that file alone, inside its namespace and below
+// what this prints and waits with (print_frames, CostScene, TimedDevice).
+
+// What a frame drew: counted by the renderer, by the GPU's culling, and from outside (wgpu_work.h).
+struct SceneCounts {
+    bool gpu_culled = false;
+    uint32_t draws = 0, line_draws = 0;
+    uint64_t triangles = 0, triangles_total = 0;
+    uint64_t chunks = 0, chunks_far = 0, chunks_total = 0; // of 64 lines each; none where the CPU culls
+    uint64_t line_vertices = 0;
+
+    uint64_t edges(uint64_t of_model) const { // drawn: a chunk is drawn whole, and the CPU draws every edge
+        return gpu_culled ? chunks * 64 : line_draws ? of_model : 0;
+    }
+};
+
+// The most a frame may draw. A renderer that needs more fails test_cost_scenes; one that needs less should lower it.
+struct SceneBounds {
+    uint32_t draws;
+    uint64_t chunks;
+    uint32_t vertices_an_edge;
+};
+
+struct SceneView {
+    int scene;
+    uint32_t width, height;
+    bool moving; // along camera_at()'s path at one sample a pixel, as hosts draw while the camera turns; or at rest
+    SceneBounds most = {}; // checked in every run of the test, where it is given
+};
+
+// Each scene at rest and moving. The two whose cost lies in how many pixels and samples their lines and faces cover, or
+// in how much is hidden, at rest at a larger size too: at rest has four times the samples, so there size tells most.
+// The one close up has few faces and lines however large the picture is, and the mixed one is bound by its vertices.
+const std::array<SceneView, 10> kSceneViews{{
+    {0, 1920, 1080, false, {8, 5000, 2}},
+    {0, 1920, 1080, true},
+    {1, 1920, 1080, false, {8, 21400, 2}},
+    {1, 1920, 1080, true},
+    {1, 2736, 1824, false},
+    {2, 1920, 1080, false, {8, 9500, 2}},
+    {2, 1920, 1080, true},
+    {2, 2736, 1824, false},
+    {3, 1920, 1080, false, {6, 0, 12}},
+    {3, 1920, 1080, true},
+}};
+
+std::string name_of(const cost_scenes::Scene &scene, const SceneView &view) {
+    return std::string(scene.name) + ", " + std::to_string(view.width) + " x " + std::to_string(view.height) + ", " +
+           (view.moving ? "moving" : "at rest");
+}
+
+// Whether ADACPP_TEST_ONLY_SCENES leaves the scene in.
+bool is_wanted(const cost_scenes::Scene &scene) {
+    const std::string only = env_text("ADACPP_TEST_ONLY_SCENES", "all");
+    return only == "all" || std::string(scene.name).find(only) != std::string::npos;
+}
+
+// A colour target of any size on any device.
+struct SceneTarget {
+    TextureRef texture;
+    TextureViewRef view;
+    SceneTarget(WGPUDevice device, uint32_t width, uint32_t height) {
+        WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        d.size = {width, height, 1};
+        d.format = OffscreenTarget::kFormat;
+        d.usage = WGPUTextureUsage_RenderAttachment;
+        texture.reset(wgpuDeviceCreateTexture(device, &d));
+        view.reset(wgpuTextureCreateView(texture.get(), nullptr));
+    }
+};
+
+// A renderer with one of the scenes loaded.
+struct LoadedScene {
+    const cost_scenes::Scene &scene;
+    CostScene on;                           // the device's wait and callbacks
+    int64_t before = wgpu_work::live_bytes; // held on the GPU when this was made
+    Renderer r;
+    GlbLoadResult loaded;
+
+    LoadedScene(const cost_scenes::Scene &s, const CostScene &device)
+        : scene(s), on(device), r(device.device, OffscreenTarget::kFormat) {
+        r.set_background(10 / 255.0f, 20 / 255.0f, 30 / 255.0f);
+    }
+    void load(const Bytes &glb) {
+        loaded = load_glb_span(r, glb.data(), glb.size(), cost_options());
+    }
+    void show_edges(bool shown) {
+        for (const GlbGeometry &g : loaded.loaded)
+            if (g.feature_edges) {
+                InstanceDesc desc = r.instance_desc(g.instance);
+                desc.flags = shown ? desc.flags & ~uint32_t(kHidden) : desc.flags | kHidden;
+                r.set_instance(g.instance, desc);
+            }
+    }
+    void draw(const SceneView &view, WGPUTextureView target, int step) {
+        const cost_scenes::Camera from = view.moving ? cost_scenes::camera_at(scene, step) : scene.at_rest;
+        const Camera camera = look_at(from.eye.data(), from.target.data(), {0, 0, 1}, from.fov_y_deg,
+                                      float(view.width) / float(view.height), loaded.bounds);
+        r.set_camera(camera.view.data(), camera.proj.data(), false);
+        r.render(target, view.width, view.height);
+        ++on.drawn;
+    }
+    // Draws the view from `step` of its path and counts what that took.
+    SceneCounts count(const SceneView &view, WGPUTextureView target, int step) {
+        r.set_sample_count(view.moving ? 1 : Renderer::kSampleCount);
+        wgpu_work::now = {};
+        draw(view, target, step);
+        const wgpu_work::Work work = wgpu_work::now;
+        SceneCounts n;
+        bool done = false;
+        r.read_cull_stats([&](const RenderStats &st) {
+            n.gpu_culled = st.gpu_culled;
+            n.draws = st.draw_calls;
+            n.triangles = st.triangles_drawn;
+            n.triangles_total = st.triangles_total;
+            n.chunks = st.line_chunks_drawn;
+            n.chunks_far = st.line_chunks_far;
+            n.chunks_total = st.gpu_culled ? st.line_chunks_total : 0;
+            n.line_vertices = st.line_vertices_drawn + work.line_vertices;
+            done = true;
+        });
+        while (!done)
+            on.events();
+        n.line_draws = work.line_draws;
+        if (wgpu_work::kCounted)
+            CHECK(work.draws == n.draws); // the renderer counts all it draws
+        return n;
+    }
+};
+
+void print_counts(const char *before, const std::string &name, const LoadedScene &s, const SceneCounts &n) {
+    std::printf("%s%s: %u draws", before, name.c_str(), n.draws);
+    if (n.gpu_culled || wgpu_work::kCounted)
+        std::printf(", %llu line vertices for %llu of %llu edges", (unsigned long long) n.line_vertices,
+                    (unsigned long long) n.edges(s.loaded.feature_edges), (unsigned long long) s.loaded.feature_edges);
+    std::printf(", %llu of %llu line chunks (%llu far), %llu of %llu triangles, culled on the %s",
+                (unsigned long long) n.chunks, (unsigned long long) n.chunks_total, (unsigned long long) n.chunks_far,
+                (unsigned long long) n.triangles, (unsigned long long) n.triangles_total, n.gpu_culled ? "GPU" : "CPU");
+    if (wgpu_work::kCounted)
+        std::printf(", %.1f MiB in buffers and textures", double(wgpu_work::live_bytes - s.before) / 1048576.0);
+    std::printf("\n");
+}
+
+// What of a frame is over its bounds, in words; empty: nothing.
+std::string over(const SceneCounts &n, const SceneBounds &most, uint64_t edges_of_model) {
+    std::string what;
+    auto add = [&](const char *name, uint64_t got, uint64_t bound) {
+        if (got > bound)
+            what += std::string(what.empty() ? "" : ", ") + std::to_string(got) + " " + name + " (at most " +
+                    std::to_string(bound) + ")";
+    };
+    add("draws", n.draws, most.draws);
+    add("line chunks", n.chunks, most.chunks);
+    if (n.gpu_culled || wgpu_work::kCounted)
+        add("line vertices", n.line_vertices, n.edges(edges_of_model) * most.vertices_an_edge);
+    return what;
+}
+
+// ---- The times, on request.
+
+double median_of(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0 : v.size() % 2 ? v[v.size() / 2] : 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]);
+}
+
+void print_each(const char *what, const std::vector<double> &values) {
+    std::printf("cost:   %s:", what);
+    for (const double v : values)
+        std::printf(" %.3f", v);
+    std::printf("\n");
+}
+
+// Times that are few and each stand for much: in the words a start's times are printed with.
+void print_runs(const std::string &name, const char *kind, const char *each, const std::vector<double> &ms) {
+    if (ms.empty())
+        return;
+    std::printf("cost: %s, %s: %d runs, median %.3f, lowest %.3f, highest %.3f ms\n", name.c_str(), kind,
+                int(ms.size()), median_of(ms), *std::min_element(ms.begin(), ms.end()),
+                *std::max_element(ms.begin(), ms.end()));
+    print_each(each, ms);
+}
+
+constexpr int kRounds = 8;
+
+// One view, in rounds, each of which runs the first `steps` of the camera's path through once for every kind of
+// measurement, so that all kinds, and the edges shown and hidden, meet the same positions and the same state of the
+// GPU:
+//  - 8 frames submitted before each wait: a frame's share of the time;
+//  - 4 submitted before each wait, the last one's passes timed on the GPU, which the three before it keep busy: with
+//    the edges shown and hidden, in turns. Their difference is what the edges take, as they have no pass of their own.
+void measure_view(LoadedScene &s, const SceneView &view, const std::string &name, int steps, int rounds, bool passes) {
+    using Clock = std::chrono::steady_clock;
+    const SceneTarget target(s.on.device, view.width, view.height);
+    std::vector<FrameCost> untimed, timed[2]; // the edges hidden, shown
+    uint64_t waiting = 0;                     // the frame, of those of the renderer's life, whose passes are awaited
+    FrameCost *awaited = nullptr;
+    for (std::vector<FrameCost> *v : {&untimed, &timed[0], &timed[1]})
+        v->reserve(size_t(rounds) * steps); // `awaited` points into them
+
+    // Frames `first` to `first + batch` of the path, waited for together.
+    auto draw = [&](int first, int batch, bool time_last) {
+        FrameCost cost;
+        made = Made{};
+        const auto t0 = Clock::now();
+        for (int i = 0; i < batch; ++i) {
+            if (time_last && i == batch - 1)
+                s.r.set_gpu_timing(1);
+            s.draw(view, target.view.get(), first + i);
+        }
+        const double rendered = ms_since(t0);
+        s.on.wait();
+        cost.ms = ms_since(t0);
+        s.r.set_gpu_timing(0);
+        cost.made = made;
+        cost.submit_ms = made.submit_ms / batch;
+        cost.encode_ms = (rendered - made.submit_ms) / batch;
+        cost.wait_ms = (cost.ms - rendered) / batch;
+        cost.ms /= batch;
+        cost.draws = s.r.stats().draw_calls;
+        // The passes timed in a batch come with the stats of the next.
+        if (const RenderStats &st = s.r.stats(); awaited && st.gpu_timing_frame == waiting) {
+            awaited->gpu_span_ms = st.gpu_span_ms;
+            for (uint32_t p = 0; p < st.gpu_pass_count; ++p)
+                awaited->passes.emplace_back(st.gpu_pass_names[p], st.gpu_pass_ms[p]);
+        }
+        awaited = nullptr;
+        s.on.events();
+        return cost;
+    };
+
+    s.r.set_sample_count(view.moving ? 1 : Renderer::kSampleCount);
+    for (int i = 0; i < steps; i += 8)
+        draw(i, 8, false);
+    for (int round = 0; round < rounds; ++round) {
+        for (int i = 0; i < steps; i += 8)
+            untimed.push_back(draw(i, 8, false));
+        for (const bool shown : {round % 2 == 0, round % 2 != 0}) {
+            if (!passes)
+                break;
+            s.show_edges(shown);
+            for (int i = 0; i < steps; i += 4) {
+                timed[shown].push_back(draw(i, 4, true));
+                awaited = &timed[shown].back();
+                waiting = s.on.drawn;
+            }
+        }
+        s.show_edges(true);
+        // Not counted: the first frames after a change, up to the path's start; or one, for the last passes timed.
+        const int settle = round + 1 < rounds ? 8 : 1;
+        draw(steps - settle, settle, false);
+    }
+
+    auto print = [&](const std::string &what, const char *how, const std::vector<FrameCost> &costs) {
+        print_frames(what.c_str(), how, costs);
+        std::vector<double> medians;
+        const size_t n = costs.size() / size_t(rounds);
+        for (size_t at = 0; at < costs.size(); at += n) {
+            std::vector<double> ms;
+            for (size_t i = at; i < at + n; ++i)
+                ms.push_back(costs[i].ms);
+            medians.push_back(median_of(ms));
+        }
+        print_each("each round", medians);
+    };
+    print(name, "8 submitted before each wait", untimed);
+    print_counts("cost:   a frame of ", name, s, s.count(view, target.view.get(), 0));
+    if (!passes)
+        return;
+    const char *kind = "4 submitted before each wait, passes timed";
+    print(name, kind, timed[1]);
+    print(name + ", edges hidden", kind, timed[0]);
+    std::vector<double> each[2], alone;
+    std::vector<FrameCost> pairs; // a frame with the edges less the one without at the same place of the path
+    for (int round = 0; round < rounds; ++round) {
+        std::vector<double> ms[2], less;
+        for (size_t i = size_t(round) * (steps / 4); i < size_t(round + 1) * (steps / 4); ++i) {
+            const FrameCost &with = timed[1][i], &without = timed[0][i];
+            if (with.passes.empty() || without.passes.empty())
+                continue;
+            ms[1].push_back(with.gpu_span_ms);
+            ms[0].push_back(without.gpu_span_ms);
+            less.push_back(with.gpu_span_ms - without.gpu_span_ms);
+            pairs.emplace_back().ms = less.back();
+        }
+        if (less.empty())
+            continue;
+        each[0].push_back(median_of(ms[0]));
+        each[1].push_back(median_of(ms[1]));
+        alone.push_back(median_of(less));
+    }
+    print_each("on the GPU, each round", each[1]);
+    print_each("on the GPU, edges hidden, each round", each[0]);
+    if (!pairs.empty())
+        print_spread(name.c_str(), "edges alone",
+                     pairs); // in the words of a frame's times: each is a pair's difference
+    print_each("edges alone on the GPU, each round", alone);
+}
+
+void measure_scenes(NativeDevice &dev, int frames) {
+    // At most eight rounds of the whole path, 128 frames of each kind, however many more are asked for. Fewer asked
+    // for, as a software adapter needs it: fewer rounds; under one round's frames, rounds of half the path.
+    const int steps = frames < cost_scenes::kPathSteps ? cost_scenes::kPathSteps / 2 : cost_scenes::kPathSteps;
+    const int rounds = std::clamp(frames / steps, 1, kRounds);
+    const TimedDevice timed(backend_of(dev));
+    const bool passes = timed.device != nullptr;
+    if (!passes)
+        std::printf("cost: this adapter does not time passes\n");
+    const CostScene device = passes ? CostScene{timed.device, timed.instance, nullptr, nullptr}
+                                    : CostScene{dev.device(), nullptr, &dev, nullptr};
+    {
+        const Renderer pipelines(device.device, OffscreenTarget::kFormat); // keeps those made between the loads
+        // All of it twice, one after the other: a GPU that warms up or changes its clock shows between the two.
+        for (const char *again : {"", ", later"})
+            for (int index = 0; index < cost_scenes::kScenes; ++index) {
+                const auto begun = std::chrono::steady_clock::now();
+                const cost_scenes::Scene scene = cost_scenes::make(index);
+                if (!is_wanted(scene))
+                    continue;
+                const Bytes glb = cost_scenes::glb(scene);
+                std::unique_ptr<LoadedScene> s;
+                const bool later = *again != 0;
+                for (const SceneView &view : kSceneViews) {
+                    if (view.scene != index)
+                        continue;
+                    const std::string name = name_of(scene, view);
+                    if (!s) {
+                        // From the model handed over to its first frame drawn, three times. Only the second time
+                        // round: the first load makes the pipelines too, and loading is most of what this all takes.
+                        std::vector<double> first;
+                        const SceneTarget target(device.device, view.width, view.height);
+                        for (int run = 0; run < (later ? 3 : 1); ++run) {
+                            s.reset();
+                            device.wait();
+                            s = std::make_unique<LoadedScene>(scene, device);
+                            const auto t0 = std::chrono::steady_clock::now();
+                            s->load(glb);
+                            s->draw(view, target.view.get(), 0);
+                            device.wait();
+                            first.push_back(ms_since(t0));
+                        }
+                        if (later)
+                            print_runs(name, "first frame", "first frame, each run", first);
+                    }
+                    measure_view(*s, view, name + again, steps, rounds, passes);
+                }
+                std::printf("cost: %s%s: measured in %.1f s\n", scene.name, again, ms_since(begun) / 1000);
+            }
+    }
+    device.wait();
+}
+
+// What a frame of each scene draws stays within its bounds; with the edges hidden, nothing of them is drawn. Counts
+// alone, so it holds on any adapter. `frames` above 0: the scenes are timed too.
+void test_cost_scenes(NativeDevice &dev, int frames) {
+    int run = 0;
+    for (int index = 0; index < cost_scenes::kScenes; ++index) {
+        const cost_scenes::Scene scene = cost_scenes::make(index);
+        if (!is_wanted(scene))
+            continue;
+        ++run;
+        LoadedScene s(scene, CostScene{dev.device(), nullptr, &dev, nullptr});
+        s.load(cost_scenes::glb(scene));
+        CHECK(s.loaded.triangles == scene.triangles());
+        for (const SceneView &view : kSceneViews) {
+            if (view.scene != index || view.most.draws == 0)
+                continue;
+            const std::string name = name_of(scene, view);
+            const SceneTarget target(dev.device(), view.width, view.height);
+            // The first frame, which finds what is hidden, has no edges; the second leaves that out.
+            s.show_edges(false);
+            const SceneCounts hidden = s.count(view, target.view.get(), 0);
+            CHECK(hidden.line_vertices == 0 && hidden.line_draws == 0 && hidden.chunks == 0);
+            s.show_edges(true);
+            const SceneCounts n = s.count(view, target.view.get(), 0);
+            print_counts("counted: ", name, s, n);
+            CHECK(hidden.draws < n.draws);
+            auto within = [&](const SceneCounts &counts) {
+                const std::string what = over(counts, view.most, s.loaded.feature_edges);
+                if (!what.empty())
+                    std::fprintf(stderr, "  %s: %s\n", name.c_str(), what.c_str());
+                return what.empty();
+            };
+            CHECK(within(n));
+            CHECK(n.gpu_culled == (index != 3)); // both ways of culling are measured
+            CHECK(!n.gpu_culled || n.chunks > 0);
+            CHECK(!wgpu_work::kCounted || n.line_draws > 0);
+            // The bounds are close: a draw, or a vertex for the edges drawn, more than allowed is seen.
+            SceneCounts more = n;
+            more.draws = view.most.draws + 1;
+            CHECK(!over(more, view.most, s.loaded.feature_edges).empty());
+            if (n.gpu_culled || wgpu_work::kCounted) {
+                more = n;
+                ++more.line_vertices;
+                CHECK(!over(more, view.most, s.loaded.feature_edges).empty());
+            }
+        }
+    }
+    CHECK(run > 0); // a name that no scene has measures nothing
+    if (frames > 0)
+        measure_scenes(dev, frames);
+}

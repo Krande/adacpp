@@ -248,14 +248,18 @@ inline std::vector<GlbMember> glb_members(const unsigned char *data, std::size_t
 }
 
 /** Every touching / overlapping pair of members of a viewer GLB (see glb_members). The hull of each
- *  member is taken (`options.hull` is forced on: a GLB element is a triangle soup, not a hull). */
+ *  member is taken (`options.hull` is forced on: a GLB element is a triangle soup, not a hull). Throws
+ *  std::invalid_argument naming the member for a NaN or infinite vertex. */
 inline GlbContactResult find_glb_contacts(const unsigned char *data, std::size_t size,
                                           ConvexContactOptions options = {}, const std::string &up_axis = "z") {
     GlbContactResult out;
     out.members = glb_members(data, size, up_axis);
     std::vector<MeshView> views(out.members.size());
-    for (std::size_t k = 0; k < out.members.size(); ++k)
-        views[k] = {out.members[k].vertices.data(), out.members[k].vertices.size() / 3, nullptr, 0};
+    for (std::size_t k = 0; k < out.members.size(); ++k) {
+        const GlbMember &m = out.members[k];
+        views[k] = {m.vertices.data(), m.vertices.size() / 3, nullptr, 0};
+        check_vertices(views[k], "member " + m.id + " (" + m.name + ")"); // by its id, not its index
+    }
     options.hull = true;
     out.contacts = find_convex_contacts(views, options);
     return out;

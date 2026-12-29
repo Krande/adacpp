@@ -5,7 +5,10 @@
 // keep the homogeneous division to the very end (correct for rational tensor products).
 #pragma once
 
+#include <cmath>
 #include <limits>
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include "ngeom_curves.h"
@@ -72,6 +75,130 @@ inline HPoint deboor_inplace(int p, int span, double u, const std::vector<double
 }
 
 } // namespace bspline_detail
+
+// --- What a file may give as a B-spline ---------------------------------------------------
+//
+// point(), range(), domain() and u_step() index the knots, control points and weights without a check, as
+// they run millions of times, and expand_knots() pushes as many copies as it is told to. So the numbers of
+// a file are checked here, before anything is expanded: make_bspline_curve() and make_bspline_surface()
+// return null for a B-spline the evaluator can't take, and for one that contradicts itself. A few things the
+// format forbids too have a plain meaning to the evaluator, and are read: see the list below.
+
+// Finding the parameters of a point divides by a determinant that goes with the fourth power of
+// 1 / (range of the knots) and is taken for zero below 1e-300: with a range above this no point is found, and
+// nearer to the largest number the loops that bring a parameter into the period of a closed surface don't end.
+inline constexpr double kMaxKnot = 1e75;
+// How far a knot may lie below one before it, as a part of the domain.
+inline constexpr double kMaxKnotDecrease = 1e-9;
+
+// One direction: `n` control points of `degree`, with knots[i] repeated mults[i] times.
+//
+// Refused:
+// - a degree below 1, and one the control points can't carry (degree >= n). The surface evaluator would
+//   index before the first control point. The curve evaluator takes the highest degree the points allow
+//   instead, so a curve (`lowers_degree`) may state more, up to the degree the evaluator has a stack for;
+// - knots that aren't finite, or beyond kMaxKnot;
+// - knots that decrease by more than kMaxKnotDecrease of the domain. A smaller decrease comes from rounding,
+//   and the values are kept as they are. No order makes the evaluator index elsewhere: find_span() narrows
+//   [lo, hi] with U[lo] <= u < U[hi] until they are neighbours, and stays between degree and n - 1, and
+//   deboor_inplace() takes 0 for the quotient where a denominator isn't positive. Two values that alternate
+//   keep the shape. Three or more within such a decrease can put points far off it, at any size of the
+//   decrease: that is read as it always was;
+// - fewer multiplicities than knots, or one below 0. A knot of multiplicity 0 isn't there, whatever its
+//   value, and multiplicities beyond the knots are never read;
+// - too few knots, counted with their multiplicity. The format has n + degree + 1 of them. The last is
+//   never looked at, so files without it are read: the highest index is n + p - 1 in de Boor's recursion,
+//   with p the degree in use, and `degree` for the start of a curve's range;
+// - more than twice what the format has. The evaluator never looks at the surplus, so a longer vector is
+//   read, but a multiplicity mustn't decide how much memory is reserved.
+inline bool valid_bspline_direction(long degree, size_t n, const std::vector<double> &knots,
+                                    const std::vector<long> &mults, bool lowers_degree) {
+    if (degree < 1 || n < 1)
+        return false;
+    const unsigned long long deg = (unsigned long long) degree, count = n;
+    if (deg >= count && !(lowers_degree && degree <= bspline_detail::kDeBoorMaxDeg))
+        return false;
+    if (mults.size() < knots.size())
+        return false;
+    const unsigned long long p = std::min(deg, count - 1), most = 2 * (count + deg + 1);
+    unsigned long long length = 0;
+    double start = 0, end = 0; // of the domain: the flat knots p and n
+    for (size_t i = 0; i < knots.size(); ++i) {
+        if (mults[i] < 0)
+            return false;
+        if (mults[i] == 0)
+            continue;
+        if (!(std::abs(knots[i]) <= kMaxKnot))
+            return false;
+        const unsigned long long first = length;
+        length += (unsigned long long) mults[i];
+        if (length > most) // before the sum can overflow
+            return false;
+        if (first <= p && p < length)
+            start = knots[i];
+        if (first <= count && count < length)
+            end = knots[i];
+    }
+    if (length < std::max(count + p, deg + 1))
+        return false;
+    // Against the highest knot so far, so that small decreases don't add up, and by the domain, as a surplus
+    // knot far away would make any decrease a small one. An empty domain allows none.
+    const double decrease = kMaxKnotDecrease * (end - start);
+    double highest = -kMaxKnot;
+    for (size_t i = 0; i < knots.size(); ++i) {
+        if (mults[i] == 0)
+            continue;
+        if (highest - knots[i] > decrease)
+            return false;
+        highest = std::max(highest, knots[i]);
+    }
+    return true;
+}
+
+// One weight a control point, finite and positive: a sum of them divides every point.
+inline bool valid_bspline_weights(const std::vector<double> &weights, size_t n) {
+    if (weights.size() != n)
+        return false;
+    for (const double w : weights)
+        if (!(w > 0.0) || !std::isfinite(w))
+            return false;
+    return true;
+}
+
+// STEP has six types of B-spline that leave their knots to the reader, as the type says what they are.
+enum class ImpliedKnots { Uniform, QuasiUniform, Bezier };
+
+struct KnotList {
+    std::vector<double> knots;
+    std::vector<long> mults; // one a knot
+};
+
+// The knots of one direction with `n` control points of `degree`, as ISO 10303-42 describes the types. The
+// spacing is always 1:
+// - uniform: every knot once, from -degree on, so that the domain starts at 0. It isn't clamped: the ends of
+//   the curve aren't its first and last control points;
+// - quasi-uniform: from 0 on, once inside and degree + 1 times at both ends;
+// - Bezier: as quasi-uniform, but `degree` times inside: one Bezier segment a span, which share their ends.
+// Empty when there are none: fewer than degree + 1 control points, or a number of them that doesn't make whole
+// Bezier segments. An empty list is one valid_bspline_direction() refuses. As the degree is below n, the lists
+// are never longer than 2 n.
+inline KnotList implied_knots(ImpliedKnots kind, long degree, size_t n) {
+    KnotList k;
+    if (degree < 1 || (unsigned long long) degree >= n)
+        return k;
+    const size_t d = (size_t) degree;
+    if (kind == ImpliedKnots::Bezier && (n - 1) % d != 0)
+        return k;
+    const bool uniform = kind == ImpliedKnots::Uniform;
+    const size_t count = uniform ? n + d + 1 : (kind == ImpliedKnots::Bezier ? (n - 1) / d : n - d) + 1;
+    k.knots.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+        k.knots.push_back((double) i - (uniform ? (double) d : 0.0));
+    k.mults.assign(count, kind == ImpliedKnots::Bezier ? degree : 1);
+    if (!uniform)
+        k.mults.front() = k.mults.back() = degree + 1;
+    return k;
+}
 
 struct BSplineCurve : Curve {
     int degree = 1;
@@ -148,6 +275,23 @@ struct BSplineCurve : Curve {
         return m < 1 ? 1 : m;
     }
 };
+
+// The curve a file describes, or null when its numbers don't fit together (see valid_bspline_direction).
+// `weights` is null for a curve that isn't rational. Those beyond the control points belong to none and are
+// left out, so that the writers don't put them into a file again.
+inline std::shared_ptr<BSplineCurve> make_bspline_curve(long degree, std::vector<Vec3> ctrl,
+                                                        const std::vector<double> &knots,
+                                                        const std::vector<long> &mults,
+                                                        const std::vector<double> *weights, bool closed) {
+    std::vector<double> w;
+    if (weights)
+        w.assign(weights->begin(), weights->begin() + (std::ptrdiff_t) std::min(weights->size(), ctrl.size()));
+    if (!valid_bspline_direction(degree, ctrl.size(), knots, mults, true) ||
+        (weights && !valid_bspline_weights(w, ctrl.size())))
+        return nullptr;
+    return std::make_shared<BSplineCurve>((int) degree, std::move(ctrl), knots,
+                                          std::vector<int>(mults.begin(), mults.end()), std::move(w), closed);
+}
 
 // Generic seeded-Newton UV inversion for surfaces without a closed form (B-spline, swept).
 // Seeds from (useed,vseed) when finite, else a coarse grid scan over the domain. FD Jacobian,
@@ -308,6 +452,41 @@ struct BSplineSurface : Surface {
         return (b - a) / spans;
     }
 };
+
+// The surface a file describes, or null when its numbers don't fit together (see valid_bspline_direction) or
+// a row of its control points or weights has another length than the first. grid[iu][iv]; `weights` has the
+// same shape, and is null for a surface that isn't rational.
+inline std::shared_ptr<BSplineSurface>
+make_bspline_surface(long u_degree, long v_degree, const std::vector<std::vector<Vec3>> &grid,
+                     const std::vector<double> &u_knots, const std::vector<long> &u_mults,
+                     const std::vector<double> &v_knots, const std::vector<long> &v_mults,
+                     const std::vector<std::vector<double>> *weights, bool u_closed, bool v_closed) {
+    const size_t nu = grid.size(), nv = nu ? grid[0].size() : 0;
+    if (!valid_bspline_direction(u_degree, nu, u_knots, u_mults, false) ||
+        !valid_bspline_direction(v_degree, nv, v_knots, v_mults, false) || (weights && weights->size() != nu))
+        return nullptr;
+    for (size_t iu = 0; iu < nu; ++iu) // all of them, before nu * nv is taken for their number
+        if (grid[iu].size() != nv || (weights && !valid_bspline_weights((*weights)[iu], nv)))
+            return nullptr;
+    auto s = std::make_shared<BSplineSurface>();
+    s->u_degree = (int) u_degree;
+    s->v_degree = (int) v_degree;
+    s->nu = (int) nu;
+    s->nv = (int) nv;
+    s->u_closed = u_closed;
+    s->v_closed = v_closed;
+    s->ctrl.reserve(nu * nv);
+    for (const auto &row : grid)
+        s->ctrl.insert(s->ctrl.end(), row.begin(), row.end());
+    if (weights) {
+        s->weights.reserve(nu * nv);
+        for (const auto &row : *weights)
+            s->weights.insert(s->weights.end(), row.begin(), row.end());
+    }
+    s->Uu = bspline_detail::expand_knots(u_knots, std::vector<int>(u_mults.begin(), u_mults.end()));
+    s->Uv = bspline_detail::expand_knots(v_knots, std::vector<int>(v_mults.begin(), v_mults.end()));
+    return s;
+}
 
 // One damped Gauss-Newton descent of |S(u,v)-p|^2 from a seed, clamped to the domain.
 // Port of Rust geom.rs newton_refine_bspline (30 iters, ±span/4 step clamp, 8-step backtracking

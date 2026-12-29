@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
+#include <utility>
 
 #include "glb_parse.h"
 
@@ -71,12 +73,28 @@ void Batcher::add(const tinygltf::Primitive &prim, const Mat4 &world, const tiny
             colors = read_floats(model_, it->second, 4);
     }
     const size_t nv = positions.size() / 3;
+    if (prim.material >= int(model_.materials.size()))
+        throw GlbError("material " + std::to_string(prim.material) + " is named, of " +
+                       std::to_string(model_.materials.size()));
+    // More of them than vertices do no harm; fewer would be read past their end.
+    for (const auto &[what, have] : {std::pair{"NORMAL", normals.size() / 3}, std::pair{"COLOR_0", colors.size() / 4}})
+        if (have && have < nv)
+            throw GlbError(std::string(what) + " has " + std::to_string(have) + " elements for " + std::to_string(nv) +
+                           " vertices");
     if (!draco && prim.indices >= 0) {
         indices = read_indices(model_, prim.indices);
     } else if (!draco) {
         indices.resize(nv);
         for (uint32_t i = 0; i < nv; ++i)
             indices[i] = i;
+    }
+    if (draco || prim.indices >= 0) {
+        uint32_t top = 0;
+        for (const uint32_t i : indices)
+            top = std::max(top, i);
+        if (!indices.empty() && top >= nv)
+            throw GlbError("an index (" + std::to_string(top) + ") is past the vertex count (" + std::to_string(nv) +
+                           ")");
     }
 
     // Coloured and plain lines draw differently (members vs wireframe): never in one batch.
