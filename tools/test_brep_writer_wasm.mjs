@@ -73,6 +73,29 @@ check("native solids are asked for",
       n === 10 && definitions(native) > definitions(fixture("forms.step").toString("latin1")),
       `${n} solids, ${definitions(native)} definitions`);
 
+// what is missing in the written file is told on stderr, by the names and numbers of the native module's dict
+const MARKS = {
+    drop_reasons : "[BREP-DROPPED]",
+    not_kept : "[BREP-NOT-KEPT]"
+};
+const missing = () => Object.fromEntries(Object.entries(MARKS).map(([ field, mark ]) => {
+    const line = told.find((l) => l.startsWith(mark));
+    const kinds = line ? line.slice(line.indexOf(": ") + 2).split(", ") : [];
+    return [ field, Object.fromEntries(kinds.map((k) => [k.replace(/^\d+ /, ""), parseInt(k)])) ];
+}));
+const sorted = (o) =>
+    JSON.stringify(o, (_, v) => v?.constructor === Object ? Object.fromEntries(Object.entries(v).sort()) : v);
+check("complete files have nothing missing", sorted(missing()) === sorted({drop_reasons : {}, not_kept : {}}),
+      told.join("\n"));
+for (const [name, want] of Object.entries(JSON.parse(fixture("losses.json").toString()))) {
+    told.length = 0;
+    M.FS.writeFile("/in", fixture(name));
+    const written = name.endsWith(".ifc") ? M.ifcToStep("/in", "/out", 2.0, 20.0, 0)
+                                          : M.stepToIfc("/in", "/out", "IFC4X3_ADD2", 2.0, 20.0, 0);
+    check(`${name}: 1 solid`, written === 1, `returned ${written}`);
+    check(`${name}: what is missing is told`, sorted(missing()) === sorted(want), told.join("\n"));
+}
+
 if (failures) {
     console.error(`${failures} failure(s)`);
     process.exit(1);

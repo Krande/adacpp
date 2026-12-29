@@ -91,6 +91,27 @@ struct EmitStats {
         ++reasons;
         ++drop_reasons[why];
     }
+    // Of a solid that isn't written: one reason for all of it, the most frequent, however many of its faces or
+    // operands have one, so that the solids that are left out can be counted by these.
+    EmitStats of_one_left_out() const {
+        EmitStats o = *this;
+        std::string why;
+        long most = 0;
+        for (const auto &[reason, n] : drop_reasons)
+            if (n > most || (n == most && reason < why)) {
+                why = reason;
+                most = n;
+            }
+        o.drop_reasons.clear();
+        o.reasons = 0;
+        if (most)
+            o.count(why, 1);
+        return o;
+    }
+    void count(const std::string &why, long n) {
+        reasons += n;
+        drop_reasons[why] += n;
+    }
     void add(const EmitStats &o) {
         faces_in += o.faces_in;
         faces_out += o.faces_out;

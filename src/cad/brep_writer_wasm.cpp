@@ -20,14 +20,17 @@
 
 namespace {
 
+// Both tell on stderr (Module.printErr) what is missing in the file they wrote: see report_left_out.
+
 // STEP → IFC. schema = "IFC4X3_ADD2" | "IFC4". Returns the number of solids written (>0 success,
 // 0 = nothing emitted / I/O error). deflection/angular_deg only affect face-set fallbacks.
 long step_to_ifc(const std::string &in_path, const std::string &out_path, const std::string &schema, double deflection,
                  double angular_deg, long max_solids) {
     return adacpp::guard_failure_code("stepToIfc", 0, [&] {
-        return (long) adacpp::brep_convert::write_ifc_file_impl(in_path, out_path, schema, deflection, angular_deg,
-                                                                max_solids)
-            .solids_out;
+        const adacpp::ifc_emit::FileStats fs =
+            adacpp::brep_convert::write_ifc_file_impl(in_path, out_path, schema, deflection, angular_deg, max_solids);
+        adacpp::brep_convert::report_left_out(fs);
+        return fs.solids_out;
     });
 }
 
@@ -39,6 +42,7 @@ long ifc_to_step_as(const std::string &in_path, const std::string &out_path, dou
         const adacpp::brep_convert::IfcToStepStats fs = adacpp::brep_convert::write_ifc_to_step_impl(
             in_path, out_path, deflection, angular_deg, max_solids, native_solids);
         fs.report_not_brep();
+        adacpp::brep_convert::report_left_out(fs, fs.not_kept);
         return fs.solids_out;
     });
 }

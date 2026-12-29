@@ -581,7 +581,7 @@ def test_a_definition_in_the_source(native, tmp_path):
     more = {} if native is None else {"native_solids": native}
     stats = cad.stream_step_to_step(str(source), str(out), num_threads=1, **more)
     assert (stats["solids_out"], stats["not_exact"]) == (1, {})
-    if native is not False:  # as the source has it
+    if native:
         assert stats["not_brep"] == {"EXTRUDED_AREA_SOLID": 1}
         assert out.read_text().count("=EXTRUDED_AREA_SOLID(") == 1
         return
