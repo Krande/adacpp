@@ -180,16 +180,16 @@ struct LoadedScene {
 };
 
 void print_counts(const char *before, const std::string &name, const LoadedScene &s, const SceneCounts &n) {
-    std::printf("%s%s: %u draws", before, name.c_str(), n.draws);
+    say("%s%s: %u draws", before, name.c_str(), n.draws);
     if (n.gpu_culled || wgpu_work::kCounted)
-        std::printf(", %llu line vertices for %llu of %llu edges", (unsigned long long) n.line_vertices,
-                    (unsigned long long) n.edges(s.loaded.feature_edges), (unsigned long long) s.loaded.feature_edges);
-    std::printf(", %llu of %llu line chunks (%llu far), %llu of %llu triangles, culled on the %s",
-                (unsigned long long) n.chunks, (unsigned long long) n.chunks_total, (unsigned long long) n.chunks_far,
-                (unsigned long long) n.triangles, (unsigned long long) n.triangles_total, n.gpu_culled ? "GPU" : "CPU");
+        say(", %llu line vertices for %llu of %llu edges", (unsigned long long) n.line_vertices,
+            (unsigned long long) n.edges(s.loaded.feature_edges), (unsigned long long) s.loaded.feature_edges);
+    say(", %llu of %llu line chunks (%llu far), %llu of %llu triangles, culled on the %s",
+        (unsigned long long) n.chunks, (unsigned long long) n.chunks_total, (unsigned long long) n.chunks_far,
+        (unsigned long long) n.triangles, (unsigned long long) n.triangles_total, n.gpu_culled ? "GPU" : "CPU");
     if (wgpu_work::kCounted)
-        std::printf(", %.1f MiB in buffers and textures", double(wgpu_work::live_bytes - s.before) / 1048576.0);
-    std::printf("\n");
+        say(", %.1f MiB in buffers and textures", double(wgpu_work::live_bytes - s.before) / 1048576.0);
+    say("\n");
 }
 
 // What of a frame is over its bounds, in words; empty: nothing.
@@ -215,19 +215,18 @@ double median_of(std::vector<double> v) {
 }
 
 void print_each(const char *what, const std::vector<double> &values) {
-    std::printf("cost:   %s:", what);
+    say("cost:   %s:", what);
     for (const double v : values)
-        std::printf(" %.3f", v);
-    std::printf("\n");
+        say(" %.3f", v);
+    say("\n");
 }
 
 // Times that are few and each stand for much: in the words a start's times are printed with.
 void print_runs(const std::string &name, const char *kind, const char *each, const std::vector<double> &ms) {
     if (ms.empty())
         return;
-    std::printf("cost: %s, %s: %d runs, median %.3f, lowest %.3f, highest %.3f ms\n", name.c_str(), kind,
-                int(ms.size()), median_of(ms), *std::min_element(ms.begin(), ms.end()),
-                *std::max_element(ms.begin(), ms.end()));
+    say("cost: %s, %s: %d runs, median %.3f, lowest %.3f, highest %.3f ms\n", name.c_str(), kind, int(ms.size()),
+        median_of(ms), *std::min_element(ms.begin(), ms.end()), *std::max_element(ms.begin(), ms.end()));
     print_each(each, ms);
 }
 
@@ -246,13 +245,57 @@ constexpr std::array<SceneRuns, cost_scenes::kScenes> kSceneRuns{{
     {4, 16, 1}, // small parts far away
 }};
 
+// The times of the scenes in short, printed before all others: a report that holds only so much has every scene then.
+// A row for each number, in the words of a frame's times, and with short names: what compares two builds pairs the
+// rows by their names. The most telling come first: whole frames, then how long a model takes to show, then the edges'
+// share. Over both times round.
+struct Summary {
+    struct View {
+        std::string scene;
+        const char *state = "";
+        std::vector<FrameCost> whole, edges;
+    };
+    struct Load {
+        std::string scene;
+        std::vector<FrameCost> loading, first_frame; // the second includes the first, which does not wait for the GPU
+    };
+    std::array<View, std::size(kSceneViews)> views;
+    std::array<Load, cost_scenes::kScenes> loads;
+
+    void print() const {
+        auto row = [](const std::string &scene, const std::string &what, const std::vector<FrameCost> &costs) {
+            if (!costs.empty())
+                print_times(scene.c_str(), what.c_str(), costs);
+        };
+        for (const View &v : views)
+            row(v.scene, v.state, v.whole);
+        for (const Load &l : loads) {
+            row(l.scene, "first frame", l.first_frame);
+            row(l.scene, "loading", l.loading);
+        }
+        for (const View &v : views)
+            row(v.scene, std::string(v.state) + ", edges", v.edges);
+    }
+};
+
+// The first word of a scene's name.
+std::string short_name(const cost_scenes::Scene &scene) {
+    const std::string name = scene.name;
+    return name.substr(0, name.find(' '));
+}
+
+void append(std::vector<FrameCost> &to, const std::vector<FrameCost> &more) {
+    to.insert(to.end(), more.begin(), more.end());
+}
+
 // One view, in rounds, each of which runs the first `steps` of the camera's path through once for every kind of
 // measurement, so that all kinds, and the edges shown and hidden, meet the same positions and the same state of the
 // GPU:
 //  - 8 frames submitted before each wait: a frame's share of the time;
 //  - 4 submitted before each wait, the last one's passes timed on the GPU, which the three before it keep busy: with
 //    the edges shown and hidden, in turns. Their difference is what the edges take, as they have no pass of their own.
-void measure_view(LoadedScene &s, const SceneView &view, const std::string &name, int steps, int rounds, bool passes) {
+void measure_view(LoadedScene &s, const SceneView &view, const std::string &name, int steps, int rounds, bool passes,
+                  Summary::View &sum) {
     using Clock = std::chrono::steady_clock;
     const SceneTarget target(s.on.device, view.width, view.height);
     std::vector<FrameCost> untimed, timed[2]; // the edges hidden, shown
@@ -328,6 +371,7 @@ void measure_view(LoadedScene &s, const SceneView &view, const std::string &name
     };
     print(name, "8 submitted before each wait", untimed);
     print_counts("cost:   a frame of ", name, s, s.count(view, target.view.get(), 0));
+    append(sum.whole, passes ? timed[1] : untimed);
     if (!passes)
         return;
     const char *kind = "4 submitted before each wait, passes timed";
@@ -352,6 +396,7 @@ void measure_view(LoadedScene &s, const SceneView &view, const std::string &name
         each[1].push_back(median_of(ms[1]));
         alone.push_back(median_of(less));
     }
+    append(sum.edges, pairs);
     print_each("on the GPU, each round", each[1]);
     print_each("on the GPU, edges hidden, each round", each[0]);
     if (!pairs.empty())
@@ -361,10 +406,12 @@ void measure_view(LoadedScene &s, const SceneView &view, const std::string &name
 }
 
 void measure_scenes(NativeDevice &dev, int frames) {
+    held_lines.holding = true;
+    Summary summary;
     const TimedDevice timed(backend_of(dev));
     const bool passes = timed.device != nullptr;
     if (!passes)
-        std::printf("cost: this adapter does not time passes\n");
+        say("cost: this adapter does not time passes\n");
     const CostScene device = passes ? CostScene{timed.device, timed.instance, nullptr, nullptr}
                                     : CostScene{dev.device(), nullptr, &dev, nullptr};
     {
@@ -377,6 +424,8 @@ void measure_scenes(NativeDevice &dev, int frames) {
                 const cost_scenes::Scene scene = cost_scenes::make(index);
                 if (!is_wanted(scene))
                     continue;
+                // Says how far it got if it is killed. To stderr, and without a number: it is not one of the rows.
+                std::fprintf(stderr, "progress: measuring %s%s\n", scene.name, again);
                 const Bytes glb = cost_scenes::glb(scene);
                 std::unique_ptr<LoadedScene> s;
                 const bool later = *again != 0;
@@ -385,7 +434,8 @@ void measure_scenes(NativeDevice &dev, int frames) {
                 const SceneRuns &runs = kSceneRuns[size_t(index)];
                 const int steps = frames < 16 ? 8 : runs.frames;
                 const int rounds = std::clamp(frames / steps, 1, runs.rounds);
-                for (const SceneView &view : kSceneViews) {
+                for (size_t at = 0; at < kSceneViews.size(); ++at) {
+                    const SceneView &view = kSceneViews[at];
                     if (view.scene != index)
                         continue;
                     const std::string name = name_of(scene, view);
@@ -400,20 +450,32 @@ void measure_scenes(NativeDevice &dev, int frames) {
                             s = std::make_unique<LoadedScene>(scene, device);
                             const auto t0 = std::chrono::steady_clock::now();
                             s->load(glb);
+                            const double loaded = ms_since(t0);
                             s->draw(view, target.view.get(), 0);
                             device.wait();
-                            if (counts)
-                                first[index].push_back(ms_since(t0));
+                            if (!counts)
+                                continue;
+                            first[index].push_back(ms_since(t0));
+                            Summary::Load &load = summary.loads[size_t(index)];
+                            load.scene = short_name(scene);
+                            load.first_frame.emplace_back().ms = first[index].back();
+                            load.loading.emplace_back().ms = loaded;
                         }
                         if (later)
                             print_runs(name, "first frame", "first frame, each run", first[index]);
                     }
-                    measure_view(*s, view, name + again, steps, rounds, passes);
+                    Summary::View &sum = summary.views[at];
+                    sum.scene = short_name(scene) + (view.height == 1080 ? "" : " " + std::to_string(view.height));
+                    sum.state = view.moving ? "moving" : "at rest";
+                    measure_view(*s, view, name + again, steps, rounds, passes, sum);
                 }
-                std::printf("cost: %s%s: measured in %.1f s\n", scene.name, again, ms_since(begun) / 1000);
+                say("cost: %s%s: measured in %.1f s\n", scene.name, again, ms_since(begun) / 1000);
             }
     }
     device.wait();
+    held_lines.holding = false;
+    summary.print();
+    held_lines.release();
 }
 
 // What a frame of each scene draws stays within its bounds; with the edges hidden, nothing of them is drawn. Counts
