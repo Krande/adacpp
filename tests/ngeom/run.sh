@@ -57,6 +57,11 @@ g++ -std=c++20 -O1 -g -Wall -pthread -fsanitize=address,undefined -fno-sanitize-
     -I src/cadit/step tests/ngeom/test_bspline_files.cpp $TESS_LINK "$obj"/*.o -o "$obj/test_bspline_files"
 "$obj/test_bspline_files"
 
+# What the readers' per-solid caches cost to clear, counted in buckets.
+g++ -std=c++20 -O1 -g -Wall -pthread -fsanitize=address,undefined -fno-sanitize-recover=undefined $INC \
+    -I src/cadit/step tests/step/test_reader_caches.cpp -o "$obj/test_reader_caches"
+"$obj/test_reader_caches"
+
 # prismatic extrusion: the section builder links the tessellator (it triangulates caps through
 # libtess2); the expander it tests is header-only.
 g++ -std=c++20 -O2 -Wall -pthread $INC tests/ngeom/test_extrude.cpp src/geom/neutral/ngeom_extrude.cpp \
