@@ -1,11 +1,17 @@
 // Standalone test for the NGEOM libtess2 tessellator (no OCC). Compiles against the
 // vendored libtess2 C sources directly (compile the .c with gcc — C — then link with g++).
 // See tests/ngeom/run.sh for the exact build commands.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "ngeom_bspline.h"
+#include "ngeom_sweep.h"
 #include "ngeom_tessellate.h"
 
 using namespace adacpp::ngeom;
@@ -508,6 +514,186 @@ static void test_polygon_cdt() {
     CHECK(!bow.ok && !bow.error.empty(), "cdt: self-intersecting fails with a message");
 }
 
+// ---- swept and revolved solids: closed, outward and with a wall round every hole -------------
+
+using Ring = std::vector<Vec3>;
+
+static Ring rect_ring(double cx, double cy, double w, double h, bool ccw = true) {
+    Ring r = {{cx - w / 2, cy - h / 2, 0},
+              {cx + w / 2, cy - h / 2, 0},
+              {cx + w / 2, cy + h / 2, 0},
+              {cx - w / 2, cy + h / 2, 0}};
+    if (!ccw)
+        std::reverse(r.begin(), r.end());
+    return r;
+}
+
+static double ring_area_abs(const Ring &r) {
+    double a = 0;
+    for (size_t i = 0; i < r.size(); ++i) {
+        const Vec3 &p = r[i], &q = r[(i + 1) % r.size()];
+        a += p.x * q.y - q.x * p.y;
+    }
+    return std::abs(a) * 0.5;
+}
+
+// A profile face of the rings as they are given: nothing puts the outline first or turns a hole.
+static std::shared_ptr<FaceSurfaceN> raw_profile(const std::vector<Ring> &rings) {
+    auto f = std::make_shared<FaceSurfaceN>();
+    f->surface = std::make_shared<PlaneSurface>(Frame{});
+    f->same_sense = true;
+    for (const Ring &r : rings)
+        f->bounds.push_back({poly(r), true});
+    return f;
+}
+
+struct SolidCheck {
+    double volume = 0; // signed: negative when the triangles face inward
+    size_t open = 0;   // edges whose two directions are not used equally often
+};
+
+// Volume about the first vertex, and the edges matched by POSITION (vertices within `tol` are one).
+static SolidCheck check_mesh(const TessMesh &m, double tol = 1e-4) {
+    SolidCheck out;
+    auto V = [&](uint32_t k) { return Vec3{m.positions[k * 3], m.positions[k * 3 + 1], m.positions[k * 3 + 2]}; };
+    std::vector<Vec3> pts;
+    std::vector<size_t> id(m.positions.size() / 3);
+    for (size_t k = 0; k < id.size(); ++k) {
+        const Vec3 p = V((uint32_t) k);
+        size_t j = 0;
+        while (j < pts.size() && (pts[j] - p).norm() > tol)
+            ++j;
+        if (j == pts.size())
+            pts.push_back(p);
+        id[k] = j;
+    }
+    std::map<std::pair<size_t, size_t>, int> edges; // +1 one way, -1 the other
+    for (size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+        const uint32_t *t = &m.indices[i];
+        const Vec3 o = pts[0], a = V(t[0]) - o, b = V(t[1]) - o, c = V(t[2]) - o;
+        out.volume += a.dot(b.cross(c)) / 6.0;
+        for (int e = 0; e < 3; ++e) {
+            const size_t u = id[t[e]], v = id[t[(e + 1) % 3]];
+            if (u != v)
+                edges[{std::min(u, v), std::max(u, v)}] += u < v ? 1 : -1;
+        }
+    }
+    for (const auto &kv : edges)
+        out.open += std::abs(kv.second);
+    return out;
+}
+
+static TessMesh mesh_sweep(const std::shared_ptr<SweepN> &sw) {
+    NgeomDoc doc;
+    NgeomRoot root;
+    root.id = "s";
+    root.sweep = sw;
+    doc.roots.push_back(root);
+    return tessellate_doc(doc, TessParams{});
+}
+
+static TessMesh mesh_revolve(const std::vector<Ring> &rings, double angle, double deflection = 0.001) {
+    NgeomDoc doc;
+    NgeomRoot root;
+    root.id = "r";
+    root.revolve = std::make_shared<RevolveN>();
+    root.revolve->profile = raw_profile(rings);
+    root.revolve->axis_dir = {0, 1, 0};
+    root.revolve->angle = angle;
+    doc.roots.push_back(root);
+    TessParams tp;
+    tp.deflection = deflection;
+    return tessellate_doc(doc, tp);
+}
+
+// The rings swept `len` along z from `at`. A left-handed station frame (dir_x x dir_y against the
+// path) turns the solid inside out just as a clockwise outline does.
+static std::shared_ptr<SweepN> straight_sweep(const std::vector<Ring> &rings, double len, bool left_handed = false,
+                                              Vec3 at = {0, 0, 0}) {
+    auto sw = std::make_shared<SweepN>();
+    sw->profile = raw_profile(rings);
+    sw->origin = {at, at + Vec3{0, 0, len}};
+    sw->dir_x = {{1, 0, 0}, {1, 0, 0}};
+    const Vec3 y{0, left_handed ? -1.0 : 1.0, 0};
+    sw->dir_y = {y, y};
+    return sw;
+}
+
+static void expect_solid(const TessMesh &m, double volume, double rel, const std::string &what) {
+    const SolidCheck c = check_mesh(m);
+    if (!close(c.volume, volume, rel * volume) || c.open != 0) {
+        std::printf("FAIL: %s: volume %.4f (expected %.4f), %zu open edges\n", what.c_str(), c.volume, volume, c.open);
+        ++g_fail;
+    }
+}
+
+static void test_swept_annulus_has_an_inner_wall() {
+    const double ro = 0.5, ri = 0.2;
+    const TessMesh m = mesh_sweep(make_swept_disk({{0, 0, 0}, {0, 0, 1}}, ro, ri));
+    expect_solid(m, ring_area_abs(sweep_circle_poly(ro)) - ring_area_abs(sweep_circle_poly(ri)), 1e-5, "swept annulus");
+    // the wall round the hole is there and its triangles face the axis, the outer ones face away
+    double inner = 0, outer = 0;
+    bool facing = true;
+    for (size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+        auto V = [&](uint32_t k) { return Vec3{m.positions[k * 3], m.positions[k * 3 + 1], m.positions[k * 3 + 2]}; };
+        const Vec3 a = V(m.indices[i]), b = V(m.indices[i + 1]), c = V(m.indices[i + 2]);
+        const Vec3 n = (b - a).cross(c - a);
+        if (std::abs(n.z) > 1e-6 * n.norm())
+            continue; // an end cap
+        const bool hole = std::hypot(a.x, a.y) < 0.5 * (ro + ri);
+        (hole ? inner : outer) += 0.5 * n.norm();
+        facing = facing && (n.x * a.x + n.y * a.y > 0.0) != hole;
+    }
+    CHECK(close(inner, TWO_PI * ri, 0.02 * TWO_PI * ri), "swept annulus: inner wall area ~ 2*pi*ri*l");
+    CHECK(close(outer, TWO_PI * ro, 0.02 * TWO_PI * ro), "swept annulus: outer wall area ~ 2*pi*ro*l");
+    CHECK(facing, "swept annulus: the inner wall faces the axis, the outer one away from it");
+}
+
+static void test_swept_annulus_on_a_bent_path() {
+    std::vector<Vec3> path = {{1, 0, 0}};
+    for (int k = 0; k <= 8; ++k)
+        path.push_back({2 - std::cos(PI / 16 * k), 0, 3 + std::sin(PI / 16 * k)});
+    path.push_back({5, 0, 4});
+    const double full = check_mesh(mesh_sweep(make_swept_disk(path, 0.1, 0.0))).volume;
+    const double bore = check_mesh(mesh_sweep(make_swept_disk(path, 0.06, 0.0))).volume;
+    expect_solid(mesh_sweep(make_swept_disk(path, 0.1, 0.06)), full - bore, 1e-4, "annulus swept along a bend");
+}
+
+// Either direction of the outline, of each hole and of the station frames, the outline first or last.
+static void test_hollow_sections_whichever_way_the_loops_run() {
+    const double R = 1.5;
+    for (int bits = 0; bits < 32; ++bits) {
+        const bool first = bits & 8, left = bits & 16;
+        const std::vector<Ring> one = {rect_ring(R, 0, 1, 1, bits & 1), rect_ring(R, 0, 0.5, 0.5, bits & 2)};
+        std::vector<Ring> two = {rect_ring(R, 0, 1, 1, bits & 1), rect_ring(R - 0.25, 0, 0.2, 0.6, bits & 2),
+                                 rect_ring(R + 0.2, 0.1, 0.3, 0.4, bits & 4)};
+        if (first)
+            std::rotate(two.begin(), two.begin() + 1, two.end()); // a hole stands first
+        const std::string tag = " (directions " + std::to_string(bits) + ")";
+        if (!(bits & 12))
+            expect_solid(mesh_sweep(straight_sweep(one, 1.0, left)), 0.75, 1e-5, "swept square with a hole" + tag);
+        expect_solid(mesh_sweep(straight_sweep(two, 1.0, left)), 1.0 - 0.12 - 0.12, 1e-5, "swept, two holes" + tag);
+        if (left)
+            continue;
+        const double two_moment = R - 0.12 * (R - 0.25) - 0.12 * (R + 0.2); // area times centroid radius
+        for (double ang : {PI, 2 * PI}) {
+            const std::string turn = ang > 4 ? ", full turn" : ", half turn";
+            if (!(bits & 12))
+                expect_solid(mesh_revolve(one, ang), 0.75 * R * ang, 5e-3, "revolved square with a hole" + turn + tag);
+            expect_solid(mesh_revolve(two, ang), two_moment * ang, 5e-3, "revolved, two holes" + turn + tag);
+        }
+    }
+}
+
+static void test_sweep_is_turned_outward() {
+    for (bool ccw : {true, false})
+        for (bool left : {true, false}) {
+            const std::vector<Ring> sq = {rect_ring(0, 0, 1, 1, ccw)};
+            expect_solid(mesh_sweep(straight_sweep(sq, 1.0, left)), 1.0, 1e-6,
+                         ccw ? "swept square, ccw" : "swept square, cw");
+        }
+}
+
 int main() {
     test_polygon_cdt();
     test_closed_bspline_edge_reversal_and_tube();
@@ -521,6 +707,10 @@ int main() {
     test_cone_apex_single_loop();
     test_bspline_edge_samples_natural_domain();
     test_doc_grouping();
+    test_swept_annulus_has_an_inner_wall();
+    test_swept_annulus_on_a_bent_path();
+    test_hollow_sections_whichever_way_the_loops_run();
+    test_sweep_is_turned_outward();
     if (g_fail == 0)
         std::printf("ngeom tessellate: ALL PASS\n");
     else

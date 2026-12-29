@@ -1,6 +1,182 @@
 # CHANGELOG
 
 
+## v0.63.1 (2026-12-28)
+
+### Bug Fixes
+
+- **clash**: Refuse malformed input instead of crashing or measuring it
+  ([#161](https://github.com/Krande/adacpp/pull/161),
+  [`92d2735`](https://github.com/Krande/adacpp/commit/92d2735de569d75da2b4e6fde22b9b5b8c046afa))
+
+- **mesh**: Keep small details far from the origin in OBJ files
+  ([#156](https://github.com/Krande/adacpp/pull/156),
+  [`4c8a786`](https://github.com/Krande/adacpp/commit/4c8a78684d28c38546f0a77cf4b1ea1c39593637))
+
+- **render**: Keep section caps working with one sample a pixel
+  ([#137](https://github.com/Krande/adacpp/pull/137),
+  [`beb7762`](https://github.com/Krande/adacpp/commit/beb7762ac6c95e426913279a20e29bb26b7c5a9b))
+
+- **render**: Refuse damaged GLBs instead of reading or writing outside memory
+  ([#160](https://github.com/Krande/adacpp/pull/160),
+  [`eca46a6`](https://github.com/Krande/adacpp/commit/eca46a63a739dcab75e5533e6355b7a58a86eafc))
+
+- **step**: Keep products, names and colours, and write readable solids from IFC
+  ([#164](https://github.com/Krande/adacpp/pull/164),
+  [`1eb7167`](https://github.com/Krande/adacpp/commit/1eb7167456b6e59da0ed269787479018e4118cb7))
+
+- **step,ifc**: Refuse damaged B-splines instead of crashing, and read IFC surface weights
+  ([#159](https://github.com/Krande/adacpp/pull/159),
+  [`787fc9a`](https://github.com/Krande/adacpp/commit/787fc9ae035fee1b062a66435a2f150538981d4c))
+
+### Chores
+
+- **render**: Add pages that explain a recorded frame, call by call
+  ([#163](https://github.com/Krande/adacpp/pull/163),
+  [`e05e678`](https://github.com/Krande/adacpp/commit/e05e678aeb1c9827fb2c5bff17e0d7755a15ca8b))
+
+- **render**: Time and count scenes whose cost lies in the edges
+  ([#165](https://github.com/Krande/adacpp/pull/165),
+  [`1c00187`](https://github.com/Krande/adacpp/commit/1c0018770209f0f01402a5f6e06945e2463e51fe))
+
+
+## v0.63.0 (2026-12-27)
+
+### Bug Fixes
+
+- **cad**: Declare the length unit of files that are not in an SI unit
+  ([#126](https://github.com/Krande/adacpp/pull/126),
+  [`b1a3774`](https://github.com/Krande/adacpp/commit/b1a3774efed49a0765b6a5f8e5c9a2ee088659c5))
+
+- **cad**: Keep converted arrays alive in the mesh functions
+  ([#143](https://github.com/Krande/adacpp/pull/143),
+  [`8630037`](https://github.com/Krande/adacpp/commit/863003703272d53579225e2070e08b97a193f5a6))
+
+- **cad**: Probe the faces of very small cells on the right side
+  ([#157](https://github.com/Krande/adacpp/pull/157),
+  [`9f476a5`](https://github.com/Krande/adacpp/commit/9f476a5741b1cbeb2a9c6146195cee3dba82e165))
+
+- **cad**: Raise an error for an empty shape instead of ending the process
+  ([#145](https://github.com/Krande/adacpp/pull/145),
+  [`3954127`](https://github.com/Krande/adacpp/commit/3954127b8f080875d93680e298e4df16ade666f3))
+
+- **cad**: Read and write any character in the names of STEP and IFC files
+  ([#134](https://github.com/Krande/adacpp/pull/134),
+  [`1c68d7f`](https://github.com/Krande/adacpp/commit/1c68d7fe3259f9e96af822604055377a336ffa5f))
+
+- **cad**: Refuse malformed edge records, formats and placements
+  ([#148](https://github.com/Krande/adacpp/pull/148),
+  [`f495d6f`](https://github.com/Krande/adacpp/commit/f495d6f4022aa2cfc63b2576bf94a81434f266eb))
+
+- **cad**: Write full turns, many-sided sections and every boolean operand to STEP and IFC
+  ([#135](https://github.com/Krande/adacpp/pull/135),
+  [`2291675`](https://github.com/Krande/adacpp/commit/22916757b8a5066e750daf7025580edd090bae8a))
+
+- **conda**: Build against occt 8.0.2 and the rocksdb ifcopenshell was built with
+  ([#158](https://github.com/Krande/adacpp/pull/158),
+  [`200fa18`](https://github.com/Krande/adacpp/commit/200fa18b7748df19fab7c44c590e088ebfae7072))
+
+- **fea**: Refuse bad arguments and damaged headers
+  ([#142](https://github.com/Krande/adacpp/pull/142),
+  [`d2f2397`](https://github.com/Krande/adacpp/commit/d2f23973858baf3cf55bcc8f6e7a1ba7a987928a))
+
+- **geom2d**: Offset touching polygons inwards as one region and refuse points that are not finite
+  ([#133](https://github.com/Krande/adacpp/pull/133),
+  [`f55ba14`](https://github.com/Krande/adacpp/commit/f55ba14050b6df1468a2f2017d6e0c3abc5a0334))
+
+- **ifc**: Give every placement of a solid its own GlobalId
+  ([#136](https://github.com/Krande/adacpp/pull/136),
+  [`16fa0f7`](https://github.com/Krande/adacpp/commit/16fa0f74a66b925e2ec6faa8766ace9403053638))
+
+- **ifc**: Give flat faces their own plane when they are read
+  ([#154](https://github.com/Krande/adacpp/pull/154),
+  [`07c3270`](https://github.com/Krande/adacpp/commit/07c327053b171decbb3a3bcf8fd19c46c86b71bc))
+
+- **ifc**: Keep the scale and the mirror of a placement when writing IFC
+  ([#131](https://github.com/Krande/adacpp/pull/131),
+  [`1bf5c5e`](https://github.com/Krande/adacpp/commit/1bf5c5e0c31e83fa8ae87e4714d6591d3545d398))
+
+- **ifc**: Place mapped shapes and swept solids where the file says
+  ([#155](https://github.com/Krande/adacpp/pull/155),
+  [`f587ca7`](https://github.com/Krande/adacpp/commit/f587ca74bb72ee69a1b871143fd4c1e2e3108ee1))
+
+- **ifc**: Read scaled and mirrored bodies and mapped openings
+  ([#144](https://github.com/Krande/adacpp/pull/144),
+  [`d4e27e3`](https://github.com/Krande/adacpp/commit/d4e27e35642530e4e835a45e4fb82edfa73398e5))
+
+- **ifc**: Report products that are read only in part, and leave them out of STEP
+  ([#128](https://github.com/Krande/adacpp/pull/128),
+  [`4d8484b`](https://github.com/Krande/adacpp/commit/4d8484b36f1a312bafbeec7d4b5a2173095984aa))
+
+- **ngeom**: Check counts, lengths and references when reading a buffer
+  ([#149](https://github.com/Krande/adacpp/pull/149),
+  [`89587d8`](https://github.com/Krande/adacpp/commit/89587d872b2a61f2d276cfe85b21be24218f0362))
+
+- **render**: Draw scenes beyond 2000 units with a given camera, and take an empty box
+  ([#146](https://github.com/Krande/adacpp/pull/146),
+  [`66175e0`](https://github.com/Krande/adacpp/commit/66175e007eb3d5cb699a286af6ba512f593659a6))
+
+- **render**: Run the calls on one offscreen renderer one after another
+  ([#152](https://github.com/Krande/adacpp/pull/152),
+  [`bdbe09e`](https://github.com/Krande/adacpp/commit/bdbe09ee0bba46c0c9487e890a8e5044e5bd85bb))
+
+- **step**: Cut out the cavities of solids instead of adding them
+  ([#150](https://github.com/Krande/adacpp/pull/150),
+  [`4aec441`](https://github.com/Krande/adacpp/commit/4aec441554645c5cbad1b29a3a2d5eb8f117a6c3))
+
+- **step**: Keep holes, mirrors and extrusion directions when writing STEP
+  ([#127](https://github.com/Krande/adacpp/pull/127),
+  [`6bd7221`](https://github.com/Krande/adacpp/commit/6bd72211b2bf16ce47ac4bb2297bb2ec452a3fb1))
+
+- **step**: Refuse deeply nested lists instead of overflowing the stack
+  ([#129](https://github.com/Krande/adacpp/pull/129),
+  [`e43d268`](https://github.com/Krande/adacpp/commit/e43d2684164a9048eb38074afc1aa62dc604a183))
+
+- **step**: Write names outside ASCII as valid strings in the OCCT writers
+  ([#139](https://github.com/Krande/adacpp/pull/139),
+  [`c55ec4a`](https://github.com/Krande/adacpp/commit/c55ec4a457489b671cda54651f7ed2b364198733))
+
+- **step**: Write shared edges once so that solids open as solids
+  ([#141](https://github.com/Krande/adacpp/pull/141),
+  [`d728c91`](https://github.com/Krande/adacpp/commit/d728c915cfb6d2b317fb7144d3ecd970d140dd13))
+
+- **tess**: Give swept and revolved solids with holes their inner walls
+  ([#132](https://github.com/Krande/adacpp/pull/132),
+  [`2f4d7e1`](https://github.com/Krande/adacpp/commit/2f4d7e1f00d0a9b726312d6b4f316301c839eeec))
+
+- **tess**: Weld meshes with shared vertices by the triangles that use each vertex
+  ([#130](https://github.com/Krande/adacpp/pull/130),
+  [`98f3a8e`](https://github.com/Krande/adacpp/commit/98f3a8ea88f88fa552217be227509e100c588fbf))
+
+### Chores
+
+- **render**: Alternate the frames with and without edges in the cost test
+  ([#140](https://github.com/Krande/adacpp/pull/140),
+  [`c3c784a`](https://github.com/Krande/adacpp/commit/c3c784a205454ecc436597c193f875f2d3384a4e))
+
+- **render**: Choose the adapter and measure frame times in the render scene test
+  ([#124](https://github.com/Krande/adacpp/pull/124),
+  [`deedde0`](https://github.com/Krande/adacpp/commit/deedde05235a160c653ddba8c11675a669408949))
+
+- **render**: Time a start and a second, later measurement in the render scene test
+  ([#125](https://github.com/Krande/adacpp/pull/125),
+  [`f7b60b1`](https://github.com/Krande/adacpp/commit/f7b60b16c8d14649a70762ba11ff5cc48b3439e2))
+
+### Features
+
+- **cad**: Let read_step_shapes list each solid once
+  ([#147](https://github.com/Krande/adacpp/pull/147),
+  [`ff47492`](https://github.com/Krande/adacpp/commit/ff474928524306eaedff808cc048119fc8503c8d))
+
+- **render**: A presentation mode with an ocean and painted steel, off by default
+  ([#122](https://github.com/Krande/adacpp/pull/122),
+  [`c77fd8f`](https://github.com/Krande/adacpp/commit/c77fd8f9f3d068e2ad687645e8787b8442c0d735))
+
+- **step**: Write swept solids of any section, with a reason for every skipped solid
+  ([#123](https://github.com/Krande/adacpp/pull/123),
+  [`88f37e8`](https://github.com/Krande/adacpp/commit/88f37e87aacd805f16b0c51cdfa23e2e9b0e7ea3))
+
+
 ## v0.62.0 (2026-12-21)
 
 ### Features

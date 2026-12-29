@@ -35,7 +35,7 @@ inline constexpr int kMaxListDepth = 64;
 enum class Kind {
     Int,     // integer literal           -> i
     Real,    // real literal              -> r
-    Str,     // 'quoted' (raw inner, '' not unescaped) -> s
+    Str,     // 'quoted' (raw inner: spf_text.h reads it) -> s
     Keyword, // bare non-numeric token (type names, etc.) -> s
     Enum,    // .NAME. (dots stripped)    -> s
     Ref,     // #123                      -> i (the id)
@@ -370,22 +370,6 @@ template <class F> inline void scan_instances(std::string_view buf, F &&cb) {
         if (parse_statement(stmt, inst))
             cb(inst);
     }
-}
-
-// Unescape a Part-21 string value (the raw inner of a Kind::Str): collapse '' -> ' . Other
-// Part-21 escapes (\X2\..\X0\ unicode etc.) are left as-is for now (geometry needs only names).
-inline std::string unescape(std::string_view raw) {
-    std::string out;
-    out.reserve(raw.size());
-    for (size_t i = 0; i < raw.size(); ++i) {
-        if (raw[i] == '\'' && i + 1 < raw.size() && raw[i + 1] == '\'') {
-            out.push_back('\'');
-            ++i;
-        } else {
-            out.push_back(raw[i]);
-        }
-    }
-    return out;
 }
 
 } // namespace adacpp::step

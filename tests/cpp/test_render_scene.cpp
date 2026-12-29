@@ -11,7 +11,9 @@
 //                             backend than the one asked for
 //   ADACPP_TEST_COST_FRAMES   a number, 2000 say: test_cost also times that many frames in each state, and prints how
 //                             they spread and what the slow ones did; and how long a start takes
-//                             (Linux and Windows)
+//                             (Linux and Windows). Then test_cost_scenes times the scenes of render_cost_scenes.h,
+//                             and a summary of these is printed before all the other times
+//   ADACPP_TEST_ONLY_SCENES   all, or a part of a name (hidden, say): only run test_cost_scenes, with those scenes
 //   ADACPP_TEST_ONLY_STARTS   1: only time starts, as the long measurement does, after a check that processes are
 //                             started, read and ended as they should be. That check needs no adapter; without one the
 //                             rest is skipped and, unless ADACPP_TEST_REQUIRE_GPU is set, nothing has failed
@@ -24,6 +26,7 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -45,7 +48,9 @@
 #include "glb_effects.h"
 #include "glb_scene.h"
 #include "native_device.h"
+#include "render_cost_scenes.h"
 #include "renderer.h"
+#include "wgpu_work.h"
 
 #ifdef __linux__
 #include <dlfcn.h> // the calls counted by the long measurement of a frame
@@ -78,10 +83,50 @@ namespace {
 
 int failures = 0, checks = 0;
 
+// The lines of the long measurement. Those said while they are held come out after the summary of the scenes
+// (render_cost_timing.h), so that what shows only the beginning of an output shows that. A failed check and an
+// exception release them; a program that is killed takes them with it.
+struct HeldLines {
+    bool holding = false;
+    std::string text;
+
+    void release() {
+        holding = false;
+        std::fputs(text.c_str(), stdout);
+        text.clear();
+    }
+} held_lines;
+
+// printf, but for the holding.
+#ifdef __GNUC__
+[[gnu::format(printf, 1, 2)]]
+#endif
+void say(const char *format, ...) {
+    va_list values;
+    va_start(values, format);
+    if (held_lines.holding) {
+        va_list again;
+        va_copy(again, values);
+        const int length = std::vsnprintf(nullptr, 0, format, again);
+        va_end(again);
+        if (length > 0) {
+            std::string &text = held_lines.text;
+            const size_t before = text.size();
+            text.resize(before + size_t(length) + 1); // and the 0 at the end
+            std::vsnprintf(&text[before], size_t(length) + 1, format, values);
+            text.pop_back();
+        }
+    } else {
+        std::vprintf(format, values);
+    }
+    va_end(values);
+}
+
 void check(bool ok, const char *what, int line) {
     ++checks;
     if (!ok) {
         ++failures;
+        held_lines.release();
         std::fprintf(stderr, "FAILED line %d: %s\n", line, what);
     }
 }
@@ -768,6 +813,38 @@ void test_draco(NativeDevice &dev) {
 
 Mat4 scaled(float sx, float sy, float tx = 0, float ty = 0, float tz = 0) {
     return {sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, 1, 0, tx, ty, tz, 1};
+}
+
+// A GLB found damaged when part of it is in the renderer already: what was added goes again. (What a damaged GLB is
+// told, and all that needs no device: test_glb_damaged.cpp.)
+void test_refused_glb(NativeDevice &dev) {
+    // Two copies of a square with so many vertices that the second one sends the first to the renderer; then a
+    // triangle with an index past them.
+    const uint32_t vertices = 1'100'000;
+    std::vector<float> positions(size_t(vertices) * 3, 0.0f);
+    const float square[] = {-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0};
+    std::copy(std::begin(square), std::end(square), positions.begin());
+    for (const bool damaged : {true, false}) {
+        GlbBuilder b;
+        b.floats(positions, "VEC3", 3);
+        b.indices({0, 1, 2, 0, 2, 3});
+        b.indices({0, 1, damaged ? vertices : 2});
+        const Bytes glb = b.finish(R"("scene":0,"scenes":[{"nodes":[0,1,2]}],
+            "nodes":[{"mesh":0},{"mesh":0},{"mesh":1}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]},
+                      {"primitives":[{"attributes":{"POSITION":0},"indices":2}]}])");
+        Stage s(dev, -2, 2, -2, 2);
+        std::string error;
+        try {
+            load_glb_bytes(s.r, glb);
+        } catch (const std::runtime_error &e) {
+            error = e.what();
+        }
+        CHECK((error.find("node 2, mesh 1: an index (1100000)") != std::string::npos) == damaged);
+        CHECK((s.r.bounds() == std::array<float, 6>{}) == damaged);
+        s.draw();
+        CHECK((s.at(0.5f, 0.0f) == std::array<int, 4>{10, 20, 30, 255}) == damaged);
+    }
 }
 
 void test_quads(NativeDevice &dev) {
@@ -1656,40 +1733,41 @@ template <typename Take> void print_kind(const char *kind, const std::vector<Fra
     if (n == 0)
         return;
     auto mid = [&](auto &&of) { return quantile(frames, 0.5, of, take); };
-    std::printf("cost:   %s (%d): encode %.3f, submit %.3f, wait %.3f ms", kind, int(n),
-                mid([](const FrameCost &f) { return f.encode_ms; }),
-                mid([](const FrameCost &f) { return f.submit_ms; }), mid([](const FrameCost &f) { return f.wait_ms; }));
+    say("cost:   %s (%d): encode %.3f, submit %.3f, wait %.3f ms", kind, int(n),
+        mid([](const FrameCost &f) { return f.encode_ms; }), mid([](const FrameCost &f) { return f.submit_ms; }),
+        mid([](const FrameCost &f) { return f.wait_ms; }));
     if (kCountsMade)
-        std::printf("; made %.0f buffers, %.0f textures, %.0f pipelines, %.0f bind groups, %.0f bytes written",
-                    mid([](const FrameCost &f) { return double(f.made.buffers); }),
-                    mid([](const FrameCost &f) { return double(f.made.textures); }),
-                    mid([](const FrameCost &f) { return double(f.made.pipelines); }),
-                    mid([](const FrameCost &f) { return double(f.made.bind_groups); }),
-                    mid([](const FrameCost &f) { return double(f.made.written); }));
-    std::printf("; %.0f draws", mid([](const FrameCost &f) { return double(f.draws); }));
+        say("; made %.0f buffers, %.0f textures, %.0f pipelines, %.0f bind groups, %.0f bytes written",
+            mid([](const FrameCost &f) { return double(f.made.buffers); }),
+            mid([](const FrameCost &f) { return double(f.made.textures); }),
+            mid([](const FrameCost &f) { return double(f.made.pipelines); }),
+            mid([](const FrameCost &f) { return double(f.made.bind_groups); }),
+            mid([](const FrameCost &f) { return double(f.made.written); }));
+    say("; %.0f draws", mid([](const FrameCost &f) { return double(f.draws); }));
     auto counted = [&](const FrameCost &f) { return f.counted && take(f); };
     if (std::any_of(frames.begin(), frames.end(), counted))
-        std::printf(", %.0f triangles, %.0f edge chunks",
-                    quantile(
-                        frames, 0.5, [](const FrameCost &f) { return double(f.triangles); }, counted),
-                    quantile(frames, 0.5, [](const FrameCost &f) { return double(f.line_chunks); }, counted));
-    std::printf("\n");
+        say(", %.0f triangles, %.0f edge chunks",
+            quantile(
+                frames, 0.5, [](const FrameCost &f) { return double(f.triangles); }, counted),
+            quantile(frames, 0.5, [](const FrameCost &f) { return double(f.line_chunks); }, counted));
+    say("\n");
     // The passes, where they were timed: by name, in the order they run.
     auto timed = [&](const FrameCost &f) { return !f.passes.empty() && take(f); };
     const auto first = std::find_if(frames.begin(), frames.end(), timed);
     if (first == frames.end())
         return;
-    std::printf("cost:     on the GPU %.3f ms:",
-                quantile(frames, 0.5, [](const FrameCost &f) { return f.gpu_span_ms; }, timed));
+    say("cost:     on the GPU %.3f ms:",
+        quantile(frames, 0.5, [](const FrameCost &f) { return f.gpu_span_ms; }, timed));
     for (size_t i = 0; i < first->passes.size(); ++i)
-        std::printf(" %s %.3f", first->passes[i].first.c_str(),
-                    quantile(
-                        frames, 0.5, [&](const FrameCost &f) { return i < f.passes.size() ? f.passes[i].second : 0.0; },
-                        timed));
-    std::printf("\n");
+        say(" %s %.3f", first->passes[i].first.c_str(),
+            quantile(
+                frames, 0.5, [&](const FrameCost &f) { return i < f.passes.size() ? f.passes[i].second : 0.0; },
+                timed));
+    say("\n");
 }
 
-void print_frames(const char *state, const char *how, const std::vector<FrameCost> &frames) {
+// One line on how the frames' times spread. Returns their median.
+double print_times(const char *state, const char *how, const std::vector<FrameCost> &frames) {
     auto ms = [](const FrameCost &f) { return f.ms; };
     auto any = [](const FrameCost &) { return true; };
     const double median = quantile(frames, 0.5, ms, any);
@@ -1701,19 +1779,30 @@ void print_frames(const char *state, const char *how, const std::vector<FrameCos
         runs += run == 1;
         longest = std::max(longest, run);
     }
-    std::printf("cost: %s, %s: %d frames, median %.3f, p95 %.3f, p99 %.3f, max %.3f ms; over 1.5 x the median: %d "
-                "(%.2f %%) in %d runs, the longest %d\n",
-                state, how, int(frames.size()), median, quantile(frames, 0.95, ms, any),
-                quantile(frames, 0.99, ms, any), quantile(frames, 1, ms, any), count,
-                100.0 * count / double(frames.size()), runs, longest);
+    say("cost: %s, %s: %d frames, median %.3f, p95 %.3f, p99 %.3f, max %.3f ms; over 1.5 x the median: %d "
+        "(%.2f %%) in %d runs, the longest %d\n",
+        state, how, int(frames.size()), median, quantile(frames, 0.95, ms, any), quantile(frames, 0.99, ms, any),
+        quantile(frames, 1, ms, any), count, 100.0 * count / double(frames.size()), runs, longest);
+    return median;
+}
+
+// And one on how they change with time.
+double print_spread(const char *state, const char *how, const std::vector<FrameCost> &frames) {
+    const double median = print_times(state, how, frames);
     // A slow state that lasts shows here, not above: it moves the median itself.
-    std::printf("cost:   the median of each tenth:");
+    say("cost:   the median of each tenth:");
     for (size_t t = 0; t < 10 && frames.size() >= 10; ++t)
-        std::printf(" %.3f",
-                    quantile(std::vector<FrameCost>(frames.begin() + std::ptrdiff_t(frames.size() * t / 10),
-                                                    frames.begin() + std::ptrdiff_t(frames.size() * (t + 1) / 10)),
-                             0.5, ms, any));
-    std::printf("\n");
+        say(" %.3f", quantile(
+                         std::vector<FrameCost>(frames.begin() + std::ptrdiff_t(frames.size() * t / 10),
+                                                frames.begin() + std::ptrdiff_t(frames.size() * (t + 1) / 10)),
+                         0.5, [](const FrameCost &f) { return f.ms; }, [](const FrameCost &) { return true; }));
+    say("\n");
+    return median;
+}
+
+void print_frames(const char *state, const char *how, const std::vector<FrameCost> &frames) {
+    const double median = print_spread(state, how, frames);
+    auto slow = [&](const FrameCost &f) { return f.ms > 1.5 * median; };
     print_kind("typical", frames, [&](const FrameCost &f) { return !slow(f); });
     print_kind("slow", frames, slow);
 }
@@ -1899,12 +1988,7 @@ template <typename R> void measure_states(R &r, CostScene &scene, int frames, bo
     }
 }
 
-void measure_cost(NativeDevice &dev, Stage &s, const Bytes &glb, const GlbOptions &options, int frames) {
-    CostScene scene{dev.device(), nullptr, &dev, s.target.view()};
-    s.draw();
-    measure_states(s.r, scene, frames, false);
-
-    // Once more with the passes timed, which costs time itself: on a device of its own, as `dev` has no timestamps.
+WGPUBackendType backend_of(const NativeDevice &dev) {
     WGPUBackendType backend = WGPUBackendType_Undefined;
     const std::string &name = dev.info().backend;
     for (const auto &[text, type] :
@@ -1913,9 +1997,18 @@ void measure_cost(NativeDevice &dev, Stage &s, const Bytes &glb, const GlbOption
           std::pair{"gles", WGPUBackendType_OpenGLES}})
         if (name == text)
             backend = type;
-    const TimedDevice timed(backend);
+    return backend;
+}
+
+void measure_cost(NativeDevice &dev, Stage &s, const Bytes &glb, const GlbOptions &options, int frames) {
+    CostScene scene{dev.device(), nullptr, &dev, s.target.view()};
+    s.draw();
+    measure_states(s.r, scene, frames, false);
+
+    // Once more with the passes timed, which costs time itself: on a device of its own, as `dev` has no timestamps.
+    const TimedDevice timed(backend_of(dev));
     if (!timed.device) {
-        std::printf("cost: this adapter does not time passes\n");
+        say("cost: this adapter does not time passes\n");
         return;
     }
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -2329,11 +2422,11 @@ struct Starts {
                 others += line + "\n";
         }
         if (!ended.problem.empty() || took.empty()) {
-            std::printf("cost: start, %s, %s: not measured (%s)\n", shader_cache, which.c_str(),
-                        ended.problem.empty() ? "it printed no times" : ended.problem.c_str());
+            say("cost: start, %s, %s: not measured (%s)\n", shader_cache, which.c_str(),
+                ended.problem.empty() ? "it printed no times" : ended.problem.c_str());
             std::istringstream printed(ended.printed);
             for (std::string line; std::getline(printed, line);)
-                std::printf("cost:   it printed: %s\n", line.c_str());
+                say("cost:   it printed: %s\n", line.c_str());
             return;
         }
         ++measured;
@@ -2348,16 +2441,16 @@ struct Starts {
     }
     void print() {
         if (steps.empty())
-            std::printf("cost: start, %s: not measured\n", shader_cache);
+            say("cost: start, %s: not measured\n", shader_cache);
         for (Step &s : steps) {
             std::sort(s.ms.begin(), s.ms.end());
             std::sort(s.pipelines.begin(), s.pipelines.end());
-            std::printf("cost: start, %s, %s: %d runs, median %.3f, lowest %.3f, highest %.3f ms", shader_cache,
-                        s.name.c_str(), int(s.ms.size()), s.ms[s.ms.size() / 2], s.ms.front(), s.ms.back());
+            say("cost: start, %s, %s: %d runs, median %.3f, lowest %.3f, highest %.3f ms", shader_cache, s.name.c_str(),
+                int(s.ms.size()), s.ms[s.ms.size() / 2], s.ms.front(), s.ms.back());
             if (const double made_here = s.pipelines[s.pipelines.size() / 2]; made_here >= 0)
-                std::printf("; made %.0f pipelines\n", made_here);
+                say("; made %.0f pipelines\n", made_here);
             else
-                std::printf("; pipelines not counted\n");
+                say("; pipelines not counted\n");
         }
     }
 };
@@ -2444,7 +2537,7 @@ void test_processes() {
 
 void measure_starts() {
     if (!kRunsProcesses) {
-        std::printf("cost: start: not measured on this system\n");
+        say("cost: start: not measured on this system\n");
         return;
     }
     const TemporaryFolder folder;
@@ -2452,8 +2545,7 @@ void measure_starts() {
     auto one = [&](Starts &starts, const std::filesystem::path &cache, int run) {
         const std::string which = "run " + std::to_string(run);
         if (too_long >= 2) { // and so would the rest: a minute each
-            std::printf("cost: start, %s, %s: not measured (two before it were killed)\n", starts.shader_cache,
-                        which.c_str());
+            say("cost: start, %s, %s: not measured (two before it were killed)\n", starts.shader_cache, which.c_str());
             return;
         }
         const Ended ended = run_start(cache);
@@ -2477,15 +2569,15 @@ void measure_starts() {
         empty.print();
         filled.print();
         const Files files = files_in(folder.path);
-        std::printf("cost: start, shader cache: the driver wrote %d files, %llu bytes, into the folders given\n",
-                    files.count, files.bytes);
+        say("cost: start, shader cache: the driver wrote %d files, %llu bytes, into the folders given\n", files.count,
+            files.bytes);
         return;
     }
-    std::printf(first.measured
-                    ? "cost: start, shader cache: the driver did not use the folder given, so an empty and a filled "
-                      "cache cannot be told apart\n"
-                    : "cost: start, shader cache: not known whether the driver uses the folder given, as the first run "
-                      "was not measured\n");
+    say(first.measured
+            ? "cost: start, shader cache: the driver did not use the folder given, so an empty and a filled "
+              "cache cannot be told apart\n"
+            : "cost: start, shader cache: not known whether the driver uses the folder given, as the first run "
+              "was not measured\n");
     Starts as_it_is{"shader cache as this computer has it", {}};
     for (int run = 1; run <= 5; ++run)
         one(as_it_is, {}, run);
@@ -2598,23 +2690,44 @@ void test_cost(NativeDevice &dev) {
             }
             return best;
         };
-        s.draw();
-        frame_ms(); // warm
-        const double with = frame_ms();
-        InstanceDesc hidden = s.r.instance_desc(edges->instance);
+        const InstanceDesc shown = s.r.instance_desc(edges->instance);
+        InstanceDesc hidden = shown;
         hidden.flags |= kHidden;
-        s.r.set_instance(edges->instance, hidden);
-        s.draw();
-        const double without = frame_ms();
-        hidden.flags &= ~uint32_t(kHidden);
-        s.r.set_instance(edges->instance, hidden);
+        // Two frames after the switch that are not timed, then two that are.
+        auto run_ms = [&](const InstanceDesc &desc) {
+            s.r.set_instance(edges->instance, desc);
+            auto draw_two = [&] {
+                for (int f = 0; f < 2; ++f) {
+                    s.r.render(s.target.view(), Stage::kSize, Stage::kSize);
+                    dev.wait_idle();
+                }
+            };
+            draw_two();
+            const auto f0 = Clock::now();
+            draw_two();
+            return ms_since(f0) / 2;
+        };
+        // Runs with and without the edges take turns, so that whatever else the computer is doing meets both, and
+        // the best run of each counts. The first round warms up.
+        double with = 1e30, without = 1e30, lowest = 1e30, highest = 0;
+        for (int round = 0; round < 9; ++round) {
+            const double a = run_ms(shown), b = run_ms(hidden);
+            if (round == 0)
+                continue;
+            with = std::min(with, a);
+            without = std::min(without, b);
+            lowest = std::min(lowest, a / b);
+            highest = std::max(highest, a / b);
+        }
+        s.r.set_instance(edges->instance, shown);
         std::string name = dev.info().device + " " + dev.info().description;
         std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
         bool software = false;
         for (const char *word : {"llvmpipe", "lavapipe", "swiftshader", "softpipe", "warp", "basic render"})
             software |= name.find(word) != std::string::npos;
-        std::printf("cost: a frame takes %.2f ms with the edges, %.2f ms without (x%.2f)%s\n", with, without,
-                    with / without, software ? ", on a software adapter: not checked" : "");
+        std::printf(
+            "cost: a frame takes %.2f ms with the edges, %.2f ms without (x%.2f, single rounds x%.2f to x%.2f)%s\n",
+            with, without, with / without, lowest, highest, software ? ", on a software adapter: not checked" : "");
         if (!software)
             CHECK(with < without * 3.5); // about 2; over 5 with every edge a strip
         s.r.set_edge_lod(0);
@@ -2623,6 +2736,7 @@ void test_cost(NativeDevice &dev) {
         s.r.set_edge_lod(48);
     }
     if (const int frames = env_int("ADACPP_TEST_COST_FRAMES"); frames > 0) {
+        held_lines.holding = true; // until test_cost_scenes has its summary
         measure_cost(dev, s, glb, options, frames);
         measure_starts();
     }
@@ -2643,10 +2757,12 @@ void test_cost(NativeDevice &dev) {
     const GlbLoadResult added = load_prepared_glb(two.r, prepared.data(), prepared.size());
     dev.wait_idle();
     const double add_ms = ms_since(t1);
-    std::printf("cost: prepared elsewhere, added in %.0f ms (a load: x%.1f)\n", add_ms, load_ms / add_ms);
+    say("cost: prepared elsewhere, added in %.0f ms (a load: x%.1f)\n", add_ms, load_ms / add_ms);
     CHECK(added.triangles == res.triangles && added.feature_edges == res.feature_edges);
     CHECK(add_ms * 3 < load_ms); // over x10 here
 }
+
+#include "render_cost_timing.h"
 
 // A GLB prepared (prepare_glb_span, on another thread, with no renderer) and then added is the GLB loaded: the
 // same result, drawn and picked the same. Bytes that are not a prepared GLB are refused.
@@ -2745,24 +2861,27 @@ void test_section_caps(NativeDevice &dev) {
                                      -1, -1, 1,  1, -1, 1,  1, 1, 1,  -1, 1, 1};
     const std::vector<uint32_t> faces = {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
                                          3, 7, 6, 3, 6, 2, 0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5};
-    {
+    // Switched on and off between frames, which changes the format of the depth target: multisampled, then one
+    // sample a pixel.
+    for (const uint32_t samples : {Renderer::kSampleCount, 1u}) {
         Stage s(dev, -2, 2, -2, 2);
+        s.r.set_sample_count(samples);
         add_shape(s.r, Topology::Triangles, cube, faces, {0.5f, 0.5f, 0.5f, 1}, kUnlit | kClipped | kCapped);
         // Over the cube's left part, below the cut: a green plate, in front of the cap there.
         add_rect(s.r, -1.5f, -1.5f, -0.5f, 1.5f, 0.25f, {0, 1, 0, 1}, kUnlit | kDoubleSided);
         const float plane[4] = {0, 0, -1, 0}; // keeps z < 0
         s.r.set_clip_planes(plane, 1);
-        s.draw();
-        CHECK(s.background(0.5f, 0)); // looking into the cut solid: its inside faces are back faces
-        s.r.set_section_caps(true);
         s.r.set_section_cap_color(1, 0, 0);
-        s.draw();
-        const auto c = s.at(0.5f, 0);
-        CHECK(c[0] > 100 && c[1] < 40 && c[2] < 40); // the cap, lit
-        CHECK(s.shows(-1, 0, 0, 255, 0) && s.background(1.5f, 0));
-        s.r.set_section_caps(false);
-        s.draw();
-        CHECK(s.background(0.5f, 0) && s.shows(-1, 0, 0, 255, 0));
+        for (const bool caps : {false, true, false, true, false}) {
+            s.r.set_section_caps(caps);
+            s.draw();
+            const auto c = s.at(0.5f, 0);
+            if (caps)
+                CHECK(c[0] > 100 && c[1] < 40 && c[2] < 40); // the cap, lit
+            else
+                CHECK(s.background(0.5f, 0)); // looking into the cut solid: its inside faces are back faces
+            CHECK(s.shows(-1, 0, 0, 255, 0) && s.background(1.5f, 0));
+        }
     }
 
     // Geometry-coloured caps (alpha 0): two solids of different colours keep their own colours on the cut,
@@ -4491,14 +4610,15 @@ template <typename Test> void run(const char *name, Test &&test) {
     try {
         test();
     } catch (const std::exception &e) {
+        held_lines.release();
         std::fprintf(stderr, "FAILED: %s threw: %s\n", name, e.what());
         ++checks;
         ++failures;
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const int failed = failures - failures_before;
-    std::printf("%s: %s, %d checks, %d failed, %.2f s\n", name, failed ? "failed" : "passed", checks - checks_before,
-                failed, seconds);
+    say("%s: %s, %d checks, %d failed, %.2f s\n", name, failed ? "failed" : "passed", checks - checks_before, failed,
+        seconds);
 }
 
 } // namespace
@@ -4550,6 +4670,11 @@ int main() {
         std::printf("%d checks, %d failed\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (!env_text("ADACPP_TEST_ONLY_SCENES", "").empty()) {
+        run("test_cost_scenes", [&] { test_cost_scenes(*dev, env_int("ADACPP_TEST_COST_FRAMES")); });
+        std::printf("%d checks, %d failed\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     run("test_animation", [&] { test_animation(*dev); });
     run("test_feature_edge_objects", [&] { test_feature_edge_objects(*dev); });
     run("test_offset", [&] { test_offset(*dev); });
@@ -4558,6 +4683,7 @@ int main() {
 #else
     std::printf("built without Draco: its test is skipped\n");
 #endif
+    run("test_refused_glb", [&] { test_refused_glb(*dev); });
     run("test_quads", [&] { test_quads(*dev); });
     run("test_depth_far", [&] { test_depth_far(*dev); });
     run("test_edges_on_faces", [&] { test_edges_on_faces(*dev); });
@@ -4567,6 +4693,7 @@ int main() {
     run("test_occlusion", [&] { test_occlusion(*dev); });
     run("test_line_culling", [&] { test_line_culling(*dev); });
     run("test_cost", [&] { test_cost(*dev); });
+    run("test_cost_scenes", [&] { test_cost_scenes(*dev, env_int("ADACPP_TEST_COST_FRAMES")); });
     run("test_prepared", [&] { test_prepared(*dev); });
     run("test_section_caps", [&] { test_section_caps(*dev); });
     run("test_glb_caps", [&] { test_glb_caps(*dev); });
@@ -4613,6 +4740,7 @@ int main() {
         run("test_edges_under_plate (plain device)", [&] { test_edges_under_plate(plain); });
         run("test_underlay (plain device)", [&] { test_underlay(plain, true); });
     }
+    held_lines.release(); // nothing is left, unless test_cost_scenes did not get to its summary
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

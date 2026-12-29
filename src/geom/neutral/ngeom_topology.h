@@ -433,6 +433,26 @@ struct LoopN {
     }
 };
 
+// The plane of a closed polygon: through the mean of its corners, its normal (Newell) on the side from
+// which the corners run counter-clockwise. Null for fewer than three corners or no area. Every corner
+// counts, so neither corners on one line nor a concave outline mislead it, and a bent polygon gets the
+// plane it is seen largest from. The sums are taken about a corner: about the origin, the products of
+// large coordinates would round away the area of a small face.
+inline std::shared_ptr<PlaneSurface> plane_of_polygon(const std::vector<Vec3> &pts) {
+    if (pts.size() < 3)
+        return nullptr;
+    const Vec3 o = pts[0];
+    Vec3 n{0, 0, 0}, c{0, 0, 0};
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const Vec3 a = pts[i] - o, b = pts[i + 1 < pts.size() ? i + 1 : 0] - o;
+        n = n + a.cross(b);
+        c = c + a;
+    }
+    if (!(n.norm() >= 1e-12))
+        return nullptr;
+    return std::make_shared<PlaneSurface>(Frame::from_axis_ref(o + c * (1.0 / pts.size()), n, Vec3{1, 0, 0}));
+}
+
 struct FaceBoundN {
     std::shared_ptr<LoopN> loop;
     bool orientation = true; // false => reverse the loop's winding relative to the face
@@ -446,10 +466,6 @@ struct FaceSurfaceN {
     // caller requests per-face clickable regions (TessParams.capture_face_ranges) — lets the viewer
     // report the exact source id of a clicked face. Costs nothing otherwise.
     int64_t src_id = 0;
-    // The `surface` is a PLACEHOLDER identity plane (a plain IfcFace / explicit face-set polygon whose
-    // real 3D plane is only implied by its boundary points). The tessellator must fit the plane from
-    // the 3D loop up front — otherwise the poly projects flat onto the z=0 placeholder plane.
-    bool fit_plane_from_loop = false;
     // Per-face presentation colour (STEP OVER_RIDING_STYLED_ITEM -> COLOUR_RGB, keyed on this face's
     // ADVANCED_FACE #id). Mirrors NgeomRoot's per-solid colour. has_color=false => the face inherits the
     // owning solid's base colour. Populated by the native STEP reader (step_reader.h face()); the neutral
@@ -467,9 +483,16 @@ struct ConnectedFaceSetN {
 struct ExtrusionN {
     std::shared_ptr<FaceSurfaceN> profile; // planar profile face (local XY, z=0)
     Frame frame;                           // placement of the swept solid
-    Vec3 direction{0, 0, 1};               // local extrusion direction
-    double depth = 0;
+    Vec3 direction{0, 0, 1};               // local extrusion direction, of unit length (pointing_along)
+    double depth = 0;                      // the length of the solid along it
 };
+// The direction of an extrusion, as every reader sets it. STEP, IFC and the NGEOM records only say where it points, at
+// any length, while the depth is how far the solid goes. One of unit length keeps its very numbers, and one of no
+// length stays that, which is an extrusion without a solid.
+inline Vec3 pointing_along(const Vec3 &d) {
+    const double length = d.norm();
+    return length > 0 && std::abs(length - 1) > 1e-9 ? d * (1 / length) : d;
+}
 
 // A revolved-area solid: a planar profile face revolved about (axis_origin,
 // axis_dir) by `angle`, then placed by `frame`. Meshed via OCC MakeRevol
@@ -493,9 +516,14 @@ struct SweepN {
     std::vector<Vec3> origin;              // per-station directrix point (local)
     std::vector<Vec3> dir_x;               // per-station profile local-x axis in 3D (fixed-ref "up")
     std::vector<Vec3> dir_y;               // per-station profile local-y axis in 3D (lateral)
+    // Set when the section stands for a disk (inner 0) or an annulus of these radii about the path, read
+    // from a file's swept disk: the profile is then a polygon to mesh. 0: the profile is the section.
+    // Which writers use them: swept_disk (solid_form.h).
+    double disk_radius = 0, disk_inner = 0;
 };
 
 struct BooleanN; // fwd (recursive)
+struct SphereN;
 
 // One operand of a boolean (or a root): any of the supported solids.
 struct SolidItemN {
@@ -503,6 +531,7 @@ struct SolidItemN {
     std::shared_ptr<RevolveN> revolve;
     std::shared_ptr<SweepN> sweep;
     std::shared_ptr<BooleanN> boolean;
+    std::shared_ptr<SphereN> sphere;
     std::vector<std::shared_ptr<FaceSurfaceN>> faces; // shell operand
 };
 
@@ -541,6 +570,8 @@ struct NgeomRoot {
     // reference kernel also refuses). Distinguishes "intentionally empty" from "unsupported": the
     // stream must NOT count these as products_skipped (they'd else drive a pointless OCC fallback).
     bool recognized_empty = false;
+    // Why the reader made no solid of the record, e.g. "extrusion:area-not-flat"; empty if it gave no reason.
+    std::string unread;
     // Presentation colour (STYLED_ITEM -> COLOUR_RGB), populated by the native STEP reader; the
     // NGEOM byte decoder leaves has_color=false (colour travels out-of-band on that path).
     bool has_color = false;

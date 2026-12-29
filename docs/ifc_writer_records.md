@@ -87,11 +87,27 @@ Used for containers, products, ports, openings, groups and types.
 | `name` | `Name` |
 | `description`, `object_type`, `tag`, `long_name`, `predefined_type` | shortcuts, written where the class has the attribute |
 | `attributes` | `{AttributeName: value}`: any other attribute (strings, numbers, bools, enumeration items as strings, lists of simple values) |
-| `placement` | 16 floats, column-major 4x4 **world** matrix in model units; written relative to the parent's placement |
+| `placement` | 16 floats, column-major 4x4 **world** matrix in model units; written relative to the parent's placement. A scale or a mirror in it is kept (see [Scaled and mirrored placements](#scaled-and-mirrored-placements)) |
 | `parent` | GUID of the container: spatial elements aggregate spatial elements and contain elements; elements aggregate their parts |
 | `psets` | `{set: {name: value}}`; a value is str / float / int / bool / None (written as empty text) / list (`IfcPropertyListValue`) / dict (`IfcComplexProperty`) |
 | `qsets` | `{set: {name: (kind, value)}}`, kind `length` `area` `volume` `count` `weight` `time` (`number` in IFC4X3) -> `IfcElementQuantity` |
 | `ports` | list of `Obj` (default `IfcDistributionPort`; e.g. `attributes={"FlowDirection": "SINK", "SystemType": ...}`), nested on the object by `IfcRelNests` |
+
+### Scaled and mirrored placements
+
+An `IfcLocalPlacement` holds a right-handed rotation and a move. What a matrix has beyond that, up to a relative
+1e-5, is written with the body:
+
+* **a scale or a mirror**: the body is an `IfcMappedItem` with an `IfcCartesianTransformationOperator3D`
+  (`...3DnonUniform` where the three scales differ), and so is an opening's. The points of an `axis` polyline are
+  scaled; an `axis` given as an entity is mapped as well. A `material_profile` states the section's size, so with a
+  scaled body the plain material is written instead, and that is reported.
+* **a shear** (axes that are not square to each other) or a flattened matrix: no operator holds it. The body, the
+  opening or the mapped copy is left out and reported; the product itself is written.
+* **an object without a body** (a container, a port) keeps the origin, z and x of its matrix. Only a sheared or
+  flattened one is reported.
+
+What is placed below such an object is placed by its own world matrix, as always.
 
 ## `model`
 

@@ -31,8 +31,8 @@ done
 g++ -std=c++20 -O2 -Wall $INC -I third_party/meshoptimizer/src tests/ngeom/test_ngeom_glb.cpp "$obj/mo"/*.o \
     -o "$obj/test_ngeom_glb"
 "$obj/test_ngeom_glb"
-# STEP Part-21 tokenizer — header-only, no OCC/libtess2
-for t in test_step_part21; do
+# STEP Part-21 tokenizer and strings — header-only, no OCC/libtess2
+for t in test_spf_text test_step_part21; do
     g++ -std=c++20 -O2 -Wall -I src/cadit/step "tests/step/$t.cpp" -o "$obj/$t"
     "$obj/$t"
 done
@@ -50,6 +50,17 @@ g++ -std=c++20 -O2 -Wall -pthread $INC tests/ngeom/test_solidify_manifold.cpp $T
 g++ -std=c++20 -O2 -Wall -pthread $INC -I src/cadit/step tests/step/test_step_reader.cpp $TESS_LINK "$obj"/*.o \
     -o "$obj/test_step_reader"
 "$obj/test_step_reader"
+
+# What the STEP and IFC readers make of B-splines, damaged ones too: under the sanitizers, since an
+# index past the end of a vector often gives a number and no crash.
+g++ -std=c++20 -O1 -g -Wall -pthread -fsanitize=address,undefined -fno-sanitize-recover=undefined $INC \
+    -I src/cadit/step tests/ngeom/test_bspline_files.cpp $TESS_LINK "$obj"/*.o -o "$obj/test_bspline_files"
+"$obj/test_bspline_files"
+
+# What the readers' per-solid caches cost to clear, counted in buckets.
+g++ -std=c++20 -O1 -g -Wall -pthread -fsanitize=address,undefined -fno-sanitize-recover=undefined $INC \
+    -I src/cadit/step tests/step/test_reader_caches.cpp -o "$obj/test_reader_caches"
+"$obj/test_reader_caches"
 
 # prismatic extrusion: the section builder links the tessellator (it triangulates caps through
 # libtess2); the expander it tests is header-only.

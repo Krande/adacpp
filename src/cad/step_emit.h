@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,8 +20,11 @@
 #include "../geom/neutral/ngeom_surfaces.h"
 #include "../geom/neutral/ngeom_topology.h"
 #include "ifc_emit.h" // ifc_real, ifc_bool, compact_knots, EmitStats
+#include "shell_nesting.h"
+#include "shell_topology.h"
+#include "solid_form.h"
+#include "solid_transform.h" // revolve_as_sweep
 #include "sweep_brep.h"
-#include "vertex_key.h"
 
 namespace adacpp::step_emit {
 
@@ -29,6 +34,8 @@ using adacpp::ifc_emit::EmitStats;
 using adacpp::ifc_emit::ifc_bool; // STEP .T./.F. is identical
 using adacpp::ifc_emit::ifc_real; // STEP real format is identical
 
+// Records are written in the order of the calls that write them, so no two of those stand in one expression: compilers
+// evaluate its operands in different orders, and would number the records differently.
 class StepBrepEmitter {
 public:
     // `tf` = optional row-major 4x4 baked into every point/dir (instance world placement); null =
@@ -46,8 +53,13 @@ public:
     }
     // A solid came out empty: count `why`, unless its emitter already counted a reason.
     void solid_skipped(const std::string &why) {
+        stats_.shell_notes.clear(); // of a boolean's other operand, which isn't written either
         if (stats_.drop_reasons.empty())
             stats_.skip(why);
+    }
+    // The faces written by emit_faces_breps that have a colour of their own: their ids in the file.
+    const std::vector<std::pair<long, const FaceSurfaceN *>> &styled_faces() const {
+        return styled_faces_;
     }
     long emit_entity(std::string &out, const std::string &body) {
         return emit(out, body);
@@ -56,36 +68,116 @@ public:
         return ++nid_;
     }
 
-    // Emit the root's faces as one CLOSED_SHELL -> MANIFOLD_SOLID_BREP; return the brep id (0 if no
-    // emittable face). `name` is the SPF name of the brep.
-    long emit_manifold_brep(std::string &out, const NgeomRoot &root, const std::string &name) {
-        vcache_.clear();
+    // Emit faces as B-reps whose faces share their edges (shell_topology.h), and return their ids; none if no face
+    // can be written. Each closed shell is a MANIFOLD_SOLID_BREP, or a BREP_WITH_VOIDS if there are others in it.
+    // Shells that don't close go into one MANIFOLD_SOLID_BREP together, counted in EmitStats::shell_notes, as is a
+    // solid whose cavities can't be told from separate pieces. `name` is the SPF name of the breps.
+    std::vector<long> emit_faces_breps(std::string &out, const std::vector<std::shared_ptr<FaceSurfaceN>> &faces,
+                                       const std::string &name = "") {
+        using brep_emit::ShellTopology;
+        using Shell = ShellTopology::Shell;
         if (!placement_.similar)
-            for (const auto &fc : root.faces)
-                if (fc->surface && !surface_keeps_kind(fc->surface.get())) {
+            for (const auto &fc : faces)
+                if (fc && fc->surface && !surface_keeps_kind(fc->surface.get())) {
                     stats_.skip("brep:non-uniform-placement");
-                    return 0;
+                    return {};
                 }
-        std::vector<long> face_ids;
-        face_ids.reserve(root.faces.size());
-        for (const auto &fc : root.faces) {
-            long fid = face(out, *fc);
-            if (fid)
-                face_ids.push_back(fid);
+        const ShellTopology topology(faces);
+        Written written;
+        written.points.assign(topology.vertices().size(), 0);
+        written.vertices.assign(topology.vertices().size(), 0);
+        written.edges.assign(topology.edges().size(), 0);
+        std::vector<long> ids(faces.size(), 0);
+        std::vector<char> kept(faces.size(), 0);
+        for (size_t f = 0; f < faces.size(); ++f) {
+            ids[f] = faces[f] ? face(out, *faces[f], f, topology, written) : 0;
+            kept[f] = ids[f] != 0;
+            if (kept[f] && faces[f]->has_color)
+                styled_faces_.emplace_back(ids[f], faces[f].get());
         }
-        if (face_ids.empty())
-            return 0;
-        long shell = emit(out, "CLOSED_SHELL(''," + refs(face_ids) + ")");
-        return emit(out, "MANIFOLD_SOLID_BREP('" + name + "',#" + std::to_string(shell) + ")");
+        const std::vector<Shell> shells = topology.shells(kept);
+        std::vector<const Shell *> closed;
+        std::vector<int> open_faces;
+        std::optional<Shell::State> worst; // counted once for a solid
+        for (const Shell &s : shells) {
+            if (s.closes())
+                closed.push_back(&s);
+            else
+                open_faces.insert(open_faces.end(), s.faces.begin(), s.faces.end());
+            if (s.state != Shell::State::Closed && (!worst || s.state > *worst))
+                worst = s.state;
+        }
+        if (worst)
+            ++stats_.shell_notes[*worst == Shell::State::Overused ? "shell:edge-of-more-than-two-faces"
+                                 : *worst == Shell::State::Open   ? "shell:open"
+                                                                  : "shell:faces-turned-against-each-other"];
+        const bool some_open = !open_faces.empty();
+        std::vector<brep_emit::Nesting> nesting(closed.size());
+        if (shells.size() > 1)
+            nesting = brep_emit::nest(faces, topology, closed);
+        if (std::any_of(nesting.begin(), nesting.end(), [](const auto &s) { return s.unknown; }))
+            ++stats_.shell_notes["shell:nesting-unknown"]; // it may be a cavity, and is written as a solid
+        std::vector<std::vector<size_t>> cavities(closed.size());
+        for (size_t s = 0; s < closed.size(); ++s)
+            if (nesting[s].cavity_of >= 0)
+                cavities[nesting[s].cavity_of].push_back(s);
+        auto shell = [&](const std::vector<int> &of) {
+            std::vector<long> fids;
+            fids.reserve(of.size());
+            for (const int f : of)
+                fids.push_back(ids[f]);
+            return emit(out, "CLOSED_SHELL(''," + refs(fids) + ")");
+        };
+        std::vector<long> breps;
+        for (size_t s = 0; s < closed.size(); ++s) {
+            if (nesting[s].cavity_of >= 0)
+                continue;
+            if (some_open && !nesting[s].outwards) { // a cavity of what doesn't close
+                open_faces.insert(open_faces.end(), closed[s]->faces.begin(), closed[s]->faces.end());
+                for (const size_t c : cavities[s])
+                    open_faces.insert(open_faces.end(), closed[c]->faces.begin(), closed[c]->faces.end());
+                continue;
+            }
+            const std::string outer = "('" + name + "',#" + std::to_string(shell(closed[s]->faces));
+            if (cavities[s].empty()) {
+                breps.push_back(emit(out, "MANIFOLD_SOLID_BREP" + outer + ")"));
+                continue;
+            }
+            std::vector<long> voids;
+            for (const size_t c : cavities[s]) // the oriented shell looks into the cavity
+                voids.push_back(emit(out, "ORIENTED_CLOSED_SHELL('',*,#" + std::to_string(shell(closed[c]->faces)) +
+                                              "," + ifc_bool(!nesting[c].outwards) + ")"));
+            breps.push_back(emit(out, "BREP_WITH_VOIDS" + outer + "," + refs(voids) + ")"));
+        }
+        if (!open_faces.empty()) {
+            std::sort(open_faces.begin(), open_faces.end());
+            breps.push_back(
+                emit(out, "MANIFOLD_SOLID_BREP('" + name + "',#" + std::to_string(shell(open_faces)) + ")"));
+        }
+        return breps;
+    }
+    // The same as one item, for a boolean's operand: the union of the B-reps if there are several. 0 if none.
+    long emit_faces_brep(std::string &out, const std::vector<std::shared_ptr<FaceSurfaceN>> &faces) {
+        const std::vector<long> breps = emit_faces_breps(out, faces);
+        long all = breps.empty() ? 0 : breps[0];
+        for (size_t i = 1; i < breps.size(); ++i)
+            all =
+                emit(out, "BOOLEAN_RESULT('',.UNION.,#" + std::to_string(all) + ",#" + std::to_string(breps[i]) + ")");
+        return all;
     }
 
-    // Emit an extruded-area solid -> EXTRUDED_AREA_SOLID id (0 on failure). The instance transform is
-    // baked into the Position (world frame = tf_ o ex.frame); the 2D profile points + the local extrude
+    // Emit an extruded-area solid as its definition -> EXTRUDED_AREA_SOLID id (0 on failure). The instance
+    // transform is baked into the Position (world frame = tf_ o ex.frame); the 2D profile points + the local extrude
     // direction are emitted relative to Position, matching the ng:: extrusion tessellation. A mirror or a
-    // scale, which no Position carries, goes into the definition; any other placement gives a B-rep.
+    // scale, which no Position carries, goes into the definition; any other placement gives a B-rep. The profile is
+    // the form IFC has, which few readers of STEP know: emit_extrusion_brep writes what all of them read. A curved
+    // outline becomes a polygon here.
     long emit_extrusion(std::string &out, const ExtrusionN &ex, const std::string &name = "") {
-        if (!placement_.similar)
-            return emit_extrusion_swept(out, ex, name);
+        if (!placement_.similar) {
+            const char *why = nullptr;
+            const long brep = emit_extrusion_brep(out, ex, name, why);
+            return why && !brep ? emit_extrusion_swept(out, ex, name) : brep;
+        }
         const long prof = area_profile(out, ex.profile.get());
         if (!prof)
             return 0;
@@ -97,11 +189,12 @@ public:
 
     // Emit a revolved-area solid -> REVOLVED_AREA_SOLID id (0 on failure). Instance transform baked into
     // Position, a mirror or a scale into the 2D profile + the revolution Axis, which are local to it. Under
-    // any other placement the solid is no solid of revolution: skipped, with the reason counted.
-    long emit_revolve(std::string &out, const RevolveN &rv, const std::string &name = "") {
+    // any other placement the solid is no solid of revolution, and gives the B-rep of its profile's sweep round
+    // the axis. `brep_out` as in emit_sweep.
+    long emit_revolve(std::string &out, const RevolveN &rv, const std::string &name = "", bool *brep_out = nullptr) {
         if (!placement_.similar) {
-            stats_.skip("revolve:non-uniform-placement");
-            return 0;
+            const std::shared_ptr<SweepN> sw = solid_transform::revolve_as_sweep(rv);
+            return sw ? emit_sweep(out, *sw, name, brep_out) : 0;
         }
         const long prof = area_profile(out, rv.profile.get());
         if (!prof)
@@ -109,67 +202,33 @@ public:
         const long pos = position(out, rv.frame);
         // A mirror turns the sense of a rotation, which an axis pointing the other way turns back.
         const Vec3 axis = placement_.mirrored ? opposite(local_dir(rv.axis_dir)) : rv.axis_dir;
-        long ax = emit(out, "AXIS1_PLACEMENT('',#" + std::to_string(pt_raw(out, local_pt(rv.axis_origin))) + ",#" +
-                                std::to_string(dir_raw(out, axis)) + ")"); // local to Position
+        const long along = dir_raw(out, axis), from = pt_raw(out, local_pt(rv.axis_origin)); // local to Position
+        const long ax = emit(out, "AXIS1_PLACEMENT('',#" + std::to_string(from) + ",#" + std::to_string(along) + ")");
         return emit(out, "REVOLVED_AREA_SOLID('" + name + "',#" + std::to_string(prof) + ",#" + std::to_string(pos) +
-                             ",#" + std::to_string(ax) + "," + ifc_real(rv.angle) + ")");
+                             ",#" + std::to_string(ax) + "," + ifc_real(brep_emit::revolve_angle(rv)) + ")");
     }
 
-    // A disk/annulus swept along a directrix -> SWEPT_DISK_SOLID (radius recovered from the circular
-    // profile; directrix = origin[] baked to world via frame o tf). Matches the ng:: swept-disk.
+    // A disk/annulus swept along a directrix -> SWEPT_DISK_SOLID (radius recovered from the arcs
+    // of the profile; directrix = origin[] baked to world via frame o tf). Matches the ng:: swept-disk.
     long emit_swept_disk(std::string &out, const SweepN &sw, const std::string &name = "") {
         if (sw.origin.size() < 2 || !sw.profile || sw.profile->bounds.empty() || !sw.profile->bounds[0].loop)
             return 0;
         if (!placement_.similar) // a disk no more: the caller's B-rep takes any placement
             return 0;
-        const LoopN &lp = *sw.profile->bounds[0].loop;
-        std::vector<Vec3> ring = lp.is_poly ? lp.polygon : lp.discretize(deflection_, angular_);
-        if (ring.size() < 3)
+        // Any other section returns 0, and the caller falls back to the exact B-rep.
+        const auto disk = brep_emit::swept_disk(sw, deflection_, angular_, false);
+        if (!disk)
             return 0;
-        const Vec3 c{0, 0, 0}; // a swept disk is centred on its directrix
-        // Only a disk / concentric annulus IS a swept disk. Any other section (a flat bar swept on a
-        // bent path) returns 0 and the caller falls back to the exact BREP, instead of writing a round
-        // bar of the section's corner radius.
-        // On one circle AND sampled densely (no gap over 45 degrees): a centred rectangle's corners are
-        // on a circle too. A polygon outline is never a disk.
-        auto on_circle = [](const std::vector<Vec3> &pts, const Vec3 &ctr) {
-            if (pts.size() < 3)
-                return -1.0;
-            double r0 = (pts[0] - ctr).norm();
-            if (r0 <= 1e-12)
-                return -1.0;
-            for (size_t i = 0; i < pts.size(); ++i) {
-                const Vec3 a = pts[i] - ctr, b = pts[(i + 1) % pts.size()] - ctr;
-                if (std::abs(a.norm() - r0) > 1e-6 * std::max(1.0, r0))
-                    return -1.0;
-                if (a.dot(b) / (a.norm() * b.norm()) < std::cos(PI / 4.0) - 1e-12)
-                    return -1.0;
-            }
-            return r0;
-        };
-        if (lp.is_poly)
-            return 0;
-        double radius = on_circle(ring, c);
-        if (radius <= 1e-9)
-            return 0;
-        double inner = 0.0;
-        if (sw.profile->bounds.size() > 1) {
-            if (sw.profile->bounds.size() > 2 || !sw.profile->bounds[1].loop)
-                return 0;
-            const LoopN &ih = *sw.profile->bounds[1].loop;
-            std::vector<Vec3> il = ih.is_poly ? ih.polygon : ih.discretize(deflection_, angular_);
-            inner = on_circle(il, c);
-            if (inner <= 1e-9 || inner >= radius)
-                return 0;
-        }
         std::vector<long> dids;
         dids.reserve(sw.origin.size());
         for (const Vec3 &o : sw.origin)
             dids.push_back(pt_raw(out, tp(sw.frame.to_world(o.x, o.y, o.z))));
         long directrix = emit(out, "POLYLINE(''," + refs(dids) + ")");
-        std::string inner_s = inner > 1e-9 ? ifc_real(inner * placement_.scale) : "$";
+        // The start and end parameters are mandatory here, unlike in IFC: a polyline of n points runs from 0 to n - 1.
+        std::string inner_s = disk->inner > 1e-9 ? ifc_real(disk->inner * placement_.scale) : "$";
         return emit(out, "SWEPT_DISK_SOLID('" + name + "',#" + std::to_string(directrix) + "," +
-                             ifc_real(radius * placement_.scale) + "," + inner_s + ",$,$)");
+                             ifc_real(disk->radius * placement_.scale) + "," + inner_s + ",0.," +
+                             ifc_real(static_cast<double>(dids.size() - 1)) + ")");
     }
     // A profile swept along a path: a disk or annulus as SWEPT_DISK_SOLID, any other section as a
     // MANIFOLD_SOLID_BREP (sweep_brep.h) whose faces share their edges and vertices. 0, with the reason
@@ -195,32 +254,23 @@ public:
 
     // A sphere -> CSG_SOLID over a SPHERE primitive (centre baked to world).
     long emit_sphere(std::string &out, const SphereN &sp, const std::string &name = "") {
+        const long sph = emit_sphere_primitive(out, sp);
+        return sph ? emit(out, "CSG_SOLID('" + name + "',#" + std::to_string(sph) + ")") : 0;
+    }
+    long emit_sphere_primitive(std::string &out, const SphereN &sp) {
         if (!placement_.similar) { // an ellipsoid
             stats_.skip("sphere:non-uniform-placement");
             return 0;
         }
         long ctr = pt_raw(out, tp(sp.frame.o));
-        long sph = emit(out, "SPHERE(''," + ifc_real(sp.radius * placement_.scale) + ",#" + std::to_string(ctr) + ")");
-        return emit(out, "CSG_SOLID('" + name + "',#" + std::to_string(sph) + ")");
+        return emit(out, "SPHERE(''," + ifc_real(sp.radius * placement_.scale) + ",#" + std::to_string(ctr) + ")");
     }
 
-    // Emit a boolean-operand solid -> its STEP id (0 if unrepresentable). Recursive for nested booleans.
-    long emit_solid_item(std::string &out, const SolidItemN &it) {
-        if (it.extrusion)
-            return emit_extrusion(out, *it.extrusion);
-        if (it.revolve)
-            return emit_revolve(out, *it.revolve);
-        if (it.sweep)
-            return emit_sweep(out, *it.sweep);
-        if (it.boolean)
-            return emit_boolean(out, *it.boolean);
-        return 0; // brep-faces operands not emitted here (rare in CSG) -> caller drops to OCC
-    }
     // ng::BooleanN -> BOOLEAN_RESULT('',op,#first,#second). Operands keep their analytic STEP form (the
     // CSG tree is preserved, not evaluated); a kernel-equipped consumer evaluates it.
     long emit_boolean(std::string &out, const BooleanN &bn) {
-        long a = emit_solid_item(out, bn.a);
-        long b = emit_solid_item(out, bn.b);
+        const long a = brep_emit::emit_operand(*this, out, bn.a);
+        const long b = brep_emit::emit_operand(*this, out, bn.b);
         if (!a || !b)
             return 0;
         const char *op = bn.op == 1 ? "UNION" : bn.op == 2 ? "INTERSECTION" : "DIFFERENCE";
@@ -234,55 +284,79 @@ public:
         return placement_.similar && !placement_.mirrored && placement_.scale == 1.0;
     }
 
-    // Bake an extrusion to a MANIFOLD_SOLID_BREP of planar faces (two end caps + a side quad per profile
-    // edge), in the solid's frame-local world; pt() then bakes the full instance affine. Handles hollow
-    // profiles (the outer loop + inner void loops -> annular caps + side bands per loop). A placement that
-    // mirrors the faces, or tilts them away from their normals, goes through emit_extrusion_swept instead.
-    // Returns the brep id (0 on failure).
-    long emit_extrusion_baked(std::string &out, const ExtrusionN &ex, const std::string &name) {
-        const std::vector<std::vector<Vec3>> rings = profile_rings(ex.profile.get());
+    // An extrusion under any placement, as the closed B-rep of a sweep along its one straight step: the faces come
+    // from the placed outlines, and face outwards whatever the placement's hand (sweep_brep.h). They are exact: planes,
+    // and cylinders or surfaces of linear extrusion where an outline is curved. 0, with the reason in `why` and nothing
+    // written, if the outlines have another kind of curve or bound no area; the caller counts it. With a reason as well
+    // as an id, the outlines touch themselves: the faces are exact, but the solid may not pass as valid. A void without
+    // an outline is counted here as in area_profile, and `why` stays null.
+    long emit_extrusion_brep(std::string &out, const ExtrusionN &ex, const std::string &name, const char *&why) {
+        why = nullptr;
+        std::vector<brep_emit::Outline> outlines;
+        for (size_t i = 0; ex.profile && i < ex.profile->bounds.size(); ++i) {
+            const LoopN *loop = ex.profile->bounds[i].loop.get();
+            brep_emit::ExactOutline o = loop ? brep_emit::exact_outline(*loop) : brep_emit::ExactOutline{};
+            if (o.outline.empty()) {
+                if (o.reason && std::string(o.reason) != "degenerate-profile") {
+                    why = o.reason;
+                    return 0;
+                }
+                if (i == 0)
+                    break;
+                stats_.skip("profile:void-not-written");
+                return 0;
+            }
+            outlines.push_back(std::move(o.outline));
+        }
+        if (outlines.empty()) {
+            why = "degenerate-profile";
+            return 0;
+        }
+        const brep_emit::OutlineFault fault = brep_emit::outline_fault(outlines);
+        why = fault.reason;
+        if (!fault.area)
+            return 0;
+        SweepN sw;
+        sw.frame = ex.frame;
+        sw.origin = {Vec3{0, 0, 0}, ex.direction * ex.depth};
+        sw.dir_x.assign(2, Vec3{1, 0, 0});
+        sw.dir_y.assign(2, Vec3{0, 1, 0});
+        const brep_emit::SweepBrep s = brep_emit::sweep_brep(sw, tf_, std::move(outlines));
+        if (s.faces.empty()) {
+            why = s.reason ? s.reason : "sweep:no-faces";
+            if (const char *colon = std::strchr(why, ':'))
+                why = colon + 1;
+            return 0;
+        }
+        return emit_sweep_brep(out, s, name);
+    }
+    // The same for what emit_extrusion_brep refuses: its outlines as polygons, whatever they bound.
+    long emit_extrusion_swept(std::string &out, const ExtrusionN &ex, const std::string &name) {
+        std::vector<std::vector<Vec3>> rings = profile_rings(ex.profile.get());
         if (rings.empty())
             return 0;
-        const Frame &F = ex.frame;
-        Vec3 d = ex.direction * ex.depth;
-        if (placement_.mirrored || !normals_follow(F, d, rings))
-            return emit_extrusion_swept(out, ex, name);
-        std::vector<std::vector<Vec3>> bot_rings, top_rings; // [0] outer, rest voids
-        for (const std::vector<Vec3> &ring : rings) {
-            std::vector<Vec3> bot, top;
-            for (const Vec3 &p : ring) {
-                bot.push_back(F.to_world(p.x, p.y, 0));
-                top.push_back(F.to_world(p.x + d.x, p.y + d.y, d.z));
-            }
-            bot_rings.push_back(std::move(bot));
-            top_rings.push_back(std::move(top));
-        }
-        vcache_.clear();
-        std::vector<long> fids;
-        std::vector<std::vector<Vec3>> botr; // bottom cap: reverse the outer for outward normal
-        for (size_t r = 0; r < bot_rings.size(); ++r)
-            botr.push_back(std::vector<Vec3>(bot_rings[r].rbegin(), bot_rings[r].rend()));
-        if (long f = emit_plane_face_multi(out, botr))
-            fids.push_back(f);
-        if (long f = emit_plane_face_multi(out, top_rings))
-            fids.push_back(f);
-        for (size_t r = 0; r < bot_rings.size(); ++r) { // side band per loop (outer + each void)
-            const auto &bot = bot_rings[r];
-            const auto &top = top_rings[r];
-            size_t n = bot.size();
-            for (size_t i = 0; i < n; ++i) {
-                std::vector<Vec3> quad = {bot[i], bot[(i + 1) % n], top[(i + 1) % n], top[i]};
-                if (long f = emit_plane_face(out, quad))
-                    fids.push_back(f);
-            }
-        }
-        if (fids.size() < 4)
+        SweepN sw;
+        sw.frame = ex.frame;
+        sw.origin = {Vec3{0, 0, 0}, ex.direction * ex.depth};
+        sw.dir_x.assign(2, Vec3{1, 0, 0});
+        sw.dir_y.assign(2, Vec3{0, 1, 0});
+        const brep_emit::SweepBrep s = brep_emit::sweep_brep(sw, tf_, std::move(rings));
+        if (s.faces.empty()) {
+            const std::string why = s.reason ? s.reason : "sweep:no-faces";
+            stats_.skip("extrusion" + why.substr(why.find(':')));
             return 0;
-        long shell = emit(out, "CLOSED_SHELL(''," + refs(fids) + ")");
-        return emit(out, "MANIFOLD_SOLID_BREP('" + name + "',#" + std::to_string(shell) + ")");
+        }
+        return emit_sweep_brep(out, s, name);
+    }
+
+    // Whether emit_extrusion writes a definition under this placement.
+    bool places_definitions() const {
+        return placement_.similar;
     }
 
 private:
+    template <class Emitter> friend long brep_emit::emit_operand(Emitter &, std::string &, const ngeom::SolidItemN &);
+
     // What the instance transform does to a definition written in a placement of its own. The placement
     // records of the format hold a right-handed rotation and a move, nothing more.
     struct Placement {
@@ -296,7 +370,12 @@ private:
     double deflection_, angular_;
     Placement placement_;
     EmitStats stats_;
-    brep_emit::VertexIds vcache_;
+    std::vector<std::pair<long, const FaceSurfaceN *>> styled_faces_;
+
+    // The ids of what one solid's faces share, by its index in the ShellTopology; 0: not written yet.
+    struct Written {
+        std::vector<long> points, vertices, edges;
+    };
 
     long emit(std::string &out, const std::string &body) {
         ++nid_;
@@ -361,8 +440,9 @@ private:
     }
     long position(std::string &out, const Frame &f) {
         const Vec3 wo = tp(f.o), wz = td(f.z), wx = td(f.x);
-        return emit(out, "AXIS2_PLACEMENT_3D('',#" + std::to_string(pt_raw(out, wo)) + ",#" +
-                             std::to_string(dir_raw(out, wz)) + ",#" + std::to_string(dir_raw(out, wx)) + ")");
+        const long x = dir_raw(out, wx), z = dir_raw(out, wz), o = pt_raw(out, wo);
+        return emit(out, "AXIS2_PLACEMENT_3D('',#" + std::to_string(o) + ",#" + std::to_string(z) + ",#" +
+                             std::to_string(x) + ")");
     }
     // A profile's outlines as polygons, the outer one first. Empty if the outer one has no area to bound, or
     // if a void has no polygon: the solid would come out without that hole, so that is a reason to skip it.
@@ -408,46 +488,6 @@ private:
         curves.erase(curves.begin());
         return emit(out, "ARBITRARY_PROFILE_DEF_WITH_VOIDS" + outer + "," + refs(curves) + ")");
     }
-    // An extrusion under any placement, as the B-rep of a sweep along its one straight step: the faces come
-    // from the placed points, and face outwards whatever the placement's hand (sweep_brep.h).
-    long emit_extrusion_swept(std::string &out, const ExtrusionN &ex, const std::string &name) {
-        std::vector<std::vector<Vec3>> rings = profile_rings(ex.profile.get());
-        if (rings.empty())
-            return 0;
-        SweepN sw;
-        sw.frame = ex.frame;
-        sw.origin = {Vec3{0, 0, 0}, ex.direction * ex.depth};
-        sw.dir_x.assign(2, Vec3{1, 0, 0});
-        sw.dir_y.assign(2, Vec3{0, 1, 0});
-        const brep_emit::SweepBrep s = brep_emit::sweep_brep(sw, tf_, std::move(rings));
-        if (s.faces.empty()) {
-            const std::string why = s.reason ? s.reason : "sweep:no-faces";
-            stats_.skip("extrusion" + why.substr(why.find(':')));
-            return 0;
-        }
-        return emit_sweep_brep(out, s, name);
-    }
-    // Whether the normals of an extrusion's faces, sent through the placement as directions, are still square
-    // to the faces: always for a similar placement, else it depends on how the solid lies in it.
-    bool normals_follow(const Frame &f, const Vec3 &d, const std::vector<std::vector<Vec3>> &rings) const {
-        if (placement_.similar)
-            return true;
-        auto follows = [&](const Vec3 &n, const Vec3 &a, const Vec3 &b) {
-            return std::abs(td(n).dot(td(a))) < 1e-6 && std::abs(td(n).dot(td(b))) < 1e-6;
-        };
-        if (!follows(f.z, f.x, f.y))
-            return false;
-        const Vec3 along = f.x * d.x + f.y * d.y + f.z * d.z;
-        for (const std::vector<Vec3> &ring : rings)
-            for (size_t i = 0; i < ring.size(); ++i) {
-                const Vec3 e = ring[(i + 1) % ring.size()] - ring[i], side = f.x * e.x + f.y * e.y;
-                const Vec3 n = side.cross(along);
-                if (n.norm() > 0.0 && !follows(n, side, along))
-                    return false;
-            }
-        return true;
-    }
-
     // -- analytic surfaces and curves under the placement -------------------------------------------------
     // The factor on lengths across a frame's z, if the placement keeps circles about z round and z square
     // to them; else 0.
@@ -537,10 +577,16 @@ private:
             compact_knots(b.knots, values, mults);
             knots.emplace_back(ilist(mults), rlist(values));
         }
+        std::vector<long> curves; // of the edges
         for (const SweepBrep::Edge &e : s.edges) {
             long curve = 0;
             if (e.kind == SweepBrep::EdgeKind::Circle) {
                 curve = emit(out, "CIRCLE(''," + ref(axis2_raw(e.f)) + "," + ifc_real(e.r) + ")");
+            } else if (e.kind == SweepBrep::EdgeKind::Ellipse) {
+                curve =
+                    emit(out, "ELLIPSE(''," + ref(axis2_raw(e.f)) + "," + ifc_real(e.r) + "," + ifc_real(e.r2) + ")");
+            } else if (e.kind == SweepBrep::EdgeKind::Curve) {
+                curve = bspline_curve(out, s.curves[e.curve], true);
             } else if (e.kind == SweepBrep::EdgeKind::Spline) {
                 const int basis = s.rows[e.row].basis;
                 curve = emit(out, "B_SPLINE_CURVE_WITH_KNOTS(''," + std::to_string(s.bases[basis].degree) + "," +
@@ -553,6 +599,7 @@ private:
             }
             edges.push_back(emit(out, "EDGE_CURVE(''," + ref(vertices[e.v0]) + "," + ref(vertices[e.v1]) + "," +
                                           ref(curve) + ",.T.)"));
+            curves.push_back(curve);
             ++stats_.edges_analytic;
         }
         for (const SweepBrep::Face &f : s.faces) {
@@ -564,6 +611,10 @@ private:
                     emit(out, "B_SPLINE_SURFACE_WITH_KNOTS('',1," + std::to_string(s.bases[a.basis].degree) + ",(" +
                                   nets[f.row_a] + "," + nets[f.row_b] + "),.UNSPECIFIED.,.F.,.F.,.F.,(2,2)," +
                                   knots[a.basis].first + ",(0.,1.)," + knots[a.basis].second + ",.UNSPECIFIED.)");
+            } else if (f.kind == SweepBrep::FaceKind::Extruded) {
+                const long d = dir_raw(out, f.along.normalized());
+                const long v = emit(out, "VECTOR(''," + ref(d) + "," + ifc_real(f.along.norm()) + ")");
+                surface = emit(out, "SURFACE_OF_LINEAR_EXTRUSION(''," + ref(curves[f.swept]) + "," + ref(v) + ")");
             } else {
                 const std::string at = "(''," + ref(axis2_raw(f.f));
                 if (f.kind == SweepBrep::FaceKind::Plane)
@@ -579,8 +630,7 @@ private:
                 std::vector<long> oriented;
                 oriented.reserve(loop.size());
                 for (const auto &[edge, forward] : loop)
-                    oriented.push_back(
-                        emit(out, "ORIENTED_EDGE('',*,*," + ref(edges[edge]) + "," + ifc_bool(forward) + ")"));
+                    oriented.push_back(oriented_edge(out, edges[edge], forward));
                 const long id = emit(out, "EDGE_LOOP(''," + refs(oriented) + ")");
                 bounds.push_back(
                     emit(out, (bounds.empty() ? "FACE_OUTER_BOUND(''," : "FACE_BOUND('',") + ref(id) + ",.T.)"));
@@ -589,8 +639,24 @@ private:
                                           ifc_bool(f.same_sense) + ")"));
             ++stats_.faces_out;
         }
-        const long shell = emit(out, "CLOSED_SHELL(''," + refs(faces) + ")");
-        return emit(out, "MANIFOLD_SOLID_BREP('" + name + "'," + ref(shell) + ")");
+        // A path that closes has no ends to join the section's outlines: each hole is a cavity, whose faces look
+        // into it. The outer outline comes first.
+        const std::vector<std::vector<int>> shells = brep_emit::connected_faces(s);
+        std::vector<long> ids;
+        for (const std::vector<int> &of : shells) {
+            std::vector<long> fids;
+            fids.reserve(of.size());
+            for (const int f : of)
+                fids.push_back(faces[f]);
+            ids.push_back(emit(out, "CLOSED_SHELL(''," + refs(fids) + ")"));
+        }
+        const std::string outer = "('" + name + "'," + ref(ids[0]);
+        if (ids.size() == 1)
+            return emit(out, "MANIFOLD_SOLID_BREP" + outer + ")");
+        for (size_t i = 1; i < ids.size(); ++i)
+            ids[i] = emit(out, "ORIENTED_CLOSED_SHELL('',*," + ref(ids[i]) + ",.T.)");
+        ids.erase(ids.begin());
+        return emit(out, "BREP_WITH_VOIDS" + outer + "," + refs(ids) + ")");
     }
     static std::string p3(const Vec3 &p) {
         return "(" + ifc_real(p.x) + "," + ifc_real(p.y) + "," + ifc_real(p.z) + ")";
@@ -610,85 +676,13 @@ private:
     long pt2d_raw(std::string &out, double x, double y) { // 2D profile point
         return emit(out, "CARTESIAN_POINT('',(" + ifc_real(x) + "," + ifc_real(y) + "))");
     }
-    // ADVANCED_FACE(PLANE, POLY_LOOP) for a planar polygon (points baked via pt()); frame from the
-    // polygon's normal. Used by emit_extrusion_baked.
-    long emit_plane_face(std::string &out, const std::vector<Vec3> &poly) {
-        if (poly.size() < 3)
-            return 0;
-        Vec3 e1 = poly[1] - poly[0], nrm{0, 0, 1};
-        for (size_t i = 2; i < poly.size(); ++i) {
-            Vec3 c = e1.cross(poly[i] - poly[0]);
-            if (c.norm() > 1e-9) {
-                nrm = c;
-                break;
-            }
+    long vertex(std::string &out, int v, const brep_emit::ShellTopology &topology, Written &written) {
+        long &id = written.vertices[v];
+        if (!id) {
+            written.points[v] = pt(out, topology.vertices()[v]);
+            id = emit(out, "VERTEX_POINT('',#" + std::to_string(written.points[v]) + ")");
         }
-        double nn = nrm.norm();
-        if (nn)
-            nrm = {nrm.x / nn, nrm.y / nn, nrm.z / nn};
-        double e1n = e1.norm();
-        Vec3 xa = e1n ? Vec3{e1.x / e1n, e1.y / e1n, e1.z / e1n} : Vec3{1, 0, 0};
-        Frame f;
-        f.o = poly[0];
-        f.z = nrm;
-        f.x = xa;
-        f.y = nrm.cross(xa);
-        long plane = emit(out, "PLANE('',#" + std::to_string(axis2(out, f)) + ")");
-        std::vector<long> pids;
-        pids.reserve(poly.size());
-        for (const Vec3 &p : poly)
-            pids.push_back(pt(out, p));
-        long loop = emit(out, "POLY_LOOP(''," + refs(pids) + ")");
-        long bound = emit(out, "FACE_OUTER_BOUND('',#" + std::to_string(loop) + ",.T.)");
-        return emit(out, "ADVANCED_FACE('',(#" + std::to_string(bound) + "),#" + std::to_string(plane) + ",.T.)");
-    }
-    // Planar ADVANCED_FACE with rings[0] = outer bound + rings[1..] = void bounds (annular cap). Plane
-    // frame from the outer ring.
-    long emit_plane_face_multi(std::string &out, const std::vector<std::vector<Vec3>> &rings) {
-        if (rings.empty() || rings[0].size() < 3)
-            return 0;
-        if (rings.size() == 1)
-            return emit_plane_face(out, rings[0]);
-        const auto &outer = rings[0];
-        Vec3 e1 = outer[1] - outer[0], nrm{0, 0, 1};
-        for (size_t i = 2; i < outer.size(); ++i) {
-            Vec3 c = e1.cross(outer[i] - outer[0]);
-            if (c.norm() > 1e-9) {
-                nrm = c;
-                break;
-            }
-        }
-        double nn = nrm.norm();
-        if (nn)
-            nrm = {nrm.x / nn, nrm.y / nn, nrm.z / nn};
-        double e1n = e1.norm();
-        Frame f;
-        f.o = outer[0];
-        f.z = nrm;
-        f.x = e1n ? Vec3{e1.x / e1n, e1.y / e1n, e1.z / e1n} : Vec3{1, 0, 0};
-        f.y = nrm.cross(f.x);
-        long plane = emit(out, "PLANE('',#" + std::to_string(axis2(out, f)) + ")");
-        std::vector<long> bounds;
-        for (size_t r = 0; r < rings.size(); ++r) {
-            if (rings[r].size() < 3)
-                continue;
-            std::vector<long> pids;
-            for (const Vec3 &p : rings[r])
-                pids.push_back(pt(out, p));
-            long loop = emit(out, "POLY_LOOP(''," + refs(pids) + ")");
-            const char *kw = (r == 0) ? "FACE_OUTER_BOUND" : "FACE_BOUND";
-            bounds.push_back(emit(out, std::string(kw) + "('',#" + std::to_string(loop) + ",.T.)"));
-        }
-        return emit(out, "ADVANCED_FACE(''," + refs(bounds) + ",#" + std::to_string(plane) + ",.T.)");
-    }
-    long vertex(std::string &out, const Vec3 &p) {
-        const brep_emit::VertexKey key(tp(p));
-        auto it = vcache_.find(key);
-        if (it != vcache_.end())
-            return it->second;
-        long vid = emit(out, "VERTEX_POINT('',#" + std::to_string(pt(out, p)) + ")");
-        vcache_.emplace(key, vid);
-        return vid;
+        return id;
     }
     long axis2(std::string &out, const Frame &f) {
         long loc = pt(out, f.o), ax = dir(out, f.z), rf = dir(out, f.x);
@@ -696,8 +690,8 @@ private:
                              std::to_string(rf) + ")");
     }
     long axis1(std::string &out, const Vec3 &loc, const Vec3 &axis) {
-        return emit(out, "AXIS1_PLACEMENT('',#" + std::to_string(pt(out, loc)) + ",#" + std::to_string(dir(out, axis)) +
-                             ")");
+        const long z = dir(out, axis), o = pt(out, loc);
+        return emit(out, "AXIS1_PLACEMENT('',#" + std::to_string(o) + ",#" + std::to_string(z) + ")");
     }
     static std::string refs(const std::vector<long> &ids) {
         std::string s = "(";
@@ -728,14 +722,14 @@ private:
     }
 
     // -- curves --------------------------------------------------------------
-    long bspline_curve(std::string &out, const BSplineCurve &c) {
+    long bspline_curve(std::string &out, const BSplineCurve &c, bool placed = false) { // `placed`: tf_ is in its points
         std::vector<long> cps;
         cps.reserve(c.ctrl.size());
         for (const auto &p : c.ctrl)
-            cps.push_back(pt(out, p));
+            cps.push_back(placed ? pt_raw(out, p) : pt(out, p));
         std::vector<double> knots;
         std::vector<int> mults;
-        compact_knots(c.U, knots, mults);
+        compact_knots(ngeom::complete_knots(c.U, c.ctrl.size(), c.degree), knots, mults);
         std::string cpr = refs(cps);
         if (!c.weights.empty()) {
             // AIM rational complex-instance form (sub-records carry no '' name).
@@ -796,54 +790,50 @@ private:
             pts.push_back(g->point(lo + (hi - lo) * i / n));
         return polyline(out, pts);
     }
-    long oriented_edge(std::string &out, const OrientedEdgeN &oe) {
-        const Curve *g = oe.geometry.get();
-        long ec;
-        if (analytic_curve(g)) {
-            long crv = g ? curve(out, g) : 0;
-            if (!crv) {
-                Vec3 d = oe.e_end - oe.e_start;
-                double n = d.norm();
-                Vec3 u = n ? Vec3{d.x / n, d.y / n, d.z / n} : Vec3{0, 0, 1};
-                long v = emit(out, "VECTOR('',#" + std::to_string(dir(out, u)) + ",1.)");
-                crv = emit(out, "LINE('',#" + std::to_string(pt(out, oe.e_start)) + ",#" + std::to_string(v) + ")");
-            }
-            long v0 = vertex(out, oe.e_start), v1 = vertex(out, oe.e_end);
-            ec = emit(out, "EDGE_CURVE('',#" + std::to_string(v0) + ",#" + std::to_string(v1) + ",#" +
-                               std::to_string(crv) + "," + ifc_bool(oe.same_sense) + ")");
-            ++stats_.edges_analytic;
-            return emit(out, "ORIENTED_EDGE('',*,*,#" + std::to_string(ec) + "," + ifc_bool(oe.orientation) + ")");
-        }
-        std::vector<Vec3> pts = oe.discretize(deflection_, angular_);
-        if (pts.size() < 2) {
-            pts = {oe.start, oe.end};
-            ++stats_.edges_degenerate;
-        } else {
-            ++stats_.edges_polyline_approx;
-        }
-        long poly = polyline(out, pts);
-        long v0 = vertex(out, oe.start), v1 = vertex(out, oe.end);
-        ec = emit(out, "EDGE_CURVE('',#" + std::to_string(v0) + ",#" + std::to_string(v1) + ",#" +
-                           std::to_string(poly) + ",.T.)");
-        return emit(out, "ORIENTED_EDGE('',*,*,#" + std::to_string(ec) + ",.T.)");
+    long line(std::string &out, long at, const Vec3 &along) { // `at`: the id of a point on it
+        const long d = dir(out, along);
+        const long v = emit(out, "VECTOR('',#" + std::to_string(d) + ",1.)");
+        return emit(out, "LINE('',#" + std::to_string(at) + ",#" + std::to_string(v) + ")");
     }
-    long loop(std::string &out, const LoopN &lp) {
-        if (lp.is_poly) {
-            std::vector<long> pts;
-            pts.reserve(lp.polygon.size());
-            for (const auto &p : lp.polygon)
-                pts.push_back(pt(out, p));
-            if (pts.empty())
-                return 0;
-            return emit(out, "POLY_LOOP(''," + refs(pts) + ")");
+    // The one EDGE_CURVE of an edge, for every face that uses it.
+    long edge_curve(std::string &out, int e, const brep_emit::ShellTopology &topology, Written &written) {
+        long &id = written.edges[e];
+        if (id)
+            return id;
+        const brep_emit::ShellTopology::Edge &edge = topology.edges()[e];
+        const OrientedEdgeN *oe = edge.source;
+        const Curve *g = oe ? oe->geometry.get() : nullptr;
+        const long v0 = vertex(out, edge.v0, topology, written), v1 = vertex(out, edge.v1, topology, written);
+        long crv = 0;
+        bool same_sense = true;
+        if (!g) {
+            crv = line(out, written.points[edge.v0],
+                       (topology.vertices()[edge.v1] - topology.vertices()[edge.v0]).normalized());
+            ++stats_.edges_analytic;
+        } else if (analytic_curve(g)) {
+            crv = curve(out, g);
+            same_sense = oe->same_sense;
+            ++stats_.edges_analytic;
+        } else { // from e_start to e_end, whichever way the first face runs along it
+            OrientedEdgeN along = *oe;
+            along.orientation = true;
+            along.start = oe->e_start;
+            along.end = oe->e_end;
+            std::vector<Vec3> pts = along.discretize(deflection_, angular_);
+            if (pts.size() < 2) {
+                pts = {oe->e_start, oe->e_end};
+                ++stats_.edges_degenerate;
+            } else {
+                ++stats_.edges_polyline_approx;
+            }
+            crv = polyline(out, pts);
         }
-        std::vector<long> oe;
-        oe.reserve(lp.edges.size());
-        for (const auto &e : lp.edges)
-            oe.push_back(oriented_edge(out, e));
-        if (oe.empty())
-            return 0;
-        return emit(out, "EDGE_LOOP(''," + refs(oe) + ")");
+        id = emit(out, "EDGE_CURVE('',#" + std::to_string(v0) + ",#" + std::to_string(v1) + ",#" + std::to_string(crv) +
+                           "," + ifc_bool(same_sense) + ")");
+        return id;
+    }
+    long oriented_edge(std::string &out, long edge, bool forward) {
+        return emit(out, "ORIENTED_EDGE('',*,*,#" + std::to_string(edge) + "," + ifc_bool(forward) + ")");
     }
 
     // -- surfaces ------------------------------------------------------------
@@ -861,8 +851,8 @@ private:
         grid += ")";
         std::vector<double> uk, vk;
         std::vector<int> um, vm;
-        compact_knots(s.Uu, uk, um);
-        compact_knots(s.Uv, vk, vm);
+        compact_knots(ngeom::complete_knots(s.Uu, s.nu, s.u_degree), uk, um);
+        compact_knots(ngeom::complete_knots(s.Uv, s.nv, s.v_degree), vk, vm);
         std::string deg = std::to_string(s.u_degree) + "," + std::to_string(s.v_degree);
         std::string flags = ".UNSPECIFIED.," + std::string(ifc_bool(s.u_closed)) + "," + ifc_bool(s.v_closed) + ",.F.";
         std::string knots = ilist(um) + "," + ilist(vm) + "," + rlist(uk) + "," + rlist(vk) + ",.UNSPECIFIED.";
@@ -926,37 +916,47 @@ private:
         }
         return 0;
     }
-    long face(std::string &out, const FaceSurfaceN &fc) {
+    // The face `f` of `topology`; 0, with the reason counted, if it can't be written.
+    long face(std::string &out, const FaceSurfaceN &fc, size_t f, const brep_emit::ShellTopology &topology,
+              Written &written) {
         ++stats_.faces_in;
-        long surf = fc.surface ? surface(out, fc.surface.get()) : 0;
+        const long surf = fc.surface ? surface(out, fc.surface.get()) : 0;
         if (!surf) {
             stats_.drop(fc.surface ? "surface:unrepresentable" : "surface:null");
             return 0;
         }
+        const bool closed = brep_emit::closed_surface(fc.surface.get());
         std::vector<long> bounds;
         for (size_t i = 0; i < fc.bounds.size(); ++i) {
             // A null/empty INNER (hole) bound must not sink the whole face: a 0-edge hole loop
             // bounds nothing, so skip it and keep the face's real (outer) geometry. Only a
-            // missing/empty OUTER bound (i == 0) leaves the face with no boundary at all.
-            if (!fc.bounds[i].loop) {
-                if (i == 0) {
-                    stats_.drop("loop:null");
+            // missing/empty OUTER bound (i == 0) leaves the face with no boundary at all, which only a
+            // closed surface can do without.
+            const auto [begin, end] = topology.loop(f, i);
+            if (begin == end) {
+                if (i == 0 && !closed) {
+                    stats_.drop(fc.bounds[i].loop ? "loop:empty" : "loop:null");
                     return 0;
                 }
                 continue;
             }
-            long lp = loop(out, *fc.bounds[i].loop);
-            if (!lp) {
-                if (i == 0) {
-                    stats_.drop("loop:empty");
-                    return 0;
-                }
-                continue;
-            }
+            std::vector<long> oe;
+            oe.reserve(end - begin);
+            for (auto u = begin; u != end; ++u)
+                oe.push_back(oriented_edge(out, edge_curve(out, u->edge, topology, written), u->forward));
+            const long lp = emit(out, "EDGE_LOOP(''," + refs(oe) + ")");
             // a mirror turns every loop the other way about its face's normal
             const char *kw = (i == 0) ? "FACE_OUTER_BOUND" : "FACE_BOUND";
             bounds.push_back(emit(out, std::string(kw) + "('',#" + std::to_string(lp) + "," +
                                            ifc_bool(fc.bounds[i].orientation != placement_.mirrored) + ")"));
+        }
+        if (bounds.empty() && closed) { // all of the surface: bounded by a vertex on it
+            const long p = pt(out, fc.surface->point(0.0, dynamic_cast<const SphereSurface *>(fc.surface.get())
+                                                              ? -0.5 * PI // where the parameters have their pole
+                                                              : 0.0));
+            const long v = emit(out, "VERTEX_POINT('',#" + std::to_string(p) + ")");
+            const long lp = emit(out, "VERTEX_LOOP('',#" + std::to_string(v) + ")");
+            bounds.push_back(emit(out, "FACE_BOUND('',#" + std::to_string(lp) + ",.T.)"));
         }
         if (bounds.empty()) {
             stats_.drop("face:no-bounds");

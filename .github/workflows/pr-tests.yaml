@@ -6,38 +6,55 @@ on:
     branches:
       - main
 
+  # The packages only, for the compiler caches the pull requests read, and for what they make of main on each system.
+  push:
+    branches:
+      - main
+
 # Use concurrency to ensure that only one instance of this workflow is running at a time
 concurrency:
   group: pr-tests-${{ github.ref_name }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   lint:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+      # The merge with main, as this workflow is: the two must fit together.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: prefix-dev/setup-pixi@v0.11.3  # https://github.com/prefix-dev/setup-pixi
+      # Here, not with the other tests: a change that leaves jobs out would leave this out with them.
+      - name: The lists of what each job may ignore fit the sources
+        run: python3 tools/ci_changes.py --check
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: latest
-          cache: true
-          environments: lint
+          cache: false  # as fast to download as to restore, and no other pull request could read the copy
+          environments: lint sources
 
       # NOT `pixi run lint`: that is isort + black + `ruff check --fix`, which all MUTATE the
       # runner's checkout and exit 0 — so this job reformatted a throwaway copy and passed
       # unconditionally. lint-check reports instead of rewriting.
       - run: pixi run lint-check
 
+      # They read the renderer's sources and docs/, for which the jobs that run the other tests may be left out.
+      - name: the tests that read the whole repository
+        run: pixi run test-sources
+
   # clang-tidy with the rules in .clang-tidy, on the C++ lines the pull request changes only: what was there before does
   # not fail it. Reads the compile commands of the linux builds; nothing is compiled.
   tidy:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0  # the merge base, for the changed lines
@@ -58,12 +75,12 @@ jobs:
         if: steps.cpp.outputs.run == 'true'
         run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         if: steps.cpp.outputs.run == 'true'
         with:
           pixi-version: latest
           environments: tidy test render
-          cache: true
+          cache: false  # as fast to download as to restore, and no other pull request could read the copy
 
       - name: clang-tidy on the changed lines
         if: steps.cpp.outputs.run == 'true'
@@ -77,29 +94,44 @@ jobs:
   # no GPU, and times starts of the renderer: on the software adapter if there is one, and without any, only the part that
   # starts, reads and ends processes is checked.
   render_win:
+    if: github.event_name == 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 45
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      # The merge with main, as this workflow is: the two must fit together.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.ref }}
           persist-credentials: false
+          fetch-depth: 0  # the merge base, for the changed files
+          filter: blob:none
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      # Anything but a plain "false" runs everything.
+      - name: Can what has changed matter here?
+        id: changes
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python tools/ci_changes.py render --base "$BASE"
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        if: steps.changes.outputs.run != 'false'
         with:
           pixi-version: latest
           environments: render
-          cache: true
+          cache: false  # as fast to download as to restore, and no other pull request could read the copy
 
       - name: build the renderer and its tests
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e render build-render
 
       - name: camera and effects tests
+        if: steps.changes.outputs.run != 'false'
         run: pixi run -e render ctest --test-dir build-render --output-on-failure --no-tests=error -E render_scene
 
       - name: start measurement
+        if: steps.changes.outputs.run != 'false'
         timeout-minutes: 15
         env:
           ADACPP_TEST_ONLY_STARTS: 1
@@ -117,25 +149,53 @@ jobs:
     defaults:
       run:
         shell: bash -l {0}
+    env:
+      # conda/build.sh and build.bat hand each compile to ccache, with the same flags as without. It looks a file up by the
+      # compiler, the flags and every source and header read, and no `sloppiness` leaves any out, so a change of these
+      # compiles again. The compiler is, on linux and macOS, the list of the packages in the build environment, and on
+      # Windows, where it is the runner's Visual Studio, the content of cl.exe and the DLLs it starts. Main writes the
+      # cache, pull requests only read it.
+      CCACHE_DIR: ${{ github.workspace }}/../ccache
+      CCACHE_MAXSIZE: 100M
+      ADACPP_CCACHE: ${{ github.workspace }}/.pixi/envs/ccache/${{ matrix.platform.ccache }}
     strategy:
       fail-fast: false
       matrix:
         platform: [
-          { name: win, distver: windows-latest, pkg_dir: 'win-64' },
-          { name: linux, distver: ubuntu-latest, pkg_dir: 'linux-64' },
-          { name: macOS, distver: macos-15, pkg_dir: 'osx-arm64' }
+          { name: win, ccache: 'Library/bin/ccache.exe', distver: windows-latest, pkg_dir: 'win-64' },
+          { name: linux, ccache: 'bin/ccache', distver: ubuntu-latest, pkg_dir: 'linux-64' },
+          { name: macOS, ccache: 'bin/ccache', distver: macos-15, pkg_dir: 'osx-arm64' }
         ]
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+      # The merge with main, as this workflow is: the two must fit together.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: latest
-          environments: conda
-          cache: true
+          environments: conda ccache
+          cache: false  # as fast to download as to restore
 
+      - name: restore the compiler cache
+        id: ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../ccache
+          key: ccache-conda-${{ matrix.platform.name }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'conda/**', 'src/**', 'third_party/**') }}
+          restore-keys: ccache-conda-${{ matrix.platform.name }}-
+
+      # Without a build id, the time, the directory it builds in has the same name each time, and so have the files ccache
+      # is asked for.
       - name: install package
-        run: |
-          pixi run conda-build
+        run: pixi run conda-build --no-build-id
+
+      - name: what the compiler cache did
+        run: pixi run -e ccache ccache --evict-older-than 7d --cleanup --show-stats --zero-stats
+
+      # Only for sources that have none yet: a release, or a change of tests or text, would store a copy of what is there.
+      - name: save the compiler cache
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}

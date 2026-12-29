@@ -173,6 +173,10 @@ def offset(
     bevels it). ``arc_tolerance`` is the most a round join's chords may stray from the true arc; the
     default, ``|delta| * (1 - cos(pi / 64))``, gives 64 segments per full circle, as shapely's default
     ``quad_segs=16``. ``delta == 0`` returns the canonical union of ``polys``.
+
+    Shrinking joins the polygons first, so no gap opens along an edge two of them share. A vertex that
+    lies on another polygon's slanted edge can round off it and leave a gap thinner than the grid, which
+    shrinking opens: give both polygons a vertex there.
     """
     return _g2.offset(_polygons(polys), float(delta), join, float(miter_limit), float(arc_tolerance or 0.0), precision)
 
@@ -246,6 +250,7 @@ def pole_of_inaccessibility(poly, tolerance: float, max_cells: int = DEFAULT_MAX
     most ``max_cells`` cells. Shapes whose best points form a ridge (a rectangle's midline) need about
     ``ridge_length / tolerance`` cells; when the budget runs out ``converged`` is False and the result
     is the best found so far. A polygon without area gives its first vertex and radius 0.
+    A point that is not finite raises ``ValueError``.
     """
     x, y, r, ok = _g2.pole_of_inaccessibility(_polygon(poly), float(tolerance), int(max_cells))
     return Pole(np.array([x, y]), float(r), bool(ok))

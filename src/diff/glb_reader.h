@@ -21,12 +21,11 @@
 #endif
 
 #include <json.hpp>
+#include "glb_checks.h"
 #include <meshoptimizer.h> // raw decode-into-buffer (decode straight into a disk-backed mmap)
 
 namespace adacpp {
 namespace gdiff {
-
-using njson = nlohmann::json;
 
 // Only spill a meshopt-decoded bufferView to disk when it exceeds this — small/common nodes decode in
 // RAM (fast); a larger (>512 MiB) material chunk goes disk-backed so it can't blow RSS. Tuned so the
@@ -139,46 +138,6 @@ inline GlbChunks glb_chunks(const unsigned char *data, size_t size) {
     return c;
 }
 
-// arr[i] for a JSON array and an index taken from the file: throws instead of reading out of range.
-inline const njson &glb_at(const njson &arr, int64_t i, const char *what) {
-    if (!arr.is_array() || i < 0 || (uint64_t) i >= arr.size())
-        throw std::runtime_error(std::string("malformed GLB: ") + what + " index " + std::to_string(i) +
-                                 " is out of range");
-    return arr[(size_t) i];
-}
-
-// A non-negative integer field of a JSON object (``dflt`` when absent and ``required`` is false).
-inline uint64_t glb_uint(const njson &o, const char *key, const char *what, bool required, uint64_t dflt = 0) {
-    auto it = o.find(key);
-    if (it == o.end() || it->is_null()) {
-        if (required)
-            throw std::runtime_error(std::string("malformed GLB: ") + what + " has no '" + key + "'");
-        return dflt;
-    }
-    if (!it->is_number_integer() || (!it->is_number_unsigned() && it->get<int64_t>() < 0))
-        throw std::runtime_error(std::string("malformed GLB: ") + what + " '" + key +
-                                 "' is not a non-negative integer");
-    return it->get<uint64_t>();
-}
-
-// a*b without wrapping: false when it would overflow.
-inline bool mul_ok(uint64_t a, uint64_t b, uint64_t &r) {
-    if (a != 0 && b > UINT64_MAX / a)
-        return false;
-    r = a * b;
-    return true;
-}
-
-// Bytes an accessor of ``count`` elements of ``elem`` bytes at ``stride`` spans, from its first byte.
-inline uint64_t span_bytes(uint64_t count, uint64_t elem, uint64_t stride, const char *what) {
-    if (count == 0)
-        return 0;
-    uint64_t gaps;
-    if (!mul_ok(count - 1, stride, gaps) || gaps > UINT64_MAX - elem)
-        throw std::runtime_error(std::string("malformed GLB: ") + what + " size overflows");
-    return gaps + elem;
-}
-
 // Resolve an accessor to a ByteView. meshopt bufferViews are decoded — disk-backed when ``disk`` (so
 // a huge node never sits in RAM), else into a RAM vector (small models / wasm). Raw bufferViews point
 // straight into the mmap'd BIN. Every index and byte range is checked against the BIN chunk
@@ -207,46 +166,12 @@ inline ByteView resolve_accessor(const njson &acc, const njson &bvs, const unsig
             e = &(*ext)["KHR_meshopt_compression"];
     }
     if (e) {
-        if (!e->is_object())
-            throw std::runtime_error("malformed GLB: meshopt extension is not an object");
-        if (e->contains("buffer") && glb_uint(*e, "buffer", "meshopt extension", false) != 0)
-            throw std::runtime_error("unsupported GLB: only buffer 0 (the BIN chunk) is supported");
-        const uint64_t bo = glb_uint(*e, "byteOffset", "meshopt extension", false);
-        const uint64_t bl = glb_uint(*e, "byteLength", "meshopt extension", true);
-        const uint64_t cnt = glb_uint(*e, "count", "meshopt extension", true);
-        const uint64_t stride = glb_uint(*e, "byteStride", "meshopt extension", true);
-        if (bo > bin_size || bl > bin_size - bo)
-            throw std::runtime_error("malformed GLB: compressed bufferView runs past the end of the BIN chunk");
-        std::string mode_s = "ATTRIBUTES";
-        if (e->contains("mode")) {
-            if (!(*e)["mode"].is_string())
-                throw std::runtime_error("malformed GLB: meshopt mode is not a string");
-            mode_s = (*e)["mode"].get<std::string>();
-        }
-        if (e->contains("filter")) {
-            if (!(*e)["filter"].is_string())
-                throw std::runtime_error("malformed GLB: meshopt filter is not a string");
-            if ((*e)["filter"].get<std::string>() != "NONE")
-                throw std::runtime_error("unsupported GLB: meshopt filter '" + (*e)["filter"].get<std::string>() +
-                                         "' is not implemented");
-        }
-        int mode;
-        if (mode_s == "ATTRIBUTES")
-            mode = 0;
-        else if (mode_s == "TRIANGLES")
-            mode = 1;
-        else if (mode_s == "INDICES")
-            mode = 2;
-        else
-            throw std::runtime_error("malformed GLB: unknown meshopt mode '" + mode_s + "'");
-        if (mode == 0 ? (stride == 0 || stride > 256 || stride % 4 != 0) : (stride != 2 && stride != 4))
-            throw std::runtime_error("malformed GLB: meshopt byteStride " + std::to_string(stride) +
-                                     " is not valid for mode " + mode_s);
-        if (mode == 1 && cnt % 3 != 0)
-            throw std::runtime_error("malformed GLB: meshopt TRIANGLES count is not a multiple of 3");
-        uint64_t dsize;
-        if (!mul_ok(cnt, stride, dsize) || dsize > SIZE_MAX / 2)
-            throw std::runtime_error("malformed GLB: meshopt decoded size overflows");
+        const MeshoptView m = meshopt_view(*e, bin_size);
+        if (m.filter != MeshoptFilter::None)
+            throw std::runtime_error(std::string("unsupported GLB: meshopt filter '") + kMeshoptFilters[int(m.filter)] +
+                                     "' is not implemented");
+        const uint64_t bo = m.offset, bl = m.length, cnt = m.count, stride = m.stride, dsize = m.decoded;
+        const int mode = m.mode;
         // The accessor must lie inside the decoded view (stride is the decoded element size).
         if (elem > stride || acc_off > dsize || span_bytes(count, elem, stride, "accessor") > dsize - acc_off)
             throw std::runtime_error("malformed GLB: accessor runs past its decoded bufferView");
@@ -264,7 +189,8 @@ inline ByteView resolve_accessor(const njson &acc, const njson &bvs, const unsig
                  : mode == 1 ? ::meshopt_decodeIndexBuffer(vec->data(), cnt, stride, enc, bl)
                              : ::meshopt_decodeIndexSequence(vec->data(), cnt, stride, enc, bl);
         if (rc != 0 && dsize > 0)
-            throw std::runtime_error("corrupt GLB: meshopt " + mode_s + " bufferView failed to decode");
+            throw std::runtime_error(std::string("corrupt GLB: meshopt ") + kMeshoptModes[mode] +
+                                     " bufferView failed to decode");
         return {vec->data() + acc_off, (size_t) stride, vec};
     }
 
@@ -273,15 +199,9 @@ inline ByteView resolve_accessor(const njson &acc, const njson &bvs, const unsig
         throw std::runtime_error("unsupported GLB: only buffer 0 (the BIN chunk) is supported");
     const uint64_t view_off = glb_uint(bv, "byteOffset", "bufferView", false);
     const uint64_t view_len = glb_uint(bv, "byteLength", "bufferView", true);
-    if (view_off > bin_size || view_len > bin_size - view_off)
-        throw std::runtime_error("malformed GLB: bufferView runs past the end of the BIN chunk (offset " +
-                                 std::to_string(view_off) + ", length " + std::to_string(view_len) + ", BIN " +
-                                 std::to_string(bin_size) + " bytes)");
-    uint64_t stride = glb_uint(bv, "byteStride", "bufferView", false, elem);
-    if (stride < elem)
-        throw std::runtime_error("malformed GLB: bufferView byteStride is smaller than the element");
-    if (acc_off > view_len || span_bytes(count, elem, stride, "accessor") > view_len - acc_off)
-        throw std::runtime_error("malformed GLB: accessor runs past its bufferView");
+    check_view(view_off, view_len, bin_size, "BIN chunk", "BIN");
+    const uint64_t stride = glb_uint(bv, "byteStride", "bufferView", false, elem);
+    check_elements(acc_off, count, elem, stride, view_len);
     return {bin + view_off + acc_off, (size_t) stride, nullptr};
 }
 

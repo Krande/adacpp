@@ -27,13 +27,17 @@
 #include <cstdio>
 #include <functional>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "ifc_schema.h"
+#include "ifc_transform.h"
 
 namespace adacpp::ifc_member_emit {
+
+namespace tf = adacpp::ifc_transform;
 
 // A profile boundary, in the member scan's own form (ifc_reader.h MemberInfo::ProfileCurve).
 struct Curve {
@@ -100,6 +104,9 @@ struct Member {
     std::array<double, 16> placement{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; //!< column-major
     long rel_to = -1;          //!< IfcObjectPlacement the placement is relative to; -1 = the writer's default
     long object_placement = 0; //!< an IfcObjectPlacement already written for it (then placement is unused)
+    //! With object_placement: what that placement could not hold of the member's matrix (tf::split).
+    tf::Mat4 rest{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    bool has_rest = false;
     bool has_axis = false;
     std::array<double, 3> axis_p1{0, 0, 0}, axis_p2{0, 0, 0};
     Profile profile;
@@ -149,7 +156,7 @@ public:
     void set_ifc4x3(bool ifc4x3) {
         ifc4x3_ = ifc4x3;
     }
-    // The Body representation of the last member emit() wrote.
+    // The Body representation of the last member emit() wrote, as it is without the scale or mirror of its placement.
     long last_body_rep() const {
         return last_body_rep_;
     }
@@ -194,6 +201,12 @@ public:
                                   : (m.body == "sweep" ? (!m.has_directrix_node && m.directrix.points.size() < 2)
                                                        : (m.body != "revolve" || !(std::fabs(m.angle) > 0.0))))
             return 0;
+        tf::Split place{m.placement, m.rest, m.has_rest ? tf::Fit::Scaled : tf::Fit::Rigid};
+        if (!m.object_placement)
+            place = tf::split(m.placement);
+        if (!place.holds_body())
+            return 0;
+        const bool rest = place.fit != tf::Fit::Rigid;
         long prof = shared_profile(out, m.profile);
         if (!prof)
             return 0;
@@ -238,18 +251,22 @@ public:
         }
         std::vector<long> reps;
         if (m.has_axis_node)
-            reps.push_back(axis_rep_node(out, m.axis_node));
+            reps.push_back(axis_rep_node(out, m.axis_node, rest ? &place.rest : nullptr));
         else if (m.has_axis)
-            reps.push_back(axis_rep(out, {m.axis_p1, m.axis_p2}));
+            reps.push_back(rest ? axis_rep(out, {tf::apply(place.rest, m.axis_p1), tf::apply(place.rest, m.axis_p2)})
+                                : axis_rep(out, {m.axis_p1, m.axis_p2}));
         // 'Clipping' names what the items are; strict readers drop a body whose type says otherwise.
         reps.push_back(e(out, "IFCSHAPEREPRESENTATION(" + ref(ctx_) + ",'Body','" +
                                   (m.cuts.empty() ? rep_type : std::string("Clipping")) + "',(" + ref(item) + "))"));
         last_body_rep_ = reps.back();
+        if (rest)
+            reps.back() = mapped_rep(out, ctx_, "Body", last_body_rep_, place.rest);
         long pds = e(out, "IFCPRODUCTDEFINITIONSHAPE($,$," + refs(reps) + ")");
         long lp =
-            m.object_placement ? m.object_placement : placement(out, m.placement, m.rel_to < 0 ? rel_to_ : m.rel_to);
+            m.object_placement ? m.object_placement : placement(out, place.rigid, m.rel_to < 0 ? rel_to_ : m.rel_to);
         long product = product_entity(out, m, lp, pds);
-        attach(out, product, m, prof);
+        // A material profile states the section's size: with a scaled body it would state a wrong one.
+        attach(out, product, m, rest && tf::resizes(place.rest) ? 0 : prof);
         return product;
     }
 
@@ -414,10 +431,38 @@ public:
     ifc_schema::NodeWriter node_writer(std::string &out) {
         return [this, &out](const Value &c) { return node(out, c); };
     }
-    // An 'Axis' representation of one curve entity ('Curve3D', or 'Curve2D' for a 2D curve).
-    long axis_rep_node(std::string &out, const Value &curve) {
+    // An 'Axis' representation of one curve entity ('Curve3D', or 'Curve2D' for a 2D curve), mapped by `rest` if given.
+    long axis_rep_node(std::string &out, const Value &curve, const tf::Mat4 *rest = nullptr) {
         long c = node(out, curve);
-        return e(out, "IFCSHAPEREPRESENTATION(" + ref(ctx_axis_) + ",'Axis','Curve3D',(" + ref(c) + "))");
+        long rep = e(out, "IFCSHAPEREPRESENTATION(" + ref(ctx_axis_) + ",'Axis','Curve3D',(" + ref(c) + "))");
+        return rest ? mapped_rep(out, ctx_axis_, "Axis", rep, *rest) : rep;
+    }
+    // The IfcRepresentationMap of a representation (identity origin), one for each.
+    long representation_map(std::string &out, long rep) {
+        long &map = maps_[rep];
+        if (!map) {
+            long o = e(out, "IFCCARTESIANPOINT((0.,0.,0.))");
+            long origin = e(out, "IFCAXIS2PLACEMENT3D(" + ref(o) + ",$,$)");
+            map = e(out, "IFCREPRESENTATIONMAP(" + ref(origin) + "," + ref(rep) + ")");
+        }
+        return map;
+    }
+    // An IfcMappedItem of `rep` by `op`.
+    template <class T> long mapped_item(std::string &out, long rep, const tf::Operator<T> &op) {
+        const long map = representation_map(out, rep);
+        const long target = tf::write_operator([&](const std::string &body) { return e(out, upper(body)); },
+                                               [](T v) { return real((double) v); }, op);
+        return e(out, "IFCMAPPEDITEM(" + ref(map) + "," + ref(target) + ")");
+    }
+    // `rep` as a representation that holds it once more, scaled or mirrored by `rest` (tf::split, Fit::Scaled). Only
+    // the new representation goes to the product: a representation is used by a product or by a map, not by both.
+    long mapped_rep(std::string &out, long ctx, const char *identifier, long rep, const tf::Mat4 &rest) {
+        tf::Operator<double> op;
+        if (!tf::operator_of(rest, op))
+            throw std::invalid_argument("native IFC writer: no transformation operator holds this matrix");
+        const long item = mapped_item(out, rep, op);
+        return e(out, "IFCSHAPEREPRESENTATION(" + ref(ctx) + ",'" + identifier + "','MappedRepresentation',(" +
+                          ref(item) + "))");
     }
     // A polyline / indexed curve (the member records' curve form) as its IFC curve; 0 if < 2 points.
     long curve_entity(std::string &out, const Curve &c) {
@@ -450,7 +495,8 @@ public:
         return e(out, "IFCSHAPEREPRESENTATION(" + ref(ctx_axis_) + ",'Axis','Curve3D',(" + ref(pl) + "))");
     }
 
-    // IfcLocalPlacement of the column-major matrix M relative to `rel_to` (0 = none).
+    // IfcLocalPlacement of the column-major matrix M relative to `rel_to` (0 = none). It holds a rotation and a move:
+    // M is the rigid part of a tf::split.
     long placement(std::string &out, const std::array<double, 16> &M, long rel_to) {
         long place = axis2(out, {M[12], M[13], M[14]}, unit({M[8], M[9], M[10]}, {0, 0, 1}),
                            unit({M[0], M[1], M[2]}, {1, 0, 0}));
@@ -501,6 +547,7 @@ private:
     std::map<long, std::string> material_guid_;
     std::map<long, std::vector<long>> material_users_;
     std::map<std::string, long> profiles_, profile_sets_, usages_;
+    std::map<long, long> maps_; //!< representation -> its IfcRepresentationMap
     std::map<long, std::vector<long>> usage_users_;
 
     // Whether `end` is `start` scaled by (sx, sy) > 0 about the profile origin: the same curves,

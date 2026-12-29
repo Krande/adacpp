@@ -14,6 +14,10 @@
 // A producer usually has the path's points but estimates its tangents from them, so a station's section can
 // lean along the path: by half a step at the ends, where the estimate is one-sided. The arc form keeps the
 // end sections in the plane they were given in, and trims the surfaces there.
+//
+// A profile's side may be a curve (profile_outline.h) where the path is one straight step and the section keeps its
+// place in it: an extrusion. An arc square to the path sweeps a cylinder, any other curve a surface of linear
+// extrusion, all of them exact. Along other paths the sides have to be straight.
 #pragma once
 
 #include <algorithm>
@@ -27,6 +31,7 @@
 #include "../geom/neutral/ngeom_bspline.h"
 #include "../geom/neutral/ngeom_math.h"
 #include "../geom/neutral/ngeom_topology.h"
+#include "profile_outline.h"
 
 namespace adacpp::brep_emit {
 
@@ -34,15 +39,17 @@ struct SweepBrep {
     using Vec3 = ngeom::Vec3;
     using Frame = ngeom::Frame;
 
-    enum class EdgeKind { Line, Circle, Spline };
-    enum class FaceKind { Plane, Cylinder, Cone, Ruled };
+    enum class EdgeKind { Line, Circle, Spline, Ellipse, Curve };
+    enum class FaceKind { Plane, Cylinder, Cone, Ruled, Extruded };
 
     struct Edge {
         EdgeKind kind = EdgeKind::Line;
         int v0 = 0, v1 = 0;
-        Frame f;      // Circle: centre, z = axis; the edge runs counter-clockwise from v0 to v1
-        double r = 0; // Circle
-        int row = -1; // Spline
+        Frame f;        // Circle, Ellipse: centre, z = axis; the edge runs counter-clockwise from v0 to v1
+        double r = 0;   // Circle; Ellipse: the semi-axis along f.x, the longer one
+        double r2 = 0;  // Ellipse: the other one
+        int row = -1;   // Spline
+        int curve = -1; // Curve: a stretch of curves[curve], in its direction
     };
     // The curve one profile corner follows over one piece: control points, the ends being v0 and v1.
     struct Row {
@@ -59,6 +66,8 @@ struct SweepBrep {
         Frame f;
         double r = 0, semi_angle = 0;
         int row_a = -1, row_b = -1;                           // Ruled: from row_a to row_b, along the path
+        int swept = -1;                                       // Extruded: the edge whose curve is moved ...
+        Vec3 along;                                           // ... along this
         bool same_sense = true;                               // the surface normal points out of the solid
         std::vector<std::vector<std::pair<int, bool>>> loops; // (edge, along it); loops[0] is the outer one
     };
@@ -67,10 +76,41 @@ struct SweepBrep {
     std::vector<Edge> edges;
     std::vector<Row> rows;
     std::vector<Basis> bases;
+    std::vector<ngeom::BSplineCurve> curves;
     std::vector<Face> faces;
     bool by_chords = false;       // some of the path has no smooth form: the loft between its stations
     const char *reason = nullptr; // why there is no solid (faces is empty)
 };
+
+// The faces that hang together through their edges, in the order of their first faces.
+inline std::vector<std::vector<int>> connected_faces(const SweepBrep &s) {
+    std::vector<int> root(s.faces.size()), first(s.edges.size(), -1), shell(s.faces.size(), -1);
+    auto find = [&](int f) {
+        while (root[f] != f)
+            f = root[f] = root[root[f]];
+        return f;
+    };
+    for (int f = 0; f < static_cast<int>(s.faces.size()); ++f) {
+        root[f] = f;
+        for (const auto &loop : s.faces[f].loops)
+            for (const auto &[edge, forward] : loop) {
+                if (first[edge] < 0)
+                    first[edge] = f;
+                const int a = find(first[edge]), b = find(f);
+                root[std::max(a, b)] = std::min(a, b);
+            }
+    }
+    std::vector<std::vector<int>> out;
+    for (int f = 0; f < static_cast<int>(s.faces.size()); ++f) {
+        const int r = find(f);
+        if (r == f) {
+            shell[f] = static_cast<int>(out.size());
+            out.emplace_back();
+        }
+        out[shell[r]].push_back(f);
+    }
+    return out;
+}
 
 namespace sweep_detail {
 
@@ -165,8 +205,7 @@ private:
 class Builder {
 public:
     // `tf`: optional row-major 4x4 placing the solid; `loops`: the profile's outlines, the outer one first.
-    Builder(const ngeom::SweepN &sw, const double *tf, std::vector<std::vector<Vec3>> loops)
-        : loops_(std::move(loops)) {
+    Builder(const ngeom::SweepN &sw, const double *tf, std::vector<Outline> loops) : loops_(std::move(loops)) {
         read_stations(sw, tf);
     }
 
@@ -195,15 +234,20 @@ private:
         std::vector<int> rows;    // Spline: each profile corner's row
     };
 
-    std::vector<std::vector<Vec3>> loops_;
-    std::vector<Vec3> corner_; // every loop's points, one after the other
-    std::vector<int> next_;    // the following corner in the same loop
+    std::vector<Outline> loops_;
+    std::vector<Vec3> corner_;                       // every loop's points, one after the other
+    std::vector<int> next_;                          // the following corner in the same loop
+    std::vector<std::optional<OutlineCurve>> curve_; // from a corner to the following one, if that isn't straight
+    std::vector<Vec3> reach_;                        // the corners, and points of the curves
+    bool curved_ = false;                            // there is a curve
+    double area_ = 0;                                // of the profile, without its holes
     std::vector<Station> st_;
     std::vector<std::vector<Vec3>> ring_; // [station][corner]
     std::vector<char> trimmed_;           // the station's ring was moved onto an arc's surfaces
     std::vector<Piece> pieces_;
     std::vector<std::vector<int>> vertex_; // [piece border][corner]
     std::map<std::pair<int, int>, int> line_edges_;
+    std::map<std::pair<size_t, int>, std::pair<int, bool>> curve_edges_; // (piece border, corner): (edge, along it)
     double extent_ = 0, tol_ = 0;
     bool closed_ = false;
     SweepBrep out_;
@@ -237,6 +281,19 @@ private:
                 cy = (cy - cx * cx.dot(cy)).normalized();
                 cz = cx.cross(cy) * hand;
             }
+            // The same for a scale: a circle stays one only where the axes keep one length.
+            else if (const double k = (cx.norm() + cy.norm() + cz.norm()) / 3; k > 0 && curved_profile()) {
+                const Vec3 x = cx * (1 / k), y = cy * (1 / k), z = cz * (1 / k);
+                const double err = std::max({std::abs(x.norm() - 1), std::abs(y.norm() - 1), std::abs(z.norm() - 1),
+                                             std::abs(x.dot(y)), std::abs(y.dot(z)), std::abs(x.dot(z))});
+                if (err < 1e-6) {
+                    const double hand = x.cross(y).dot(z) < 0 ? -1.0 : 1.0;
+                    const Vec3 ex = x.normalized(), ey = (y - ex * ex.dot(y)).normalized();
+                    cx = ex * k;
+                    cy = ey * k;
+                    cz = ex.cross(ey) * (hand * k);
+                }
+            }
         }
         auto turn = [&](const Vec3 &v) {
             const Vec3 w = sw.frame.x * v.x + sw.frame.y * v.y + sw.frame.z * v.z;
@@ -262,6 +319,10 @@ private:
             out_.reason = "sweep:zero-length-path";
             return;
         }
+        if (curved_ && !prism()) {
+            out_.reason = "sweep:curved-outline-along-a-bent-path";
+            return;
+        }
         close_path();
         for (const Station &s : st_)
             ring_.push_back(ring_at(s));
@@ -269,41 +330,70 @@ private:
         trimmed_.assign(st_.size(), 0);
     }
 
+    bool curved_profile() const {
+        for (const Outline &l : loops_)
+            for (const OutlineSide &s : l)
+                if (s.curve)
+                    return true;
+        return false;
+    }
+    bool prism() const { // one step, and the same section at both its ends
+        const double tol = 1e-12 * (st_[0].x.norm() + st_[0].y.norm());
+        return st_.size() == 2 && (st_[0].x - st_[1].x).norm() <= tol && (st_[0].y - st_[1].y).norm() <= tol;
+    }
+
     // The loops without repeated points, the outer one counter-clockwise and the holes clockwise.
     void read_profile() {
-        double size = 0;
-        for (const auto &l : loops_)
-            for (const Vec3 &p : l) {
-                if (!finite(p)) {
-                    out_.reason = "sweep:non-finite";
-                    return;
-                }
-                size = std::max(size, (p - loops_[0][0]).norm());
-            }
-        double area = 0;
+        const double size = outline_size(loops_), same = repeat_tolerance(size);
+        if (!std::isfinite(size)) {
+            out_.reason = "sweep:non-finite";
+            return;
+        }
         for (size_t l = 0; l < loops_.size(); ++l) {
-            std::vector<Vec3> r;
-            for (const Vec3 &p : loops_[l])
-                if (r.empty() || (p - r.back()).norm() > 1e-6 * size)
-                    r.push_back({p.x, p.y, 0});
-            while (r.size() > 1 && (r.front() - r.back()).norm() <= 1e-6 * size)
-                r.pop_back();
-            const double a = r.size() < 3 ? 0.0 : 0.5 * newell(r).z;
+            Outline r = without_repeats(loops_[l], same);
+            std::vector<Vec3> points;
+            double bulge2 = 0;
+            bool curved = false;
+            for (const OutlineSide &s : r) {
+                points.push_back(s.from);
+                if (s.curve) {
+                    bulge2 += s.curve->area2();
+                    curved = true;
+                }
+            }
+            const double a = points.size() < (curved ? 2 : 3) ? 0.0 : 0.5 * (newell(points).z + bulge2);
             if (std::abs(a) <= 1e-9 * size * size) {
                 if (l == 0)
                     break;
                 continue; // an empty hole bounds nothing
             }
             if ((a > 0) != (l == 0))
-                std::reverse(r.begin(), r.end());
-            area += (l == 0 ? 1 : -1) * std::abs(a);
+                reverse(r);
+            area_ += (l == 0 ? 1 : -1) * std::abs(a);
             const int first = corners();
-            for (size_t i = 0; i < r.size(); ++i)
+            for (size_t i = 0; i < r.size(); ++i) {
                 next_.push_back(first + static_cast<int>((i + 1) % r.size()));
-            corner_.insert(corner_.end(), r.begin(), r.end());
+                corner_.push_back(r[i].from);
+                curve_.push_back(r[i].curve);
+                reach_.push_back(r[i].from);
+                const std::optional<OutlineCurve> &curve = r[i].curve;
+                for (int k = 1; curve && k < 8; ++k)
+                    reach_.push_back(curve->along(k / 8.0));
+            }
+            curved_ = curved_ || curved;
         }
-        if (area <= 0)
+        if (area_ <= 0)
             out_.reason = "sweep:degenerate-profile";
+    }
+    static void reverse(Outline &o) { // the last corner becomes the first
+        const size_t n = o.size();
+        Outline r(n);
+        for (size_t i = 0; i < n; ++i) {
+            r[i].from = o[n - 1 - i].from;
+            if (const auto &c = o[(2 * n - 2 - i) % n].curve)
+                r[i].curve = c->reversed();
+        }
+        o = std::move(r);
     }
 
     std::vector<Vec3> ring_at(const Station &s) const {
@@ -318,7 +408,7 @@ private:
         double reach = 0; // the largest coordinate: `far` is a macro in the Windows headers
         for (const Station &s : st_) {
             reach = std::max(reach, s.o.norm());
-            for (const Vec3 &q : corner_)
+            for (const Vec3 &q : reach_)
                 extent_ = std::max(extent_, (s.x * (q.x - corner_[0].x) + s.y * (q.y - corner_[0].y)).norm());
         }
         tol_ = std::max(1e-6 * extent_, 1e-12 * reach);
@@ -371,6 +461,8 @@ private:
                 tet(ring_[0][0], ring_[0][next_[i]], ring_[0][i]);
                 tet(ring_[n][0], ring_[n][i], ring_[n][next_[i]]);
             }
+        if (curved_)
+            vol6 = 6 * area_ * st_[0].x.cross(st_[0].y).dot(st_[1].o - st_[0].o);
         if (std::abs(vol6) <= 1e-9 * extent_ * extent_ * length) {
             out_.reason = "sweep:zero-volume";
             return;
@@ -378,9 +470,14 @@ private:
         if (vol6 > 0)
             return;
         std::vector<int> prev(next_.size());
-        for (int i = 0; i < corners(); ++i)
+        std::vector<std::optional<OutlineCurve>> back(next_.size());
+        for (int i = 0; i < corners(); ++i) {
             prev[next_[i]] = i;
+            if (const std::optional<OutlineCurve> &c = curve_[i])
+                back[next_[i]] = c->reversed();
+        }
         next_ = std::move(prev);
+        curve_ = std::move(back);
     }
 
     // -- pieces ---------------------------------------------------------------------------------------
@@ -551,6 +648,11 @@ private:
             q.reserve(static_cast<size_t>(n));
             for (int k = 0; k < n; ++k)
                 q.push_back(ring_[p.j0 + k][i]);
+            double reach = 0;
+            for (const Vec3 &at : q)
+                reach = std::max(reach, (at - q[0]).norm());
+            if (reach <= tol_) // a corner on the axis of a turn stays where it is: no curve
+                return false;
             std::vector<double> turn(static_cast<size_t>(n), 0.0);
             for (int k = 1; k + 1 < n; ++k)
                 turn[k] = angle(q[k] - q[k - 1], q[k + 1] - q[k]);
@@ -592,6 +694,59 @@ private:
             out_.edges.push_back(e);
         }
         loop.emplace_back(it->second, out_.edges[it->second].v0 == v0);
+    }
+
+    // The profile's side from corner i, at the border b of the pieces; `along`: from there to the following corner.
+    void add_side(Loop &loop, size_t b, int i, bool along) {
+        const int v0 = vertex_[b][i], v1 = vertex_[b][next_[i]];
+        const std::optional<OutlineCurve> &curve = curve_[i];
+        if (!curve) {
+            along ? add_line(loop, v0, v1) : add_line(loop, v1, v0);
+            return;
+        }
+        const auto [it, is_new] = curve_edges_.try_emplace({b, i});
+        if (is_new)
+            it->second = curve_edge(*curve, st_[b ? 1 : 0], v0, v1);
+        loop.emplace_back(it->second.first, it->second.second == along);
+    }
+    // The edge of a curve in the section of a station, and whether it runs from v0 to v1.
+    std::pair<int, bool> curve_edge(const OutlineCurve &c, const Station &s, int v0, int v1) {
+        auto turn = [&](const Vec3 &v) { return s.x * v.x + s.y * v.y; };
+        SweepBrep::Edge e;
+        e.v0 = v0;
+        e.v1 = v1;
+        bool forward = true;
+        if (c.spline) {
+            forward = c.t0 < c.t1;
+            if (!forward)
+                std::swap(e.v0, e.v1);
+            e.kind = SweepBrep::EdgeKind::Curve;
+            e.curve = static_cast<int>(out_.curves.size());
+            out_.curves.push_back(*c.spline);
+            for (Vec3 &p : out_.curves.back().ctrl)
+                p = s.o + turn(p);
+        } else {
+            const Vec3 centre = s.o + turn(c.centre), p = turn(c.p), q = turn(c.q);
+            const Vec3 axis = p.cross(q) * (c.t1 < c.t0 ? -1.0 : 1.0), start = out_.vertices[v0] - centre;
+            const double t = 0.5 * std::atan2(2.0 * p.dot(q), p.dot(p) - q.dot(q));
+            const Vec3 a = p * std::cos(t) + q * std::sin(t), b = q * std::cos(t) - p * std::sin(t);
+            e.r = a.norm();
+            e.r2 = b.norm();
+            if (e.r - e.r2 <= 1e-9 * e.r) {
+                e.kind = SweepBrep::EdgeKind::Circle;
+                e.f = Frame::from_axis_ref(centre, axis, start);
+                e.r = 0.5 * (e.r + e.r2);
+            } else { // its parameters start at one end of the long axis: at the one that the edge doesn't pass
+                e.kind = SweepBrep::EdgeKind::Ellipse;
+                e.f = Frame::from_axis_ref(centre, axis, a);
+                const Vec3 u = e.f.to_local(out_.vertices[v0]);
+                const double from = ngeom::wrap_2pi(std::atan2(u.y / e.r2, u.x / e.r) + 1e-9) - 1e-9;
+                if (from + std::abs(c.t1 - c.t0) > ngeom::TWO_PI + 1e-9)
+                    e.f = Frame::from_axis_ref(centre, axis, a * -1.0);
+            }
+        }
+        out_.edges.push_back(e);
+        return {static_cast<int>(out_.edges.size()) - 1, forward};
     }
 
     // The edge corner i follows over piece k (-1: a straight one, made by add_line).
@@ -647,23 +802,42 @@ private:
                 const int i2 = next_[i];
                 const std::vector<int> &v = vertex_[k], &w = vertex_[k + 1];
                 Loop loop;
-                add_line(loop, v[i], v[i2]);
+                add_side(loop, k, i, true);
                 if (along[i2] < 0)
                     add_line(loop, v[i2], w[i2]);
                 else
                     loop.emplace_back(along[i2], true);
-                add_line(loop, w[i2], w[i]);
+                add_side(loop, k + 1, i, false);
                 if (along[i] < 0)
                     add_line(loop, w[i], v[i]);
                 else
                     loop.emplace_back(along[i], false);
                 if (loop.size() < 3)
                     continue;
-                SweepBrep::Face f = side_face(p, i, v, w);
+                SweepBrep::Face f = curve_[i] ? curved_side(loop.front()) : side_face(p, i, v, w);
                 f.loops.push_back(std::move(loop));
                 out_.faces.push_back(std::move(f));
             }
         }
+    }
+
+    // What the curve of `edge` sweeps along the one step of an extrusion.
+    SweepBrep::Face curved_side(const std::pair<int, bool> &edge) const {
+        const SweepBrep::Edge &e = out_.edges[edge.first];
+        const Vec3 step = st_[1].o - st_[0].o;
+        SweepBrep::Face f;
+        if (e.kind == SweepBrep::EdgeKind::Circle && step.cross(e.f.z).norm() <= 1e-3 * tol_) {
+            f.kind = SweepBrep::FaceKind::Cylinder;
+            f.f = Frame::from_axis_ref(e.f.o, step, e.f.x);
+            f.r = e.r;
+            f.same_sense = step.dot(e.f.z) > 0;
+            return f;
+        }
+        f.kind = SweepBrep::FaceKind::Extruded; // its normal is (along the curve) x (along the step)
+        f.swept = edge.first;
+        f.along = step;
+        f.same_sense = edge.second;
+        return f;
     }
 
     SweepBrep::Face side_face(const Piece &p, int i, const std::vector<int> &v, const std::vector<int> &w) {
@@ -726,29 +900,34 @@ private:
 
     void emit_caps() {
         for (const bool end : {false, true}) {
-            const std::vector<int> &v = end ? vertex_.back() : vertex_.front();
+            const size_t border = end ? vertex_.size() - 1 : 0;
+            const std::vector<int> &v = vertex_[border];
             SweepBrep::Face f;
             std::vector<char> seen(corner_.size(), 0);
             for (int first = 0; first < corners(); ++first) {
                 if (seen[first])
                     continue;
-                std::vector<int> ids;
+                std::vector<int> side;
                 for (int i = first; !seen[i]; i = next_[i]) {
                     seen[i] = 1;
-                    ids.push_back(v[i]);
+                    side.push_back(i);
                 }
+                const size_t n = side.size();
                 if (!end)
-                    std::reverse(ids.begin(), ids.end());
+                    std::reverse(side.begin(), side.end());
                 if (f.loops.empty()) {
                     std::vector<Vec3> pts;
-                    pts.reserve(ids.size());
-                    for (const int id : ids)
-                        pts.push_back(out_.vertices[id]);
-                    f.f = Frame::from_axis_ref(pts[0], newell(pts), pts[1] - pts[0]);
+                    pts.reserve(n);
+                    for (const int i : side)
+                        pts.push_back(out_.vertices[v[i]]);
+                    Vec3 out = curved_ ? st_[0].x.cross(st_[0].y) : newell(pts);
+                    if (curved_ && (out.dot(st_[1].o - st_[0].o) > 0) != end)
+                        out = out * -1.0;
+                    f.f = Frame::from_axis_ref(pts[0], out, pts[1] - pts[0]);
                 }
                 Loop loop;
-                for (size_t i = 0; i < ids.size(); ++i)
-                    add_line(loop, ids[i], ids[(i + 1) % ids.size()]);
+                for (size_t i = 0; i < n; ++i) // backwards, a corner is reached by the following one's side
+                    add_side(loop, border, end ? side[i] : side[(i + 1) % n], end);
                 f.loops.push_back(std::move(loop));
             }
             out_.faces.push_back(std::move(f));
@@ -758,15 +937,26 @@ private:
 
 } // namespace sweep_detail
 
-// The B-rep of a sweep; `loops` are the profile's outlines as points (the outer one first), `tf` an optional
+// The B-rep of a sweep; `loops` are the profile's outlines (the outer one first), `tf` an optional
 // row-major 4x4 placement. A sweep that bounds nothing has no faces, and `reason` says why.
-inline SweepBrep sweep_brep(const ngeom::SweepN &sw, const double *tf, std::vector<std::vector<ngeom::Vec3>> loops) {
-    if (loops.empty() || loops[0].size() < 3) {
+inline SweepBrep sweep_brep(const ngeom::SweepN &sw, const double *tf, std::vector<Outline> loops) {
+    const bool curved = !loops.empty() && std::any_of(loops[0].begin(), loops[0].end(),
+                                                      [](const OutlineSide &s) { return s.curve.has_value(); });
+    if (loops.empty() || loops[0].size() < (curved ? 2 : 3)) {
         SweepBrep none;
         none.reason = "sweep:degenerate-profile";
         return none;
     }
     return sweep_detail::Builder(sw, tf, std::move(loops)).build();
+}
+// With straight sides between the points of the outlines.
+inline SweepBrep sweep_brep(const ngeom::SweepN &sw, const double *tf,
+                            const std::vector<std::vector<ngeom::Vec3>> &loops) {
+    std::vector<Outline> outlines;
+    outlines.reserve(loops.size());
+    for (const std::vector<ngeom::Vec3> &l : loops)
+        outlines.push_back(straight_outline(l));
+    return sweep_brep(sw, tf, std::move(outlines));
 }
 
 } // namespace adacpp::brep_emit
