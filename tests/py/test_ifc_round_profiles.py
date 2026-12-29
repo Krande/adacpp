@@ -304,8 +304,8 @@ def test_against_ifcopenshell(name, tmp_path):
     settings = geom.settings()
     settings.set("mesher-angular-deflection", math.radians(4))
     settings.set("mesher-linear-deflection", 1e-4)
-    shape = geom.create_shape(settings, file.by_id(int(part[1:]))).geometry
-    tris = np.array(shape.verts).reshape(-1, 3)[np.array(shape.faces).reshape(-1, 3)]
+    shape = geom.create_shape(settings, file.by_id(int(part[1:])))  # its geometry lives as long as it does
+    tris = np.array(shape.geometry.verts).reshape(-1, 3)[np.array(shape.geometry.faces).reshape(-1, 3)]
     assert mesh_volume(tris) == pytest.approx(section.area * DEPTH, rel=3e-3)
 
 
