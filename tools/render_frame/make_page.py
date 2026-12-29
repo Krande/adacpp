@@ -3,9 +3,9 @@
 pages.py makes the pages that are kept in the repository. The recording comes from adacpp_render_frame
 (tests/cpp/render_frame.cpp). Every number, state and order on the page is taken from it, or worked out from it by the
 rules here; what things are for is in explanations.toml. A call this does not know, or a label without an explanation, is
-an error: the page cannot fall behind the renderer unnoticed.
+an error. The page says which version of the renderer it shows.
 
-The page holds the calls as data too (see facts_of), for pages.py to compare them with a new recording.
+The page holds that and the calls as data too (see facts_of).
 """
 
 import json
@@ -59,14 +59,9 @@ def kebab(name: str) -> str:
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", name).lower()
 
 
-def measured(text: str) -> str:
-    """HTML that depends on the machine the page was made on: pages.py leaves it out when it compares."""
-    return f"<!--measured-->{text}<!--/measured-->"
-
-
 def texture_format(name: str) -> str:
     if name in DEPTH_STENCIL:
-        return measured(name.lower().replace("stencil8", "-stencil8"))
+        return name.lower().replace("stencil8", "-stencil8")
     return (
         name.lower().replace("stencil8", "-stencil8")
         if name.startswith("Depth")
@@ -577,7 +572,7 @@ class Frame:
             else "A cluster has several triangles, so fewer numbers have to go through the list."
         )
         return (
-            measured(f'<h4>What it found, read back after the frame</h4><dl class="rows">{table}</dl>')
+            f'<h4>What it found, read back after the frame</h4><dl class="rows">{table}</dl>'
             + f'<p class="note">{note}</p>'
         )
 
@@ -632,10 +627,12 @@ class Frame:
         self._draw_uses(step, call, pipe, bindings)
         visible = [b for b in bindings if b["label"].startswith("adacpp.visible") and b["read"]]
         if visible and each and call["call"] == "draw":
-            slots = list(range(call["firstVertex"] // each, (call["firstVertex"] + call["vertices"]) // each))
+            place = each * vs.items_per_place(vertex["entry"])
+            slots = list(range(call["firstVertex"] // place, (call["firstVertex"] + call["vertices"]) // place))
             starts += f"<br>so it reads place {span(slots)} of {self.link(visible[0]['buffer'])}, counting from 0"
             at = self.bound["at"]
-            self.cluster_vertices[at] = self.cluster_vertices.get(at, 0) + call["vertices"]
+            if item == "cluster":
+                self.cluster_vertices[at] = self.cluster_vertices.get(at, 0) + call["vertices"]
 
         if not first:
             other = lower(words["title"])
@@ -734,15 +731,14 @@ class Frame:
         if a["instances"] > 1:
             fact = f"{count(a['instances'], instance)}, {fact} each"
         elif (0, 3) in vs.reads(vertex["entry"]) and each and kind == "draw":
-            fact += f", place {number(a['firstVertex'] // each)} in the list"
+            place = a["firstVertex"] // (each * vs.items_per_place(vertex["entry"]))
+            fact += f", place {number(place)} in the list"
         elif instance:
             fact += f" of {instance} {number(a['firstInstance'])}"
         what = ("index", "indices") if kind == "drawIndexed" else ("vertex", "vertices")
         amount = f"{count(a['vertices'], *what)}, {count(a['instances'], 'instance')}"
         amount += f"<br>{number(each)} vertices for each {item}: {count(a['vertices'] // each, item)}" if each else ""
         starts = f"{what[0]} {number(a['firstVertex'])}, instance {number(a['firstInstance'])}"
-        if kind == "drawIndirect":
-            return measured(fact), measured(amount), measured(starts)
         return fact, amount, starts
 
     def _close_group(self, step: Step) -> None:
@@ -800,8 +796,8 @@ class Frame:
         """Whether one draw of a group shows anything."""
         r = self.passes[self.bound["at"]].draws[index]
         if self._amount(draw["call"])["vertices"] == 0:
-            return measured("no vertices")
-        return measured(
+            return "no vertices"
+        return (
             f"{number(r['changed'])} pixels"
             if r["changed"]
             else "depth only" if r.get("depth") else "nothing" if r["passed"] else "hidden or outside"
@@ -855,9 +851,7 @@ class Frame:
             self.pictures[key] = {"image": whole(small, width, 16)}
             stencil = f'<figure class="lone small" data-image="{key}"></figure>'
         extra = " Light is near." if depth_only and pictures.start[0] == b"\0\0\0" else ""
-        return measured(
-            f'<figure class="pic" data-pass="{at}" data-step="{step.number}"><figcaption>{text}{extra}</figcaption></figure>{stencil}'
-        )
+        return f'<figure class="pic" data-pass="{at}" data-step="{step.number}"><figcaption>{text}{extra}</figcaption></figure>{stencil}'
 
     def _vertex_buffers(self, step: Step, vertex: dict) -> str:
         if not vertex["buffers"]:
@@ -932,7 +926,7 @@ class Frame:
         if z["compare"] != "GreaterEqual" or (z["bias"] > 0) != (z["biasSlope"] > 0):
             raise ValueError("a depth bias that the page has no words for")
         where = "towards the camera" if z["bias"] > 0 else "away from the camera"
-        amount = measured(f"{z['bias']} smallest steps and {z['biasSlope']:.3g} × slope")
+        amount = f"{z['bias']} smallest steps and {z['biasSlope']:.3g} × slope"
         return f"; shifted {where} by {amount}"
 
     def _stencil(self, z: dict) -> str:
@@ -1042,7 +1036,7 @@ class Frame:
             )
         else:
             times = count(runs["vertices"] * runs["instances"], "vertex", "vertices")
-            step.lane("vertex", ON, f"{entry} runs for {measured(times) if call['call'] == 'drawIndirect' else times}.")
+            step.lane("vertex", ON, f"{entry} runs for {times}.")
         shape = {"LineList": "lines", "PointList": "points", "TriangleList": "triangles"}[pipe["topology"]]
         drops = "" if self._dropped(pipe) == "none" else f" It drops {self._dropped(pipe)}."
         points = f" It checks {pipe['samples']} sample points in each pixel." if pipe["samples"] > 1 else ""
@@ -1178,9 +1172,7 @@ class Frame:
                 # The number the depth was cleared to stands for nothing there: it is the farthest.
                 lo, hi = p["depth"]
                 near, far = (hi, lo) if self.bound["pass"]["depthStencil"]["clear"] == 0 else (lo, hi)
-                name += measured(
-                    f". Grey from the farthest ({far:.3g}) to the nearest ({near:.3g}); where nothing was drawn it is black"
-                )
+                name += f". Grey from the farthest ({far:.3g}) to the nearest ({near:.3g}); where nothing was drawn it is black"
             key = f"{begin}{p['of']}"
             if p["of"] == self.r_of(begin):
                 figure = (
@@ -1238,8 +1230,8 @@ def page_file(scene: str) -> str:
 
 
 class Page:
-    def __init__(self, recording: dict, words: Explanations):
-        self.r, self.words = recording, words
+    def __init__(self, recording: dict, words: Explanations, version: dict):
+        self.r, self.words, self.version = recording, words, version
         self.frame = Frame(recording, words)
 
     def html(self) -> str:
@@ -1254,7 +1246,8 @@ class Page:
             "RESOURCES": self.resources(),
             "BEFORE": self.before(),
             "ABOUT": self.about(),
-            "RECORDING": facts_text(facts_of(self.r)),
+            "RECORDING": facts_text({"version": [self.version]} | facts_of(self.r)),
+            "VERSION": self.shows(),
             "OTHERS": self.others(),
             "STORY": self.story(),
             "PICTURES": self.pictures(),
@@ -1336,7 +1329,8 @@ class Page:
         if st["gpuCulled"]:
             return (
                 "The CPU does not know how much this frame draws: the GPU works it out. "
-                + measured("These numbers were read back afterwards. " + " ".join(map(self.asked, frame.passes)))
+                + "These numbers were read back afterwards. "
+                + " ".join(map(self.asked, frame.passes))
                 + " Every cluster takes the same number of vertices, and the spare ones collapse to nothing."
             )
         main = [at for at in frame.passes if self.r["frame"][at]["label"] == "adacpp.main"]
@@ -1620,6 +1614,17 @@ class Page:
         if found:
             raise ValueError(f"objects of a kind the page does not know: {', '.join(found)}")
         return "".join(html)
+
+    def shows(self) -> str:
+        """Which renderer the page shows (see pages.version)."""
+        v = self.version
+        at = (
+            f"commit <code>{escape(v['commit'][:10])}</code> of {escape(v['date'])}, the last one that changed src/render"
+            if v["commit"]
+            else "a commit that is not known"
+        )
+        more = ", with changes that are in no commit" if v["changed"] else ""
+        return f"Shows the renderer of version {escape(v['version'])}, at {at}{more}. The code may have moved on since."
 
     def about(self) -> str:
         a = self.r["about"]

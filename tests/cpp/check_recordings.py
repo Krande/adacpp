@@ -19,7 +19,7 @@ from tools.render_frame.pages import first_difference, record
 # The passes of each scene, in order, and pipelines that it is there to show.
 MAIN = "adacpp.main"
 SCENES = {
-    "small": ([MAIN], ["adacpp.tri_single", "adacpp.tri_double", "adacpp.edge", "adacpp.lines"]),
+    "small": ([MAIN], ["adacpp.tri_single", "adacpp.tri_double", "adacpp.edge_line_culled", "adacpp.lines"]),
     "large": (
         ["adacpp.cull_early", "early", "adacpp.hzb_cull_late", "late"],
         ["cs_early", "hzb_init", "hzb_reduce", "cs_late", "adacpp.edge_line_culled", "adacpp.edge_far_culled"]
@@ -31,13 +31,20 @@ SCENES = {
         + ["adacpp.tri_blend_inner", "adacpp.tri_blend_cull", "adacpp.lines_blend", "adacpp.wide", "adacpp.wide_blend"]
         + ["adacpp.points", "fs_additive", "fs_alpha", "adacpp.quad_tested", "adacpp.quad_front"]
         + ["adacpp.quad_untested", "adacpp.top_single", "adacpp.top_blend_inner", "adacpp.top_blend_cull"]
-        + ["adacpp.top_lines", "adacpp.top_wide", "adacpp.sprite_tested", "adacpp.sprite_untested"],
+        + [
+            "adacpp.top_lines",
+            "adacpp.top_wide",
+            "adacpp.edge_line_culled",
+            "adacpp.sprite_tested",
+            "adacpp.sprite_untested",
+        ],
     ),
     "sea": (
         ["adacpp.ocean_evolve", "adacpp.ocean_fft_rows", "adacpp.ocean_fft_cols", "adacpp.ocean_foot"]
         + ["adacpp.ocean_foot", "adacpp.ocean_shadow", *["adacpp.shadow_cast"] * 3, "adacpp.ocean_reflection", MAIN]
         + ["adacpp.ocean", "after_ocean"],
-        ["adacpp.ocean_sky_pipeline", "adacpp.ocean_seabed", "adacpp.ocean_surface", "adacpp.ocean_volume"],
+        ["adacpp.ocean_sky_pipeline", "adacpp.ocean_seabed", "adacpp.ocean_surface", "adacpp.ocean_volume"]
+        + ["adacpp.edge"],  # the presentation mode keeps the edges as strips
     ),
 }
 CLUSTER_VERTICES = 124 * 3  # Renderer::kClusterMaxTriangles

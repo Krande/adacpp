@@ -165,6 +165,11 @@ struct GeometryDesc {
     // as long as the face goes: one at the line's first vertex, the other at its second (zero: no face). Such
     // an edge is drawn at the depth of its own faces, which then need no kDepthBack for it to win over them.
     const float *edge_faces = nullptr;
+    // Optional, with edge_faces: one per line, how far the larger of the smooth faces meeting at it goes from it. A
+    // face of a curved surface goes on over the triangles it is made of, where edge_faces ends with the first one.
+    // What an edge fades by as it gets small on screen (Renderer::set_edge_min_face); default: the longer of its
+    // two edge_faces. Below 0: it goes by how far apart the parts around it are instead, which is that much.
+    const float *edge_sizes = nullptr;
     // Optional, triangles: per segment, non-zero where it is not a closed surface. A section cap (kCapped)
     // leaves those out: with no inside, they would only upset the count for the closed ones.
     const uint8_t *open_segments = nullptr;
@@ -229,14 +234,15 @@ struct RenderStats {
     uint64_t triangles_total = 0;
     uint64_t triangles_drawn = 0;
     uint64_t clusters_occluded = 0;
-    // Line instances the GPU culling draws in chunks of consecutive segments (a model's feature edges): how
-    // many chunks there are, and how many were in view and not hidden behind the faces.
+    // Line instances drawn in chunks of consecutive segments (a model's feature edges; where the CPU culls, only
+    // those up to a pixel wide): how many chunks there are, and how many were in view and, where the GPU culls,
+    // not hidden behind the faces.
     uint64_t line_chunks_total = 0;
     uint64_t line_chunks_drawn = 0;
-    // Of those drawn, the chunks of feature edges small enough on screen to be drawn as plain lines.
+    // Of those drawn, the chunks of feature edges small enough on screen for the cheaper depth (set_edge_lod).
     uint64_t line_chunks_far = 0;
     // The vertices those chunks were drawn with: what the lines cost a frame, whichever way they are drawn. A
-    // feature edge is 12 as a strip and 2 as a plain line, so a model seen whole should stay near 2 an edge.
+    // feature edge is 12 as a strip and 2 as a line, so a model seen whole should stay near 2 an edge.
     uint64_t line_vertices_drawn = 0;
     uint32_t draw_calls = 0;
     double cull_ms = 0.0;
@@ -328,9 +334,12 @@ public:
     // `occlusion` allows GPU culling with two-pass occlusion culling (used from 2M triangles); off, the CPU
     // culls (frustum, cone).
     void set_culling(bool frustum, bool cone, bool occlusion = true);
-    // Feature edges (GeometryDesc::edge_faces) a pixel wide, where the GPU culls: a chunk of 64 of them whose
-    // bounding sphere is under `far_radius_px` pixels on screen is drawn as plain lines, 2 vertices an edge
-    // for the strips' 12. 0: strips everywhere. Default 48.
+    // Feature edges (GeometryDesc::edge_faces) up to a pixel wide are plain lines, 2 vertices an edge (wider ones:
+    // strips, 12). They follow their faces' depth sample by sample. Where the GPU culls, a chunk of 64 of them whose
+    // bounding sphere is under `far_radius_px` pixels on screen takes the lines' own depth instead, a little towards
+    // the camera, which costs less. The number holds for pictures up to 1080 pixels high; in higher ones it grows with
+    // the height, so that the same view takes the same chunks for far ones. 0: none does. Infinity: all do that lie
+    // wholly in front of the camera. Default 48.
     void set_edge_lod(float far_radius_px);
     // Samples per pixel of the scene targets: 4 (multisampled, the default) or 1 (no antialiasing, drawn
     // straight into the target). A host may drop to 1 while the camera moves and go back to 4 once still.
@@ -341,10 +350,11 @@ public:
     // render pass split into its triangles and the rest (lines and feature edges, caps, the transparent),
     // and the HZB build split from the late cull. 2 adds a pass and its target load / store: a diagnosis.
     void set_gpu_timing(int mode);
-    // Feature edges (GeometryDesc::edge_faces) neither of whose faces is `min_face_px` pixels wide on screen
-    // are left out: they outline nothing a pixel can hold, and where they are dense (a grating far away) they
-    // paint the surface over in the line colour. Between that width and twice it an edge stays or goes by its
-    // own number, so edges come in gradually. 0: every edge is drawn. Default 1.5.
+    // Feature edges (GeometryDesc::edge_faces) run together where they are dense (a grating far away) and paint the
+    // surface over in the line colour, so there they fade. By GeometryDesc::edge_sizes: an edge neither of whose
+    // smooth faces is `min_face_px` pixels wide on screen is left out, and is whole at EDGE_WHOLE times that
+    // (shaders.h); one of a part that stands clear of the next is left out where the two are less than 2 times
+    // `min_face_px` apart, and is whole at 3 times. 0: every edge is drawn. Default 1.5.
     void set_edge_min_face(float min_face_px);
     // Section planes: `count` (at most kMaxClipPlanes) planes as (nx, ny, nz, constant), three.js' Plane. A
     // point p of a kClipped instance is cut away where dot(n, p) + constant < 0 for any plane.

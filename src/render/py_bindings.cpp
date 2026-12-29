@@ -874,10 +874,14 @@ NB_MODULE(_render, m) {
         .def("set_lighting", guarded(&OffscreenRenderer::set_lighting), "ambient"_a, "headlight"_a)
         .def("set_culling", guarded(&OffscreenRenderer::set_culling), "frustum"_a = true, "cone"_a = true,
              "occlusion"_a = true)
-        .def("set_edge_lod", guarded(&OffscreenRenderer::set_edge_lod), "far_radius_px"_a,
-             "Feature edges in chunks under this radius in pixels are drawn as plain lines (0: never).")
+        .def(
+            "set_edge_lod", guarded(&OffscreenRenderer::set_edge_lod), "far_radius_px"_a,
+            "Where the GPU culls, feature edges in chunks under this radius in pixels take a cheaper depth (0: never). "
+            "In pictures over 1080 pixels high the radius grows with the height.")
         .def("set_edge_min_face", guarded(&OffscreenRenderer::set_edge_min_face), "min_face_px"_a,
-             "Feature edges whose faces are under this many pixels wide are left out (0: all are drawn).")
+             "Feature edges whose smooth faces are under this many pixels wide are left out, and those of faces up to "
+             "5 times as wide fade; those of a part that stands clear of the next fade only where the two all but "
+             "touch on screen (0: all are drawn whole).")
         .def("set_clip_planes", guarded(&OffscreenRenderer::set_clip_planes), "planes"_a)
         .def("set_section_caps", guarded(&OffscreenRenderer::set_section_caps), "enabled"_a,
              "Fill the cut through meshes added with capped=True (closed solids) on every clip plane.")

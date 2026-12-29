@@ -4,7 +4,7 @@
 //                 [--backend auto|vulkan|gl] [--y-up] [--no-cull] [--cpu-cull] [--stats]
 //                 [--pick X,Y] [--bench N] [--camera ex,ey,ez,tx,ty,tz] [--line-width PX] [--point-size PX]
 //                 [--edges DEG]   (feature edges: boundaries and folds over DEG degrees, as the viewer draws)
-//                 [--prepare THREADS] [--edge-lod PX]   (Renderer::set_edge_lod; 0: no plain lines far away)
+//                 [--prepare THREADS] [--edge-lod PX]   (Renderer::set_edge_lod; 0: exact depth far away too)
 //                 [--edge-min-face PX]   (Renderer::set_edge_min_face; 0: every feature edge is drawn)
 //                 [--also more.glb]...   (further models loaded into the same scene)
 //                 [--gizmo] [--overlay spec.json]   (orientation gizmo / colour legend, see overlay_json.h)

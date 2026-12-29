@@ -154,7 +154,7 @@ if(CMAKE_ADDR2LINE)
         PROPERTIES BUILD_RPATH "$ENV{CONDA_PREFIX}/lib"
     )
 
-    # The pages under docs/explain show the calls the renderer makes now.
+    # Pages like those under docs/explain can be made of the frames as they are now.
     find_package(Python3 3.11 COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         add_test(

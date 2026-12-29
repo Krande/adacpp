@@ -99,6 +99,11 @@ class Shader:
                 return int(m[1]) if m[1] else self.numbers[m[2]]
         return None
 
+    def items_per_place(self, entry: str) -> int:
+        """How many of those items one place in the list of visible things stands for: lines are listed in pieces."""
+        found = any(re.search(r"\bline_at\(\s*vid\b", self.functions[name][1]) for name in self.reached(entry))
+        return self.numbers["LINE_CHUNK"] if found else 1
+
     def workgroup(self, entry: str) -> list[int]:
         """How many runs a workgroup of a compute entry point has, in each direction."""
         sizes = [part.strip().rstrip("ui") for part in self.groups[entry].split(",") if part.strip()]

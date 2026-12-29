@@ -3,9 +3,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -219,10 +221,15 @@ template <typename T> void copy_indices(const Elements &e, std::vector<uint32_t>
 
 std::vector<float> read_floats(const tinygltf::Model &model, int accessor_index, int comps) {
     const Elements e = accessor_elements(model, accessor_index);
-    std::vector<float> out(e.count * comps, 1.0f);
     if (!e.count)
-        return out;
+        return {};
     const auto &acc = model.accessors[accessor_index];
+    if (acc.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT && e.comps == comps &&
+        e.stride == size_t(comps) * sizeof(float) && reinterpret_cast<uintptr_t>(e.data) % alignof(float) == 0) {
+        const auto *from = reinterpret_cast<const float *>(e.data);
+        return {from, from + e.count * size_t(comps)};
+    }
+    std::vector<float> out(e.count * comps, 1.0f);
     const bool unit = acc.normalized || comps == 4;
     switch (acc.componentType) {
     case TINYGLTF_COMPONENT_TYPE_FLOAT:
@@ -416,12 +423,170 @@ JsonOutline json_outline(const unsigned char *glb, size_t size) {
     return found;
 }
 
-// GlbLoadResult::extras and ::ada_ext_data, as the GLB holds them.
-void read_passthrough(const JsonOutline &doc, GlbLoadResult &res) {
+// The extras of the default scene.
+JsonSpan scene_extras(const JsonOutline &doc) {
     size_t scene = 0;
     if (doc.scene)
         scene = size_t(std::max(0L, std::strtol(std::string(doc.scene.begin, doc.scene.end).c_str(), nullptr, 10)));
-    if (const JsonSpan e = json_member(json_element(doc.scenes, scene), "extras"))
+    return json_member(json_element(doc.scenes, scene), "extras");
+}
+
+// The readers of the object tables. Each takes what is at `p` and gives the position after it, or null for anything
+// that is not just what adapy writes there: then the parser reads the table, and says what is wrong with it.
+const char *read_string(const char *p, const char *end, std::string &out) {
+    if (p >= end || *p != '"')
+        return nullptr;
+    const char *q = p + 1;
+    while (q < end && *q >= 0x20 && *q < 0x7F && *q != '"' && *q != '\\')
+        ++q;
+    if (q < end && *q == '"') {
+        out.assign(p + 1, q);
+        return q + 1;
+    }
+    // Escapes, and text that has to be checked for being UTF-8.
+    q = json_skip_string(p, end);
+    if (!q)
+        return nullptr;
+    const auto text = nlohmann::json::parse(p, q, nullptr, false);
+    if (!text.is_string())
+        return nullptr;
+    out = text.get<std::string>();
+    return q;
+}
+
+const char *read_count(const char *p, const char *end, uint32_t &out) {
+    const char *q = p;
+    uint64_t v = 0;
+    while (q < end && *q >= '0' && *q <= '9' && q - p < 10)
+        v = v * 10 + uint64_t(*q++ - '0');
+    if (q == p || (*p == '0' && q - p > 1) || v > UINT32_MAX)
+        return nullptr;
+    out = uint32_t(v);
+    return q;
+}
+
+// {key: [first, second], ...}, not empty and each key once. `first` and `second` read an element of row `row`.
+template <typename Row, typename First, typename Second>
+bool read_table(JsonSpan table, std::vector<Row> &rows, First first, Second second) {
+    const char *p = table.begin, *const end = table.end;
+    const auto next = [&](char c) {
+        p = json_skip_space(p, end);
+        return p < end && *p == c ? (p = json_skip_space(p + 1, end), true) : false;
+    };
+    const auto read = [&](const char *behind) { // what a reader returns: where it stopped, null if it could not read
+        p = behind;
+        return p != nullptr;
+    };
+    if (!next('{'))
+        return false;
+    do {
+        Row row{};
+        if (!read(read_string(p, end, row.id)) || !next(':') || !next('[') || !read(first(p, end, row)) || !next(',') ||
+            !read(second(p, end, row)) || !next(']'))
+            return false;
+        rows.push_back(std::move(row));
+    } while (next(','));
+    if (!next('}') || p != end)
+        return false;
+    std::unordered_set<std::string_view> ids;
+    ids.reserve(rows.size());
+    return std::all_of(rows.begin(), rows.end(), [&](const Row &r) { return ids.insert(r.id).second; });
+}
+
+// A copy of the GLB without the object tables of its default scene, which it puts into `tables`. Empty, and `tables`
+// too, where there are none, or where they are too small a part of the GLB to be worth the copy.
+std::vector<unsigned char> take_tables(const unsigned char *glb, size_t size, const JsonOutline &doc,
+                                       ObjectTables &tables) {
+    const JsonSpan extras = scene_extras(doc);
+    if (!extras || *extras.begin != '{')
+        return {};
+    constexpr std::string_view kRanges = "draw_ranges_";
+    // A name or an id, which may be a number.
+    const auto text = [](const char *p, const char *end, std::string &out) {
+        uint32_t number;
+        const char *after = read_count(p, end, number);
+        if (!after)
+            return read_string(p, end, out);
+        out = std::to_string(number);
+        return number <= INT32_MAX ? after : nullptr;
+    };
+    std::vector<JsonSpan> taken;
+    size_t length = 0;
+    std::set<std::string> keys;
+    const char *p = extras.begin + 1, *const end = extras.end;
+    while (true) {
+        std::string key;
+        p = read_string(json_skip_space(p, end), end, key);
+        if (!p || !keys.insert(key).second) // of equal keys the last one counts
+            break;
+        p = json_skip_space(p, end);
+        if (p >= end || *p != ':')
+            break;
+        const char *value = json_skip_space(p + 1, end);
+        p = json_skip_value(value, end);
+        if (!p)
+            break;
+        const JsonSpan table{value, p};
+        bool read = false;
+        if (key == "id_hierarchy") {
+            read = read_table(
+                table, tables.hierarchy,
+                [&](const char *at, const char *to, NamedObject &o) { return text(at, to, o.name); },
+                [&](const char *at, const char *to, NamedObject &o) { return text(at, to, o.parent); });
+            if (!read)
+                tables.hierarchy.clear();
+        } else if (key.starts_with(kRanges)) {
+            std::vector<DrawRange> rows;
+            read = read_table(
+                table, rows, [](const char *at, const char *to, DrawRange &r) { return read_count(at, to, r.start); },
+                [](const char *at, const char *to, DrawRange &r) { return read_count(at, to, r.count); });
+            if (read)
+                tables.ranges.emplace(key, std::move(rows));
+        }
+        if (read) {
+            taken.push_back(table);
+            length += size_t(table.end - table.begin);
+        }
+        p = json_skip_space(p, end);
+        if (p < end && *p == '}') { // the end of the extras: all is read
+            const auto u32 = [&](size_t at) {
+                uint32_t v;
+                std::memcpy(&v, glb + at, 4);
+                return v;
+            };
+            const uint32_t total = u32(8), json = u32(12);
+            // A header that is wrong is for the parser to refuse.
+            if (taken.empty() || length < size / 64 || total > size || json % 4 || total < 20 + uint64_t(json))
+                break;
+            std::vector<unsigned char> out;
+            out.reserve(size - length + taken.size() * 4 + 4);
+            out.assign(glb, glb + 20);
+            const auto *from = reinterpret_cast<const char *>(glb) + 20, *const text_end = from + json;
+            for (const JsonSpan &t : taken) {
+                constexpr std::string_view kTaken = "true";
+                out.insert(out.end(), from, t.begin);
+                out.insert(out.end(), kTaken.begin(), kTaken.end());
+                from = t.end;
+            }
+            out.insert(out.end(), from, text_end);
+            out.resize((out.size() + 3) & ~size_t(3), ' ');
+            const auto now = uint32_t(out.size() - 20), whole = total - (json - now);
+            std::memcpy(&out[8], &whole, 4);
+            std::memcpy(&out[12], &now, 4);
+            out.insert(out.end(), glb + 20 + json, glb + total);
+            return out;
+        }
+        if (p >= end || *p != ',')
+            break;
+        ++p;
+    }
+    tables = {};
+    return {};
+}
+
+// GlbLoadResult::extras and ::ada_ext_data, as the GLB holds them.
+void read_passthrough(const JsonOutline &doc, GlbLoadResult &res) {
+    if (const JsonSpan e = scene_extras(doc))
         res.extras.assign(e.begin, e.end);
     if (const JsonSpan e = json_member(doc.extensions, "ADA_EXT_data"))
         res.ada_ext_data.assign(e.begin, e.end);
@@ -663,16 +828,23 @@ tinygltf::Model load_document(const unsigned char *bytes, size_t size, const Jso
 
 // The document in `bytes`, and what `res` wants of its text. `own` gives the bytes as a vector, to decode meshopt in.
 template <typename Own>
-tinygltf::Model parse(const unsigned char *bytes, size_t size, const std::string &name, GlbLoadResult *res, Own own) {
+tinygltf::Model parse(const unsigned char *bytes, size_t size, const std::string &name, GlbLoadResult *res,
+                      ObjectTables *tables, Own own) {
     return with_glb_name(name, [&] {
         try {
             const JsonOutline outline = json_outline(bytes, size);
             if (res)
                 read_passthrough(outline, *res);
+            const auto load = [&](const unsigned char *glb, size_t length, const JsonOutline &doc) {
+                if (tables)
+                    if (const auto rest = take_tables(glb, length, doc, *tables); !rest.empty())
+                        return load_document(rest.data(), rest.size(), json_outline(rest.data(), rest.size()));
+                return load_document(glb, length, doc);
+            };
             if (!uses_meshopt(outline))
-                return load_document(bytes, size, outline);
+                return load(bytes, size, outline);
             const std::vector<unsigned char> glb = decode_meshopt_glb(own());
-            return load_document(glb.data(), glb.size(), json_outline(glb.data(), glb.size()));
+            return load(glb.data(), glb.size(), json_outline(glb.data(), glb.size()));
         } catch (const GlbError &) {
             throw;
         } catch (const std::exception &e) { // what the parsers throw for a document they cannot take
@@ -683,12 +855,14 @@ tinygltf::Model parse(const unsigned char *bytes, size_t size, const std::string
 
 } // namespace
 
-tinygltf::Model parse_glb_span(const unsigned char *bytes, size_t size, const std::string &name, GlbLoadResult *res) {
-    return parse(bytes, size, name, res, [&] { return std::vector<unsigned char>(bytes, bytes + size); });
+tinygltf::Model parse_glb_span(const unsigned char *bytes, size_t size, const std::string &name, GlbLoadResult *res,
+                               ObjectTables *tables) {
+    return parse(bytes, size, name, res, tables, [&] { return std::vector<unsigned char>(bytes, bytes + size); });
 }
 
-tinygltf::Model parse_glb(std::vector<unsigned char> bytes, const std::string &name, GlbLoadResult *res) {
-    return parse(bytes.data(), bytes.size(), name, res, [&] { return std::move(bytes); });
+tinygltf::Model parse_glb(std::vector<unsigned char> bytes, const std::string &name, GlbLoadResult *res,
+                          ObjectTables *tables) {
+    return parse(bytes.data(), bytes.size(), name, res, tables, [&] { return std::move(bytes); });
 }
 
 } // namespace adacpp::render::detail

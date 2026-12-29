@@ -43,9 +43,11 @@
 #include <utility>
 #include <vector>
 
+#include "glb_batcher.h"
 #include "glb_effects.h"
 #include "glb_scene.h"
 #include "native_device.h"
+#include "heap_peak.h"
 #include "render_cost_scenes.h"
 #include "renderer.h"
 #include "wgpu_work.h"
@@ -499,6 +501,25 @@ void test_feature_edge_objects(NativeDevice &dev) {
     s.r.set_segment_states(edges->instance, states, 2);
     s.draw();
     CHECK(s.background(-0.96f, -0.5f) && s.shows(0.96f, -0.5f, 0, 0, 0) && s.shows(0.04f, -0.5f, 0, 0, 0));
+
+    // Up to a pixel wide an outline is a line along the edge itself, no longer on its object's side of it. What
+    // hiding does stays: without "a" the shared edge has b's line, without both none. Samples all over a pixel's
+    // width of the edge, as a software driver draws only part of a line on the border of two pixels.
+    InstanceDesc thin = s.r.instance_desc(edges->instance);
+    thin.line_width = 1.0f;
+    s.r.set_instance(edges->instance, thin);
+    auto line_at = [&](float x) {
+        for (const float dx : {-0.012f, 0.0f, 0.012f})
+            if (s.at(x + dx, -0.5f)[2] < 20)
+                return true;
+        return false;
+    };
+    s.draw();
+    CHECK(!line_at(-1) && line_at(0) && line_at(1));
+    const uint32_t both[4] = {0, kSegmentHidden, 0, kSegmentHidden};
+    s.r.set_segment_states(edges->instance, both, 2);
+    s.draw();
+    CHECK(!line_at(-1) && !line_at(0) && !line_at(1));
 }
 
 // A translation far from the origin, as text for a GLB and as the double it parses to.
@@ -1154,8 +1175,9 @@ Bytes boxes_glb(const std::vector<std::array<float, 6>> &boxes, float turn = 0.0
 }
 
 // A plate thinner than a pixel on two beams, seen from above at ever lower angles: none of the beams' edges,
-// which run along the plate's underside, comes through it, and the plate's own outline is whole.
-void test_edges_under_plate(NativeDevice &dev) {
+// which run along the plate's underside, comes through it, and the plate's own outline is whole. With one sample a
+// pixel too, where a line is drawn a second time a pixel beside the first (SMOOTH in the shader).
+void test_edges_under_plate(NativeDevice &dev, uint32_t samples_a_pixel) {
     const float eye = 30, h = 2.5f;
     const float pixel = 2 * eye * std::tan(15 * 3.14159265f / 180) / Stage::kSize;
     for (const float width : {1.0f, 2.0f})
@@ -1173,6 +1195,7 @@ void test_edges_under_plate(NativeDevice &dev) {
                 Stage alone(dev, -1, 1, -1, 1), s(dev, -1, 1, -1, 1);
                 for (Stage *st : {&alone, &s}) {
                     st->perspective(eye, 30, kViewNear, kViewFar);
+                    st->r.set_sample_count(samples_a_pixel);
                     load_glb_bytes(st->r, boxes_glb(st == &s ? all : plate, turn), options);
                     st->draw();
                 }
@@ -1203,9 +1226,10 @@ void test_edges_under_plate(NativeDevice &dev) {
                     }
                 if (shown || missing)
                     std::fprintf(stderr,
-                                 "  under plate (%g px wide, %g deg, %g thick): %d of %d samples show what is below, "
+                                 "  under plate (%u samples, %g px wide, %g deg, %g thick): %d of %d samples show what "
+                                 "is below, "
                                  "%d of the outline missing\n",
-                                 width, degrees, thick, shown, samples, missing);
+                                 samples_a_pixel, width, degrees, thick, shown, samples, missing);
                 CHECK(shown == 0);
                 CHECK(missing == 0);
             }
@@ -1265,15 +1289,788 @@ void test_overlay_under_plate(NativeDevice &dev) {
         }
 }
 
+// A part of a mesh: corners (3 floats each) and triangles.
+struct Part {
+    std::vector<float> positions;
+    std::vector<uint32_t> indices;
+};
+
+// The flat sheet through four corners, in their order round it.
+Part sheet(const std::vector<float> &corners) {
+    return {corners, {0, 1, 2, 0, 2, 3}};
+}
+
+// `parts` as one mesh of a GLB, a draw range each, turned by `degrees` about x.
+Bytes parts_glb(const std::vector<Part> &parts, float degrees = 0.0f) {
+    const float turn = degrees * 3.14159265f / 180, cs = std::cos(turn), sn = std::sin(turn);
+    std::vector<float> pos;
+    std::vector<uint32_t> idx;
+    std::string names, ranges;
+    for (size_t k = 0; k < parts.size(); ++k) {
+        const Part &p = parts[k];
+        const std::string name = "\"p" + std::to_string(k) + "\"", comma = k ? "," : "";
+        names.append(comma).append(name).append(":[").append(name).append(",\"*\"]");
+        ranges.append(comma).append(name).append(":[").append(std::to_string(idx.size())).append(",");
+        ranges.append(std::to_string(p.indices.size())).append("]");
+        for (const uint32_t i : p.indices)
+            idx.push_back(uint32_t(pos.size() / 3) + i);
+        for (size_t v = 0; v < p.positions.size(); v += 3) {
+            const float x = p.positions[v], y = p.positions[v + 1], z = p.positions[v + 2];
+            pos.insert(pos.end(), {x, y * cs - z * sn, y * sn + z * cs});
+        }
+    }
+    GlbBuilder b;
+    const int p = b.floats(pos, "VEC3", 3), i = b.indices(idx);
+    return b.finish(R"("scene":0,"scenes":[{"nodes":[0],"extras":{"id_hierarchy":{)" + names +
+                    R"(},"draw_ranges_n":{)" + ranges +
+                    R"(}}}],"nodes":[{"name":"n","mesh":0}],"materials":[{"doubleSided":true,
+        "pbrMetallicRoughness":{"baseColorFactor":[0.5,0.5,0.5,1],"metallicFactor":0}}],
+        "meshes":[{"primitives":[{"material":0,"attributes":{"POSITION":)" +
+                    std::to_string(p) + R"(},"indices":)" + std::to_string(i) + "}]}]");
+}
+
+// The camera of these tests: `eye` from the origin, 30 degrees high. A pixel at the origin, in the world.
+float pixel_at(float eye) {
+    return 2 * eye * std::tan(15 * 3.14159265f / 180) / Stage::kSize;
+}
+
+// How much of each pixel the feature edges of a model cover: its picture against the same one without them, by the
+// green that red lines take away.
+struct Coverage {
+    std::vector<float> of;
+    float at(int x, int y) const {
+        return of[size_t(y) * Stage::kSize + size_t(x)];
+    }
+    float column(int x, int y0, int y1) const {
+        float sum = 0;
+        for (int y = y0; y < y1; ++y)
+            sum += at(x, y);
+        return sum;
+    }
+    float all(int x0, int x1) const {
+        float sum = 0;
+        for (int x = x0; x < x1; ++x)
+            sum += column(x, 0, Stage::kSize);
+        return sum;
+    }
+};
+Coverage edge_coverage(NativeDevice &dev, const Bytes &glb, float eye, uint32_t samples = 4, bool hdr = false,
+                       float width = 1.0f) {
+    std::vector<uint8_t> image[2];
+    for (const int lines : {0, 1}) {
+        Stage s(dev, -1, 1, -1, 1);
+        s.perspective(eye, 30, kViewNear, kViewFar);
+        s.r.set_background(1, 1, 1);
+        s.r.set_sample_count(samples);
+        if (hdr) {
+            PostSettings post = s.r.post();
+            post.hdr = true;
+            s.r.set_post(post);
+        }
+        GlbOptions options;
+        options.line_color = {1, 0, 0, 1};
+        options.line_width = width;
+        options.feature_edge_angle_deg = lines ? 30.0f : 0.0f;
+        load_glb_bytes(s.r, glb, options);
+        s.draw();
+        image[lines] = s.image;
+    }
+    Coverage c;
+    for (size_t i = 1; i < image[0].size(); i += 4)
+        c.of.push_back(std::max(0.0f, 1.0f - float(image[1][i]) / std::max(float(image[0][i]), 1.0f)));
+    return c;
+}
+
+// A line a pixel wide is a pixel wide: the seam of two flat sheets, which each draw it, and a sheet's free border;
+// seen straight on, turned and at a low angle, from both sides. The lines run through the middle of a row of pixels:
+// on a border between two rows a software driver drops part of a line.
+void test_edge_width(NativeDevice &dev) {
+    const float eye = 30, h = 2.5f, row = 0.5f * pixel_at(eye);
+    for (const uint32_t samples : {4u, 1u})
+        for (const float back : {0.0f, 180.0f})
+            for (const float degrees : {0.0f, 45.0f, 75.0f}) {
+                const float y = row / std::cos((degrees + back) * 3.14159265f / 180);
+                const Part low = sheet({-h, -h, 0, h, -h, 0, h, y, 0, -h, y, 0});
+                const Part high = sheet({-h, y, 0, h, y, 0, h, h, 0, -h, h, 0});
+                const Coverage seam = edge_coverage(dev, parts_glb({low, high}, degrees + back), eye, samples);
+                const Coverage border = edge_coverage(dev, parts_glb({low}, degrees + back), eye, samples);
+                float widest = 0, narrowest = 9, border_widest = 0, border_narrowest = 9;
+                for (int x = 100; x < 156; ++x) {
+                    const float w = seam.column(x, 123, 132), b = border.column(x, 123, 132);
+                    widest = std::max(widest, w);
+                    narrowest = std::min(narrowest, w);
+                    border_widest = std::max(border_widest, b);
+                    border_narrowest = std::min(border_narrowest, b);
+                }
+                const bool ok = widest < 1.1f && narrowest > 0.9f && border_widest < 1.1f && border_narrowest > 0.9f;
+                if (!ok)
+                    std::fprintf(stderr, "  %u samples, %g degrees: seam %.2f to %.2f px, border %.2f to %.2f px\n",
+                                 samples, degrees + back, narrowest, widest, border_narrowest, border_widest);
+                CHECK(ok);
+            }
+}
+
+// The line along the foot of a web that stands on a plate is there whole, though the plate hides whatever lies
+// beyond the web's face. A sheet and a solid.
+void test_edge_foot(NativeDevice &dev) {
+    const float eye = 30, h = 2.5f;
+    for (const uint32_t samples : {4u, 1u})
+        for (const float degrees : {-45.0f, -70.0f})
+            for (const bool solid : {false, true}) {
+                const float y = 0.5f * pixel_at(eye) / std::cos(degrees * 3.14159265f / 180);
+                std::vector<Part> parts = {sheet({-h, -h, 0, h, -h, 0, h, h, 0, -h, h, 0}),
+                                           sheet({-2, y, 0, 2, y, 0, 2, y, 1.5f, -2, y, 1.5f})};
+                if (solid) {
+                    const float back = y + 0.2f;
+                    parts[1] = {{-2, y, 0,    2, y, 0,    2, back, 0,    -2, back, 0,
+                                 -2, y, 1.5f, 2, y, 1.5f, 2, back, 1.5f, -2, back, 1.5f},
+                                {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
+                                 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7}};
+                }
+                const Coverage c = edge_coverage(dev, parts_glb(parts, degrees), eye, samples);
+                float least = 9;
+                for (int x = 100; x < 156; ++x)
+                    least = std::min(least, c.column(x, 125, 131));
+                if (least < 0.9f)
+                    std::fprintf(stderr, "  foot of a %s, %u samples, %g degrees: %.2f px\n", solid ? "solid" : "sheet",
+                                 samples, degrees, least);
+                CHECK(least >= 0.9f);
+            }
+}
+
+// A plate 6 x 6 along the arc, bent to `radius` (0: flat), its middle at (x, 0, 0), towards the camera.
+Part bent_plate(float x, float radius, int facets) {
+    Part p;
+    for (int i = 0; i <= facets; ++i) {
+        const float a = 6 * (float(i) / float(facets) - 0.5f);
+        const float px = radius > 0 ? radius * std::sin(a / radius) : a;
+        const float pz = radius > 0 ? radius * std::cos(a / radius) - radius : 0;
+        p.positions.insert(p.positions.end(), {x + px, -3, pz, x + px, 3, pz});
+        const uint32_t n = uint32_t(i) * 2;
+        if (i < facets)
+            p.indices.insert(p.indices.end(), {n, n + 2, n + 3, n, n + 3, n + 1});
+    }
+    return p;
+}
+
+// A curved plate keeps its outline as far away as a flat one of its size does: an edge fades by the whole smooth
+// face, not by the narrow facet beside it.
+void test_edge_fade_curved(NativeDevice &dev) {
+    const Bytes glb = parts_glb({bent_plate(-4, 6, 32), bent_plate(4, 0, 1)});
+    for (const float eye : {45.0f, 90.0f, 180.0f}) {
+        const Coverage c = edge_coverage(dev, glb, eye);
+        const float unit = 1 / pixel_at(eye);
+        const float curved = c.all(0, 128) / (24 * unit), flat = c.all(128, 256) / (24 * unit);
+        std::printf("outline from %g away: curved %.2f, flat %.2f of its length\n", eye, curved, flat);
+        CHECK(flat > 0.75f && flat < 1.25f);
+        CHECK(curved > 0.65f && curved < 1.25f); // by the facet beside each edge: 0.50, 0.46, 0.48
+    }
+}
+
+// The lines of a dense part do not paint it over from afar: a grating of 60 bars, against the same without lines.
+void test_edge_fade_grating(NativeDevice &dev) {
+    std::vector<Part> parts;
+    for (int k = 0; k < 60; ++k) {
+        const float x = 0.5f * float(k) - 15, y0 = -15, y1 = 15, x1 = x + 0.05f, z = -0.3f;
+        parts.push_back({{x, y0, z, x1, y0, z, x1, y1, z, x, y1, z, x, y0, 0, x1, y0, 0, x1, y1, 0, x, y1, 0},
+                         {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
+                          1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7}});
+    }
+    const Bytes glb = parts_glb(parts, -30);
+    // How much of the grating's square the lines cover, and how much they did when an edge was drawn whole from 3
+    // times the width it appears at, as strips and by a software driver. That driver leaves out up to a quarter of a
+    // thin line, so a real one comes nearer to the bound.
+    for (const auto &[eye, was] : {std::pair{65.0f, 0.198f}, {90.0f, 0.103f}, {130.0f, 0.018f}, {250.0f, 0.027f}}) {
+        const Coverage c = edge_coverage(dev, glb, eye), hdr = edge_coverage(dev, glb, eye, 4, true);
+        const float side = 30 / pixel_at(eye), area = side * side * std::cos(30 * 3.14159265f / 180);
+        const float covered = c.all(0, 256) / area, in_hdr = hdr.all(0, 256) / area;
+        std::printf("grating from %g away: lines cover %.3f of it, %.3f in the HDR target (it was %.3f)\n", eye,
+                    covered, in_hdr, was);
+        CHECK(covered <= 0.75f * was);
+        CHECK(in_hdr <= 0.75f * was); // there edges did not fade at all
+    }
+}
+
+// Bars that stand well clear of each other stay lines where they are only 2 pixels wide themselves, all as strong:
+// the outer ones as the inner ones, and those with small parts between them as the others.
+void test_edge_fade_bars(NativeDevice &dev) {
+    const float eye = 90, px = pixel_at(eye), pitch = 12 * px, half = px, length = 160 * px;
+    std::vector<Part> parts;
+    auto strip = [&](float x0, float y0, float x1, float y1) {
+        parts.push_back(sheet({x0, y0, 0, x1, y0, 0, x1, y1, 0, x0, y1, 0}));
+    };
+    for (int k = 0; k < 11; ++k) {
+        const float x = (float(k) - 5) * pitch + px / 2; // edges in the middle of a column: see test_edge_width
+        strip(x - half, -length / 2, x + half, length / 2);
+    }
+    for (int k = 0; k < 12; ++k) // near the middle of three of the bars
+        strip((float(k % 3) + 0.4f) * pitch, float(k) * px, (float(k % 3) + 0.6f) * pitch, (float(k) + 0.4f) * px);
+    for (const uint32_t samples : {4u, 1u}) {
+        const Coverage c = edge_coverage(dev, parts_glb(parts), eye, samples);
+        float least = 9, most = 0;
+        for (int k = 0; k < 11; ++k) {
+            const int at = 128 + (k - 5) * 12;
+            float sum = 0;
+            for (int x = at - 5; x < at + 5; ++x)
+                sum += c.column(x, 60, 100) / 40;
+            least = std::min(least, sum);
+            most = std::max(most, sum);
+        }
+        std::printf("bars 2 px wide and 12 apart, %u samples: %.2f to %.2f px of line each\n", samples, least, most);
+        CHECK(least > 1.5f && most < 1.15f * least);
+    }
+}
+
+// Wider lines run together sooner: bars 8 pixels apart are apart with lines of 1 pixel, and one black surface with
+// lines of 3, so there they fade.
+void test_edge_fade_wide(NativeDevice &dev) {
+    const float eye = 90, px = pixel_at(eye), length = 160 * px;
+    std::vector<Part> parts;
+    for (int k = -8; k <= 8; ++k) {
+        const float x = 8 * float(k) * px + px / 2;
+        parts.push_back(
+            sheet({x - px, -length / 2, 0, x + px, -length / 2, 0, x + px, length / 2, 0, x - px, length / 2, 0}));
+    }
+    for (const float width : {1.0f, 3.0f}) {
+        const Coverage c = edge_coverage(dev, parts_glb(parts), eye, 4, false, width);
+        float sum = 0;
+        for (int x = 96; x < 160; ++x)
+            sum += c.column(x, 60, 100) / (40 * 64);
+        std::printf("bars 8 px apart, lines %g px wide: they cover %.2f\n", width, sum);
+        CHECK(width > 1 ? sum < 0.15f : sum > 0.2f);
+    }
+}
+
+// With one sample a pixel an edge is as even as with several: the same darkness in every column, and its middle where
+// the edge is, whatever way the edge runs.
+void test_edge_smooth(NativeDevice &dev) {
+    const float eye = 30, h = 2.5f;
+    for (const float degrees : {3.0f, 10.0f, 30.0f}) {
+        const float t = std::tan(degrees * 3.14159265f / 180);
+        const Coverage c =
+            edge_coverage(dev, parts_glb({sheet({-h, -2 * h, 0, h, -2 * h, 0, h, h * t, 0, -h, -h * t, 0})}), eye, 1);
+        float least = 9, most = 0, off = 0;
+        for (int x = 100; x < 156; ++x) {
+            float sum = 0, middle = 0;
+            for (int y = 70; y < 186; ++y) {
+                sum += c.at(x, y);
+                middle += c.at(x, y) * (float(y) + 0.5f);
+            }
+            least = std::min(least, sum);
+            most = std::max(most, sum);
+            off = std::max(off, std::fabs(middle / std::max(sum, 1e-6f) - (128 - (float(x) + 0.5f - 128) * t)));
+        }
+        std::printf("edge at %g degrees, 1 sample: %.2f to %.2f px a column, up to %.2f px off\n", degrees, least, most,
+                    off);
+        CHECK(least > 0.9f && most < 1.35f); // up to 1.29 at 45 degrees: 1.41 pixels a column, less the third pixel
+        CHECK(off < 0.2f);                   // a staircase is up to 0.5 off
+    }
+}
+
+// Lines on a curved skin of plates, with stiffeners close behind it: each seam's line is whole, and nothing of what
+// is behind comes through.
+void test_edges_on_curved_faces(NativeDevice &dev) {
+    const float eye = 30, radius = 4, pixel = pixel_at(eye);
+    for (const float degrees : {0.0f, 40.0f, 70.0f})
+        for (const float gap : {0.2f * pixel, pixel}) {
+            // Four plates round a quarter turn each way of the camera, two high.
+            std::vector<Part> skin;
+            for (int k = 0; k < 8; ++k) {
+                Part p;
+                for (int i = 0; i <= 8; ++i) {
+                    const float a = (float(k % 4) - 2 + float(i) / 8) * 0.6f, y = k < 4 ? -2.0f : 0.0f;
+                    p.positions.insert(p.positions.end(), {radius * std::sin(a), y, radius * std::cos(a) - radius,
+                                                           radius * std::sin(a), y + 2, radius * std::cos(a) - radius});
+                    const uint32_t n = uint32_t(i) * 2;
+                    if (i < 8)
+                        p.indices.insert(p.indices.end(), {n, n + 2, n + 3, n, n + 3, n + 1});
+                }
+                skin.push_back(p);
+            }
+            std::vector<Part> all = skin;
+            for (int k = 0; k < 4; ++k) {
+                const float a = (float(k) - 1.5f) * 0.6f, r1 = radius - gap, r0 = r1 - 0.4f;
+                all.push_back(sheet({r0 * std::sin(a), -1.9f, r0 * std::cos(a) - radius, r1 * std::sin(a), -1.9f,
+                                     r1 * std::cos(a) - radius, r1 * std::sin(a), 1.9f, r1 * std::cos(a) - radius,
+                                     r0 * std::sin(a), 1.9f, r0 * std::cos(a) - radius}));
+            }
+            GlbOptions options;
+            options.feature_edge_angle_deg = 30.0f;
+            options.line_color = {1, 0, 0, 1};
+            Stage alone(dev, -1, 1, -1, 1), s(dev, -1, 1, -1, 1);
+            for (Stage *st : {&alone, &s}) {
+                st->perspective(eye, 30, kViewNear, kViewFar);
+                load_glb_bytes(st->r, parts_glb(st == &s ? all : skin, -degrees), options);
+                st->draw();
+            }
+            const float cs = std::cos(-degrees * 3.14159265f / 180), sn = std::sin(-degrees * 3.14159265f / 180);
+            // The pixel showing the skin's point at angle a and height y.
+            auto pixel_on = [&](float a, float y) {
+                const float x = radius * std::sin(a), z = radius * std::cos(a) - radius;
+                s.plane_z = y * sn + z * cs;
+                return s.pixel_of(x, y * cs - z * sn);
+            };
+            int through = 0, lost = 0;
+            for (int i = -110; i <= 110; ++i)
+                for (int k = -90; k <= 90; ++k) {
+                    const float a = 0.01f * float(i), y = 0.02f * float(k);
+                    const auto p = pixel_on(a, y);
+                    const uint8_t *c = &alone.image[(size_t(p[1]) * Stage::kSize + p[0]) * 4];
+                    through += !pixel_is(s, p, c[0], c[1], c[2], 4);
+                }
+            auto is_red = [&](std::array<uint32_t, 2> p) {
+                bool red = false;
+                for (int dx = -1; dx <= 1; ++dx)
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        const uint8_t *c =
+                            &s.image[(size_t(int(p[1]) + dy) * Stage::kSize + size_t(int(p[0]) + dx)) * 4];
+                        red |= c[0] > c[1] + 60;
+                    }
+                return red;
+            };
+            for (int i = -55; i <= 55; ++i)
+                lost += !is_red(pixel_on(0.02f * float(i), 0));
+            for (int k = -36; k <= 36; ++k)
+                for (const float a : {-0.6f, 0.0f, 0.6f})
+                    lost += !is_red(pixel_on(a, 0.05f * float(k)));
+            if (through || lost)
+                std::fprintf(stderr, "  curved skin, %g degrees, %g behind it: %d samples come through, %d lost\n",
+                             degrees, gap, through, lost);
+            CHECK(through == 0);
+            CHECK(lost == 0);
+        }
+}
+
+// So many triangles out of view that the scene is culled on the GPU.
+void make_large(Stage &s) {
+    const int n = 1001;
+    std::vector<float> positions;
+    std::vector<uint32_t> indices;
+    grid(n, positions, indices);
+    const uint32_t id = add_shape(s.r, Topology::Triangles, positions, indices, {0, 0, 1, 1}, kUnlit);
+    InstanceDesc d = s.r.instance_desc(id);
+    d.model = scaled(1, 1, 500, 0, 0);
+    s.r.set_instance(id, d);
+}
+
+// An edge does not show in front of an object that is nearer than it, whatever is drawn beside its place: a solid's
+// silhouette, which moves half a pixel, and with one sample the line's second pixel. The object is a sheet without
+// edges of its own, and right behind its border, a little askew to it, runs the edge of a block or of another sheet.
+void test_edges_behind(NativeDevice &dev) {
+    const float eye = 30, h = 2.5f, px = pixel_at(eye);
+    for (const bool large : {false, true})
+        for (const uint32_t samples : {4u, 1u})
+            for (const bool block : {true, false})
+                for (const float gap : {0.5f, 1.0f}) {
+                    int shown = 0, looked = 0;
+                    for (const float degrees : {0.0f, 45.0f, 75.0f})
+                        for (const float off : {-0.25f, 0.25f, 0.75f}) {
+                            const float turn = degrees * 3.14159265f / 180, cs = std::cos(turn), sn = std::sin(turn);
+                            const float y0 = off * px / cs, askew = 1.5f * px / cs, z = -gap * px;
+                            if (large && (gap != 1.0f || degrees != 45.0f || std::fabs(off) > 0.5f))
+                                continue; // the same shaders: a few are enough
+                            Part back = sheet({-h, -h, z, h, -h, z, h, y0 + askew, z, -h, y0 - askew, z});
+                            if (block) {
+                                for (int c = 0; c < 4; ++c)
+                                    back.positions.insert(
+                                        back.positions.end(),
+                                        {back.positions[size_t(c) * 3], back.positions[size_t(c) * 3 + 1], z - 0.5f});
+                                for (uint32_t c = 0; c < 4; ++c)
+                                    for (const uint32_t v :
+                                         {c, c + 4, (c + 1) % 4, (c + 1) % 4, c + 4, (c + 1) % 4 + 4})
+                                        back.indices.push_back(v);
+                                back.indices.insert(back.indices.end(), {4, 6, 5, 4, 7, 6});
+                            }
+                            Stage s(dev, -1, 1, -1, 1);
+                            s.perspective(eye, 30, kViewNear, kViewFar);
+                            s.r.set_sample_count(samples);
+                            GlbOptions options;
+                            options.feature_edge_angle_deg = 30.0f;
+                            options.line_color = {1, 0, 0, 1};
+                            load_glb_bytes(s.r, parts_glb({back}, degrees), options);
+                            std::vector<float> front;
+                            for (const auto &[x, y] : {std::array<float, 2>{-h, -h}, {h, -h}, {h, 0}, {-h, 0}})
+                                front.insert(front.end(), {x, y * cs, y * sn});
+                            add_shape(s.r, Topology::Triangles, front, {0, 1, 2, 0, 2, 3}, {0, 0, 1, 1}, kUnlit);
+                            if (large)
+                                make_large(s);
+                            s.draw();
+                            s.draw();
+                            CHECK(s.r.stats().gpu_culled == large);
+                            // The front sheet's top border is the picture's middle row: every pixel wholly on it.
+                            for (int x = 100; x < 156; ++x)
+                                for (int y = 128; y < 136; ++y) {
+                                    const uint8_t *c = &s.image[(size_t(y) * Stage::kSize + size_t(x)) * 4];
+                                    ++looked;
+                                    shown += c[0] > 4 || c[2] < 251;
+                                }
+                        }
+                    if (shown)
+                        std::fprintf(stderr, "  %s %g px behind, %u samples, %s path: %d of %d pixels show it\n",
+                                     block ? "block" : "sheet", gap, samples, large ? "large" : "small", shown, looked);
+                    CHECK(shown == 0);
+                }
+}
+
+// Parts that a nearer face covers darken no pixel of it, from wherever they are seen: the camera walks round the face
+// and away from it, for both ways an edge can get its depth on the GPU culling's path (near and far chunks) and for the
+// CPU culling's, with one sample a pixel and with four. The parts are slim, and lie at all angles: on a face seen
+// almost edge-on, half a pixel beside its edge is a long way towards the camera. They lie on either side of the face's
+// border, next to each other in the mesh, as the occlusion culling would leave out a chunk that is covered as a whole.
+void test_edges_covered(NativeDevice &dev) {
+    std::vector<Part> parts;
+    for (int k = 0; k < 160; ++k) {
+        const auto part_of = [&](float step) { // evenly spread over 0 to 1, in an order of its own
+            const float v = (float(k) + 0.5f) * step;
+            return v - std::floor(v);
+        };
+        const float x = (k % 2 ? 1.0f : -1.0f) * (0.1f + 1.9f * part_of(0.618034f)), y = 4 * part_of(0.754878f) - 2;
+        const float a = 6.2831853f * part_of(0.569840f), b = 6.2831853f * part_of(0.438579f);
+        const float u[3] = {std::cos(a), std::sin(a), 0};
+        const float v[3] = {-std::sin(a) * std::cos(b), std::cos(a) * std::cos(b), std::sin(b)};
+        const float w[3] = {std::sin(a) * std::sin(b), -std::cos(a) * std::sin(b), std::cos(b)};
+        Part box;
+        for (int c = 0; c < 8; ++c)
+            for (int i = 0; i < 3; ++i)
+                box.positions.push_back((i == 0   ? x
+                                         : i == 1 ? y
+                                                  : -0.75f) +
+                                        ((c + 1) & 2 ? 0.45f : -0.45f) * u[i] + (c & 2 ? 0.05f : -0.05f) * v[i] +
+                                        (c & 4 ? 0.025f : -0.025f) * w[i]);
+        box.indices = {0, 2, 1, 0, 3, 2, 0, 1, 5, 0, 5, 4, 3, 7, 6, 3, 6, 2,
+                       0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5, 4, 5, 6, 4, 6, 7};
+        parts.push_back(box);
+    }
+    const Bytes glb = parts_glb(parts);
+    enum Path { Cpu, GpuNear, GpuFar };
+    for (const Path path : {Cpu, GpuNear, GpuFar}) {
+        Stage alone(dev, -1, 1, -1, 1), s(dev, -1, 1, -1, 1);
+        for (Stage *st : {&alone, &s}) {
+            add_shape(st->r, Topology::Triangles, {-90, -90, 0, 0, -90, 0, 0, 90, 0, -90, 90, 0}, {0, 1, 2, 0, 2, 3},
+                      {0, 0, 1, 1}, kUnlit);
+            st->r.set_edge_min_face(0); // the thinnest parts too
+        }
+        GlbOptions options;
+        options.feature_edge_angle_deg = 30.0f;
+        options.line_color = {1, 0, 0, 1};
+        load_glb_bytes(s.r, glb, options);
+        if (path != Cpu)
+            make_large(s);
+        s.r.set_edge_lod(path == GpuFar ? 48.0f : 0.0f);
+        for (const uint32_t samples : {4u, 1u})
+            for (const bool hdr : {false, true}) {
+                int shown = 0, looked = 0, views = 0;
+                float worst[3] = {};
+                int most = 0;
+                for (Stage *st : {&alone, &s}) {
+                    st->r.set_sample_count(samples);
+                    PostSettings post = st->r.post();
+                    post.hdr = hdr;
+                    st->r.set_post(post);
+                }
+                for (int step = 0; step < 60; ++step) {
+                    const float eye = 25 + 0.75f * float(step), tilt = 1.3f * std::fabs(std::sin(0.9f * float(step)));
+                    const float round = 2.399963f * float(step);
+                    const float z[3] = {std::sin(tilt) * std::cos(round), std::sin(tilt) * std::sin(round),
+                                        std::cos(tilt)};
+                    const float len = std::sqrt(z[0] * z[0] + z[2] * z[2]);
+                    const float x[3] = {z[2] / len, 0, -z[0] / len};
+                    const float y[3] = {z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2],
+                                        z[0] * x[1] - z[1] * x[0]};
+                    const Mat4 view{x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, 0, 0, -eye, 1};
+                    for (Stage *st : {&alone, &s}) {
+                        st->perspective(eye, 30, kViewNear, kViewFar);
+                        st->r.set_camera(view.data(), st->persp_proj.data(), false);
+                        st->draw();
+                    }
+                    CHECK(s.r.stats().gpu_culled == (path != Cpu));
+                    // The pixels of the face that are not next to its border.
+                    auto blue = [&](int px, int py) {
+                        const uint8_t *c = &alone.image[(size_t(py) * Stage::kSize + size_t(px)) * 4];
+                        return c[2] > c[0] + 100 && c[2] > c[1] + 100;
+                    };
+                    int here = 0;
+                    for (int py = 2; py < int(Stage::kSize) - 2; ++py)
+                        for (int px = 2; px < int(Stage::kSize) - 2; ++px) {
+                            if (!blue(px - 2, py - 2) || !blue(px + 2, py - 2) || !blue(px - 2, py + 2) ||
+                                !blue(px + 2, py + 2))
+                                continue;
+                            ++looked;
+                            const size_t at = (size_t(py) * Stage::kSize + size_t(px)) * 4;
+                            for (size_t i = at; i < at + 3; ++i)
+                                if (std::abs(int(s.image[i]) - int(alone.image[i])) > 2) {
+                                    ++here;
+                                    break;
+                                }
+                        }
+                    shown += here;
+                    views += here > 0;
+                    if (here > most) {
+                        most = here;
+                        worst[0] = eye, worst[1] = tilt, worst[2] = round;
+                    }
+                }
+                CHECK(looked > 100000);
+                if (shown)
+                    std::fprintf(stderr,
+                                 "  %s, %u samples%s: %d of %d pixels of the face show what it covers, in %d of 60 "
+                                 "views, most (%d) from %g away, tilted %g towards %g\n",
+                                 path == Cpu       ? "culled on the CPU"
+                                 : path == GpuNear ? "near chunks"
+                                                   : "far chunks",
+                                 samples, hdr ? ", HDR target" : "", shown, looked, views, most, worst[0], worst[1],
+                                 worst[2]);
+                CHECK(shown == 0);
+            }
+        if (path != Cpu) { // the parts were drawn, and in the chunks this is about
+            RenderStats st;
+            bool done = false;
+            s.r.read_cull_stats([&](const RenderStats &res) {
+                st = res;
+                done = true;
+            });
+            while (!done)
+                dev.process_events();
+            CHECK(st.line_chunks_drawn > 0);
+            CHECK(st.line_chunks_far == (path == GpuFar ? st.line_chunks_drawn : 0));
+        }
+    }
+}
+
+// A chunk's lines lie in the same pixels with either way to get their depth, near and far: else what is far shows as a
+// patch of its own next to what is near. Slats a few pixels wide, their outlines half a pixel onto them.
+void test_edges_same_near_and_far(NativeDevice &dev) {
+    std::vector<Part> parts;
+    const float c = std::cos(0.4f), n = std::sin(0.4f);
+    for (int k = -15; k < 15; ++k) {
+        std::vector<float> at;
+        for (const auto &[u, v] : {std::pair{-0.6f, 0.0f}, {0.6f, 0.0f}, {0.6f, 0.045f}, {-0.6f, 0.045f}}) {
+            const float y = v + 0.09f * float(k);
+            at.insert(at.end(), {c * u - n * y, n * u + c * y, 0});
+        }
+        parts.push_back(sheet(at));
+        // And the same with thickness: outlines with two faces.
+        Part slat = parts.back();
+        slat.positions.insert(slat.positions.end(), at.begin(), at.end());
+        for (size_t i = 0; i < 24; i += 3) {
+            slat.positions[i] += 1.4f;
+            slat.positions[i + 2] = i < 12 ? -0.02f : 0.0f;
+        }
+        for (size_t i = 0; i < 24; i += 3) { // seen at a slant: more of its edges are outlines
+            const float y = slat.positions[i + 1], z = slat.positions[i + 2];
+            slat.positions[i + 1] = 0.8f * y - 0.6f * z;
+            slat.positions[i + 2] = 0.6f * y + 0.8f * z;
+        }
+        slat.indices = {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
+                        1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7};
+        parts.push_back(slat);
+    }
+    GlbOptions options;
+    options.feature_edge_angle_deg = 30.0f;
+    options.line_color = {0, 0, 0, 1};
+    Stage s(dev, -1.4f, 1.4f, -1.4f, 1.4f);
+    s.r.set_background(1, 1, 1);
+    s.r.set_edge_min_face(0); // no fading
+    load_glb_bytes(s.r, parts_glb(parts), options);
+    make_large(s);
+    for (const uint32_t samples : {4u, 1u}) {
+        s.r.set_sample_count(samples);
+        std::vector<uint8_t> image[2];
+        for (const int far : {0, 1}) {
+            s.r.set_edge_lod(far ? INFINITY : 0.0f);
+            s.draw();
+            s.draw();
+            image[far] = s.image;
+            RenderStats st;
+            bool done = false;
+            s.r.read_cull_stats([&](const RenderStats &res) {
+                st = res;
+                done = true;
+            });
+            while (!done)
+                dev.process_events();
+            CHECK(st.gpu_culled && st.line_chunks_drawn > 0);
+            CHECK(st.line_chunks_far == (far ? st.line_chunks_drawn : 0));
+        }
+        int lines = 0, other = 0;
+        for (size_t i = 1; i < image[0].size(); i += 4) {
+            lines += image[0][i] < 60;
+            other += std::abs(int(image[0][i]) - int(image[1][i])) > 48;
+        }
+        std::printf("near and far, %u samples: %d dark pixels, %d differ\n", samples, lines, other);
+        CHECK(lines > 1000);
+        CHECK(other <= lines / 50);
+    }
+}
+
+// The same part has the same lines whether the CPU culls, as in small models, or the GPU: the big mesh that takes the
+// scene over the GPU culling's threshold is out of view.
+void test_edges_same_on_both_paths(NativeDevice &dev) {
+    std::vector<Part> parts = {bent_plate(-1.5f, 6, 32), sheet({2, -3, 0, 4, -3, 0, 4, 3, 0, 2, 3, 0}),
+                               sheet({2, -3, 0, 2, -3, 1, 2, 3, 1, 2, 3, 0})};
+    const Bytes glb = parts_glb(parts, -35);
+    GlbOptions options;
+    options.feature_edge_angle_deg = 30.0f;
+    options.line_color = {1, 0, 0, 1};
+    for (const uint32_t samples : {4u, 1u}) {
+        std::vector<uint8_t> image[2];
+        for (const int large : {0, 1}) {
+            Stage s(dev, -1, 1, -1, 1);
+            s.perspective(20, 30, kViewNear, kViewFar);
+            s.r.set_sample_count(samples);
+            load_glb_bytes(s.r, glb, options);
+            if (large)
+                make_large(s);
+            s.draw();
+            s.draw();
+            CHECK(s.r.stats().gpu_culled == bool(large));
+            image[large] = s.image;
+        }
+        int differ = 0;
+        for (size_t i = 0; i < image[0].size(); ++i)
+            differ += std::abs(int(image[0][i]) - int(image[1][i])) > 3;
+        if (differ)
+            std::fprintf(stderr, "  %d values differ between the two paths, %u samples\n", differ, samples);
+        CHECK(differ == 0);
+    }
+}
+
+// How far the smooth face at an edge goes (GeometryDesc::edge_sizes), on shapes where it is plain to see.
+void test_edge_sizes() {
+    // The sizes at the edges whose length is within a tenth of `length`: the least and the most.
+    auto sizes_at = [](const Part &p, float length) {
+        std::vector<float> lines;
+        detail::EdgeSizes edges;
+        detail::append_feature_edges(p.positions, p.indices.data(), p.indices.size(), 30.0f, lines, nullptr, &edges);
+        const std::vector<float> &sizes = edges.size;
+        CHECK(sizes.size() * 6 == lines.size());
+        std::array<float, 2> found{1e9f, 0};
+        for (size_t e = 0; e < sizes.size(); ++e) {
+            const float *q = &lines[e * 6];
+            if (std::fabs(std::hypot(q[3] - q[0], q[4] - q[1], q[5] - q[2]) - length) > 0.1f * length)
+                continue;
+            found = {std::min(found[0], sizes[e]), std::max(found[1], sizes[e])};
+        }
+        return found;
+    };
+    auto within = [](std::array<float, 2> found, float least, float most) {
+        const bool ok = found[0] >= least && found[1] <= most;
+        if (!ok)
+            std::fprintf(stderr, "  sizes %g to %g, expected %g to %g\n", found[0], found[1], least, most);
+        return ok;
+    };
+    CHECK(within(sizes_at(sheet({0, 0, 0, 6, 0, 0, 6, 6, 0, 0, 6, 0}), 6), 5.99f, 6.01f));
+    // A flange: its width at its long sides, and no more than half as much again at its ends.
+    const Part flange = sheet({0, 0, 0, 10, 0, 0, 10, 0.2f, 0, 0, 0.2f, 0});
+    CHECK(within(sizes_at(flange, 10), 0.199f, 0.201f));
+    CHECK(within(sizes_at(flange, 0.2f), 0.19f, 0.3f));
+    // A bent plate is as large as the flat one, however many facets it has.
+    for (const int facets : {8, 64, 512}) {
+        CHECK(within(sizes_at(bent_plate(0, 6, facets), 6), 5.5f, 6.01f));                // its straight sides
+        CHECK(within(sizes_at(bent_plate(0, 6, facets), 6 / float(facets)), 5.5f, 6.5f)); // a facet of the bent ones
+    }
+    // Far from the origin, where a face is small beside its place.
+    Part far = sheet({0, 0, 0, 6, 0, 0, 6, 6, 0, 0, 6, 0});
+    for (size_t i = 0; i < far.positions.size(); i += 3)
+        far.positions[i] += 100000;
+    CHECK(within(sizes_at(far, 6), 5.99f, 6.01f));
+    // A long pipe's ends count by its girth, not by its length.
+    Part pipe;
+    for (uint32_t k = 0; k < 24; ++k) {
+        const float a = float(k) * 3.14159265f / 12, y = 0.1f * std::cos(a), z = 0.1f * std::sin(a);
+        pipe.positions.insert(pipe.positions.end(), {0, y, z, 20, y, z});
+        const uint32_t n = k * 2, m = (k + 1) % 24 * 2;
+        pipe.indices.insert(pipe.indices.end(), {n, m, m + 1, n, m + 1, n + 1});
+    }
+    CHECK(within(sizes_at(pipe, 0.026f), 0.1f, 0.6f));
+}
+
+// The search for the parts nearest to a part (EdgeSizes::finish) looks at a few hundred others at most, however the
+// parts lie and whatever they are like, and takes numbers that are none.
+void test_edge_spacing_search() {
+    using Part = detail::EdgeSizes::Part;
+    const uint32_t n = 40000;
+    uint32_t seed = 1;
+    auto random = [&seed] { return float((seed = seed * 1664525u + 1013904223u) >> 8) / float(1 << 24); };
+    auto heap = [&](auto &&of) {
+        detail::EdgeSizes e;
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto [length, size, at_one_point] = of(i);
+            Part p;
+            if (!at_one_point)
+                p.centre = {2 * random(), 2 * random(), 2 * random()};
+            p.length = length;
+            p.size = size;
+            p.most = INFINITY;
+            e.parts.push_back(p);
+            e.part.push_back(i);
+            e.size.push_back(size);
+        }
+        return e;
+    };
+    struct Of {
+        float length = 0, size = 0;
+        bool at_one_point = false;
+    };
+    auto search = [&](const char *what, detail::EdgeSizes e) {
+        const size_t visits = e.finish();
+        std::printf("%s: %.0f of %zu parts looked at for each\n", what, double(visits) / double(e.parts.size()),
+                    e.parts.size());
+        // At most 1024 each, searched twice where the first guess of the distance is too short.
+        CHECK(visits < 1000 * e.parts.size());
+    };
+    search("equal parts in a heap", heap([](uint32_t) { return Of{0.03f, 0.02f}; }));
+    search("equal parts at one point", heap([](uint32_t) { return Of{0.03f, 0.02f, true}; }));
+    search("as long, but of very different widths",
+           heap([&](uint32_t) { return Of{1, 0.001f * std::pow(700.0f, random())}; }));
+    search("a few much smaller ones among many", heap([](uint32_t i) { return i % 100 ? Of{1, 0.2f} : Of{1, 0.1f}; }));
+    detail::EdgeSizes grid = heap([](uint32_t i) { return i < 39000 ? Of{1, 0.1f} : Of{6, 0.4f}; });
+    for (uint32_t i = 0; i < 39000; ++i) {
+        const uint32_t layer = i / 1600, row = i / 40 % 40;
+        grid.parts[i].centre = {float(layer), float(row), float(i % 40)};
+    }
+    search("a grid of one kind and a heap of another", std::move(grid));
+
+    detail::EdgeSizes odd = heap([](uint32_t) { return Of{0.03f, 0.02f}; });
+    const float values[] = {NAN, INFINITY, -INFINITY, 3e38f, 1e-40f, 0, -1};
+    for (uint32_t i = 0; i < n; i += 2) {
+        Part &p = odd.parts[i];
+        (i % 5 < 3 ? p.centre[i % 5] : i % 5 == 3 ? p.length : p.size) = values[i / 2 % 7];
+    }
+    search("numbers that are none", odd);
+    odd.finish();
+    for (uint32_t i = 0; i < n; ++i)
+        if (!std::isfinite(odd.size[i])) {
+            CHECK(std::isfinite(odd.size[i]));
+            break;
+        }
+
+    // The same as corners of a mesh.
+    std::vector<float> positions;
+    std::vector<uint32_t> indices;
+    for (uint32_t i = 0; i < 700; ++i) {
+        const float a = float(i), v = values[i % 7];
+        positions.insert(positions.end(),
+                         {a, 0, 0, i % 3 ? a + 1 : v, i % 3 == 1 ? v : 0, 0, a, 1, i % 3 == 2 ? v : 0});
+        indices.insert(indices.end(), {i * 3, i * 3 + 1, i * 3 + 2});
+    }
+    std::vector<float> lines, faces;
+    detail::EdgeSizes edges;
+    detail::append_feature_edges(positions, indices.data(), indices.size(), 30.0f, lines, &faces, &edges);
+    edges.finish();
+    CHECK(edges.size.size() * 6 == lines.size());
+    CHECK(std::none_of(edges.size.begin(), edges.size.end(), [](float v) { return std::isnan(v); }));
+}
+
 // Feature edges seen from where their faces are all but edge-on, or running past the camera: a line stays where its
 // edge is. Every line is drawn along one of a box's own edges, so nothing shows away from the boxes.
 void test_edges_stay_put(NativeDevice &dev) {
     GlbOptions options;
     options.feature_edge_angle_deg = 30.0f;
     options.line_color = {1, 0, 0, 1};
-    options.line_width = 1.5f;
     int stray = 0;
     for (int k = 0; k < 400; ++k) {
+        options.line_width = k % 2 ? 1.5f : 1.0f; // strips and plain lines
         // The camera at (0, 0, 10) looks along the planes x = e and y = e: the boxes' sides there are edge-on.
         const int row = k / 20; // 20 offsets per turn
         const float e = float(k % 20 - 10) * 1e-4f, turn = float(row - 10) * 2e-4f;
@@ -1379,12 +2176,11 @@ void test_occlusion(NativeDevice &dev) {
 
 // A model's lines (its feature edges) are culled with its faces where the GPU culls: in chunks of consecutive
 // segments, the ones behind a face not drawn, the others drawn as before. Thin lines, wide ones and vs_edge's.
-void test_line_culling(NativeDevice &dev) {
-    for (const int run : {0, 1, 2, 3, 4, 5, 6, 7}) {
-        const int kind = run % 4; // lines, wide lines, feature edges, wide feature edges
+void test_line_culling(NativeDevice &dev, uint32_t samples) {
+    for (const int kind : {0, 1, 2, 3}) { // lines, wide lines, feature edges, wide feature edges
         Stage s(dev, -1, 1, -1, 1);
         s.perspective(2000, 30, kViewNear, kViewFar);
-        s.r.set_sample_count(run < 4 ? Renderer::kSampleCount : 1); // multisampled, then one sample a pixel
+        s.r.set_sample_count(samples);
         s.r.set_edge_min_face(0);       // the edges' faces here are a unit wide, a fraction of a pixel: see below
         const int nx = 1001, ny = 1000; // over the GPU culling threshold, as in test_occlusion
         std::vector<float> positions;
@@ -1440,14 +2236,17 @@ void test_line_culling(NativeDevice &dev) {
                     s.plane_z = x < 0 ? 0 : -99;
                     const auto p = s.pixel_of(x, y);
                     const uint8_t *c = &s.image[(size_t(p[1]) * Stage::kSize + p[0]) * 4];
-                    // vs_edge's strip lies to one side of its edge: the row of pixels above counts too.
-                    const uint8_t *up = p[1] > 0 ? c - size_t(Stage::kSize) * 4 : c;
-                    // With one sample a pixel a thin line on the border of two rows lights either of them.
-                    const bool single = run >= 4;
-                    const uint8_t *down = p[1] + 1 < Stage::kSize ? c + size_t(Stage::kSize) * 4 : c;
-                    const bool green = (c[1] > 40 && c[0] < 40) ||
-                                       ((kind >= 2 || single) && up[1] > 40 && up[0] < 40) ||
-                                       (single && down[1] > 40 && down[0] < 40);
+                    // vs_edge's strip lies to one side of its edge: the row of pixels above counts too. With one
+                    // sample a pixel a thin line on the border of two rows lights either of them. And a software
+                    // driver leaves out a pixel where two of a thin line's segments, shorter than one, meet.
+                    const bool single = s.r.sample_count() == 1, thin = id.line_width <= 1.0f;
+                    bool green = false;
+                    for (int dy = kind >= 2 || single ? -1 : 0; dy <= (single ? 1 : 0); ++dy)
+                        for (int dx = thin ? -1 : 0; dx <= (thin ? 1 : 0); ++dx) {
+                            const size_t at = size_t(int(p[1]) + dy) * Stage::kSize + size_t(int(p[0]) + dx);
+                            const uint8_t *q = &s.image[at * 4];
+                            green |= q[1] > 40 && q[0] < 40;
+                        }
                     if (x < 0)
                         wrong += !pixel_is(s, p, 255, 0, 0);
                     else
@@ -2774,9 +3573,12 @@ void test_prepared(NativeDevice &dev) {
         int refused = 0;
         Bytes other = prepared;
         other[0] ^= 0xFF;
+        Bytes earlier = prepared; // of a build whose edges had no edge_sizes
+        earlier[4] = 1;
         for (const auto &[bytes, size] : {std::pair<const Bytes *, size_t>{&prepared, prepared.size() - 8},
                                           {&prepared, size_t(16)},
                                           {&other, other.size()},
+                                          {&earlier, earlier.size()},
                                           {&glb, glb.size()}}) {
             try {
                 load_prepared_glb(c.r, bytes->data(), size);
@@ -2784,7 +3586,7 @@ void test_prepared(NativeDevice &dev) {
                 ++refused;
             }
         }
-        CHECK(refused == 4);
+        CHECK(refused == 5);
         // Refused only once some of it was added (its end is not what the header promised): taken out again.
         Bytes torn = prepared;
         std::fill(torn.end() - 64, torn.end(), static_cast<unsigned char>(0xFF));
@@ -4557,7 +5359,20 @@ bool is_wanted_gpu(const NativeDevice &dev, const std::string &backend) {
 }
 
 // Runs one test and prints a line on how it went.
+// ADACPP_TEST_ONLY: the names of the tests to run, commas between them; with a "-" before them, those to leave out.
+bool is_chosen(const char *name) {
+    const std::string chosen = env_text("ADACPP_TEST_ONLY", "");
+    if (chosen.empty())
+        return true;
+    const bool without = chosen[0] == '-';
+    const std::string plain = std::string(name).substr(0, std::string(name).find(' '));
+    const bool named = ("," + chosen.substr(without ? 1 : 0) + ",").find("," + plain + ",") != std::string::npos;
+    return named != without;
+}
+
 template <typename Test> void run(const char *name, Test &&test) {
+    if (!is_chosen(name))
+        return;
     const int checks_before = checks, failures_before = failures;
     const auto t0 = std::chrono::steady_clock::now();
     try {
@@ -4639,13 +5454,30 @@ int main() {
     run("test_quads", [&] { test_quads(*dev); });
     run("test_depth_far", [&] { test_depth_far(*dev); });
     run("test_edges_on_faces", [&] { test_edges_on_faces(*dev); });
-    run("test_edges_under_plate", [&] { test_edges_under_plate(*dev); });
+    run("test_edges_under_plate", [&] { test_edges_under_plate(*dev, 4); });
+    run("test_edges_under_plate_1_sample", [&] { test_edges_under_plate(*dev, 1); });
+    run("test_edges_behind", [&] { test_edges_behind(*dev); });
+    run("test_edges_covered", [&] { test_edges_covered(*dev); });
+    run("test_edge_sizes", test_edge_sizes);
+    run("test_edge_spacing_search", test_edge_spacing_search);
+    run("test_edge_width", [&] { test_edge_width(*dev); });
+    run("test_edge_foot", [&] { test_edge_foot(*dev); });
+    run("test_edge_fade_curved", [&] { test_edge_fade_curved(*dev); });
+    run("test_edge_fade_grating", [&] { test_edge_fade_grating(*dev); });
+    run("test_edge_fade_bars", [&] { test_edge_fade_bars(*dev); });
+    run("test_edge_fade_wide", [&] { test_edge_fade_wide(*dev); });
+    run("test_edge_smooth", [&] { test_edge_smooth(*dev); });
+    run("test_edges_on_curved_faces", [&] { test_edges_on_curved_faces(*dev); });
+    run("test_edges_same_near_and_far", [&] { test_edges_same_near_and_far(*dev); });
+    run("test_edges_same_on_both_paths", [&] { test_edges_same_on_both_paths(*dev); });
     run("test_edges_stay_put", [&] { test_edges_stay_put(*dev); });
     run("test_overlay_under_plate", [&] { test_overlay_under_plate(*dev); });
     run("test_occlusion", [&] { test_occlusion(*dev); });
-    run("test_line_culling", [&] { test_line_culling(*dev); });
+    run("test_line_culling", [&] { test_line_culling(*dev, Renderer::kSampleCount); });
+    run("test_line_culling_1_sample", [&] { test_line_culling(*dev, 1); });
     run("test_cost", [&] { test_cost(*dev); });
     run("test_cost_scenes", [&] { test_cost_scenes(*dev, env_int("ADACPP_TEST_COST_FRAMES")); });
+    run("test_edge_lod_size", [&] { test_edge_lod_size(*dev); });
     run("test_prepared", [&] { test_prepared(*dev); });
     run("test_section_caps", [&] { test_section_caps(*dev); });
     run("test_glb_caps", [&] { test_glb_caps(*dev); });
@@ -4689,7 +5521,7 @@ int main() {
                     wgpuDeviceHasFeature(plain.device(), WGPUFeatureName_Depth32FloatStencil8) ? "yes" : "no");
         run("test_section_caps (plain device)", [&] { test_section_caps(plain); });
         run("test_glb_caps (plain device)", [&] { test_glb_caps(plain); });
-        run("test_edges_under_plate (plain device)", [&] { test_edges_under_plate(plain); });
+        run("test_edges_under_plate (plain device)", [&] { test_edges_under_plate(plain, 4); });
         run("test_underlay (plain device)", [&] { test_underlay(plain, true); });
     }
     std::printf("%d checks, %d failed\n", checks, failures);

@@ -11,6 +11,8 @@ What the renderer in `src/render` asks the GPU to do for one picture, and why in
 
 Each page is one file that loads nothing else: download it and open it in a browser. Start with the small one.
 
+The four pages show the renderer of version 0.63.0, at commit `e05e678aeb`. The code may have moved on since.
+
 ## The passes
 
 A pass is a run of work that writes to the same pictures. No frame has all of these. The names are the labels that the passes have in the code, in a graphics debugger and on the pages.
@@ -65,7 +67,7 @@ flowchart TD
 
 **Lines under the model come first.** The shader moves them a hair away from the camera. A face in the same plane is then nearer and covers them.
 
-**Edges come after the faces.** The depth test lets a fragment pass when it is as near as what is there. So at equal depth, what is drawn later wins, and an edge stays visible on its face.
+**Edges come after the faces.** The depth test lets a fragment pass when it is as near as what is there. So at equal depth, what is drawn later wins, and an edge stays visible on its face. Edges are mixed with what is behind them, because they fade where they would run together on screen, as in a grating far away.
 
 **Cut faces come after the solid model.** First, all faces of the solid along the line of sight are counted in the stencil, without a depth test: up for a face seen from the back, down for one seen from the front. Where the count does not end at zero, the camera looks through the cut into the solid, and there the cut face is filled. The filling does test the depth, like any other face, so a part in front hides it.
 
@@ -103,7 +105,7 @@ The pages are not complete. No recorded scene has these:
 - **Shapes that change into another shape** (morph targets): the vertex shader mixes two sets of positions
 - **Colours for each vertex**, and point lights
 - **Setting up:** the surroundings to reflect (`adacpp.env_pass`), the foam and the starting waves are worked out once, before the recorded frame
-- **A picture without multisampling**, where nothing has to be resolved
+- **A picture without multisampling**, where nothing has to be resolved. Edges up to a pixel wide are then drawn twice, as two pixels side by side that share their darkness (`SMOOTH` in the shader), so that slanted ones are not staircases
 - **A water that is cut open**, or a camera under water
 - **What the driver and the GPU do on their own**, such as waiting between passes. The pages say where that is so.
 
@@ -113,6 +115,11 @@ The pages are not complete. No recorded scene has these:
 pixi run -e render explain-render
 ```
 
-This records the scenes of `tests/cpp/render_frame_scenes.h` and writes the pages. It needs Linux and a graphics adapter; a software one will do. The calls, states, sizes and counts come from the recording, and the explanations from `tools/render_frame/explanations.toml`.
+This records the scenes of `tests/cpp/render_frame_scenes.h` and writes the pages. It needs Linux, git's history and a graphics adapter; a software one will do. The calls, states, sizes and counts come from the recording, and the explanations from `tools/render_frame/explanations.toml`. Each page says at its top which version of the renderer it shows, and which commit was the last to change `src/render`.
 
-A changed renderer does not leave the pages behind unnoticed. Without an adapter, `tests/py/test_explain_pages.py` finds passes, pipelines, buffers and shaders that nobody has explained, and an order in this document that does not fit the pages. With one, the test `render_frame_pages` records the scenes again and names the first call that differs.
+The pages may be older than the code, and no test compares them with it. With new pages, change the sentence below the table at the top of this document.
+
+The explanations and the order in this document do follow the code:
+
+- `tests/py/test_explain_pages.py` finds passes, pipelines, buffers and shaders without a text, and texts of things that are gone. It needs no adapter.
+- The test `render_frame_pages` records the scenes and makes the pages in a temporary folder. It fails if that is not possible, if a text is not used, or if a frame has another order than this document. To run it: `ctest --test-dir build-render -R render_frame_pages`.
