@@ -642,6 +642,9 @@ public:
             prof_.note("resolve_encode_ms", work_ms_);
         }
     }
+    size_t cache_buckets() const {
+        return r_->geom_cache_buckets();
+    }
     nb::tuple next() {
         using namespace adacpp::ngeom;
         // Zero cost when profiling is off: one bool test, no clock reads.
@@ -966,6 +969,9 @@ public:
     }
     long products_skipped() const {
         return skipped_;
+    }
+    size_t cache_buckets() const {
+        return r_->cache_buckets();
     }
     nb::tuple next() {
         using namespace adacpp::ngeom;
@@ -2131,6 +2137,7 @@ ShapeHandle non_manifold_merge_impl(const std::vector<ShapeHandle> &shapes, doub
         builder.SetGlue(BOPAlgo_GlueShift); // coincident faces collapse to one shared face
     if (tolerance > 0.0)
         builder.SetFuzzyValue(tolerance);
+    builder.SetToFillHistory(false); // only the shape is returned; see imprint_planar_faces_impl for what it costs
     builder.Perform();
     if (builder.HasErrors())
         throw std::runtime_error("non_manifold_merge: BOPAlgo_Builder reported errors");
@@ -2140,7 +2147,7 @@ ShapeHandle non_manifold_merge_impl(const std::vector<ShapeHandle> &shapes, doub
 // General-Fuse a set of planar outlines against each other and against
 // `imprint_curves`, returning the merged topology as plain data.
 //
-// Unlike non_manifold_merge this keeps the Modified() history, which is what
+// Unlike non_manifold_merge this reads the splits of each argument, which is what
 // maps an input outline to the faces it became — the caller needs that to name
 // the faces a plate resolves to. Imprint curves (beam axes) split a face along
 // their line where they lie on it, and drop a vertex where they merely cross
@@ -2329,6 +2336,9 @@ ImprintResult imprint_planar_faces_impl(const std::vector<std::vector<std::array
         if (tolerance > 0.0)
             builder.SetFuzzyValue(tolerance);
         builder.SetRunParallel(Standard_True);
+        // The history also lists what each edge and face generated, by a search through all edge-edge and
+        // edge-face contacts for each of them: quadratic in the number of plates. Images() has the splits.
+        builder.SetToFillHistory(false);
         builder.Perform();
         if (builder.HasErrors())
             throw std::runtime_error("imprint_planar_faces: BOPAlgo_Builder reported errors");
@@ -2415,19 +2425,12 @@ ImprintResult imprint_planar_faces_impl(const std::vector<std::vector<std::array
     // survives as a free edge, which bounds nothing and is deliberately absent.
     auto history = [&](const TopoDS_Shape &shape, const TopTools_IndexedMapOfShape &index_map) {
         std::vector<int> got;
-        if (!fused) {
-            if (index_map.Contains(shape))
-                got.push_back(index_map.FindIndex(shape) - 1);
-            return got;
-        }
-        const TopTools_ListOfShape &mods = builder.Modified(shape);
-        if (!mods.IsEmpty()) {
-            for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next())
+        if (const TopTools_ListOfShape *splits = builder.Images().Seek(shape)) // none when nothing was fused
+            for (TopTools_ListOfShape::Iterator it(*splits); it.More(); it.Next())
                 if (index_map.Contains(it.Value()))
                     got.push_back(index_map.FindIndex(it.Value()) - 1);
-        } else if (!builder.IsDeleted(shape) && index_map.Contains(shape)) {
+        if (got.empty() && index_map.Contains(shape))
             got.push_back(index_map.FindIndex(shape) - 1); // untouched: passes through as itself
-        }
         return got;
     };
     out.sources.reserve(inputs.size());
@@ -4740,7 +4743,6 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
             // baked part per instance ──
             bool any = false;
             StepForms forms;
-            forms.native_solids = true; // as there
             if (!bake_forced) {
                 sb.clear();
                 StepBrepEmitter ems(13, nullptr, deflection, angular_deg);
@@ -7566,23 +7568,42 @@ void cad_module(nb::module_ &m) {
             return d;
         },
         "in_path"_a, "out_path"_a, "deflection"_a = 2.0, "angular_deg"_a = 20.0, "max_solids"_a = 0,
-        "num_threads"_a = 0, "native_solids"_a = true,
+        "num_threads"_a = 0, "native_solids"_a = false,
         "Native parallel STEP->STEP (AP242), no OCC: each solid's analytic B-rep is written once, in the coordinates "
         "of its product, with the products, links and placements of the source above it: a part or an assembly that is "
         "used several times stays shared. Kept: the id, name and description of a product, those and the reference "
         "designator of a link, the name of a solid, and the surface colour and transparency of a solid and of a "
         "single face. A solid in no product gets one of its own, with its name, or its record number if it has "
         "none.\n\n"
-        "An EXTRUDED_AREA_SOLID of the source stays one, in which CAD kernels find no solid; native_solids=False "
-        "writes "
-        "its faces. not_brep and not_exact are as in stream_ngeom_to_step.\n\n"
-        "Returns the losslessness audit dict (instances_out = placed occurrences). drop_reasons counts geometry of the "
-        "solids that is missing; shell_notes is as in stream_ngeom_to_step; not_kept counts what else the source has "
-        "and the file hasn't, by entity type: PRODUCT and NEXT_ASSEMBLY_USAGE_OCCURRENCE (no solid below them, or a "
-        "link in a circle), STYLED_ITEM (on anything but a written solid or face, without a colour, or a second style "
-        "of the same item), geometry that isn't read as a solid (MAPPED_ITEM, FACETED_BREP, tessellated and "
-        "curve sets, ...), layers, invisibility, colours of a single occurrence, properties, dimensions, tolerances, "
-        "annotations, documents, approvals. A type that only occurs in a complex record isn't counted.\n"
+        "Read are B-reps, extrusions and revolved solids over a face or a bounded surface in a plane, or over a "
+        "profile "
+        "definition with a position, round bars along a polyline, spheres, and booleans and CSG solids of these. An "
+        "extrusion is written as its exact faces, in which CAD kernels find a solid; native_solids, not_brep and "
+        "not_exact are as in stream_ngeom_to_step.\n\n"
+        "Returns the losslessness audit dict (instances_out = placed occurrences). shell_notes is as in "
+        "stream_ngeom_to_step.\n"
+        "drop_reasons counts solids and parts of solids. Each solid that is left out has one reason there, whatever "
+        "its "
+        "type, and counts in solids_in: 'not-read:<type>' for a type that isn't read, also one that this library "
+        "doesn't "
+        "know, 'not-read:MAPPED_ITEM' for an occurrence of a solid that a mapped item places, "
+        "'extrusion:area-not-flat' "
+        "and the like for a form of it that isn't read. So solids_in is solids_out and these reasons together. A solid "
+        "that is written but lacks faces counts in solids_out, and has a reason for each of these faces as well "
+        "('face:no-bounds', 'surface:null', ...).\n"
+        "not_kept counts what is no solid, by entity type: PRODUCT and NEXT_ASSEMBLY_USAGE_OCCURRENCE (no solid below "
+        "them, or a link in a circle), STYLED_ITEM (on anything but a written solid or face, without a colour, or a "
+        "second style of the same item), layers, invisibility, colours of a single occurrence, properties, dimensions, "
+        "tolerances, annotations, documents, approvals, features (SHAPE_ASPECT and its subtypes), presentation areas "
+        "and "
+        "draughting models, and every point, curve, wire frame, surface, mesh without a volume and value that a "
+        "representation lists or that looks like such an item. An item whose type and form don't tell what it is "
+        "counts "
+        "as a solid. What a written solid consists of isn't counted, nor placements, nor the values of a property that "
+        "is "
+        "counted. A complex record counts under the names of its parts, joined by '+'. With max_solids, types that "
+        "aren't "
+        "read are not looked for.\n"
         "Never kept, and not counted: the header of the file (author, time, ...), the names of faces, edges and "
         "surfaces, versions and categories of products, the units (the file has one length unit, that of the first "
         "representation, and radians) and the stated uncertainty.\n\n"
@@ -7791,7 +7812,9 @@ void cad_module(nb::module_ &m) {
              "with bounded memory (offset index + one solid) — the from_step hydrate path's large-file "
              "counterpart to stream_step_to_ngeom (which full-parses).")
         .def("__iter__", [](nb::object self) { return self; })
-        .def("__next__", &StepNgeomStream::next);
+        .def("__next__", &StepNgeomStream::next)
+        .def_prop_ro("_cache_buckets", &StepNgeomStream::cache_buckets,
+                     "Buckets the reader's per-solid caches have now: what emptying them after the next solid costs.");
 
     nb::class_<IfcNgeomStream>(m, "IfcNgeomStream")
         .def(nb::init<const std::string &>(), "path"_a,
@@ -7802,6 +7825,8 @@ void cad_module(nb::module_ &m) {
              ".products_skipped. v1 carries no colour and no spatial hierarchy.")
         .def("__iter__", [](nb::object self) { return self; })
         .def("__next__", &IfcNgeomStream::next)
+        .def_prop_ro("_cache_buckets", &IfcNgeomStream::cache_buckets,
+                     "Buckets the reader's per-product caches have now: what emptying them after the next one costs.")
         .def_prop_ro("unit_scale", &IfcNgeomStream::unit_scale)
         .def_prop_ro("products_total", &IfcNgeomStream::products_total)
         .def_prop_ro("products_skipped", &IfcNgeomStream::products_skipped);

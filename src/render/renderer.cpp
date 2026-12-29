@@ -40,7 +40,7 @@ constexpr uint32_t kLineChunk = 64;
 // How many times a plain feature edge is drawn with one sample a pixel, as hosts draw while the camera moves. 2: as two
 // pixels side by side that share its darkness, so that it is as even as with four samples. 1: once, a staircase that
 // breaks up where edges are thin or close together, for less time: the second line's pixels are what the pair costs.
-constexpr uint32_t kEdgeDrawsOneSample = 2;
+constexpr uint32_t kEdgeDrawsOneSample = 1;
 constexpr uint32_t kNoItems = 0xffffffffu;      // Instance::items_base: its cull items are written nowhere
 constexpr size_t kInstanceBytes = 144;          // WGSL `Instance`
 constexpr size_t kFrameBytes = 832;             // WGSL `Frame`
@@ -758,7 +758,7 @@ struct DeviceCache : PipeSet {
         case MainPipe::EdgeFarCulled:
             label = "adacpp.edge_far_culled";
             vs = "vs_edge_far_culled";
-            frag = samples > 1 ? nullptr : "fs_edge_far";
+            frag = "fs_edge_far";
             topo = WGPUPrimitiveTopology_LineList;
             blend = true;
             break;
@@ -3522,6 +3522,16 @@ struct Renderer::Impl {
         std::copy(clip_planes.begin(), clip_planes.end(), frame + 32);
         std::copy(cap_color, cap_color + 4, frame + 56);
         write_effects(frame + 60);
+        // What the plain edges need of the matrix, worked out here rather than for every vertex: see Frame.env_rot.
+        const auto row = [&](int k) { return std::array<float, 3>{view_proj[k], view_proj[4 + k], view_proj[8 + k]}; };
+        const auto dot = [](const std::array<float, 3> &a, const std::array<float, 3> &b) {
+            return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        };
+        const std::array<float, 3> ahead = ortho ? std::array<float, 3>{fwd[0], fwd[1], fwd[2]} : row(3);
+        const float pixel = 2.0f / (std::max(std::sqrt(dot(row(1), row(1))), 1e-20f) * frame[27]);
+        frame[71] = std::sqrt(dot(row(0), row(0))) * 0.5f * frame[26];
+        frame[75] = dot(row(2), ahead) * pixel;
+        frame[79] = dot(row(3), ahead) * pixel;
         if (mode && !pick)
             return write_presentation_frame(buf, frame, floor_z);
         wgpuQueueWriteBuffer(queue, buf, 0, frame, sizeof(frame));

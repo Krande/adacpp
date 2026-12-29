@@ -540,6 +540,11 @@ text = "It finds its line through the list and places one end of it."
 text = """
 It passes on the edge's colour, and works out the depth of each sample from the planes of the edge's two faces."""
 
+[entry.fs_edge_far]
+text = """
+It passes on the edge's colour, unless a section plane or the gap of a dash cuts it off there. The depth is the line's \
+own, from its two ends."""
+
 [entry.vs_shadow]
 item = "cluster"
 text = "It finds its triangle as for a visible face, but gives back its position and nothing else."
@@ -949,7 +954,7 @@ labels = [
     "adacpp.tri_double_front", "hzb_init_ss", "late_lines", "late_tris",
 ]
 entries = [
-    "cs_brdf", "cs_irradiance", "cs_prefilter", "fs_composite", "fs_down", "fs_edge_far", "fs_pick",
+    "cs_brdf", "cs_irradiance", "cs_prefilter", "fs_composite", "fs_down", "fs_pick",
     "fs_pick_corner",
     "fs_prefilter", "fs_shadow_cut", "fs_up", "vs_full", "vs_shadow_cut", "vs_tri_corners", "vs_tri_pick",
     "vs_wide_pick",

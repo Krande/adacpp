@@ -21,6 +21,23 @@ stp2glb = { features = ["stp2glb"], no-default-feature = true }
 # emscripten >= 4.0.10's emdawnwebgpu port, which conda-forge's emscripten 4.0.9 lacks, so the wasm
 # side builds in the emscripten/emsdk image instead (tools/build_render_wasm.sh).
 render = { features = ["render"], no-default-feature = true }
+# The compiler cache of the CI builds, apart from the environments that build: it needs zstd 1.6, where some of them have
+# an ifcopenshell built for 1.5, and they stay as they are without it. The workflows name its ccache as the compiler
+# launcher; nothing else uses it.
+ccache = { features = ["ccache"], no-default-feature = true }
+sources = { features = ["sources"], no-default-feature = true }
+
+[feature.ccache.dependencies]
+ccache = "==4.14.4"
+
+# The tests that read all of src/ and docs/, the renderer's too, and need no build. The jobs that run the other tests may be
+# left out for a change of only the renderer or the docs (tools/ci_changes.py), so CI runs these for every pull request.
+[feature.sources.dependencies]
+python = "3.13.*"  # from 3.11 on: without tomllib test_explain_pages.py is skipped
+pytest = "==8.3.2"
+
+[feature.sources.tasks]
+test-sources = { cmd = "python -m pytest --noconftest -rs tests/py/test_explain_pages.py tests/py/test_kernel_use.py", description = "The tests that hold the sources and the docs against each other, without a build" }
 
 [feature.ifc085.dependencies]
 ifcopenshell = "0.8.5.*"

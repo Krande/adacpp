@@ -783,6 +783,27 @@ void emit_step_assembly_tree(adacpp::step_emit::StepBrepEmitter &em, std::string
     }
 }
 
+// "2 loop:empty, 1 surface:null": what `counts` has, in alphabetical order. `total` becomes their sum.
+template <class Counts> std::string counted_kinds(const Counts &counts, long &total) {
+    total = 0;
+    std::string kinds;
+    for (const auto &[kind, n] : std::map<std::string, long>(counts.begin(), counts.end())) {
+        total += n;
+        kinds += (kinds.empty() ? "" : ", ") + std::to_string(n) + " " + kind;
+    }
+    return kinds;
+}
+
+// Name on stderr what the written file lacks, for a caller that returns no dict: a line for drop_reasons and one for
+// not_kept, each only if there is something in it. The numbers and names are those of the dicts.
+inline void report_left_out(const adacpp::ifc_emit::FileStats &fs, const std::map<std::string, long> &not_kept = {}) {
+    long n = 0;
+    if (const std::string kinds = counted_kinds(fs.geom.drop_reasons, n); n)
+        std::fprintf(stderr, "[BREP-DROPPED] geometry of the solids is missing in %ld places: %s\n", n, kinds.c_str());
+    if (const std::string kinds = counted_kinds(not_kept, n); n)
+        std::fprintf(stderr, "[BREP-NOT-KEPT] %ld records of the source have no counterpart: %s\n", n, kinds.c_str());
+}
+
 struct IfcToStepStats : adacpp::ifc_emit::FileStats, StepFormCounts {
     // What the source has and the file hasn't, by entity type. Geometry is not here but in drop_reasons.
     std::map<std::string, long> not_kept;
@@ -790,12 +811,7 @@ struct IfcToStepStats : adacpp::ifc_emit::FileStats, StepFormCounts {
     // Name on stderr what not_brep counts, for a caller that returns no dict.
     void report_not_brep() const {
         long n = 0;
-        std::string kinds;
-        for (const auto &[type, count] : not_brep) {
-            n += count;
-            kinds += (kinds.empty() ? "" : ", ") + std::to_string(count) + " " + type;
-        }
-        if (n)
+        if (const std::string kinds = counted_kinds(not_brep, n); n)
             std::fprintf(stderr,
                          "[STEP-NOT-BREP] %ld of %ld solids are written as their definition, not as faces: %s\n", n,
                          solids_out, kinds.c_str());

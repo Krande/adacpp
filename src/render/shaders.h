@@ -42,7 +42,10 @@ struct Frame {
     // prefiltered mip (roughness 1)
     fx: vec4<f32>,
     fx_info: vec4<u32>, // x: point lights, y: FX_* flags, z: 1 when any emissive ramp is in use
-    env_rot: array<vec4<f32>, 3>, // rows: world -> environment frame (+y up)
+    // rows: world -> environment frame (+y up). w: for the plain feature edges, the same for all of a frame: pixels a
+    // unit of the world is wide where the clip w is 1; and how far a step of 1 pixel towards the camera moves the clip
+    // z and the clip w there (depth_towards)
+    env_rot: array<vec4<f32>, 3>,
     lights: array<Light, 16>,
 };
 
@@ -544,7 +547,10 @@ const EDGE_LEAN: f32 = 4.0;
 
 // d(ndc) along world direction `d` at clip-space point `c`.
 fn ndc_along(d: vec3<f32>, c: vec4<f32>) -> vec3<f32> {
-    let q = frame.view_proj * vec4<f32>(d, 0.0);
+    return ndc_of(frame.view_proj * vec4<f32>(d, 0.0), c);
+}
+// The same of a direction in clip space.
+fn ndc_of(q: vec4<f32>, c: vec4<f32>) -> vec3<f32> {
     return (q.xyz - c.xyz / c.w * q.w) / c.w;
 }
 
@@ -559,12 +565,24 @@ struct EdgeFace {
 
 // `a`: ndc_along the edge. `offset`: from the edge to the strip's outer side, in ndc.
 fn edge_face(d: vec3<f32>, a: vec3<f32>, offset: vec2<f32>, c: vec4<f32>) -> EdgeFace {
+    return edge_face_of(edge_inward(d), a, offset, c);
+}
+// A face at an edge: the way into it, a unit of the world long, in clip space, and how far it goes (0: no face).
+struct Inward {
+    q: vec4<f32>,
+    extent: f32,
+};
+fn edge_inward(d: vec3<f32>) -> Inward {
+    let extent = length(d);
+    return Inward(frame.view_proj * vec4<f32>(d / max(extent, 1e-20), 0.0), extent);
+}
+fn edge_face_of(face: Inward, a: vec3<f32>, offset: vec2<f32>, c: vec4<f32>) -> EdgeFace {
     var f: EdgeFace;
-    f.extent = length(d);
+    f.extent = face.extent;
     if (f.extent < 1e-12) {
         return f;
     }
-    let b = ndc_along(d / f.extent, c);
+    let b = ndc_of(face.q, c);
     let det = a.x * b.y - b.x * a.y;
     if (abs(det) <= 1e-3 * length(a.xy) * length(b.xy)) {
         return f;
@@ -608,20 +626,22 @@ const PLAIN_EDGES: bool = true;
 // edge, whichever way the face is turned -- what the culling's edge_small bounds for a whole chunk. Not its width as
 // drawn: a face seen edge-on is drawn no wider than a line however large it is, and its edges -- the outline of a
 // column seen along its side -- would go, and come back, as the camera turns. Nor that of the triangle beside the
-// edge (`d0`, `d1`: into them, as far as they go, in world space): on a curved plate that is one narrow facet.
+// edge (edge_reach): on a curved plate that is one narrow facet.
 //
 // The lines of a part that stands well clear of the next -- a stiffener, a frame, a rail -- merge with each other only,
 // into one line. Those stay whole while the parts are 3 times that width apart, and are gone at 2 times;
 // lines wider than a pixel at as many times these distances.
 const EDGE_WHOLE: f32 = 5.0;
-fn edge_fade(inst: Instance, item: u32, d0: vec3<f32>, d1: vec3<f32>, c: vec4<f32>) -> f32 {
+fn edge_fade(inst: Instance, item: u32, via: u32, vib: u32, c: vec4<f32>) -> f32 {
     let least = frame.light_dir.w;
-    var size = max(length(d0), length(d1));
+    var size = 0.0;
     var whole = 3.0;
-    if (PLAIN_EDGES) {
+    if (!PLAIN_EDGES) {
+        size = max(length(edge_reach(inst, via)), length(edge_reach(inst, vib)));
+    } else {
         let m = inst.model;
         size = bitcast<f32>(prim[bitcast<u32>(inst.material.w) + item * 2u + 1u]) *
-               max(length(m[0].xyz), max(length(m[1].xyz), length(m[2].xyz)));
+               sqrt(max(dot(m[0].xyz, m[0].xyz), max(dot(m[1].xyz, m[1].xyz), dot(m[2].xyz, m[2].xyz))));
         whole = EDGE_WHOLE;
         if (size < 0.0) { // how far apart the parts are
             size = -0.5 * size / max(inst.material.x, 1.0); // wider lines run together sooner
@@ -631,10 +651,26 @@ fn edge_fade(inst: Instance, item: u32, d0: vec3<f32>, d1: vec3<f32>, c: vec4<f3
     if (least <= 0.0 || c.w <= 1e-6 || size < 1e-12) {
         return 1.0;
     }
-    let vp = frame.view_proj;
-    let hv = 0.5 * frame.params.zw;
-    let focal = length(vec3<f32>(vp[0].x, vp[1].x, vp[2].x)) / c.w * hv.x;
-    return clamp((size * focal - least) / ((whole - 1.0) * least), 0.0, 1.0);
+    var focal = frame.env_rot[0].w;
+    if (!PLAIN_EDGES) {
+        let vp = frame.view_proj;
+        focal = length(vec3<f32>(vp[0].x, vp[1].x, vp[2].x)) * 0.5 * frame.params.z;
+    }
+    return clamp((size * focal / c.w - least) / ((whole - 1.0) * least), 0.0, 1.0);
+}
+
+// Into the face of an edge whose direction the vertex `vi` holds, as far as it goes, in world space.
+fn edge_reach(inst: Instance, vi: u32) -> vec3<f32> {
+    return (inst.model * vec4<f32>(vtx[vi * 6u + 3u], vtx[vi * 6u + 4u], vtx[vi * 6u + 5u], 0.0)).xyz;
+}
+
+// depth_towards for the plain edges, by what the frame holds of it.
+fn edge_towards(c: vec4<f32>, px: f32) -> f32 {
+    if (!PLAIN_EDGES) {
+        return depth_towards(c, px);
+    }
+    let by = px * c.w;
+    return (c.z - by * frame.env_rot[1].w) / (c.w - by * frame.env_rot[2].w);
 }
 
 // Vertex `v` of an edge of that opacity. Marked as see-through: main_color gives other lines an alpha of 1 in the
@@ -702,9 +738,9 @@ fn edge_vertex(ii: u32, item: u32, k: u32) -> VOut {
     let along = wb.xyz - wa.xyz;
     let unit = along / max(length(along), 1e-20);
     // The faces' inward directions are in the normal slots of the edge's two ends.
-    let d0 = (inst.model * vec4<f32>(vtx[via * 6u + 3u], vtx[via * 6u + 4u], vtx[via * 6u + 5u], 0.0)).xyz;
-    let d1 = (inst.model * vec4<f32>(vtx[vib * 6u + 3u], vtx[vib * 6u + 4u], vtx[vib * 6u + 5u], 0.0)).xyz;
-    let fade = edge_fade(inst, item, d0, d1, select(ca, cb, cb.w < ca.w));
+    let d0 = edge_reach(inst, via);
+    let d1 = edge_reach(inst, vib);
+    let fade = edge_fade(inst, item, via, vib, select(ca, cb, cb.w < ca.w));
     if (fade <= 0.0) {
         return dead;
     }
@@ -748,22 +784,20 @@ fn vs_edge(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) ->
     return edge_vertex(ii, vid / 12u, vid % 12u);
 }
 
-// The depth of face `f` at the place its strip's outer side was asked for (edge_face), from the edge's own. `nearest`:
-// that of the edge's nearer end. The plane of a face seen almost edge-on comes towards the camera by metres in half a
-// pixel, in front of whatever hides the edge: so no nearer than the nearest corner of the face.
-fn edge_beside(f: EdgeFace, nearest: f32) -> f32 {
-    return min(f.st.x * f.a.z + f.st.y * f.bz, nearest + max(f.bz, 0.0) * f.extent);
+// The depth of the plane of face `f` at the place its strip's outer side was asked for (edge_face), from the edge's own.
+fn edge_beside(f: EdgeFace) -> f32 {
+    return f.st.x * f.a.z + f.st.y * f.bz;
 }
 
-// Half a pixel (ndc) onto the faces of an edge that has them both on one side: they reach `d0` and `d1` from it.
-fn edge_onto(d0: vec3<f32>, d1: vec3<f32>, ca: vec4<f32>, cb: vec4<f32>) -> vec2<f32> {
-    let dir = cb.xy / cb.w - ca.xy / ca.w;
+// Half a pixel (ndc) onto the faces of an edge that has them both on one side. The edge starts at `ca` and runs along
+// `dir` (ndc).
+fn edge_onto(face0: Inward, face1: Inward, ca: vec4<f32>, dir: vec2<f32>) -> vec2<f32> {
     var side = 0.0;
     for (var i = 0u; i < 2u; i = i + 1u) {
-        let d = select(d1, d0, i == 0u);
-        let bf = ndc_along(d / max(length(d), 1e-20), ca);
+        let q = select(face1.q, face0.q, i == 0u);
+        let bf = ndc_of(q, ca);
         let cr = dir.x * bf.y - dir.y * bf.x;
-        if (length(d) < 1e-12 || abs(cr) <= 1e-3 * length(dir) * length(bf.xy)) {
+        if (select(face1.extent, face0.extent, i == 0u) < 1e-12 || abs(cr) <= 1e-3 * length(dir) * length(bf.xy)) {
             return vec2<f32>(0.0); // no face, or one seen edge-on
         }
         side = side + sign(cr);
@@ -793,41 +827,42 @@ fn edge_far_vertex(ii: u32, item: u32, end: u32, half: u32) -> VOut {
     let wb = vertex_world(inst, vib);
     let vi = select(via, vib, end == 1u);
     let wp = select(wa, wb, end == 1u);
-    let c = frame.view_proj * wp;
-    if (c.w <= 1e-6 || c.z > c.w) {
-        return shade_vertex_at(inst, vi, i32(seg), wp, c); // in front of the near plane: the rasteriser clips the line
-    }
-    let along = wb.xyz - wa.xyz;
-    let a = ndc_along(along / max(length(along), 1e-20), c);
-    let d0 = (inst.model * vec4<f32>(vtx[via * 6u + 3u], vtx[via * 6u + 4u], vtx[via * 6u + 5u], 0.0)).xyz;
-    let d1 = (inst.model * vec4<f32>(vtx[vib * 6u + 3u], vtx[vib * 6u + 4u], vtx[vib * 6u + 5u], 0.0)).xyz;
     let ca = frame.view_proj * wa;
     let cb = frame.view_proj * wb;
+    let c = select(ca, cb, end == 1u);
+    if (c.w <= 1e-6 || c.z > c.w) {
+        // In front of the near plane: the rasteriser clips the line.
+        return edge_linear(shade_vertex_at(inst, vi, i32(seg), wp, c));
+    }
     // The nearer end that is in front of the camera, the same for both ends of the line.
     let nearer = select(ca, cb, cb.w > 1e-6 && (cb.w < ca.w || ca.w <= 1e-6));
-    let fade = edge_fade(inst, item, d0, d1, nearer);
+    let fade = edge_fade(inst, item, via, vib, nearer);
     if (fade <= 0.0) {
         return dead;
     }
+    let along = wb.xyz - wa.xyz;
+    let a = ndc_along(along / max(length(along), 1e-20), c);
+    let into0 = edge_inward(edge_reach(inst, via));
+    let into1 = edge_inward(edge_reach(inst, vib));
     // Drawn beside its place (ndc), at the depth its face has there: at its own it would come in front of a nearer
     // object that leans away from the camera. An outline by half a pixel onto its faces, as edge_line_vertex does, or
     // the two would differ where chunks near by and far away meet; and with SMOOTH each line of the pair to its side.
+    let dir = cb.xy / cb.w - ca.xy / ca.w;
     var onto = vec2<f32>(0.0);
     if (PLAIN_EDGES && min(ca.w, cb.w) > 1e-6) {
-        onto = edge_onto(d0, d1, ca, cb);
+        onto = edge_onto(into0, into1, ca, dir);
     }
+    let half_size = 0.5 * frame.params.zw;
     var beside = onto;
     if (SMOOTH && PLAIN_EDGES) {
-        let half_size = 0.5 * frame.params.zw;
-        beside = onto + smooth_shift((cb.xy / cb.w - ca.xy / ca.w) * half_size, half) / half_size;
+        beside = onto + smooth_shift(dir * half_size, half) / half_size;
     }
-    let f0 = edge_face(d0, a, beside, c);
-    let f1 = edge_face(d1, a, beside, c);
+    let f0 = edge_face_of(into0, a, beside, c);
+    let f1 = edge_face_of(into1, a, beside, c);
     let z = c.z / c.w;
-    let reach = depth_towards(c, EDGE_FAR_MAX) - z;
-    let nearest = select(max(ca.z / ca.w, cb.z / cb.w) - z, 0.0, min(ca.w, cb.w) <= 1e-6) + reach;
-    let z0 = edge_beside(f0, nearest);
-    let z1 = edge_beside(f1, nearest);
+    let reach = edge_towards(c, EDGE_FAR_MAX) - z;
+    let z0 = edge_beside(f0);
+    let z1 = edge_beside(f1);
     var there = 0.0;
     if (f0.ok && f1.ok) {
         // The nearer of the faces on that side; where none is, the farther of their planes.
@@ -837,19 +872,36 @@ fn edge_far_vertex(ii: u32, item: u32, end: u32, half: u32) -> VOut {
         there = select(select(0.0, z1, f1.ok), z0, f0.ok);
     }
     let slope = max(select(0.0, f0.slope, f0.ok), select(0.0, f1.slope, f1.ok));
-    let pull = min(EDGE_FAR_SLOPE * slope, reach) +
+    // Both together no nearer than that: the plane of a face seen almost edge-on comes towards the camera by metres in
+    // half a pixel, past the end of the face, and the line would come through the plate that the face ends at.
+    let pull = min(there + EDGE_FAR_SLOPE * slope, reach) +
                max(EDGE_PULL * z, select(0.0, 2.4e-7, frame.clip_info.w != 0u));
-    var out = shade_vertex_at(inst, vi, i32(seg), wp, vec4<f32>(c.xy, clamp(z + there + pull, 0.0, 1.0) * c.w, c.w));
+    var out = edge_linear(
+        shade_vertex_at(inst, vi, i32(seg), wp, vec4<f32>(c.xy, clamp(z + pull, 0.0, 1.0) * c.w, c.w)));
     if (SMOOTH && PLAIN_EDGES) {
         // The normal is of no use to a line: here it gives fs_edge_far the distance from the line, in pixels.
-        let hv = 0.5 * frame.params.zw;
-        let dir = (cb.xy / cb.w - ca.xy / ca.w) * hv;
-        let at = (c.xy / c.w + onto) * hv + hv;
-        let n = vec2<f32>(-dir.y, dir.x) / max(length(dir), 1e-20);
-        out.normal = vec3<f32>(n.x, -n.y, n.y * 2.0 * hv.y - dot(n, at)); // the pixels' rows go down
+        let on = dir * half_size;
+        let at = (c.xy / c.w + onto) * half_size + half_size;
+        let n = vec2<f32>(-on.y, on.x) / max(length(on), 1e-20);
+        out.normal = vec3<f32>(n.x, -n.y, n.y * 2.0 * half_size.y - dot(n, at)); // the pixels' rows go down
     }
     out.pos = vec4<f32>(out.pos.xy + beside * c.w, out.pos.zw);
     return faded(out, fade);
+}
+
+// Vertex `v` of an edge with its colour as linear light, whole: lines are unlit, so fs_edge_far needs nothing else of
+// what fs_main is given, and what a fragment shader does not read costs a vertex nothing.
+fn edge_linear(v: VOut) -> VOut {
+    var out = v;
+    if (PLAIN_EDGES) {
+        if ((v.flags & FLAG_COLORS_SRGB) != 0u) {
+            out.color = vec4<f32>(srgb_to_linear(v.color.rgb) * v.tint.rgb, v.color.a);
+        }
+        if (FX) {
+            out.color = vec4<f32>(out.color.rgb + v.emissive, v.color.a);
+        }
+    }
+    return out;
 }
 
 @vertex
@@ -943,6 +995,16 @@ fn edge_color(v: VOut) -> vec4<f32> {
     return vec4<f32>(rgb, v.color.a);
 }
 
+// What is left of `part` of a line (from its first end, 0, to its second, 1) on the inner side of a plane its ends are
+// `pa` and `pb` from, below 0: outside.
+fn edge_part(part: vec2<f32>, pa: f32, pb: f32) -> vec2<f32> {
+    let at = pa / select(1.0, pa - pb, pa != pb);
+    if (pa < 0.0) {
+        return select(vec2<f32>(max(part.x, at), part.y), vec2<f32>(1.0, 0.0), pb < 0.0);
+    }
+    return select(part, vec2<f32>(part.x, min(part.y, at)), pb < 0.0);
+}
+
 fn edge_line_vertex(ii: u32, item: u32, end: u32, half: u32) -> EdgeVOut {
     var out: EdgeVOut;
     out.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
@@ -962,40 +1024,27 @@ fn edge_line_vertex(ii: u32, item: u32, end: u32, half: u32) -> EdgeVOut {
     if (na < 0.0 && nb < 0.0) {
         return out;
     }
-    let d0 = (inst.model * vec4<f32>(vtx[via * 6u + 3u], vtx[via * 6u + 4u], vtx[via * 6u + 5u], 0.0)).xyz;
-    let d1 = (inst.model * vec4<f32>(vtx[vib * 6u + 3u], vtx[vib * 6u + 4u], vtx[vib * 6u + 5u], 0.0)).xyz;
-    let fade = edge_fade(inst, item, d0, d1, select(ca, cb, cb.w < ca.w && nb >= 0.0));
+    let fade = edge_fade(inst, item, via, vib, select(ca, cb, cb.w < ca.w && nb >= 0.0));
     if (fade <= 0.0) {
         return out;
     }
+    let d0 = edge_reach(inst, via);
+    let d1 = edge_reach(inst, vib);
     var part = vec2<f32>(0.0, 1.0); // of the line, from its first end to its second, that is drawn
     if (PLAIN_EDGES) {
         // To what is in front of the near plane, and to a little more than the view: a line that runs past the camera
         // ends thousands of views away, too far for a rasteriser's fixed point and for the depth in fs_edge.
-        for (var i = 0u; i < 5u; i = i + 1u) {
-            var pa = na;
-            var pb = nb;
-            if (i > 0u) {
-                let axis = (i - 1u) / 2u;
-                let side = select(1.0, -1.0, i % 2u == 0u);
-                pa = EDGE_VIEW * ca.w - side * ca[axis];
-                pb = EDGE_VIEW * cb.w - side * cb[axis];
-            }
-            if (pa < 0.0 && pb < 0.0) {
-                return out;
-            }
-            if (pa < 0.0) {
-                part.x = max(part.x, pa / (pa - pb));
-            } else if (pb < 0.0) {
-                part.y = min(part.y, pa / (pa - pb));
-            }
-        }
+        part = edge_part(part, na, nb);
+        part = edge_part(part, EDGE_VIEW * ca.w - ca.x, EDGE_VIEW * cb.w - cb.x);
+        part = edge_part(part, EDGE_VIEW * ca.w + ca.x, EDGE_VIEW * cb.w + cb.x);
+        part = edge_part(part, EDGE_VIEW * ca.w - ca.y, EDGE_VIEW * cb.w - cb.y);
+        part = edge_part(part, EDGE_VIEW * ca.w + ca.y, EDGE_VIEW * cb.w + cb.y);
         if (part.x >= part.y) {
             return out;
         }
-        let whole = array<vec4<f32>, 2>(ca, cb);
-        ca = mix(whole[0], whole[1], part.x);
-        cb = mix(whole[0], whole[1], part.y);
+        let first = ca;
+        ca = mix(first, cb, part.x);
+        cb = mix(first, cb, part.y);
     } else if (na < 0.0) {
         ca = mix(ca, cb, na / (na - nb));
     } else if (nb < 0.0) {
@@ -1052,14 +1101,14 @@ fn edge_line_vertex(ii: u32, item: u32, end: u32, half: u32) -> EdgeVOut {
     out.tint = shaded.tint;
     out.emissive = shaded.emissive;
     out.e0 = vec4<f32>(a, k);
-    out.e1 = vec4<f32>(dir, max(depth_towards(ca, EDGE_SLOPE_MAX) - a.z, 0.0),
-                       max(depth_towards(ca, EDGE_BEYOND_MAX) - a.z, 0.0));
+    out.e1 = vec4<f32>(dir, max(edge_towards(ca, EDGE_SLOPE_MAX) - a.z, 0.0),
+                       max(edge_towards(ca, EDGE_BEYOND_MAX) - a.z, 0.0));
     if (PLAIN_EDGES) {
         let sheet = min(length(d0), length(d1)) < 1e-12;
         let view = select(-frame.light_dir.xyz, frame.cam_pos.xyz - wa.xyz, frame.cam_pos.w > 0.5);
         let leans = dot(d0 + d1, view) / max(length(d0 + d1) * length(view), 1e-20);
         if (sheet && leans > 0.0) {
-            out.e1.w = -max(depth_towards(ca, min(EDGE_ONTO_LEAN * leans, EDGE_ONTO_MAX)) - a.z, 0.0);
+            out.e1.w = -max(edge_towards(ca, min(EDGE_ONTO_LEAN * leans, EDGE_ONTO_MAX)) - a.z, 0.0);
         }
         if (e2.z * e2.w > 0.0) {
             let half_size = 0.5 * frame.params.zw;
@@ -1337,8 +1386,18 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
 // A feature edge far away (vs_edge_far_culled).
 @fragment
 fn fs_edge_far(in: VOut) -> @location(0) vec4<f32> {
-    var c = main_color(in);
-    if (SMOOTH && PLAIN_EDGES) {
+    if (!PLAIN_EDGES) {
+        return main_color(in);
+    }
+    if (cut(in.flags, in.world) ||
+        ((in.flags & FLAG_DASHED) != 0u && in.dist % (in.material.y + in.material.z) > in.material.y)) {
+        discard;
+    }
+    var c = in.color; // edge_linear
+    if ((frame.fx_info.y & FX_LINEAR) == 0u) {
+        c = vec4<f32>(linear_to_srgb(c.rgb), c.a);
+    }
+    if (SMOOTH) {
         c.a = c.a * smooth_share(dot(in.normal.xy, in.pos.xy) + in.normal.z);
     }
     return c;
