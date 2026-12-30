@@ -125,15 +125,15 @@ public:
         r_->set_face_window((size_t) f0, (size_t) f1);
         ngeom::NgeomDoc one;
         one.roots.push_back(r_->resolve_root(huge_[(size_t) h].first));
-        if (!r_->circular_solid().empty()) // the other parts have faces: tell the worker that joins them
-            adacpp::step::binio::Out(circular_path(parts_dir, h)).str(r_->circular_solid());
+        const std::string circular = r_->circular_solid();
         r_->clear_face_window();
         ngeom::TessParams tpu = tp_;
-        tpu.weld = false; // welded once over the whole root by assemble_huge
+        tpu.weld = false;         // welded once over the whole root by assemble_huge
+        tpu.whole_solids = false; // see SLICED_FACES
         ngeom::TessMesh tm = ngeom::tessellate_doc(one, tpu);
         one.roots.clear();
         r_->clear_geom_cache();
-        return shard::write_part(shard::part_path(parts_dir, h, f0), tm);
+        return shard::write_part(shard::part_path(parts_dir, h, f0), tm, circular);
     }
     // Join huge root `h`'s parts (ranges of `chunk` faces), weld once and bake it into this shard's lane
     // (same `lane_dir` / `lane` as process()). Returns the triangles added, or -1 when a part is missing.
@@ -141,15 +141,12 @@ public:
         if (h < 0 || h >= huge_count())
             return -1;
         ngeom::TessMesh tm;
-        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm))
+        std::string circular;
+        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm, circular))
             return -1;
-        std::string named;
-        const std::string circular = circular_path(parts_dir, h);
-        if (adacpp::step::binio::In in{circular})
-            in.str(named);
-        if (!named.empty()) {
-            std::remove(circular.c_str());
-            std::fprintf(stderr, "[STEP-DROPPED] a solid refers to itself and is NOT in the GLB: %s\n", named.c_str());
+        if (!circular.empty()) {
+            std::fprintf(stderr, "[STEP-DROPPED] a solid refers to itself and is NOT in the GLB: %s\n",
+                         circular.c_str());
             return 0;
         }
         open_lane(lane_dir, lane);
@@ -167,9 +164,6 @@ public:
 
 private:
     static constexpr uint64_t kMagic = 0x3358444950455453ull; // "STEPIDX3"
-    static std::string circular_path(const std::string &parts_dir, long h) {
-        return shard::part_path(parts_dir, h, -1);
-    }
     void open_lane(const std::string &lane_dir, int lane) {
         if (!lane_)
             lane_ = std::make_unique<adacpp::glb::GlbSpillWriter>(lane_dir, lane);

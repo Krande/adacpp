@@ -153,23 +153,60 @@ public:
         return ++nid_;
     }
 
-    // Emit the root's faces as one IfcClosedShell -> IfcAdvancedBrep. Returns the IfcAdvancedBrep id,
-    // or 0 if any face used non-emittable geometry (solid skipped wholesale, matching the Python).
-    long emit_advanced_brep(std::string &out, const NgeomRoot &root) {
-        return emit_faces_brep(out, root.faces);
-    }
-
     // Emit a NgeomRoot as its native IFC solid â€” advanced-brep for face sets, else the ANALYTIC form
     // (IfcExtrudedAreaSolid / IfcRevolvedAreaSolid / IfcSweptDiskSolid / IfcCsgSolid(sphere) /
     // IfcBooleanResult) â€” the inverse of the IFC reader, so a native round-trip keeps the CSG analytic
     // (never tessellated). Sets `rep_type` to the matching IfcShapeRepresentation.RepresentationType.
     // Returns the solid item id, or 0 if unrepresentable, with the reason counted.
+    // A root whose source calls faces of it an open shell is for emit_bodies.
     long emit_solid(std::string &out, const NgeomRoot &root, std::string &rep_type) {
         const long reasons = stats_.reasons;
         const long id = emit_root(out, root, rep_type);
         if (!id && stats_.reasons == reasons)
             stats_.skip(root.trimesh ? "trimesh:empty" : brep_emit::skip_reason(root));
         return id;
+    }
+
+    // What was written of a root; 0 for what it doesn't have. Each is an item of one representation.
+    struct Bodies {
+        long solid = 0;
+        long surface = 0; // an IfcShellBasedSurfaceModel
+    };
+    // The same, but the faces that the source calls an open shell are an IfcOpenShell, all of a root's in one
+    // IfcShellBasedSurfaceModel. Faces that aren't called anything are part of the solid.
+    Bodies emit_bodies(std::string &out, const NgeomRoot &root, std::string &rep_type) {
+        Bodies b;
+        const auto open = [](const ShellN &s) { return s.called == ShellN::Called::Open; };
+        if (std::none_of(root.shells.begin(), root.shells.end(), open)) {
+            b.solid = emit_solid(out, root, rep_type);
+            return b;
+        }
+        const long reasons = stats_.reasons;
+        vcache_.clear();
+        std::vector<std::shared_ptr<FaceSurfaceN>> closed;
+        size_t at = 0;
+        for (const ShellN &s : root.shells)
+            if (open(s)) {
+                closed.insert(closed.end(), root.faces.begin() + at, root.faces.begin() + s.first);
+                at = s.first + s.count;
+            }
+        closed.insert(closed.end(), root.faces.begin() + at, root.faces.end());
+        b.solid = emit_faces_brep(out, closed);
+        std::vector<long> shells;
+        for (const ShellN &s : root.shells) {
+            std::vector<long> faces;
+            for (size_t f = s.first; open(s) && f < s.first + s.count; ++f)
+                if (const long id = root.faces[f] ? face(out, *root.faces[f]) : 0)
+                    faces.push_back(id);
+            if (!faces.empty())
+                shells.push_back(emit(out, "IfcOpenShell(" + refs(faces) + ")"));
+        }
+        if (!shells.empty())
+            b.surface = emit(out, "IfcShellBasedSurfaceModel(" + refs(shells) + ")");
+        rep_type = !b.surface ? "AdvancedBrep" : b.solid ? "SurfaceOrSolidModel" : "SurfaceModel";
+        if (!b.solid && !b.surface && stats_.reasons == reasons)
+            stats_.skip(brep_emit::skip_reason(root));
+        return b;
     }
 
     // The schema point lists are written for: IFC4X3 adds IfcCartesianPointList.TagList.
@@ -967,8 +1004,30 @@ inline uint64_t guid_number(uint64_t solid, uint64_t k, uint64_t base = 0, uint6
     return (1ull << 63) | (base ? 1ull << 62 : 0) | (solid << 32) | k;
 }
 
-struct FileStats {
-    long solids_in = 0, solids_out = 0;
+// The bodies of a source that something was written of, by what it is.
+struct BodyCounts {
+    long solids_out = 0;    // with a solid
+    long surfaces_out = 0;  // with an open surface, beside a solid too
+    long surfaces_only = 0; // ... and without one: not in solids_out
+    void count_body(bool solid, bool surface) {
+        solids_out += solid;
+        surfaces_out += surface;
+        surfaces_only += surface && !solid;
+    }
+    void add_bodies(const BodyCounts &o) {
+        solids_out += o.solids_out;
+        surfaces_out += o.surfaces_out;
+        surfaces_only += o.surfaces_only;
+    }
+    long bodies_out() const {
+        return solids_out + surfaces_only;
+    }
+};
+
+struct FileStats : BodyCounts {
+    // The bodies of the source, less those that are written as surfaces and nothing else once the file is done: what
+    // solids_out lacks of it is missing.
+    long solids_in = 0;
     // Placed occurrences written (baked parts + mapped-instance references). Reported by the
     // STEP->STEP writer so shared-prototype instancing keeps the audit's placed-instance
     // semantics even though geometry is serialised once per prototype; 0 elsewhere.

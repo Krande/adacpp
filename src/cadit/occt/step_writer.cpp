@@ -168,6 +168,15 @@ bool write_model(STEPCAFControl_Writer &writer, const std::string &filename) {
 
 } // namespace
 
+void ensure_step_params_registered() {
+    // The writer with names and colours: it registers its own parameters and those of the plain reader and writer.
+    static const bool registered = [] {
+        const STEPCAFControl_Writer writer;
+        return true;
+    }();
+    (void) registered;
+}
+
 class AdaCPPStepWriter {
 public:
     explicit AdaCPPStepWriter(const std::string &top_level_name = "Assembly") {
@@ -378,6 +387,7 @@ void write_named_solids_to_step(const std::string &filename, const std::vector<T
 
         // Explicit parameters rather than the process-global Interface_Static values: the file
         // unit equals the document unit, so OCCT writes the numbers as they are.
+        ensure_step_params_registered(); // or the first file of a process is written with all switches at 0
         DESTEP_Parameters params;
         params.InitFromStatic();
         params.WriteUnit = doc_unit;
@@ -414,6 +424,7 @@ void write_box_to_step(const std::string &filename, const std::vector<float> &bo
                        const std::vector<float> &box_dims) {
 
     const TopoDS_Solid aBox = create_box(box_origin, box_dims);
+    const InterfaceStaticCValGuard cascade_guard("xstep.cascade.unit", "MM"); // the box is in millimetres
     STEPControl_Writer writer;
     writer.Transfer(aBox, STEPControl_AsIs);
     writer.Write(filename.c_str());

@@ -215,6 +215,38 @@ def edge_curve(s, n):
     return s.cube("bad", curve=lambda a, b: surface_curve(s, n)), "_CURVE"
 
 
+def surface(s, *shells, name=""):
+    return s.add(f"SHELL_BASED_SURFACE_MODEL('{name}',{refs(shells)})")
+
+
+def open_shell(s, curve=None):
+    """Five sides of a cube."""
+    closed = s.shell((5, 0, 0), 1, curve)
+    faces = re.findall(r"#(\d+)", s.lines[-1])
+    assert faces[0] == str(closed)
+    return s.add(f"OPEN_SHELL('',{refs(faces[1:-1])})")
+
+
+def oriented_open(s, n):
+    return s.circle(n, lambda other: f"ORIENTED_OPEN_SHELL('',*,#{other},.F.)")
+
+
+def open_shell_of_itself(s, n):
+    return surface(s, oriented_open(s, n), name="bad"), "ORIENTED_OPEN_SHELL"
+
+
+def open_shells_of_which_one_is_of_itself(s, n):
+    return surface(s, open_shell(s), oriented_open(s, n), name="bad"), "ORIENTED_OPEN_SHELL"
+
+
+def closed_shell_of_a_surface(s, n):
+    return surface(s, oriented(s, n), name="bad"), "ORIENTED_CLOSED_SHELL"
+
+
+def edge_of_an_open_shell(s, n):
+    return surface(s, open_shell(s, lambda a, b: surface_curve(s, n)), name="bad"), "_CURVE"
+
+
 def booleans(s, n, first=True, second=True):
     sphere = 0 if first and second else s.sphere()
     return s.circle(
@@ -283,7 +315,12 @@ STEP = [
     edge_of_an_operand,
     outline_of_segments,
     outline_on_a_surface,
+    open_shell_of_itself,
+    open_shells_of_which_one_is_of_itself,
+    closed_shell_of_a_surface,
+    edge_of_an_open_shell,
 ]
+OPEN = STEP[-4:]
 
 
 DRAWN = ("stream_step_to_glb", "stream_step_to_glb_st", "stream_step_to_mesh")
@@ -332,7 +369,7 @@ def test_step_file_is_drawn_without_the_solid(case, n, tmp_path):
         named = re.findall(r"^\[STEP-DROPPED\] 1 of 3 solids .*: #\d+ [A-Z_]+ '.*' \((.*)\)$", said, re.MULTILINE)
         assert len(named) == 1 and re.fullmatch(f"circular-reference:[A-Z_]*{kind} \\(#\\d+\\)", named[0])
         assert "STEP-DROPPED" not in silent
-    assert {"before", "after"} <= set(names)
+    assert names == ["before", "after"]
     assert streamed.count("[STEP-DROPPED]") == 1
 
 
@@ -344,6 +381,28 @@ def test_step_file_with_nothing_else(case, tmp_path):
         assert result == 0
         assert re.search(r"^\[STEP-DROPPED\] 1 of 1 solids .*circular-reference:", said, re.MULTILINE)
     assert left_out(stats, solids=0)
+
+
+@pytest.mark.parametrize("case", OPEN)
+def test_step_surface_beside_one_of_itself(case, tmp_path):
+    """The sound one is a surface in both formats, and nothing of the other is written."""
+    s = Step()
+    turned = s.add(f"ORIENTED_OPEN_SHELL('',*,#{open_shell(s)},.F.)")
+    s.list(surface(s, turned, name="sound"))
+    bad, kind = case(s, 2)
+    s.list(bad)
+    src = s.write(tmp_path)
+    *found, (drawn, said) = run(src, "stream_step_to_step", "stream_step_to_ifc", "stream_step_to_glb")
+    for stats, _ in found:
+        ((reason, count),) = stats["drop_reasons"].items()
+        assert count == 1 and re.fullmatch(f"circular-reference:[A-Z_]*{kind}", reason)
+        assert [stats[k] for k in ("solids_in", "solids_out", "surfaces_out", "faces_out")] == [1, 0, 1, 5]
+    assert drawn == 1
+    assert re.search(rf"^\[STEP-DROPPED\] 1 of 2 solids .*#{bad} SHELL_BASED_SURFACE_MODEL 'bad'", said, re.MULTILINE)
+    for verb, prefix in (("stream_step_to_step", ""), ("stream_step_to_ifc", "IFC")):
+        text = (tmp_path / f"in.{verb}").read_text().upper().replace("_", "")
+        kinds = ("OPENSHELL", "SHELLBASEDSURFACEMODEL", "CLOSEDSHELL")
+        assert [text.count(f"={prefix}{kind}(") for kind in kinds] == [1, 1, 0]
 
 
 def test_step_edge_of_one_of_many_faces(tmp_path):
@@ -615,6 +674,49 @@ def test_ifc_opening_in_a_circle(tmp_path):
     ((stats, said),) = run(m.write(tmp_path), "stream_ifc_to_step")
     assert (stats["products_skipped"], stats["solids_out"]) == (1, 0)
     assert "a circular reference by an IFCBOOLEANRESULT" in said
+
+
+def ifc_open_shell(m, *more):
+    """Two sides, and what else is named as a face. `more`: called with the number of the shell."""
+    number = m.new()
+    faces = []
+    for ring in (((0, 0, 0), (1, 0, 0), (1, 1, 0)), ((0, 0, 0), (0, 0, 1), (1, 0, 0))):
+        loop = m.add(f"IFCPOLYLOOP({refs([m.add(f'IFCCARTESIANPOINT(({x}.,{y}.,{z}.))') for x, y, z in ring])})")
+        faces.append(m.add(f"IFCFACE((#{m.add(f'IFCFACEOUTERBOUND(#{loop},.T.)')}))"))
+    m.put(number, f"IFCOPENSHELL({refs([*faces, *(f(number) for f in more)])})")
+    return m.add(f"IFCSHELLBASEDSURFACEMODEL((#{number}))")
+
+
+def ifc_shell_of_itself(m):
+    return [ifc_open_shell(m, lambda number: number)], r"unreadable IFCOPENSHELL \(#\d+\)"
+
+
+def ifc_model_of_itself(m):
+    number = m.new()
+    m.put(number, f"IFCSHELLBASEDSURFACEMODEL((#{number}))")
+    return [number], rf"unreadable IFCSHELLBASEDSURFACEMODEL \(#{number}\)"
+
+
+def ifc_shell_beside_a_map_of_itself(m):
+    return [ifc_open_shell(m), ifc_mapped_item(m, 2)[0]], r"a mapped item that contains itself \(#\d+\)"
+
+
+@pytest.mark.parametrize("case", [ifc_shell_of_itself, ifc_model_of_itself, ifc_shell_beside_a_map_of_itself])
+@pytest.mark.parametrize("alone", [True, False])
+def test_ifc_surface_of_itself(case, alone, tmp_path):
+    m = Ifc()
+    if not alone:
+        m.product("sound", ifc_open_shell(m))
+    items, why = case(m)
+    bad = m.product("bad", *items)
+    (stats, said), (glb, _) = run(m.write(tmp_path), "stream_ifc_to_step", "ifc_glb_report")
+    assert (stats["products_skipped"], stats["solids_out"], stats["surfaces_out"]) == (1, 0, 0 if alone else 1)
+    assert re.search(rf"#{bad} IFCBEAM 'bad' \({why}", said)
+    # a picture shows what there is of a product, and says that it isn't all
+    assert [bad] == [p["id"] for p in glb["dropped"]] + [number for number, *_ in glb["incomplete"]]
+    text = (tmp_path / "in.stream_ifc_to_step").read_text()
+    assert text.count("=OPEN_SHELL(") == (0 if alone else 1)
+    assert "=CLOSED_SHELL(" not in text
 
 
 def test_ifc_record_used_twice_is_no_circle(tmp_path):

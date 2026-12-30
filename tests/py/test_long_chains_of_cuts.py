@@ -215,7 +215,7 @@ def solids_volume(path):
     return (max(areas) - sum(sorted(areas)[:-1])) * THICK
 
 
-@pytest.mark.parametrize("cuts", [1001, 20_000])
+@pytest.mark.parametrize("cuts", [199, 1001, 20_000])
 def test_long_chains_are_written_whole(tmp_path, cuts):
     """Without the mesh, whose time grows with the square of the number."""
     step, ifc = step_plate(tmp_path, cuts), ifc_plate(tmp_path, cuts)
@@ -224,7 +224,7 @@ def test_long_chains_are_written_whole(tmp_path, cuts):
     for src, writer in [(step, WRITERS[0]), (step, WRITERS[1]), (ifc, "stream_ifc_to_step")]:
         assert_all_written(found[writer])
         assert written_cuts(output(src, writer)) == (cuts, cuts)
-        if cuts == 1001:
+        if cuts < 20_000:
             assert solids_volume(output(src, writer)) == pytest.approx(plate_volume(cuts), rel=1e-9)
 
 

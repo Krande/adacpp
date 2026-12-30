@@ -39,6 +39,8 @@ using adacpp::ifc_emit::ifc_real; // STEP real format is identical
 // evaluate its operands in different orders, and would number the records differently.
 class StepBrepEmitter {
 public:
+    using Faces = std::vector<std::shared_ptr<FaceSurfaceN>>;
+
     // `tf` = optional row-major 4x4 baked into every point/dir (instance world placement); null =
     // identity. STEP v1 bakes per-instance geometry (vs IFC's MAPPED_ITEM) — simplest lossless form.
     explicit StepBrepEmitter(long start_id, const double *tf = nullptr, double deflection = 2.0,
@@ -73,34 +75,27 @@ public:
     // can be written. Each closed shell is a MANIFOLD_SOLID_BREP, or a BREP_WITH_VOIDS if there are others in it.
     // Shells that don't close go into one MANIFOLD_SOLID_BREP together, counted in EmitStats::shell_notes, as is a
     // solid whose cavities can't be told from separate pieces. `name` is the SPF name of the breps.
-    std::vector<long> emit_faces_breps(std::string &out, const std::vector<std::shared_ptr<FaceSurfaceN>> &faces,
-                                       const std::string &name = "") {
+    // `open_shells`: for faces that nobody calls closed. Every shell with a boundary is an OPEN_SHELL then, whose id
+    // goes there, and no part of a solid.
+    std::vector<long> emit_faces_breps(std::string &out, const Faces &faces, const std::string &name = "",
+                                       std::vector<long> *open_shells = nullptr) {
         using brep_emit::ShellTopology;
         using Shell = ShellTopology::Shell;
-        if (!placement_.similar)
-            for (const auto &fc : faces)
-                if (fc && fc->surface && !surface_keeps_kind(fc->surface.get())) {
-                    stats_.skip("brep:non-uniform-placement");
-                    return {};
-                }
+        if (!placement_holds(faces))
+            return {};
         const ShellTopology topology(faces);
-        Written written;
-        written.points.assign(topology.vertices().size(), 0);
-        written.vertices.assign(topology.vertices().size(), 0);
-        written.edges.assign(topology.edges().size(), 0);
-        std::vector<long> ids(faces.size(), 0);
-        std::vector<char> kept(faces.size(), 0);
-        for (size_t f = 0; f < faces.size(); ++f) {
-            ids[f] = faces[f] ? face(out, *faces[f], f, topology, written) : 0;
-            kept[f] = ids[f] != 0;
-            if (kept[f] && faces[f]->has_color)
-                styled_faces_.emplace_back(ids[f], faces[f].get());
-        }
+        const auto [ids, kept] = write_faces(out, faces, topology);
         const std::vector<Shell> shells = topology.shells(kept);
         std::vector<const Shell *> closed;
+        std::vector<const Shell *> bounded; // with a boundary, for `open_shells`
         std::vector<int> open_faces;
         std::optional<Shell::State> worst; // counted once for a solid
         for (const Shell &s : shells) {
+            if (open_shells && s.ends) {
+                bounded.push_back(&s);
+                worst = std::max(worst, fault_of_open(s));
+                continue;
+            }
             if (s.closes())
                 closed.push_back(&s);
             else
@@ -108,10 +103,7 @@ public:
             if (s.state != Shell::State::Closed && (!worst || s.state > *worst))
                 worst = s.state;
         }
-        if (worst)
-            ++stats_.shell_notes[*worst == Shell::State::Overused ? "shell:edge-of-more-than-two-faces"
-                                 : *worst == Shell::State::Open   ? "shell:open"
-                                                                  : "shell:faces-turned-against-each-other"];
+        note(worst);
         const bool some_open = !open_faces.empty();
         std::vector<brep_emit::Nesting> nesting(closed.size());
         if (shells.size() > 1)
@@ -122,12 +114,12 @@ public:
         for (size_t s = 0; s < closed.size(); ++s)
             if (nesting[s].cavity_of >= 0)
                 cavities[nesting[s].cavity_of].push_back(s);
-        auto shell = [&](const std::vector<int> &of) {
+        auto shell = [&, &ids = ids](const std::vector<int> &of, const char *kw = "CLOSED_SHELL") {
             std::vector<long> fids;
             fids.reserve(of.size());
             for (const int f : of)
                 fids.push_back(ids[f]);
-            return emit(out, "CLOSED_SHELL(''," + refs(fids) + ")");
+            return emit(out, std::string(kw) + "(''," + refs(fids) + ")");
         };
         std::vector<long> breps;
         for (size_t s = 0; s < closed.size(); ++s) {
@@ -155,7 +147,65 @@ public:
             breps.push_back(
                 emit(out, "MANIFOLD_SOLID_BREP('" + name + "',#" + std::to_string(shell(open_faces)) + ")"));
         }
+        if (open_shells)
+            for (const Shell *s : bounded)
+                open_shells->push_back(shell(s->faces, "OPEN_SHELL"));
         return breps;
+    }
+    // What was written of a body of faces.
+    struct Bodies {
+        std::vector<long> solids;
+        long surface = 0; // the SHELL_BASED_SURFACE_MODEL of all its open shells
+    };
+    // The faces of a root. Those that its source calls closed are B-reps, as emit_faces_breps writes them, whether or
+    // not they close. Of the others each open shell is an OPEN_SHELL, with the faces it has in the source, and faces
+    // that aren't called anything are solids where they close, and open shells where they don't.
+    Bodies emit_bodies(std::string &out, const Faces &faces, const std::vector<ShellN> &source_shells,
+                       const std::string &name) {
+        Bodies b;
+        const auto closed = [](const ShellN &s) { return s.called == ShellN::Called::Closed; };
+        if (std::all_of(source_shells.begin(), source_shells.end(), closed)) {
+            b.solids = emit_faces_breps(out, faces, name);
+            return b;
+        }
+        if (!placement_holds(faces))
+            return b;
+        Faces rest, called_closed, unnamed, open;
+        std::vector<size_t> ends; // of each open shell in `open`
+        auto add = [&](Faces &to, size_t from, size_t end) {
+            to.insert(to.end(), faces.begin() + from, faces.begin() + end);
+        };
+        size_t at = 0;
+        for (const ShellN &s : source_shells) {
+            if (closed(s) || !s.count)
+                continue;
+            const size_t end = s.first + s.count;
+            add(called_closed, at, s.first);
+            add(rest, at, s.first);
+            const bool is_open = s.called == ShellN::Called::Open;
+            add(is_open ? open : unnamed, s.first, end);
+            if (is_open)
+                ends.push_back(open.size());
+            else
+                add(rest, s.first, end);
+            at = end;
+        }
+        add(called_closed, at, faces.size());
+        add(rest, at, faces.size());
+        std::vector<long> shells;
+        if (unnamed.empty() || called_closed.empty() || all_closes(rest)) { // one may be a cavity of the other
+            if (!rest.empty())
+                b.solids = emit_faces_breps(out, rest, name, called_closed.empty() ? &shells : nullptr);
+        } else {
+            b.solids = emit_faces_breps(out, called_closed, name);
+            for (const long id : emit_faces_breps(out, unnamed, name, &shells))
+                b.solids.push_back(id);
+        }
+        if (!open.empty())
+            emit_open_shells(out, open, ends, shells);
+        if (!shells.empty())
+            b.surface = emit(out, "SHELL_BASED_SURFACE_MODEL('" + name + "'," + refs(shells) + ")");
+        return b;
     }
     // The same as one item, for a boolean's operand: the union of the B-reps if there are several. 0 if none.
     long emit_faces_brep(std::string &out, const std::vector<std::shared_ptr<FaceSurfaceN>> &faces) {
@@ -388,6 +438,87 @@ private:
     struct Written {
         std::vector<long> points, vertices, edges;
     };
+
+    // Whether every surface stays of its kind under the placement; if not, that is counted.
+    bool placement_holds(const Faces &faces) {
+        if (!placement_.similar)
+            for (const auto &fc : faces)
+                if (fc && fc->surface && !surface_keeps_kind(fc->surface.get())) {
+                    stats_.skip("brep:non-uniform-placement");
+                    return false;
+                }
+        return true;
+    }
+    // The faces of `topology`: the id of each, 0 for one that can't be written, and which of them are.
+    std::pair<std::vector<long>, std::vector<char>> write_faces(std::string &out, const Faces &faces,
+                                                                const brep_emit::ShellTopology &topology) {
+        Written written;
+        written.points.assign(topology.vertices().size(), 0);
+        written.vertices.assign(topology.vertices().size(), 0);
+        written.edges.assign(topology.edges().size(), 0);
+        std::vector<long> ids(faces.size(), 0);
+        std::vector<char> kept(faces.size(), 0);
+        for (size_t f = 0; f < faces.size(); ++f) {
+            ids[f] = faces[f] ? face(out, *faces[f], f, topology, written) : 0;
+            kept[f] = ids[f] != 0;
+            if (kept[f] && faces[f]->has_color)
+                styled_faces_.emplace_back(ids[f], faces[f].get());
+        }
+        return {std::move(ids), std::move(kept)};
+    }
+    using ShellState = brep_emit::ShellTopology::Shell::State;
+    void note(const std::optional<ShellState> &fault) {
+        if (fault)
+            ++stats_.shell_notes[*fault == ShellState::Overused ? "shell:edge-of-more-than-two-faces"
+                                 : *fault == ShellState::Open   ? "shell:open"
+                                                                : "shell:faces-turned-against-each-other"];
+    }
+    // What is wrong with a shell that may be open: not that it is.
+    static std::optional<ShellState> fault_of_open(const brep_emit::ShellTopology::Shell &s) {
+        if (s.state == ShellState::Overused)
+            return s.state;
+        const bool turned = std::any_of(s.turned.begin(), s.turned.end(), [](char t) { return t != 0; });
+        return turned ? std::optional(ShellState::Turned) : std::nullopt;
+    }
+    static std::optional<ShellState> worst_fault(const std::vector<brep_emit::ShellTopology::Shell> &shells) {
+        std::optional<ShellState> worst;
+        for (const auto &s : shells)
+            worst = std::max(worst, fault_of_open(s));
+        return worst;
+    }
+    static bool all_closes(const Faces &faces) {
+        std::vector<char> there(faces.size());
+        std::transform(faces.begin(), faces.end(), there.begin(), [](const auto &f) { return f != nullptr; });
+        const auto shells = brep_emit::ShellTopology(faces).shells(there);
+        return std::all_of(shells.begin(), shells.end(), [](const auto &s) { return s.closes(); });
+    }
+    // The open shells of a source, one after the other in `faces`, up to `ends`. They share the edges they meet in.
+    void emit_open_shells(std::string &out, const Faces &faces, const std::vector<size_t> &ends,
+                          std::vector<long> &shells) {
+        const brep_emit::ShellTopology topology(faces);
+        const auto [ids, kept] = write_faces(out, faces, topology);
+        std::optional<ShellState> fault = worst_fault(topology.shells(kept));
+        if (fault && ends.size() > 1) { // an edge where shells meet is no fault of any of them
+            fault.reset();
+            size_t from = 0;
+            for (const size_t end : ends) {
+                const Faces own(faces.begin() + from, faces.begin() + end);
+                const std::vector<char> own_kept(kept.begin() + from, kept.begin() + end);
+                fault = std::max(fault, worst_fault(brep_emit::ShellTopology(own).shells(own_kept)));
+                from = end;
+            }
+        }
+        note(fault);
+        size_t f = 0;
+        for (const size_t end : ends) {
+            std::vector<long> of;
+            for (; f < end; ++f)
+                if (ids[f])
+                    of.push_back(ids[f]);
+            if (!of.empty())
+                shells.push_back(emit(out, "OPEN_SHELL(''," + refs(of) + ")"));
+        }
+    }
 
     long emit(std::string &out, const std::string &body) {
         ++nid_;

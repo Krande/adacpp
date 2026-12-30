@@ -867,6 +867,7 @@ public:
             lose(0, "no solid, surface or curve among its items");
         if (!loss_.empty()) {
             root.faces.clear();
+            root.shells.clear();
             root.extrusion = nullptr;
             root.revolve = nullptr;
             root.sweep = nullptr;
@@ -1021,6 +1022,7 @@ public:
         if (mixed_) {
             lose(0, "several solids, or a solid and faces, in one body");
             root.faces.clear();
+            root.shells.clear();
             root.extrusion = nullptr;
             root.revolve = nullptr;
             root.boolean = nullptr;
@@ -1084,6 +1086,7 @@ public:
                 }
                 if (cuts > 0) {
                     root.faces.clear();
+                    root.shells.clear();
                     root.extrusion = nullptr;
                     root.revolve = nullptr;
                     root.sweep = nullptr;
@@ -2841,12 +2844,13 @@ private:
             rv->angle = 2.0 * PI;
             out.revolve = rv->profile ? rv : nullptr;
         } else if (iequals(t, "IFCADVANCEDBREP") || iequals(t, "IFCFACETEDBREP")) {
-            add_shell_faces(ref_arg(*in, 0), out); // shell (arg 0) — bounded face loop, same as shells below
+            add_shell_faces(ref_arg(*in, 0), out, true); // shell (arg 0) — bounded face loop, same as shells below
         } else if (iequals(t, "IFCHALFSPACESOLID")) {
             if (auto ex = mk_halfspace(in, refmin, refmax))
                 out.extrusion = ex;
         } else if (iequals(t, "IFCPOLYGONALFACESET")) {
             // (Coordinates=IfcCartesianPointList3D, Closed, Faces=IfcIndexedPolygonalFace[], PnIndex)
+            const bool closed = is_true(*in, 1);
             std::vector<Vec3> pts = point_list_3d(ref_arg(*in, 0)); // own copy — survives a cache_ clear
             std::vector<long> face_ids;
             if (in->args.size() > 2 && in->args[2].is_list())
@@ -2872,6 +2876,7 @@ private:
                     out.faces.push_back(f);
                 }
             });
+            add_shell(out, 0, Kind::Sheet, closed ? Called::Closed : Called::Neither);
         } else if (iequals(t, "IFCTRIANGULATEDFACESET")) {
             // (Coordinates, Normals, Closed, CoordIndex=list of (i,j,k) triples, PnIndex)
             std::vector<Vec3> pts = point_list_3d(ref_arg(*in, 0));
@@ -2890,6 +2895,7 @@ private:
                                 out.faces.push_back(f);
                             }
                     }
+            add_shell(out, 0, Kind::Sheet, is_true(*in, 2) ? Called::Closed : Called::Neither);
         } else if (iequals(t, "IFCSHELLBASEDSURFACEMODEL")) { // (SbsmBoundary = shells)
             if (!in->args.empty() && in->args[0].is_list())
                 for (const Value &sh : in->args[0].items)
@@ -2905,6 +2911,7 @@ private:
         } else if (iequals(t, "IFCADVANCEDFACE") || iequals(t, "IFCFACESURFACE") || iequals(t, "IFCFACE")) {
             if (auto f = face(id)) // a bare face as the representation item
                 out.faces.push_back(f);
+            add_shell(out, 0, Kind::Sheet, Called::Neither);
         } else if (iequals(t, "IFCSWEPTDISKSOLID")) {
             // (Directrix, Radius, InnerRadius, StartParam, EndParam) — a disk/annulus swept along the
             // 3D directrix (rebar, pipes). Trim params ignored (full directrix).
@@ -3404,13 +3411,30 @@ private:
         }
     }
 
+    using Kind = ShellN::Kind;
+    using Called = ShellN::Called;
+    // The faces of `out` from `first` on are a shell.
+    static void add_shell(SolidItemN &out, size_t first, Kind kind, Called called) {
+        if (out.faces.size() > first)
+            out.shells.push_back({kind, first, out.faces.size() - first, called});
+    }
+    // Whether the file says .T. An optional flag that is .F. is taken for one that is left out: a set of faces that
+    // close is a solid with either.
+    static bool is_true(const Instance &in, size_t i) {
+        return i < in.args.size() && in.args[i].kind == adacpp::step::Kind::Enum && in.args[i].s == "T";
+    }
     // A shell (IfcClosedShell/IfcOpenShell/IfcConnectedFaceSet): CfsFaces (arg 0) is a list of IfcFace.
-    void add_shell_faces(long shell_id, SolidItemN &out) {
+    // `of_solid`: it is that of a solid, and closed whatever its type.
+    void add_shell_faces(long shell_id, SolidItemN &out, bool of_solid = false) {
         const Instance *sh = inst(shell_id);
         if (!sh || sh->args.empty() || !sh->args[0].is_list()) {
             lose_unreadable(shell_id);
             return;
         }
+        const Called called = of_solid || iequals(sh->type, "IFCCLOSEDSHELL") ? Called::Closed
+                              : iequals(sh->type, "IFCOPENSHELL")             ? Called::Open
+                                                                              : Called::Neither;
+        const size_t first = out.faces.size();
         std::vector<long> face_ids;
         face_ids.reserve(sh->args[0].items.size());
         for (const Value &fref : sh->args[0].items) // copy first — iter_faces_bounded may clear cache_
@@ -3420,6 +3444,7 @@ private:
             if (auto f = face(fid))
                 out.faces.push_back(f);
         });
+        add_shell(out, first, of_solid ? Kind::Outer : Kind::Sheet, called);
     }
     // A profile's outer outline as a polygon, with points along its arcs.
     static std::vector<Vec3> corners_of(const FaceSurfaceN &profile) {
@@ -3589,6 +3614,10 @@ private:
                 return;
             }
             use_faces(id, root.faces.size(), it.faces.size());
+            for (ShellN s : it.shells) {
+                s.first += root.faces.size();
+                root.shells.push_back(s);
+            }
             for (auto &f : it.faces) // brep faces concatenate across items
                 root.faces.push_back(f);
         } else if (claim_solid(root, id)) {
@@ -3843,6 +3872,7 @@ private:
     }
     static void clear_body(NgeomRoot &root) {
         root.faces.clear();
+        root.shells.clear();
         root.extrusion = nullptr;
         root.revolve = nullptr;
         root.sweep = nullptr;
@@ -3943,10 +3973,19 @@ private:
         for (const ItemUse &u : uses_)
             kept.insert(u.id);
         std::vector<std::shared_ptr<FaceSurfaceN>> faces;
+        std::vector<ShellN> shells;
+        const auto first_from = [&](size_t from) {
+            return std::lower_bound(root.shells.begin(), root.shells.end(), from,
+                                    [](const ShellN &s, size_t at) { return s.first < at; });
+        };
         for (const ItemUse &u : all)
-            if (kept.count(u.id))
+            if (kept.count(u.id)) {
+                for (auto s = first_from(u.from), end = first_from(u.from + u.count); s != end; ++s)
+                    shells.push_back({s->kind, faces.size() + s->first - u.from, s->count, s->called});
                 faces.insert(faces.end(), root.faces.begin() + u.from, root.faces.begin() + u.from + u.count);
+            }
         root.faces = std::move(faces);
+        root.shells = std::move(shells);
     }
     [[gnu::noinline, gnu::cold]] void drop_flattened(NgeomRoot &root) {
         if (!std::erase_if(root.transforms, flattens))
@@ -4069,6 +4108,7 @@ private:
         s.sweep = r.sweep;
         s.boolean = r.boolean;
         s.faces = r.faces;
+        s.shells = r.shells;
         return s;
     }
     // The rep-item ids of an element's first 3D body (skips 2D FootPrint/Profile/… and Axis reps).

@@ -43,7 +43,7 @@ const rounded = (text) =>
 function convert(source, target, solids, parts, run) {
     M.FS.writeFile("/in", fixture(source));
     const n = run("/in", "/out");
-    check(`${source}: ${solids} solids`, n === solids, `returned ${n}`);
+    check(`${source}: ${solids} bodies`, n === solids, `returned ${n}`);
     const got = parts(rounded(Buffer.from(M.FS.readFile("/out")).toString("latin1")));
     const want = parts(rounded(fixture(target).toString("latin1")));
     const at = want.findIndex((line, i) => line !== got[i]);
@@ -55,6 +55,13 @@ function convert(source, target, solids, parts, run) {
 // the IFC writer leaves the order of a few records to the compiler
 convert("ring.step", "ring.ifc", 1, records, (i, o) => M.stepToIfc(i, o, "IFC4X3_ADD2", 2.0, 20.0, 0));
 check("nothing to tell about faces", told.length === 0, told.join("\n"));
+
+// open shells are surfaces, and told on stderr
+convert("open.step", "open.ifc", 2, records, (i, o) => M.stepToIfc(i, o, "IFC4X3_ADD2", 2.0, 20.0, 0));
+convert("open.ifc", "open_again.step", 2, lines, (i, o) => M.ifcToStep(i, o, 2.0, 20.0, 0));
+check("open shells are told", told.length === 2 && told.every((l) => l.startsWith("[BREP-SURFACES] 2 of 2")),
+      told.join("\n"));
+told.length = 0;
 
 // a revolved solid and a boolean are written as definitions, which is told on stderr
 convert("forms.ifc", "forms.step", 10, lines, (i, o) => M.ifcToStep(i, o, 2.0, 20.0, 0));

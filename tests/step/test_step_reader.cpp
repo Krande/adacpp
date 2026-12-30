@@ -529,7 +529,8 @@ static void test_exact_placement() {
     CHECK(r.placements_of(80).empty(), "none for what isn't placed");
 }
 
-// The shells of a root: a solid with two hollows, whose shells are turned in two ways, and a surface model.
+// The shells of a root: a solid with two hollows, whose shells are turned in two ways, and a surface model. The kind
+// goes by the body, and what a shell is called by the shell: a closed one in a surface model is a sheet.
 static void test_shells() {
     std::string text = kTriSolid;
     text.insert(text.find("ENDSEC;\nEND-ISO"), "#81=ADVANCED_FACE('a',(#61),#71,.T.);\n"
@@ -539,17 +540,21 @@ static void test_shells() {
                                                "#93=ORIENTED_CLOSED_SHELL('',*,#90,.T.);\n"
                                                "#94=OPEN_SHELL('',(#81));\n"
                                                "#101=BREP_WITH_VOIDS('hollow',#90,(#92,#93));\n"
-                                               "#102=SHELL_BASED_SURFACE_MODEL('sheets',(#94,#91));\n");
+                                               "#102=SHELL_BASED_SURFACE_MODEL('sheets',(#94,#91));\n"
+                                               "#95=ORIENTED_OPEN_SHELL('',*,#94,.F.);\n"
+                                               "#103=SHELL_BASED_SURFACE_MODEL('turned',(#95));\n");
     using Kind = ng::ShellN::Kind;
+    using Called = ng::ShellN::Called;
     struct Want {
         Kind kind;
         size_t first, count;
+        Called called = Called::Closed;
     };
     const auto check = [](const ng::NgeomRoot &root, const std::vector<Want> &want, const char *what) {
         bool same = root.shells.size() == want.size();
         for (size_t i = 0; same && i < want.size(); ++i)
             same = root.shells[i].kind == want[i].kind && root.shells[i].first == want[i].first &&
-                   root.shells[i].count == want[i].count;
+                   root.shells[i].count == want[i].count && root.shells[i].called == want[i].called;
         CHECK(same, what);
     };
     const StreamIndex index{std::string_view(text)};
@@ -563,7 +568,10 @@ static void test_shells() {
         check(hollow, {{Kind::Outer, 0, 1}, {Kind::Cavity, 1, 2}, {Kind::Cavity, 3, 1}}, "a solid with two hollows");
         CHECK(hollow.faces.size() == 4 && !hollow.faces[1]->same_sense && hollow.faces[3]->same_sense,
               "a hollow's faces, turned as its shell says");
-        check(r.resolve_root(102), {{Kind::Sheet, 0, 1}, {Kind::Sheet, 1, 2}}, "a surface model");
+        check(r.resolve_root(102), {{Kind::Sheet, 0, 1, Called::Open}, {Kind::Sheet, 1, 2}}, "a surface model");
+        const ng::NgeomRoot turned = r.resolve_root(103);
+        check(turned, {{Kind::Sheet, 0, 1, Called::Open}}, "an open shell that is turned");
+        CHECK(turned.faces.size() == 1 && !turned.faces[0]->same_sense, "its face, turned as well");
     }
 }
 

@@ -122,7 +122,8 @@ public:
         report_loss(huge_[(size_t) h].first);
         r_->clear_cache();
         ngeom::TessParams tpu = tp_;
-        tpu.weld = false; // welded once over the whole product by assemble_huge
+        tpu.weld = false;         // welded once over the whole product by assemble_huge
+        tpu.whole_solids = false; // see SLICED_FACES
         ngeom::TessMesh tm = ngeom::tessellate_doc(one, tpu);
         return shard::write_part(shard::part_path(parts_dir, h, f0), tm);
     }
@@ -132,7 +133,8 @@ public:
         if (h < 0 || h >= huge_count())
             return -1;
         ngeom::TessMesh tm;
-        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm))
+        std::string left_out; // never: a range that lost something is drawn without it, and process_huge has said so
+        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm, left_out))
             return -1;
         open_lane(lane_dir, lane);
         // One face is enough to carry the colour, names and the composed object placement: the

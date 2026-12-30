@@ -54,6 +54,8 @@ const cuts = (n) =>
         .join("\n");
 const spheres = "#3=SPHERE('',2.,#1);\n#4=SPHERE('',1.,#1);\n#5=SPHERE('',0.5,#1);\n";
 const badSolids = {
+    open_shell : step("#3=SHELL_BASED_SURFACE_MODEL('',(#4));\n#4=ORIENTED_OPEN_SHELL('',*,#5,.T.);\n" +
+                      "#5=ORIENTED_OPEN_SHELL('',*,#4,.F.);"),
     shell : step("#3=MANIFOLD_SOLID_BREP('',#4);\n#4=ORIENTED_CLOSED_SHELL('',*,#5,.T.);\n" +
                  "#5=ORIENTED_CLOSED_SHELL('',*,#4,.T.);"),
     cavity : step("#3=BREP_WITH_VOIDS('',#4,(#5));\n#4=CLOSED_SHELL('',());\n#5=ORIENTED_CLOSED_SHELL('',*,#5,.T.);"),
