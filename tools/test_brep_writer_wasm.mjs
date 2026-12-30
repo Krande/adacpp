@@ -56,12 +56,12 @@ function convert(source, target, solids, parts, run) {
 convert("ring.step", "ring.ifc", 1, records, (i, o) => M.stepToIfc(i, o, "IFC4X3_ADD2", 2.0, 20.0, 0));
 check("nothing to tell about faces", told.length === 0, told.join("\n"));
 
-// a round bar, a revolved solid and a boolean are written as definitions, which is told on stderr
+// a revolved solid and a boolean are written as definitions, which is told on stderr
 convert("forms.ifc", "forms.step", 10, lines, (i, o) => M.ifcToStep(i, o, 2.0, 20.0, 0));
 const notes = told.filter((line) => line.startsWith("[STEP-NOT-BREP]"));
 check("definitions are told in one line",
-      notes.length === 1 && notes[0].includes("3 of 10") &&
-          notes[0].includes("1 BOOLEAN_RESULT, 1 EXTRUDED_AREA_SOLID, 1 REVOLVED_AREA_SOLID"),
+      notes.length === 1 && notes[0].includes("2 of 10") &&
+          notes[0].includes("1 BOOLEAN_RESULT, 1 REVOLVED_AREA_SOLID"),
       told.join("\n"));
 
 // the same with definitions for extrusions: the sixth argument

@@ -12,6 +12,7 @@
 //   ADACPP_TEST_FUZZ_SAVE      a file every changed GLB is written to before it is read: the last one after a crash
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -21,15 +22,18 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include <meshoptimizer.h>
 
 #include "glb_animation.h"
+#include "glb_batcher.h"
 #include "glb_parse.h"
 #include "glb_scene.h"
 #include "json.hpp"
@@ -38,6 +42,50 @@
 #include <draco/compression/encode.h>
 #include <draco/mesh/triangle_soup_mesh_builder.h>
 #endif
+
+// What operator new has given and not got back, how often a thread other than `own` asked, and whether those get
+// nothing.
+namespace heap {
+std::atomic<long> held{0}, elsewhere{0};
+std::atomic<bool> only_own{false};
+std::atomic<std::thread::id> own;
+
+void *take(size_t bytes) {
+    if (own.load() != std::this_thread::get_id()) {
+        ++elsewhere;
+        if (only_own)
+            throw std::bad_alloc();
+    }
+    void *at = std::malloc(bytes ? bytes : 1);
+    if (!at)
+        throw std::bad_alloc();
+    ++held;
+    return at;
+}
+void give(void *p) noexcept {
+    held -= p != nullptr;
+    std::free(p);
+}
+} // namespace heap
+
+void *operator new(size_t bytes) {
+    return heap::take(bytes);
+}
+void *operator new[](size_t bytes) {
+    return heap::take(bytes);
+}
+void operator delete(void *p) noexcept {
+    heap::give(p);
+}
+void operator delete[](void *p) noexcept {
+    heap::give(p);
+}
+void operator delete(void *p, size_t) noexcept {
+    heap::give(p);
+}
+void operator delete[](void *p, size_t) noexcept {
+    heap::give(p);
+}
 
 using namespace adacpp::render;
 using json = nlohmann::json;
@@ -1063,12 +1111,106 @@ void test_fuzz() {
         cuts, fuzz.inputs - cuts, fuzz.accepted, fuzz.refused, fuzz.slowest);
 }
 
+// Takes a load's geometries as a renderer would.
+struct TestSink final : detail::GeometrySink {
+    std::thread::id caller = std::this_thread::get_id();
+    bool refuses = false;
+    int faces = 0, strangers = 0; // calls from another thread
+    std::vector<float> edge_sizes;
+    uint32_t next = 0;
+    uint32_t add_geometry(const GeometryDesc &desc) override {
+        strangers += std::this_thread::get_id() != caller;
+        if (refuses)
+            throw std::runtime_error("refused");
+        faces += desc.topology == Topology::Triangles;
+        if (desc.topology == Topology::Lines)
+            edge_sizes.assign(desc.edge_sizes, desc.edge_sizes + desc.vertex_count / 2);
+        return next++;
+    }
+    uint32_t add_instance(uint32_t) override {
+        strangers += std::this_thread::get_id() != caller;
+        return next++;
+    }
+    void set_instance(uint32_t, const InstanceDesc &) override {
+        strangers += std::this_thread::get_id() != caller;
+    }
+};
+
+// With many parts what their edges fade by is worked out on a second thread, while the faces go to the renderer: the
+// same as in line, with no call to the renderer from there, and an error on either thread ends the load once both are
+// done.
+void test_second_thread() {
+    std::vector<float> positions;
+    std::vector<uint32_t> indices;
+    std::mt19937 random(1); // NOLINT(bugprone-random-generator-seed): the same squares in every run
+    const auto number = [&random] { return float(random() % 1000) / 1000.0f; };
+    for (int k = 0; k < 3000; ++k) { // a square each, up to four times as large as the smallest
+        const int row = k / 60;
+        const float x = 0.6f * float(k % 60) + 0.2f * number(), y = 0.6f * float(row), size = 0.1f + 0.3f * number();
+        const auto at = uint32_t(positions.size() / 3);
+        positions.insert(positions.end(), {x, y, 0, x + size, y, 0, x + size, y + size, 0, x, y + size, 0});
+        indices.insert(indices.end(), {at, at + 1, at + 2, at, at + 2, at + 3});
+    }
+    std::vector<float> lines;
+    detail::EdgeSizes in_line;
+    detail::append_feature_edges(positions, indices.data(), indices.size(), 30, lines, nullptr, &in_line);
+    check(in_line.parts.size() == 3000, "second thread: the parts");
+    in_line.finish();
+
+    Glb g;
+    const int p = g.data(positions, kFloat, "VEC3", 3), i = g.data(indices, kU32, "SCALAR", 1);
+    g.doc["meshes"] = {{{"primitives", {{{"attributes", {{"POSITION", p}}}, {"indices", i}}}}}};
+    const Bytes glb = g.bytes();
+    const tinygltf::Model model = detail::parse_glb_span(glb.data(), glb.size(), kName);
+    GlbOptions options;
+    options.feature_edge_angle_deg = 30;
+    const auto load = [&](TestSink &sink) {
+        GlbLoadResult result;
+        detail::ObjectTable objects;
+        detail::Batcher batcher(sink, model, result, options, objects, nullptr);
+        batcher.add(model.meshes[0].primitives[0], detail::kIdentity, nullptr, -1);
+        batcher.finish();
+    };
+    {
+        TestSink sink;
+        const long before = heap::elsewhere;
+        load(sink);
+        check(heap::elsewhere > before, "second thread: there is one");
+        check(sink.faces == 1 && sink.strangers == 0, "second thread: calls the renderer");
+        check(sink.edge_sizes == in_line.size, "second thread: other sizes than in line");
+    }
+    for (int round = 0; round < 20; ++round)
+        for (const bool from_search : {true, false}) {
+            const long held = heap::held;
+            bool caught = false, edges = false;
+            {
+                TestSink sink;
+                sink.refuses = !from_search;
+                heap::only_own = from_search;
+                try {
+                    load(sink);
+                } catch (const std::bad_alloc &) {
+                    caught = from_search;
+                } catch (const std::runtime_error &) {
+                    caught = !from_search;
+                }
+                heap::only_own = false;
+                edges = !sink.edge_sizes.empty();
+            }
+            const bool done = heap::held == held;
+            check(caught && !edges, "second thread: an error is lost");
+            check(done, "second thread: still at work after an error");
+        }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     const std::string only = argc > 1 ? argv[1] : "";
+    heap::own = std::this_thread::get_id();
     std::vector<Case> all = cases();
     all.push_back({"accepted", [](const std::string &) { test_accepted(); }});
+    all.push_back({"second thread", [](const std::string &) { test_second_thread(); }});
     all.push_back({"fuzz", [](const std::string &) { test_fuzz(); }});
     bool found = false;
     for (const Case &c : all) {

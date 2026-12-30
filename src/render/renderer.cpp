@@ -36,11 +36,6 @@ constexpr uint32_t kLineEdge = 1u << 22;    // internal: lines drawn by vs_edge 
 // Drawn whole, the edges of a 50M-triangle model (34M segments, 12 vertices each in vs_edge) cost far more than
 // its faces, which are culled.
 constexpr uint32_t kLineChunk = 64;
-
-// How many times a plain feature edge is drawn with one sample a pixel, as hosts draw while the camera moves. 2: as two
-// pixels side by side that share its darkness, so that it is as even as with four samples. 1: once, a staircase that
-// breaks up where edges are thin or close together, for less time: the second line's pixels are what the pair costs.
-constexpr uint32_t kEdgeDrawsOneSample = 2;
 constexpr uint32_t kNoItems = 0xffffffffu;      // Instance::items_base: its cull items are written nowhere
 constexpr size_t kInstanceBytes = 144;          // WGSL `Instance`
 constexpr size_t kFrameBytes = 832;             // WGSL `Frame`
@@ -341,10 +336,83 @@ uint64_t tri_hash(uint32_t a, uint32_t b, uint32_t c) {
 bool tri_same(std::array<uint32_t, 3> x, std::array<uint32_t, 3> y) {
     if (x == y)
         return true;
+    if (std::find(y.begin(), y.end(), x[0]) == y.end())
+        return false;
     std::sort(x.begin(), x.end());
     std::sort(y.begin(), y.end());
     return x == y;
 }
+
+// Finds a triangle of a run of an index buffer by its corners, in whatever order; of equal ones the first. They are in
+// lists by their least corner, as triangles side by side have corners that lie side by side in memory too. Those of a
+// vertex with more than a few, the centre of a disc say, go into a hash table.
+class TriangleLookup {
+public:
+    static constexpr uint32_t kNone = UINT32_MAX;
+
+    explicit TriangleLookup(size_t vertices) : head_(vertices, kNone) {}
+    // From here on the `n` triangles at `idx`, which has to stay.
+    void reset(const unsigned int *idx, size_t n) {
+        for (const uint32_t v : touched_)
+            head_[v] = kNone;
+        touched_.clear();
+        slots_.clear();
+        idx_ = idx;
+        next_.resize(n);
+        for (uint32_t t = 0; t < n; ++t)
+            add(t, n);
+    }
+    uint32_t find(const std::array<uint32_t, 3> &own) const {
+        for (uint32_t t = head_[std::min({own[0], own[1], own[2]})]; t != kNone; t = next_[t])
+            if (tri_same(corners(t), own))
+                return t;
+        return slots_.empty() ? kNone : slots_[slot(own)];
+    }
+
+private:
+    static constexpr int kListed = 32;
+
+    std::array<uint32_t, 3> corners(uint32_t t) const {
+        return {idx_[size_t(t) * 3], idx_[size_t(t) * 3 + 1], idx_[size_t(t) * 3 + 2]};
+    }
+    // The slot that has the triangle, or the empty one where it belongs.
+    size_t slot(const std::array<uint32_t, 3> &own) const {
+        size_t at = size_t(tri_hash(own[0], own[1], own[2]) >> shift_);
+        while (slots_[at] != kNone && !tri_same(corners(slots_[at]), own))
+            at = (at + 1) & (slots_.size() - 1);
+        return at;
+    }
+    void add(uint32_t t, size_t n) {
+        const std::array<uint32_t, 3> own = corners(t);
+        uint32_t &head = head_[std::min({own[0], own[1], own[2]})];
+        if (head == kNone)
+            touched_.push_back(std::min({own[0], own[1], own[2]}));
+        int listed = 0;
+        for (uint32_t o = head; o != kNone; o = next_[o], ++listed)
+            if (tri_same(corners(o), own))
+                return;
+        if (listed < kListed) {
+            next_[t] = head;
+            head = t;
+            return;
+        }
+        if (slots_.empty()) { // twice the triangles, a power of two
+            int bits = 4;
+            while ((size_t(1) << bits) < n * 2)
+                ++bits;
+            slots_.assign(size_t(1) << bits, kNone);
+            shift_ = 64 - bits;
+        }
+        if (uint32_t &to = slots_[slot(own)]; to == kNone)
+            to = t;
+    }
+
+    const unsigned int *idx_ = nullptr;
+    std::vector<uint32_t> head_, next_; // per vertex its first triangle, per triangle the next of its vertex
+    std::vector<uint32_t> touched_;     // the vertices that have one
+    std::vector<uint32_t> slots_;       // open-addressed: a triangle, or none
+    int shift_ = 0;
+};
 
 // Sprite textures arrive sRGB-encoded with straight alpha. Their mip chain is filtered in linear light,
 // weighted by alpha so that transparent texels (whatever colour they hold) do not darken a label's edge.
@@ -891,19 +959,17 @@ struct DeviceCache : PipeSet {
         d.multisample.count = samples > 1 ? Renderer::kSampleCount : 1;
         d.multisample.mask = 0xFFFFFFFFu;
         d.fragment = &fs;
-        // fs_edge places its depth by sample: where the samples are depends on how many there are. With one, the
-        // shader smooths the plain edges (kEdgeDrawsOneSample).
-        WGPUConstantEntry consts[3] = {WGPU_CONSTANT_ENTRY_INIT, WGPU_CONSTANT_ENTRY_INIT, WGPU_CONSTANT_ENTRY_INIT};
-        consts[0].key = sv("FX");
-        consts[0].value = fx_on ? 1.0 : 0.0;
-        consts[1].key = sv("MSAA");
-        consts[1].value = samples > 1 ? 1.0 : 0.0;
-        consts[2].key = sv("SMOOTH");
-        consts[2].value = samples == 1 && kEdgeDrawsOneSample == 2 ? 1.0 : 0.0;
-        d.vertex.constantCount = frag ? 3 : 1;
-        d.vertex.constants = consts;
-        fs.constantCount = frag ? 3 : 1;
-        fs.constants = consts;
+        WGPUConstantEntry fx = WGPU_CONSTANT_ENTRY_INIT;
+        fx.key = sv("FX");
+        fx.value = fx_on ? 1.0 : 0.0;
+        d.vertex.constantCount = 1;
+        d.vertex.constants = &fx;
+        // fs_edge places its depth by sample: where the samples are depends on how many there are.
+        WGPUConstantEntry fs_consts[2] = {fx, WGPU_CONSTANT_ENTRY_INIT};
+        fs_consts[1].key = sv("MSAA");
+        fs_consts[1].value = samples > 1 ? 1.0 : 0.0;
+        fs.constantCount = frag ? 2 : 1;
+        fs.constants = fs_consts;
         RenderPipelineRef p(wgpuDeviceCreateRenderPipeline(device, &d));
         WGPURenderPipeline raw = p.get();
         set.main_pipes.emplace(key, std::move(p));
@@ -2254,11 +2320,6 @@ struct Renderer::Impl {
         return g.edge_faces && !(inst.desc.line_width > 1.0f); // as the cull shader's edge_far: NaN is not wide
     }
 
-    // How many times these edges are drawn: with one sample a pixel and as plain lines, twice (SMOOTH in the shader).
-    uint32_t edge_draws(const Instance &inst, const Geometry &g) const {
-        return target_samples == 1 && !mode && edge_far(inst, g) ? kEdgeDrawsOneSample : 1;
-    }
-
     // Whether the CPU culls this edge instance chunk by chunk (cull_edges), to be drawn as plain lines. The
     // presentation mode keeps its strips.
     bool cpu_culled_edges(const Instance &inst, const Geometry &g) const {
@@ -2310,32 +2371,12 @@ struct Renderer::Impl {
         std::vector<meshopt_Meshlet> meshlets;
         std::vector<unsigned int> mv;
         std::vector<unsigned char> mt;
-        // Open-addressed: per slot a triangle of the batch, or none.
-        std::vector<uint32_t> tri_lookup;
-        int tri_bits = 4;
+        TriangleLookup lookup(nv);
         for (const Range r : batches) {
             const unsigned int *idx = indices.data() + r.start;
             const size_t count = r.count - r.count % 3;
             // Meshlet building reorders triangles; remember where each came from (picking, segment).
-            {
-                tri_bits = 4; // the table: twice the triangles, a power of two
-                while ((size_t(1) << tri_bits) < count / 3 * 2)
-                    ++tri_bits;
-                tri_lookup.assign(size_t(1) << tri_bits, UINT32_MAX);
-                for (uint32_t t = 0; t < count / 3; ++t) {
-                    const std::array<uint32_t, 3> own = {idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2]};
-                    size_t at = size_t(tri_hash(own[0], own[1], own[2]) >> (64 - tri_bits));
-                    // The first of equal triangles keeps the slot.
-                    while (tri_lookup[at] != UINT32_MAX) {
-                        const uint32_t o = tri_lookup[at];
-                        if (tri_same({idx[o * 3], idx[o * 3 + 1], idx[o * 3 + 2]}, own))
-                            break;
-                        at = (at + 1) & (tri_lookup.size() - 1);
-                    }
-                    if (tri_lookup[at] == UINT32_MAX)
-                        tri_lookup[at] = t;
-                }
-            }
+            lookup.reset(idx, count / 3);
             const size_t max_m = meshopt_buildMeshletsBound(count, kClusterMaxVertices, kClusterMinTriangles);
             meshlets.resize(max_m);
             mv.resize(max_m * kClusterMaxVertices);
@@ -2384,16 +2425,8 @@ struct Renderer::Impl {
                 for (uint32_t t = 0; t < ml.triangle_count; ++t) {
                     const unsigned char *tri = &mt[ml.triangle_offset + t * 3];
                     const std::array<uint32_t, 3> own = {mvp[tri[0]], mvp[tri[1]], mvp[tri[2]]};
-                    size_t at = size_t(tri_hash(own[0], own[1], own[2]) >> (64 - tri_bits));
-                    uint32_t orig = 0xFFFFFFFFu;
-                    while (tri_lookup[at] != UINT32_MAX) {
-                        const uint32_t o = tri_lookup[at];
-                        if (tri_same({idx[o * 3], idx[o * 3 + 1], idx[o * 3 + 2]}, own)) {
-                            orig = uint32_t(r.start / 3) + o;
-                            break;
-                        }
-                        at = (at + 1) & (tri_lookup.size() - 1);
-                    }
+                    const uint32_t found = lookup.find(own);
+                    const uint32_t orig = found == TriangleLookup::kNone ? 0xFFFFFFFFu : uint32_t(r.start / 3) + found;
                     const uint32_t seg = orig < tri_total ? tri_segment[orig] : tri_segment[r.start / 3];
                     all_triangles.push_back(uint32_t(tri[0]) | (uint32_t(tri[1]) << 8) | (uint32_t(tri[2]) << 16));
                     all_triangles.push_back(orig);
@@ -2898,14 +2931,14 @@ struct Renderer::Impl {
             uint32_t *a = args_template.data() + size_t(inst->gpu_index) * 4;
             const bool culled = line_culled(*inst, g);
             a[0] = 0;
-            a[1] = culled ? (g.edge_faces ? edge_draws(*inst, g) : 1) : 0;
+            a[1] = culled ? 1 : 0;
             a[2] = culled ? inst->vis_base * kLineChunk * line_verts(*inst, g) : 0;
             a[3] = 0;
             if (culled && edge_far(*inst, g)) {
                 // The far chunks fill the instance's slots from the last one down: the culling takes its
                 // slots off this first vertex.
                 uint32_t *f = args_template.data() + (order.size() + inst->gpu_index) * 4;
-                f[1] = edge_draws(*inst, g);
+                f[1] = 1;
                 f[2] = uint32_t((inst->vis_base + g.line_chunks.size()) * kLineChunk * 2);
             }
         }
@@ -4619,7 +4652,7 @@ struct Renderer::Impl {
                 if (!inst->vis_count)
                     return;
                 use(MainPipe::EdgeLineCulled);
-                wgpuRenderPassEncoderDraw(pass, inst->vis_count * kLineChunk * 2, r.edge_draws(*inst, g),
+                wgpuRenderPassEncoderDraw(pass, inst->vis_count * kLineChunk * 2, 1,
                                           inst->vis_draw_base * kLineChunk * 2, 0);
             } else if (g.edge_faces && !top && !transparent && !(inst->desc.flags & kUnderlay)) {
                 use(MainPipe::Edge);

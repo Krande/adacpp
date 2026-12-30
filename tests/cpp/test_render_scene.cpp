@@ -97,30 +97,6 @@ struct HeldLines {
         std::fputs(text.c_str(), stdout);
         text.clear();
     }
-
-    // ONLY FOR MEASURING, to be taken back: leaves out most of the times that are held, and says which. A report of
-    // limited length then holds the summary of every scene and the times of 'mode ...'. All is measured as before, in
-    // the same order.
-    void leave_out_times() {
-        std::string rest;
-        bool keeps = false; // the row that the lines indented under it belong to
-        for (size_t at = 0; at < text.size();) {
-            const size_t end = std::min(text.find('\n', at), text.size() - 1) + 1;
-            const std::string line = text.substr(at, end - at);
-            if (!line.starts_with("cost:   "))
-                keeps = !line.starts_with("cost:") || (line.starts_with("cost: mode ") &&
-                                                       line.find(", waited for one by one: ") == std::string::npos);
-            if (keeps)
-                rest += line;
-            at = end;
-        }
-        text = rest;
-        std::puts(
-            "Measured as before, but not printed: of 'mode never on', 'mode never on, later', 'mode on' and 'mode on, "
-            "then off' the times waited for one by one without the passes timed; the times of a start, and of a model "
-            "prepared elsewhere; of the summary the rows 'loading' and 'at rest, edges'; and the long rows of the "
-            "scenes that the summary is made of, 8 submitted before each wait, and with the edges hidden");
-    }
 } held_lines;
 
 // printf, but for the holding.
@@ -1242,7 +1218,7 @@ Bytes boxes_glb(const std::vector<std::array<float, 6>> &boxes, float turn = 0.0
 
 // A plate thinner than a pixel on two beams, seen from above at ever lower angles: none of the beams' edges,
 // which run along the plate's underside, comes through it, and the plate's own outline is whole. With one sample a
-// pixel too, where a line is drawn a second time a pixel beside the first (SMOOTH in the shader).
+// pixel too.
 void test_edges_under_plate(NativeDevice &dev, uint32_t samples_a_pixel) {
     const float eye = 30, h = 2.5f;
     const float pixel = 2 * eye * std::tan(15 * 3.14159265f / 180) / Stage::kSize;
@@ -1607,9 +1583,8 @@ void test_edge_fade_wide(NativeDevice &dev) {
     }
 }
 
-// With one sample a pixel an edge is as even as with several: the same darkness in every column, and its middle where
-// the edge is, whatever way the edge runs.
-void test_edge_smooth(NativeDevice &dev) {
+// With one sample a pixel an edge is a staircase: about a pixel in every column, no more than half a pixel off.
+void test_edge_one_sample(NativeDevice &dev) {
     const float eye = 30, h = 2.5f;
     for (const float degrees : {3.0f, 10.0f, 30.0f}) {
         const float t = std::tan(degrees * 3.14159265f / 180);
@@ -1628,8 +1603,8 @@ void test_edge_smooth(NativeDevice &dev) {
         }
         std::printf("edge at %g degrees, 1 sample: %.2f to %.2f px a column, up to %.2f px off\n", degrees, least, most,
                     off);
-        CHECK(least > 0.9f && most < 1.35f); // up to 1.29 at 45 degrees: 1.41 pixels a column, less the third pixel
-        CHECK(off < 0.2f);                   // a staircase is up to 0.5 off
+        CHECK(least > 0.7f && most < 2.1f);
+        CHECK(off < 0.6f);
     }
 }
 
@@ -1719,9 +1694,9 @@ void make_large(Stage &s) {
     s.r.set_instance(id, d);
 }
 
-// An edge does not show in front of an object that is nearer than it, whatever is drawn beside its place: a solid's
-// silhouette, which moves half a pixel, and with one sample the line's second pixel. The object is a sheet without
-// edges of its own, and right behind its border, a little askew to it, runs the edge of a block or of another sheet.
+// An edge does not show in front of an object that is nearer than it, not even a solid's silhouette, which is drawn
+// half a pixel beside its place. The object is a sheet without edges of its own, and right behind its border, a little
+// askew to it, runs the edge of a block or of another sheet.
 void test_edges_behind(NativeDevice &dev) {
     const float eye = 30, h = 2.5f, px = pixel_at(eye);
     for (const bool large : {false, true})
@@ -4212,6 +4187,36 @@ void test_pick_snap(NativeDevice &dev) {
     CHECK(close(hit.vertex[0], -1.5f, 1e-4f) && close(hit.vertex[1], 1.5f, 1e-4f) && close(hit.vertex[2], 0.5f, 1e-4f));
 }
 
+// A picked triangle is named by its place in the list the geometry was given, though it is drawn in another order: also
+// one of many at the same corner, and the first of those that are the same but for the order of their corners.
+void test_pick_triangle(NativeDevice &dev) {
+    Stage s(dev, -2, 2, -2, 2);
+    constexpr uint32_t kAround = 200;
+    std::vector<float> positions{0, 0, 0};
+    std::vector<uint32_t> indices;
+    const auto on_circle = [](float k, float radius) {
+        const float a = k * 6.2831853f / float(kAround);
+        return std::array<float, 2>{radius * std::cos(a), radius * std::sin(a)};
+    };
+    for (uint32_t k = 0; k < kAround; ++k) {
+        const auto at = on_circle(float(k), 1.8f);
+        positions.insert(positions.end(), {at[0], at[1], 0});
+        indices.insert(indices.end(), {0, 1 + k, 1 + (k + 1) % kAround});
+    }
+    for (uint32_t k = 0; k < kAround; ++k) // once more
+        indices.insert(indices.end(), {1 + (k + 1) % kAround, 0, 1 + k});
+    const uint32_t disc =
+        add_shape(s.r, Topology::Triangles, positions, indices, {1, 1, 1, 1}, kUnlit | kDoubleSided, 1.0f);
+    s.draw();
+    int wrong = 0;
+    for (uint32_t k = 0; k < kAround; k += 7) {
+        const auto at = on_circle(float(k) + 0.5f, 1.6f);
+        const PickResult hit = s.pick(at[0], at[1]);
+        wrong += !(hit.hit && hit.instance == disc && hit.triangle == k);
+    }
+    CHECK(wrong == 0);
+}
+
 // --- Realistic visuals (effects.h) ---------------------------------------------------------------------------------
 
 int srgb8(float linear) {
@@ -5590,7 +5595,7 @@ int main() {
     run("test_edge_fade_grating", [&] { test_edge_fade_grating(*dev); });
     run("test_edge_fade_bars", [&] { test_edge_fade_bars(*dev); });
     run("test_edge_fade_wide", [&] { test_edge_fade_wide(*dev); });
-    run("test_edge_smooth", [&] { test_edge_smooth(*dev); });
+    run("test_edge_one_sample", [&] { test_edge_one_sample(*dev); });
     run("test_edges_on_curved_faces", [&] { test_edges_on_curved_faces(*dev); });
     run("test_edges_same_near_and_far", [&] { test_edges_same_near_and_far(*dev); });
     run("test_edges_of_hidden_webs", [&] { test_edges_of_hidden_webs(*dev); });
@@ -5611,6 +5616,7 @@ int main() {
     run("test_lit_overlay", [&] { test_lit_overlay(*dev); });
     run("test_srgb_vertex_colors", [&] { test_srgb_vertex_colors(*dev); });
     run("test_pick_snap", [&] { test_pick_snap(*dev); });
+    run("test_pick_triangle", [&] { test_pick_triangle(*dev); });
     run("test_hdr_target", [&] { test_hdr_target(*dev); });
     run("test_emissive", [&] { test_emissive(*dev); });
     run("test_point_lights", [&] { test_point_lights(*dev); });

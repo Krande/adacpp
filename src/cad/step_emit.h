@@ -17,6 +17,7 @@
 
 #include "../geom/neutral/ngeom_bspline.h"
 #include "../geom/neutral/ngeom_curves.h"
+#include "../geom/neutral/ngeom_outline.h" // has_arcs
 #include "../geom/neutral/ngeom_surfaces.h"
 #include "../geom/neutral/ngeom_topology.h"
 #include "ifc_emit.h" // ifc_real, ifc_bool, compact_knots, EmitStats
@@ -246,6 +247,8 @@ public:
             stats_.skip(s.reason ? s.reason : "sweep:no-faces");
             return 0;
         }
+        if (sw.curves_as_polygons || sw.disk_radius > 0 || ngeom::has_arcs(*sw.profile))
+            curves_as_polygons_ = true;
         stats_.sweeps_faceted += s.by_chords;
         if (brep_out)
             *brep_out = true;
@@ -349,6 +352,12 @@ public:
         return emit_sweep_brep(out, s, name);
     }
 
+    // Whether anything written since the last call, an operand of a boolean too, has a polygon for an outline that is
+    // curved in the source.
+    bool take_curves_as_polygons() {
+        return std::exchange(curves_as_polygons_, false);
+    }
+
     // Whether emit_extrusion writes a definition under this placement.
     bool places_definitions() const {
         return placement_.similar;
@@ -369,6 +378,7 @@ private:
     const double *tf_;
     double deflection_, angular_;
     Placement placement_;
+    bool curves_as_polygons_ = false; // see take_curves_as_polygons
     EmitStats stats_;
     std::vector<std::pair<long, const FaceSurfaceN *>> styled_faces_;
 
@@ -462,6 +472,8 @@ private:
             }
             rings.push_back(std::move(ring));
         }
+        if (profile && ngeom::has_arcs(*profile))
+            curves_as_polygons_ = true;
         return rings;
     }
     // ARBITRARY_CLOSED_PROFILE_DEF, or ARBITRARY_PROFILE_DEF_WITH_VOIDS for a hollow profile; 0 if there is none.

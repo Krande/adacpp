@@ -203,7 +203,13 @@ else()
         adacpp_render_headless
         PUBLIC ${ADACPP_ROOT}/third_party/stb ${TINYGLTF_INCLUDE_DIR}
     )
-    target_link_libraries(adacpp_render_headless PUBLIC adacpp_render_core)
+    # The GLB loader works on two threads (glb_batcher.cpp).
+    set(THREADS_PREFER_PTHREAD_FLAG ON)
+    find_package(Threads REQUIRED)
+    target_link_libraries(
+        adacpp_render_headless
+        PUBLIC adacpp_render_core Threads::Threads
+    )
     if(ADACPP_RENDER_DRACO)
         # conda-forge's draco. Its static library where the package has one, so the Python module and the
         # CLI carry the decoder and need no libdraco at run time.

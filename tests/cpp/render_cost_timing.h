@@ -273,11 +273,10 @@ struct Summary {
             row(v.scene, v.state, v.whole);
         for (const Load &l : loads) {
             row(l.scene, "first frame", l.first_frame);
+            row(l.scene, "loading", l.loading);
         }
-        // ONLY FOR MEASURING, to be taken back: without "loading" and "at rest, edges" (HeldLines::leave_out_times).
         for (const View &v : views)
-            if (std::string(v.state) == "moving")
-                row(v.scene, std::string(v.state) + ", edges", v.edges);
+            row(v.scene, std::string(v.state) + ", edges", v.edges);
     }
 };
 
@@ -478,7 +477,6 @@ void measure_scenes(NativeDevice &dev, int frames) {
     device.wait();
     held_lines.holding = false;
     summary.print();
-    held_lines.leave_out_times();
     held_lines.release();
 }
 

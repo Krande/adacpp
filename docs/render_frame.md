@@ -105,7 +105,7 @@ The pages are not complete. No recorded scene has these:
 - **Shapes that change into another shape** (morph targets): the vertex shader mixes two sets of positions
 - **Colours for each vertex**, and point lights
 - **Setting up:** the surroundings to reflect (`adacpp.env_pass`), the foam and the starting waves are worked out once, before the recorded frame
-- **A picture without multisampling**, where nothing has to be resolved. Edges up to a pixel wide are then drawn twice, as two pixels side by side that share their darkness (`SMOOTH` in the shader), so that slanted ones are not staircases
+- **A picture without multisampling**, where nothing has to be resolved
 - **A water that is cut open**, or a camera under water
 - **What the driver and the GPU do on their own**, such as waiting between passes. The pages say where that is so.
 

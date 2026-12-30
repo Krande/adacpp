@@ -132,7 +132,7 @@ private:
     // naming the same object.
     struct Edges {
         std::vector<float> lines, faces; // GeometryDesc::positions and edge_faces
-        EdgeSizes sizes;
+        EdgeSizes sizes;                 // not finished
         std::vector<uint32_t> segments;
         std::vector<int32_t> segment_objects;
     };

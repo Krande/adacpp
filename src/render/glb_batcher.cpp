@@ -3,7 +3,12 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <exception>
 #include <string>
+#include <system_error>
+#ifndef __EMSCRIPTEN__
+#include <thread>
+#endif
 #include <utility>
 
 #include "glb_parse.h"
@@ -54,6 +59,62 @@ template <typename T> void append(std::vector<T> &to, std::vector<T> &&more) {
     else
         to.insert(to.end(), more.begin(), more.end());
 }
+
+// What finishes the sizes of a batch's edges, beside the thread that made it where there are parts enough to be worth
+// one: the search for the parts next to each takes 0.1 to 0.3 s for 100,000 of them, and nothing needs it before the
+// batch's faces are clustered and uploaded, which takes longer. That thread touches `sizes` alone, never the renderer.
+// `sizes` has to stay until this is destroyed, which waits for the thread whatever has been thrown meanwhile.
+class FinishSizes {
+public:
+    explicit FinishSizes(EdgeSizes &sizes) {
+        const auto finish = [&sizes] {
+            sizes.finish();
+            sizes.part = {};
+            sizes.parts = {};
+        };
+#ifndef __EMSCRIPTEN__
+        constexpr size_t kWorthIt = 2000;
+        if (sizes.parts.size() >= kWorthIt) {
+            try {
+                beside_ = std::thread([this, finish] {
+                    try {
+                        finish();
+                    } catch (...) {
+                        error_ = std::current_exception();
+                    }
+                });
+                return;
+            } catch (const std::system_error &) { // NOLINT(bugprone-empty-catch): no thread to be had, so in line
+            }
+        }
+#endif
+        finish();
+    }
+    ~FinishSizes() {
+        wait();
+    }
+    FinishSizes(const FinishSizes &) = delete;
+    FinishSizes &operator=(const FinishSizes &) = delete;
+    // Once it is finished; throws what went wrong with it.
+    void done() {
+        wait();
+        if (error_)
+            std::rethrow_exception(std::exchange(error_, nullptr));
+    }
+
+private:
+    void wait() {
+#ifndef __EMSCRIPTEN__
+        if (beside_.joinable())
+            beside_.join();
+#endif
+    }
+
+    std::exception_ptr error_;
+#ifndef __EMSCRIPTEN__
+    std::thread beside_;
+#endif
+};
 
 } // namespace
 
@@ -208,6 +269,7 @@ void Batcher::flush(Batch &b) {
     Edges edges;
     if (b.topology == Topology::Triangles)
         edges = find_edges(b, open);
+    FinishSizes sizes(edges.sizes);
     // A single-sided material says the surface has an inside; a double-sided one says nothing (most writers mark
     // everything so): there the mesh has to be closed.
     const bool says_solid = b.material >= 0 && !model_.materials.at(b.material).doubleSided;
@@ -285,6 +347,7 @@ void Batcher::flush(Batch &b) {
     }
     rec.segment_objects = std::move(b.segment_objects);
     res_.loaded.push_back(std::move(rec));
+    sizes.done();
     if (!edges.lines.empty())
         add_feature_edges(b, std::move(edges));
     const Topology topo = b.topology;
@@ -321,9 +384,6 @@ Batcher::Edges Batcher::find_edges(const Batch &b, std::vector<uint8_t> &open) c
         e.segments.insert(e.segments.end(), {first, count});
         e.segment_objects.push_back(b.segment_objects[k]);
     }
-    e.sizes.finish();
-    e.sizes.part = {};
-    e.sizes.parts = {};
     // The working memory is several times the edges, and what comes next (add_geometry) is where a load needs the most:
     // only small batches, of which a model may have thousands, leave it for the next.
     if (b.indices.size() > 200'000)
