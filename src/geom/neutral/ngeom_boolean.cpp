@@ -28,21 +28,177 @@ manifold::Manifold to_manifold(const TessMesh &m) {
     return manifold::Manifold(gl);
 }
 
-// Unit normal and first corner of triangle `t` (an index into m.indices); false when degenerate.
-bool tri_plane(const TessMesh &m, size_t t, std::array<double, 3> &n, std::array<double, 3> &p0) {
-    const float *q0 = &m.positions[3 * m.indices[t]], *q1 = &m.positions[3 * m.indices[t + 1]],
-                *q2 = &m.positions[3 * m.indices[t + 2]];
-    const double u[3] = {double(q1[0]) - q0[0], double(q1[1]) - q0[1], double(q1[2]) - q0[2]};
-    const double v[3] = {double(q2[0]) - q0[0], double(q2[1]) - q0[1], double(q2[2]) - q0[2]};
+using V = std::array<double, 3>;
+
+double dot(const V &p, const V &q) {
+    return p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+}
+
+V corner(const TessMesh &m, size_t i) {
+    const float *q = &m.positions[3 * m.indices[i]];
+    return {q[0], q[1], q[2]};
+}
+
+// Unit normal and first corner of triangle `t` (an index into m.indices). Returns twice its area; 0 when degenerate.
+double tri_plane(const TessMesh &m, size_t t, V &n, V &p0) {
+    p0 = corner(m, t);
+    const V p1 = corner(m, t + 1), p2 = corner(m, t + 2);
+    const double u[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
+    const double v[3] = {p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]};
     n = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
-    const double ln = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    const double ln = std::sqrt(dot(n, n));
     if (!(ln > 0))
-        return false;
+        return 0;
     for (double &x : n)
         x /= ln;
-    p0 = {q0[0], q0[1], q0[2]};
-    return true;
+    return ln;
 }
+
+// Host triangles that face roughly the same way, and whether one of them lies near a given plane but not on it. More
+// than a few are halved again and again, by their distance along their common normal where that differs, else by their
+// place. Each group knows how thick, how wide and how evenly turned it is, which bounds the distance of all its corners
+// from a plane: a flat face lies on the plane, or away from it, as a whole, however many triangles it has. The bounds
+// only leave groups out; the triangles that remain are each tested.
+class HostFaces {
+public:
+    void add(size_t t) {
+        tris_.push_back(t);
+    }
+
+    // `hn`: unit normal of the host's triangle t at [t / 3], `area` its weight. `tested` counts the triangles tested.
+    bool lies_near(const TessMesh &a, const std::vector<V> &hn, const std::vector<double> &area, const V &n,
+                   const V &p0, double band, double exact, size_t &tested) {
+        if (groups_.empty()) {
+            // a few first: where whole faces are near, one of these is, and no groups are needed
+            if (one_near(a, hn, 0, std::min(LEAF, tris_.size()), n, p0, band, exact, tested))
+                return true;
+            if (tris_.size() <= LEAF)
+                return false;
+            build(a, hn, area, 0, tris_.size());
+        }
+        return group_near(a, hn, 0, n, p0, band, exact, tested);
+    }
+
+private:
+    static constexpr size_t LEAF = 16;
+    struct Group {
+        V c, r;            // a point amid the corners, and the mean normal
+        double lo, hi;     // the corners' distances from c along r
+        double radius;     // the corners' largest distance from c
+        double turn;       // the largest difference |m - r| of a triangle's normal m
+        size_t begin, end; // in tris_
+        size_t kids[2];    // in groups_; 0 = none
+    };
+    std::vector<size_t> tris_;
+    std::vector<Group> groups_;
+
+    size_t build(const TessMesh &a, const std::vector<V> &hn, const std::vector<double> &area, size_t begin,
+                 size_t end) {
+        Group g{};
+        g.begin = begin;
+        g.end = end;
+        V lo = {INFINITY, INFINITY, INFINITY}, hi = {-INFINITY, -INFINITY, -INFINITY};
+        for (size_t i = begin; i < end; ++i) {
+            const size_t t = tris_[i];
+            for (int k = 0; k < 3; ++k)
+                g.r[k] += area[t / 3] * hn[t / 3][k];
+            for (int c = 0; c < 3; ++c) {
+                const V q = corner(a, t + c);
+                for (int k = 0; k < 3; ++k) {
+                    lo[k] = std::min(lo[k], q[k]);
+                    hi[k] = std::max(hi[k], q[k]);
+                }
+            }
+        }
+        const double ln = std::sqrt(dot(g.r, g.r));
+        for (int k = 0; k < 3; ++k) {
+            g.r[k] /= ln;
+            g.c[k] = 0.5 * (lo[k] + hi[k]);
+        }
+        g.lo = INFINITY;
+        g.hi = -INFINITY;
+        for (size_t i = begin; i < end; ++i) {
+            const size_t t = tris_[i];
+            const V &m = hn[t / 3];
+            const V dm = {m[0] - g.r[0], m[1] - g.r[1], m[2] - g.r[2]};
+            g.turn = std::max(g.turn, std::sqrt(dot(dm, dm)));
+            for (int c = 0; c < 3; ++c) {
+                const V q = corner(a, t + c), s = {q[0] - g.c[0], q[1] - g.c[1], q[2] - g.c[2]};
+                const double w = dot(s, g.r);
+                g.lo = std::min(g.lo, w);
+                g.hi = std::max(g.hi, w);
+                g.radius = std::max(g.radius, std::sqrt(dot(s, s)));
+            }
+        }
+        const size_t at = groups_.size();
+        groups_.push_back(g);
+        if (end - begin > LEAF) {
+            // halve across the thickness where that is more than the slant two faces may have to each other makes of
+            // the width, else across the widest axis
+            V along = g.r;
+            if (g.hi - g.lo <= 4 * PARALLEL * g.radius) {
+                const V e = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
+                along = {0, 0, 0};
+                along[std::max_element(e.begin(), e.end()) - e.begin()] = 1;
+            }
+            const size_t mid = begin + (end - begin) / 2;
+            auto place = [&](size_t t) {
+                return dot(corner(a, t), along) + dot(corner(a, t + 1), along) + dot(corner(a, t + 2), along);
+            };
+            std::nth_element(tris_.begin() + begin, tris_.begin() + mid, tris_.begin() + end,
+                             [&](size_t s, size_t t) { return place(s) < place(t); });
+            const size_t first = build(a, hn, area, begin, mid), second = build(a, hn, area, mid, end);
+            groups_[at].kids[0] = first;
+            groups_[at].kids[1] = second;
+        }
+        return at;
+    }
+
+    bool group_near(const TessMesh &a, const std::vector<V> &hn, size_t at, const V &n, const V &p0, double band,
+                    double exact, size_t &tested) const {
+        const Group &g = groups_[at];
+        const V dn = {n[0] - g.r[0], n[1] - g.r[1], n[2] - g.r[2]};
+        if (std::sqrt(dot(dn, dn)) > g.turn + PARALLEL)
+            return false;
+        // a corner q is (c - p0).n + (q - c).n off the plane, and with n split into its part along r and the rest, the
+        // second term is within [lo, hi] times the one and radius times the length of the other
+        const double cos = dot(n, g.r);
+        const V slant = {n[0] - cos * g.r[0], n[1] - cos * g.r[1], n[2] - cos * g.r[2]};
+        const double mid = dot({g.c[0] - p0[0], g.c[1] - p0[1], g.c[2] - p0[2]}, n);
+        // rounding in double: `exact` is some ulps of a float, about 1e9 times those of a double
+        const double more = std::sqrt(dot(slant, slant)) * g.radius + 1e-6 * exact;
+        const double lo = mid + std::min(cos * g.lo, cos * g.hi) - more;
+        const double hi = mid + std::max(cos * g.lo, cos * g.hi) + more;
+        if (lo > band || hi < -band || (lo >= -exact && hi <= exact))
+            return false;
+        if (!g.kids[0])
+            return one_near(a, hn, g.begin, g.end, n, p0, band, exact, tested);
+        return group_near(a, hn, g.kids[0], n, p0, band, exact, tested) ||
+               group_near(a, hn, g.kids[1], n, p0, band, exact, tested);
+    }
+
+    bool one_near(const TessMesh &a, const std::vector<V> &hn, size_t begin, size_t end, const V &n, const V &p0,
+                  double band, double exact, size_t &tested) const {
+        for (size_t i = begin; i < end; ++i) {
+            const size_t h = tris_[i];
+            ++tested;
+            if (dot(hn[h / 3], n) < 1.0 - 1e-6)
+                continue;
+            double dmax = 0;
+            for (int c = 0; c < 3; ++c) {
+                const float *q = &a.positions[3 * a.indices[h + c]];
+                dmax = std::max(dmax, std::abs((q[0] - p0[0]) * n[0] + (q[1] - p0[1]) * n[1] + (q[2] - p0[2]) * n[2]));
+            }
+            if (dmax <= band && dmax > exact)
+                return true;
+        }
+        return false;
+    }
+
+    // Unit normals whose product is at least 1 - 1e-6 differ by at most sqrt(2e-6) = 1.4143e-3.
+    static constexpr double PARALLEL = 1.415e-3;
+};
+} // namespace
 
 // Whether some face of the cutter `b` lies NEAR a face of the host `a` without lying ON it: the two
 // face the same way and every corner of the host's face is within `band` of the cutter face's plane,
@@ -53,8 +209,12 @@ bool tri_plane(const TessMesh &m, size_t t, std::array<double, 3> &n, std::array
 // a sliver against, and growing it only distorts it: it widened the bore, and the ring of bore
 // vertices lying exactly in the tube's end plane (the bore's sweep station there) moved a
 // micrometre off it, so the cut left the tube's ends with degenerate triangles, not watertight.
-bool cutter_near_host(const TessMesh &a, const TessMesh &b, double band, double exact) {
-    using V = std::array<double, 3>;
+bool cutter_near_host(const TessMesh &a, const TessMesh &b, double band, double exact, size_t *tested) {
+    size_t count = 0;
+    size_t &tests = tested ? *tested : count;
+    tests = 0;
+    if (!(band > exact)) // no distance is within the one and beyond the other
+        return false;
     // host triangles bucketed by quantized unit normal; a cutter face looks in the 27 cells around its
     // own (a cell, 1/64, is far wider than the parallel tolerance)
     constexpr double Q = 64.0;
@@ -62,44 +222,34 @@ bool cutter_near_host(const TessMesh &a, const TessMesh &b, double band, double 
         return std::array<int, 3>{(int) std::lround(n[0] * Q), (int) std::lround(n[1] * Q),
                                   (int) std::lround(n[2] * Q)};
     };
-    std::map<std::array<int, 3>, std::vector<size_t>> cells;
+    std::map<std::array<int, 3>, HostFaces> cells;
     std::vector<V> hn(a.indices.size() / 3);
+    std::vector<double> area(hn.size());
     for (size_t t = 0; t + 2 < a.indices.size(); t += 3) {
         V n, p;
-        if (!tri_plane(a, t, n, p))
+        area[t / 3] = tri_plane(a, t, n, p);
+        if (area[t / 3] == 0)
             continue;
         hn[t / 3] = n;
-        cells[key(n)].push_back(t);
+        cells[key(n)].add(t);
     }
     for (size_t t = 0; t + 2 < b.indices.size(); t += 3) {
         V n, p0;
-        if (!tri_plane(b, t, n, p0))
+        if (tri_plane(b, t, n, p0) == 0)
             continue;
         const auto k = key(n);
         for (int i = -1; i <= 1; ++i)
             for (int j = -1; j <= 1; ++j)
                 for (int l = -1; l <= 1; ++l) {
                     const auto it = cells.find({k[0] + i, k[1] + j, k[2] + l});
-                    if (it == cells.end())
-                        continue;
-                    for (size_t h : it->second) {
-                        const V &m = hn[h / 3];
-                        if (m[0] * n[0] + m[1] * n[1] + m[2] * n[2] < 1.0 - 1e-6)
-                            continue;
-                        double dmax = 0;
-                        for (int c = 0; c < 3; ++c) {
-                            const float *q = &a.positions[3 * a.indices[h + c]];
-                            dmax = std::max(
-                                dmax, std::abs((q[0] - p0[0]) * n[0] + (q[1] - p0[1]) * n[1] + (q[2] - p0[2]) * n[2]));
-                        }
-                        if (dmax <= band && dmax > exact)
-                            return true;
-                    }
+                    if (it != cells.end() && it->second.lies_near(a, hn, area, n, p0, band, exact, tests))
+                        return true;
                 }
     }
     return false;
 }
 
+namespace {
 // `b` offset outward by `rel` of `a`'s bounding-box diagonal: every vertex moved so that each of the
 // distinct planes meeting at it moves out by that distance (the least-squares solution of
 // n_i . u = d over its faces' unit normals) -- an exact offset at the corners of a convex polyhedral

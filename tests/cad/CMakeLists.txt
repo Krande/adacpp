@@ -1,5 +1,5 @@
-# The tests of src/kernel, with the same sources as the native module (test_*) and as targets without a CAD kernel
-# (test_*_none, which link no OCCT). Driven by tests/cad/run.sh.
+# The tests of the mesh cut (test_mesh_cut), and those of src/kernel, with the same sources as the native module
+# (test_kernel, test_series) and as targets without a CAD kernel (test_*_none, which link no OCCT). Driven by tests/cad/run.sh.
 cmake_minimum_required(VERSION 3.20)
 project(adacpp_kernel_tests LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
@@ -29,12 +29,17 @@ target_include_directories(
 target_compile_definitions(meshes PRIVATE ADACPP_HAVE_MANIFOLD NDEBUG)
 target_link_libraries(meshes PUBLIC manifold Threads::Threads)
 
+add_executable(test_mesh_cut test_mesh_cut.cpp)
+target_link_libraries(test_mesh_cut PRIVATE meshes)
+
 set(FLAGS
     ""
     CACHE STRING
     "compiler and linker flags for the tests and the layer"
 )
 separate_arguments(FLAGS)
+target_compile_options(test_mesh_cut PRIVATE -g -Wall ${FLAGS})
+target_link_options(test_mesh_cut PRIVATE ${FLAGS})
 add_library(layer STATIC ${KERNEL_SOURCES})
 target_compile_options(layer PUBLIC -g -Wall ${FLAGS})
 target_link_options(layer PUBLIC ${FLAGS})
