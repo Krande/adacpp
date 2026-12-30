@@ -41,8 +41,9 @@ HugeRootMesh tessellate_root_by_faces(int nthreads, size_t nfaces, const ngeom::
     const size_t nchunks = std::max<size_t>(1, std::min(nfaces, (size_t) nthreads * 16));
     const size_t chunk = (nfaces + nchunks - 1) / nchunks;
     ngeom::TessParams tpu = tp;
-    tpu.weld = false; // once, over the joined root
-    tpu.threads = 1;  // the slices are the parallelism
+    tpu.weld = false;         // once, over the joined root
+    tpu.threads = 1;          // the slices are the parallelism
+    tpu.whole_solids = false; // see SLICED_FACES
 
     struct Done {
         ngeom::TessMesh tm;
