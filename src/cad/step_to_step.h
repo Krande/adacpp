@@ -87,9 +87,9 @@ class StepStructureWriter {
 public:
     struct Item { // a piece of geometry of a product
         int node;
-        long solid; // in the source
-        long id;    // in the file
-        bool brep;
+        long solid;         // in the source
+        long id;            // in the file
+        const char *rep_kw; // the representation it can be in: STEP_BREP_REP, ...
     };
     struct Styled { // an item or a face with a colour
         long source, id;
@@ -137,10 +137,11 @@ public:
             if (!wanted[n])
                 continue;
             std::string refs = "(#" + std::to_string(IDENTITY_AXIS);
-            bool brep = item != items.end() && item->node == n;
+            const char *rep_kw = item != items.end() && item->node == n ? item->rep_kw : STEP_SHAPE_REP;
             for (; item != items.end() && item->node == n; ++item) {
                 refs += ",#" + std::to_string(item->id);
-                brep = brep && item->brep;
+                if (item->rep_kw != rep_kw)
+                    rep_kw = STEP_SHAPE_REP;
             }
             std::sort(below[n].begin(), below[n].end());
             for (const size_t l : below[n]) {
@@ -162,8 +163,7 @@ public:
             }
             for (std::string &t : text)
                 t = spf::text(t);
-            rep[n] = em.emit_entity(buf, std::string(brep ? STEP_BREP_REP : STEP_SHAPE_REP) + "('" + text[1] + "'," +
-                                             refs + "),#9)");
+            rep[n] = em.emit_entity(buf, std::string(rep_kw) + "('" + text[1] + "'," + refs + "),#9)");
             pd[n] = emit_step_product(em, buf, rep[n], text[0], text[1], text[2]);
             tidy(n);
             flush();
@@ -298,7 +298,7 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
         std::string path, buf;
         adacpp::ifc_emit::EmitStats stats;
         StepFormCounts forms;
-        long solids_out = 0;
+        adacpp::ifc_emit::BodyCounts bodies;
         long instances_out = 0;
         std::vector<StepStructureWriter::Item> items;
         std::vector<StepStructureWriter::Styled> styled;
@@ -339,7 +339,7 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
             solids_in.fetch_add(1, std::memory_order_relaxed);
             prof.solid(root.faces.size());
             ++w_solids;
-            bool skipped = false;
+            bool skipped = false, any_solid = false, any_surface = false;
             StepFormOfSolid form;
             // Emit the solid under `tf` and shift its ids into a block of the file's. `node`: its product, or -1
             // to write one for it.
@@ -355,15 +355,17 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
                     emit_solid_step(em, sb, root, roots[i], nullptr, &ids, forms, &brep);
                 } else {
                     ids = emit_solid_items(em, sb, root, spf::text(r.leading_texts<1>(roots[i])[0]), rep_kw, forms);
-                    brep = rep_kw == STEP_BREP_REP;
+                    brep = !forms.definition;
                 }
                 if (!ids.empty()) {
+                    any_solid |= forms.solid;
+                    any_surface |= forms.surface;
                     form.placed(brep, forms.why);
                     const long offset = id_counter.fetch_add(em.current_id() - K, std::memory_order_relaxed) - (K + 1);
                     renumber_into(L.buf, sb, offset, K);
                     for (const long id : ids) {
                         if (node >= 0)
-                            L.items.push_back({node, roots[i], id + offset, rep_kw == STEP_BREP_REP});
+                            L.items.push_back({node, roots[i], id + offset, rep_kw});
                         if (root.has_color)
                             L.styled.push_back({roots[i], id + offset, {root.cr, root.cg, root.cb, root.ca}});
                     }
@@ -397,9 +399,8 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
                     ++L.instances_out;
                 }
             }
-            if (any)
-                ++L.solids_out;
-            else // counted as a solid
+            L.bodies.count_body(any_solid, any_surface);
+            if (!any) // counted as a solid
                 r.degenerate_faces_skipped_ = degenerate;
             form.count(root, L.forms);
             r.clear_geom_cache();
@@ -438,7 +439,7 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
                 std::fwrite(io.data(), 1, std::fread(io.data(), 1, io.size(), lf), out_fp);
             std::fclose(lf);
         }
-        fs.solids_out += L.solids_out;
+        fs.add_bodies(L.bodies);
         fs.instances_out += L.instances_out;
         fs.geom.add(L.stats);
         fs.StepFormCounts::add(L.forms);
@@ -446,7 +447,7 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
         styled.insert(styled.end(), L.styled.begin(), L.styled.end());
         used.insert(L.used.begin(), L.used.end());
     }
-    fs.solids_in = solids_in.load();
+    fs.solids_in = solids_in.load() - fs.surfaces_only;
     std::string tail;
     auto flush = [&](bool force = false) {
         if (tail.size() >= (4u << 20) || force) {

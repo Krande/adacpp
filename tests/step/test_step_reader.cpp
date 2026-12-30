@@ -493,6 +493,88 @@ static void test_assembly_transform() {
     }
 }
 
+// A placement about slanted axes, far away: 64-bit beside the 32-bit one of the root.
+static void test_exact_placement() {
+    std::string text = kAssemblySolid;
+    const auto put = [&](const std::string &what, const std::string &with) {
+        text.replace(text.find(what), what.size(), with);
+    };
+    put("#212=CARTESIAN_POINT('',(10.,0.,0.));\n#213=AXIS2_PLACEMENT_3D('',#212,$,$);\n",
+        "#212=CARTESIAN_POINT('',(123456.789,-0.123456789,1000.001));\n#213=AXIS2_PLACEMENT_3D('',#212,#217,#218);\n"
+        "#217=DIRECTION('',(1.,2.,3.));\n#218=DIRECTION('',(3.,1.,0.5));\n");
+    const StreamIndex index{std::string_view(text)};
+    Resolver r(index);
+    r.build_metadata(index.lists);
+    const ng::NgeomRoot root = r.resolve_root(100);
+    const std::vector<Mat4> &exact = r.placements_of(100);
+    CHECK(exact.size() == 1 && root.transforms.size() == 1, "one placement, in both widths");
+    if (exact.size() != 1 || root.transforms.size() != 1)
+        return;
+    const auto off = [](const auto &m) { // the farthest that two axes are from right angles, or one from unit length
+        double most = 0;
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b) {
+                double dot = 0;
+                for (int k = 0; k < 3; ++k)
+                    dot += (double) m[a * 4 + k] * (double) m[b * 4 + k];
+                most = std::max(most, std::abs(dot - (a == b)));
+            }
+        return most;
+    };
+    CHECK(off(exact[0]) < 1e-15, "axes at right angles");
+    CHECK(off(root.transforms[0]) > 1e-9, "which 32 bits can't hold");
+    CHECK(exact[0][12] == 123456.789 && exact[0][13] == -0.123456789 && exact[0][14] == 1000.001, "its place");
+    for (int k = 0; k < 16; ++k)
+        CHECK(root.transforms[0][k] == (float) exact[0][k], "the root has the same, rounded");
+    CHECK(r.placements_of(80).empty(), "none for what isn't placed");
+}
+
+// The shells of a root: a solid with two hollows, whose shells are turned in two ways, and a surface model. The kind
+// goes by the body, and what a shell is called by the shell: a closed one in a surface model is a sheet.
+static void test_shells() {
+    std::string text = kTriSolid;
+    text.insert(text.find("ENDSEC;\nEND-ISO"), "#81=ADVANCED_FACE('a',(#61),#71,.T.);\n"
+                                               "#82=ADVANCED_FACE('b',(#61),#71,.T.);\n"
+                                               "#91=CLOSED_SHELL('',(#81,#82));\n"
+                                               "#92=ORIENTED_CLOSED_SHELL('',*,#91,.F.);\n"
+                                               "#93=ORIENTED_CLOSED_SHELL('',*,#90,.T.);\n"
+                                               "#94=OPEN_SHELL('',(#81));\n"
+                                               "#101=BREP_WITH_VOIDS('hollow',#90,(#92,#93));\n"
+                                               "#102=SHELL_BASED_SURFACE_MODEL('sheets',(#94,#91));\n"
+                                               "#95=ORIENTED_OPEN_SHELL('',*,#94,.F.);\n"
+                                               "#103=SHELL_BASED_SURFACE_MODEL('turned',(#95));\n");
+    using Kind = ng::ShellN::Kind;
+    using Called = ng::ShellN::Called;
+    struct Want {
+        Kind kind;
+        size_t first, count;
+        Called called = Called::Closed;
+    };
+    const auto check = [](const ng::NgeomRoot &root, const std::vector<Want> &want, const char *what) {
+        bool same = root.shells.size() == want.size();
+        for (size_t i = 0; same && i < want.size(); ++i)
+            same = root.shells[i].kind == want[i].kind && root.shells[i].first == want[i].first &&
+                   root.shells[i].count == want[i].count && root.shells[i].called == want[i].called;
+        CHECK(same, what);
+    };
+    const StreamIndex index{std::string_view(text)};
+    for (const bool bounded : {false, true}) {
+        Resolver r(index);
+        if (bounded)
+            r.enable_parse_cache_bounding();
+        r.build_metadata(index.lists);
+        check(r.resolve_root(100), {{Kind::Outer, 0, 1}}, "a solid");
+        const ng::NgeomRoot hollow = r.resolve_root(101);
+        check(hollow, {{Kind::Outer, 0, 1}, {Kind::Cavity, 1, 2}, {Kind::Cavity, 3, 1}}, "a solid with two hollows");
+        CHECK(hollow.faces.size() == 4 && !hollow.faces[1]->same_sense && hollow.faces[3]->same_sense,
+              "a hollow's faces, turned as its shell says");
+        check(r.resolve_root(102), {{Kind::Sheet, 0, 1, Called::Open}, {Kind::Sheet, 1, 2}}, "a surface model");
+        const ng::NgeomRoot turned = r.resolve_root(103);
+        check(turned, {{Kind::Sheet, 0, 1, Called::Open}}, "an open shell that is turned");
+        CHECK(turned.faces.size() == 1 && !turned.faces[0]->same_sense, "its face, turned as well");
+    }
+}
+
 // Resolve -> encode -> decode round-trip: the re-encoded buffer must decode back to the same
 // neutral structure (validates ngeom_encode.h, incl. B-spline knot RLE).
 static void test_ngeom_roundtrip() {
@@ -672,6 +754,8 @@ int main() {
     test_colour_and_units();
     test_length_units();
     test_assembly_transform();
+    test_exact_placement();
+    test_shells();
     test_ngeom_roundtrip();
     if (g_fail == 0)
         std::printf("step reader: ALL PASS\n");

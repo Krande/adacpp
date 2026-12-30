@@ -35,6 +35,11 @@
 #include "../geom/neutral/ngeom_tessellate.h"
 #include "../geom/neutral/ngeom_meshopt.h"
 #include "../cadit/step/step_reader.h"
+#include "../cadit/step/step_shape_list.h"
+#include "../cadit/step/step_shape_solids.h"
+#include "../cadit/step/step_whole_file.h"
+#include "../kernel/occt/convert.h"
+#include "../occt_compat.h"
 #include "sweep_cut.h"          // conformal general fuse of bodies + cut tools, for hex-sweep partitioning
 #include "split_plates.h"       // batch per-plate split (threaded natively)
 #include "plate_core.h"         // per-plate partition state: cells, face adjacency, checked splits
@@ -248,6 +253,8 @@ struct StepShapeData {
     std::string name;
     std::array<double, 3> color{0.5, 0.5, 0.5};
     bool has_color = false;
+    std::string made_by = "occt"; // the reader that made the shape: "occt" or "native"
+    std::string reason;           // why it wasn't the native one
 };
 
 // ----------------------------------------------------------------------------
@@ -614,6 +621,26 @@ nb::dict step_index_parity_impl(const std::string &path) {
     d["cdsr_match"] = (a.lists.cdsr == b.lists.cdsr);
     d["sdr_match"] = (a.lists.sdr == b.lists.sdr);
     return d;
+}
+
+// Parity hook: the entries of read_step_shapes as our own reader lists them, without their shapes. Each is (name,
+// linear colour or None, ids of its bodies or of the one sub-shape, column-major matrix from the numbers of its records
+// to the file's unit, whether it is a sub-shape), after the metres of that unit and why the list wasn't taken, if so.
+nb::tuple step_shape_list_impl(nb::bytes data) {
+    const adacpp::step::StreamIndex idx(std::string_view(data.c_str(), data.size()));
+    adacpp::step::Resolver r(idx);
+    const adacpp::step::ShapeList list = adacpp::step::shape_list(idx, r);
+    nb::list out;
+    for (const auto &use : list.uses) {
+        const auto &part = list.parts[use.part];
+        adacpp::step::Mat4 to_file = use.placement;
+        for (const int k : {0, 1, 2, 4, 5, 6, 8, 9, 10})
+            to_file[k] *= part.scale;
+        out.append(nb::make_tuple(part.name, part.colour, part.bodies, to_file, false));
+        for (const auto &sub : part.subs)
+            out.append(nb::make_tuple("", sub.colour, std::vector<long>{sub.id}, to_file, true));
+    }
+    return nb::make_tuple(list.metres, list.not_taken, out);
 }
 
 // Streaming NGEOM emitter for the from_step hydrate path: resolve + encode ONE solid per __next__,
@@ -1356,6 +1383,9 @@ ShapeHandle read_step_bytes_impl(nb::bytes data) {
         }
     }
 
+    // Millimetres, whatever the unit of the file and whatever unit the process is left at: other code that uses the
+    // same OCCT libraries sets this process-wide parameter too, and need not put it back.
+    const InterfaceStaticCValGuard cascade_unit_guard("xstep.cascade.unit", "MM");
     STEPControl_Reader reader;
     const IFSelect_ReturnStatus status = reader.ReadFile(tmpname.c_str());
     std::error_code ec;
@@ -1499,6 +1529,117 @@ void collect_step_shapes(const Handle(XCAFDoc_ShapeTool) & st, const Handle(XCAF
     }
 }
 
+// The shapes of read_step_shapes from our own reader, without `matrix`; or why not, for the file as a whole: OCCT's
+// reader can't read the rest of a file alone.
+std::string native_step_shapes(std::string_view data, const std::string &unit, bool each_solid_once,
+                               std::vector<StepShapeData> &out) {
+    static const std::map<std::string, double> units = {{"M", 1.0}, {"CM", 0.01}, {"MM", 0.001}};
+    const auto asked = units.find(unit);
+    if (asked == units.end())
+        return "the unit " + unit;
+    if (std::string why = adacpp::step::WholeFile(data).why_not(); !why.empty())
+        return why;
+    const adacpp::step::StreamIndex idx(data);
+    adacpp::step::Resolver r(idx);
+    const adacpp::step::ShapeList list = adacpp::step::shape_list(idx, r);
+    if (!list.not_taken.empty())
+        return list.not_taken;
+    const double to_unit = list.metres / asked->second;
+    const auto entry = [](const TopoDS_Shape &shape, const std::string &name,
+                          const std::optional<adacpp::step::ShapeList::Rgb> &colour) {
+        StepShapeData d{ShapeHandle(shape), name};
+        d.made_by = "native";
+        d.has_color = colour.has_value();
+        d.color = colour.value_or(d.color);
+        return d;
+    };
+    std::vector<std::vector<StepShapeData>> entries; // of each part, where it was made
+    for (const auto &part : list.parts) {
+        std::map<long, TopoDS_Shape> made; // solids, and faces if one has a colour
+        std::set<int> edges;
+        TopoDS_Compound all;
+        BRep_Builder().MakeCompound(all);
+        for (const long body : part.bodies) {
+            const std::string number = "#" + std::to_string(body) + ": ";
+            const adacpp::step::ShapeSolid s =
+                adacpp::step::shape_solid(r, body, part.scale * list.metres * 1000, part.scale * to_unit);
+            if (!s.why.empty())
+                return s.why;
+            r.clear_geom_cache();
+            if (part.bodies.size() > 1)
+                for (const int e : s.edges)
+                    if (!edges.insert(e).second)
+                        return number + "an edge of two solids or shells";
+            try {
+                const adacpp::kernel::occt::Taken taken =
+                    adacpp::kernel::occt::to_occt(s.solid, Precision::Confusion(), false);
+                if (taken.edges != s.edges.size())
+                    return number + "edges in one place";
+                made[body] = taken.shape;
+                BRep_Builder().Add(all, taken.shape);
+            } catch (const adacpp::kernel::occt::Refusal &no) {
+                return number + no.error.detail;
+            } catch (const Standard_OutOfMemory &) {
+                throw; // no reason to try OCCT's reader, which needs more
+            } catch (const Standard_Failure &no) {
+                return number + occt_failure_type(no);
+            }
+            if (!part.subs.empty()) {
+                size_t i = 0;
+                for (TopExp_Explorer f(made[body], TopAbs_FACE); f.More(); f.Next(), ++i)
+                    if (i < s.faces.size())
+                        made[s.faces[i]] = f.Current();
+                if (i != s.faces.size())
+                    return number + "a face in several parts";
+            }
+        }
+        std::vector<StepShapeData> &of_part = entries.emplace_back();
+        const auto solid = [&](long id) {
+            return std::find(part.bodies.begin(), part.bodies.end(), id) != part.bodies.end();
+        };
+        std::map<long, adacpp::step::ShapeList::Rgb> solid_colours;
+        for (const auto &sub : part.subs) {
+            if (!made.count(sub.id))
+                return "#" + std::to_string(sub.id) + ": a colour of a shell";
+            if (sub.colour && solid(sub.id))
+                solid_colours[sub.id] = *sub.colour;
+        }
+        if (each_solid_once && !solid_colours.empty()) {
+            for (const long body : part.bodies) {
+                const auto own = solid_colours.find(body);
+                of_part.push_back(entry(made[body], part.name, own == solid_colours.end() ? part.colour : own->second));
+            }
+            continue;
+        }
+        of_part.push_back(
+            entry(part.bodies.size() == 1 ? made[part.bodies[0]] : TopoDS_Shape(all), part.name, part.colour));
+        for (const auto &sub : part.subs)
+            if (!each_solid_once)
+                of_part.push_back(entry(made[sub.id], "", sub.colour));
+    }
+    for (const auto &use : list.uses) {
+        const adacpp::step::Mat4 &m = use.placement;
+        gp_Trsf at;
+        const bool moved = !adacpp::step::mat4::is_identity(m);
+        if (moved)
+            at.SetValues(m[0], m[4], m[8], m[12] * to_unit, m[1], m[5], m[9], m[13] * to_unit, m[2], m[6], m[10],
+                         m[14] * to_unit);
+        for (StepShapeData d : entries[use.part]) {
+            if (moved)
+                d.shape = ShapeHandle(BRepBuilderAPI_Transform(d.shape.topods(), at).Shape());
+            out.push_back(std::move(d));
+        }
+    }
+    return {};
+}
+
+// Test hook: (why not, shapes) of the native reader alone, in the file's order.
+nb::tuple step_shapes_native_impl(nb::bytes data) {
+    std::vector<StepShapeData> out;
+    const std::string why = native_step_shapes(std::string_view(data.c_str(), data.size()), "M", false, out);
+    return nb::make_tuple(why, out);
+}
+
 // Read a STEP file (from bytes) via OCAF, returning each shape with its name +
 // color. Port of StepStore + read_step_file_with_names_colors for the adacpp
 // doc backend (STEP import with no pythonocc).
@@ -1514,9 +1655,40 @@ std::vector<StepShapeData> read_step_shapes_impl(nb::bytes data, const std::stri
     // Validate before reading the file: a bad matrix is caller error, not a bad STEP.
     const gp_Trsf user_trsf = matrix ? trsf_from_affine12(*matrix, "read_step_shapes") : gp_Trsf();
 
-    // Restore the caller's value on exit — "xstep.cascade.unit" is a process-
-    // global Interface_Static parameter; leaving it set leaks into later reads.
-    const InterfaceStaticCValGuard cascade_unit_guard("xstep.cascade.unit");
+    const auto moved_by_user = [&](std::vector<StepShapeData> &shapes) {
+        // copy=true: a scaled gp_Trsf cannot live in a TopLoc_Location, so the geometry
+        // itself is rewritten -- the same thing transform_impl does for one shape.
+        if (matrix)
+            for (auto &d : shapes)
+                d.shape = ShapeHandle(BRepBuilderAPI_Transform(d.shape.topods(), user_trsf, true).Shape());
+    };
+    std::vector<StepShapeData> out;
+    std::string reason = "not asked for: ADACPP_STEP_SHAPES isn't native";
+    if (const char *way = std::getenv("ADACPP_STEP_SHAPES"); way && std::string_view(way) == "native") {
+        // The C++ runtime allocates what a thread needs for exceptions at its first one, and ends the process if it
+        // can't. Without this that is so when the first one says that memory has run out.
+        [[maybe_unused]] const volatile int ready = std::uncaught_exceptions(); // volatile, or it isn't called
+        try {
+            reason = native_step_shapes(std::string_view(data.c_str(), data.size()), unit, each_solid_once, out);
+            if (reason.empty()) {
+                moved_by_user(out);
+                return out;
+            }
+        } catch (const Standard_OutOfMemory &) {
+            throw std::bad_alloc();
+        } catch (const std::bad_alloc &) { // OCCT's reader needs more
+            throw;
+        } catch (const std::exception &no) { // of the parser
+            reason = no.what();
+            out.clear();
+        }
+    }
+
+    // Convert the STEP file's native length unit to `unit` on read — mirrors
+    // StepStore's "xstep.cascade.unit" so e.g. a 10 m plate reads as 10.0 not
+    // 10000. A process-global Interface_Static parameter: the guard puts the
+    // caller's value back on exit, or it leaks into later reads.
+    const InterfaceStaticCValGuard cascade_unit_guard("xstep.cascade.unit", unit.c_str());
     const std::filesystem::path tmp = make_temp_path("adacpp_step_read", ".stp");
     {
         std::ofstream f(tmp.string(), std::ios::binary);
@@ -1525,11 +1697,6 @@ std::vector<StepShapeData> read_step_shapes_impl(nb::bytes data, const std::stri
     STEPCAFControl_Reader reader;
     reader.SetColorMode(Standard_True);
     reader.SetNameMode(Standard_True);
-    // Convert the STEP file's native length unit to `unit` on read — mirrors
-    // StepStore's "xstep.cascade.unit" so e.g. a 10 m plate reads as 10.0 not
-    // 10000. Set AFTER constructing the reader (its ctor resets the static),
-    // before ReadFile — same order as StepStore.create_step_reader.
-    Interface_Static::SetCVal("xstep.cascade.unit", unit.c_str());
     if (reader.ReadFile(tmp.string().c_str()) != IFSelect_RetDone) {
         std::filesystem::remove(tmp);
         throw std::runtime_error("read_step_shapes: STEPCAFControl_Reader could not parse the input");
@@ -1544,17 +1711,12 @@ std::vector<StepShapeData> read_step_shapes_impl(nb::bytes data, const std::stri
     Handle(XCAFDoc_ColorTool) ct = XCAFDoc_DocumentTool::ColorTool(doc->Main());
     TDF_LabelSequence free_shapes;
     st->GetFreeShapes(free_shapes);
-    std::vector<StepShapeData> out;
     for (int i = 1; i <= free_shapes.Length(); ++i) {
         collect_step_shapes(st, ct, free_shapes.Value(i), TopLoc_Location(), each_solid_once, out);
     }
-    if (matrix) {
-        // copy=true: a scaled gp_Trsf cannot live in a TopLoc_Location, so the geometry
-        // itself is rewritten -- the same thing transform_impl does for one shape.
-        for (auto &d : out) {
-            d.shape = ShapeHandle(BRepBuilderAPI_Transform(d.shape.topods(), user_trsf, true).Shape());
-        }
-    }
+    for (StepShapeData &d : out)
+        d.reason = reason;
+    moved_by_user(out);
     return out;
 }
 
@@ -1571,9 +1733,9 @@ nb::bytes step_bytes_to_glb_bytes_impl(nb::bytes data, double linear_deflection,
                                        const std::string &unit) {
     if (linear_deflection <= 0.0)
         linear_deflection = 0.1;
-    // Restore the caller's value on exit — "xstep.cascade.unit" is a process-global
-    // Interface_Static parameter; leaving it set leaks into later reads.
-    const InterfaceStaticCValGuard cascade_unit_guard("xstep.cascade.unit");
+    // The unit to read in. A process-global Interface_Static parameter: the guard puts the caller's
+    // value back on exit, or it leaks into later reads.
+    const InterfaceStaticCValGuard cascade_unit_guard("xstep.cascade.unit", unit.c_str());
 
     const std::filesystem::path tmp_in = make_temp_path("adacpp_step_glb_in", ".stp");
     {
@@ -1587,9 +1749,6 @@ nb::bytes step_bytes_to_glb_bytes_impl(nb::bytes data, double linear_deflection,
         reader.SetColorMode(Standard_True);
         reader.SetNameMode(Standard_True);
         reader.SetLayerMode(Standard_True);
-        // Set AFTER constructing the reader (its ctor resets the static), before ReadFile —
-        // same order as read_step_shapes / StepStore.create_step_reader.
-        Interface_Static::SetCVal("xstep.cascade.unit", unit.c_str());
         const IFSelect_ReturnStatus st = reader.ReadFile(tmp_in.string().c_str());
         if (st != IFSelect_RetDone) {
             std::error_code ec;
@@ -4468,10 +4627,7 @@ blobs_to_ifc_impl(const std::vector<nb::bytes> &blobs, const std::vector<std::ar
                 root.transforms = transforms[i];
             if (i < paths.size())
                 root.instance_paths = paths[i];
-            size_t before = proxies.size();
-            refused += emit_solid_ifc(em, buf, root, sid, (uint64_t) sid, proxies, &proxy_paths);
-            if (proxies.size() > before)
-                ++fs.solids_out;
+            refused += emit_solid_ifc(em, buf, root, sid, (uint64_t) sid, proxies, &proxy_paths, fs);
         }
         flush(false);
     }
@@ -4549,7 +4705,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
         std::vector<long> proxies;
         std::vector<IfcPath> proxy_paths; // assembly path per proxy (parallel to proxies)
         EmitStats stats;
-        long solids_out = 0;
+        BodyCounts bodies;
     };
     std::vector<Lane> lanes(nth);
     for (int t = 0; t < nth; ++t) {
@@ -4592,7 +4748,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
             BrepEmitter em(K, nullptr, deflection, angular_deg);
             std::vector<long> local_proxies;
             std::vector<IfcPath> local_paths;
-            if (long n = emit_solid_ifc(em, sb, root, roots[i], (uint64_t) i, local_proxies, &local_paths))
+            if (long n = emit_solid_ifc(em, sb, root, roots[i], (uint64_t) i, local_proxies, &local_paths, L.bodies))
                 L.stats.drop_reasons[IFC_PLACEMENT_REFUSED] += n;
             long n = em.current_id() - K; // local ids K+1..K+n
             if (!local_proxies.empty()) {
@@ -4603,7 +4759,6 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
                     L.proxies.push_back(p + offset);
                 for (auto &pth : local_paths)
                     L.proxy_paths.push_back(std::move(pth));
-                ++L.solids_out;
             }
             const EmitStats &s = em.stats();
             L.stats.add(s);
@@ -4647,10 +4802,10 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
         all_proxies.insert(all_proxies.end(), L.proxies.begin(), L.proxies.end());
         for (auto &pth : L.proxy_paths)
             all_paths.push_back(std::move(pth));
-        fs.solids_out += L.solids_out;
+        fs.add_bodies(L.bodies);
         fs.geom.add(L.stats);
     }
-    fs.solids_in = solids_in.load();
+    fs.solids_in = solids_in.load() - fs.surfaces_only;
     // Nested IfcElementAssembly tree over all proxies (ids from the shared atomic counter).
     std::string tree;
     emit_spatial_tree(tree, [&]() { return id_counter.fetch_add(1); }, all_proxies, all_paths);
@@ -4670,12 +4825,11 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
 // serialise multi-GB output just so the parity check can count it; here the expensive per-solid
 // resolve_root is shared and nothing is serialised to disk. Bounded memory (one resolved solid +
 // a per-solid throwaway buffer per worker), parallel across roots.
-struct ParityFormat {
-    long solids_out = 0; // roots that emitted at least one solid in this format
-    long instances = 0;  // placed occurrences written (proxies / baked parts) — the parity metric
+struct ParityFormat : adacpp::ifc_emit::BodyCounts { // roots, by what they emitted in this format
+    long instances = 0; // placed occurrences written (proxies / baked parts) — the parity metric
     adacpp::ifc_emit::EmitStats geom;
     void merge(const ParityFormat &o) {
-        solids_out += o.solids_out;
+        add_bodies(o);
         instances += o.instances;
         geom.add(o.geom);
     }
@@ -4732,22 +4886,24 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
             sb.clear();
             BrepEmitter emi(17, nullptr, deflection, angular_deg);
             std::vector<long> proxies;
-            if (long n = emit_solid_ifc(emi, sb, root, roots[i], (uint64_t) i, proxies, nullptr))
+            if (long n = emit_solid_ifc(emi, sb, root, roots[i], (uint64_t) i, proxies, nullptr, LI))
                 LI.geom.drop_reasons[IFC_PLACEMENT_REFUSED] += n;
-            if (!proxies.empty())
-                ++LI.solids_out;
             LI.instances += (long) proxies.size();
             LI.geom.add(emi.stats());
 
             // ── STEP: mirror write_step_file_impl — geometry once, instances = placements, or one
             // baked part per instance ──
-            bool any = false;
+            bool any_solid = false, any_surface = false;
             StepForms forms;
+            const auto written = [&] {
+                any_solid |= forms.solid;
+                any_surface |= forms.surface;
+            };
             if (!bake_forced) {
                 sb.clear();
                 StepBrepEmitter ems(13, nullptr, deflection, angular_deg);
                 if (emit_solid_step(ems, sb, root, roots[i], nullptr, nullptr, forms)) {
-                    any = true;
+                    written();
                     LS.instances += (long) std::max<size_t>(1, root.transforms.size());
                 }
                 LS.geom.add(ems.stats());
@@ -4776,7 +4932,7 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
                     sb.clear();
                     StepBrepEmitter ems(13, tfp, deflection, angular_deg);
                     if (emit_solid_step(ems, sb, root, roots[i], nullptr, nullptr, forms)) {
-                        any = true;
+                        written();
                         ++LS.instances;
                         LS.geom.add(ems.stats());
                     } else if (!skipped) { // the reason once, however many placements the solid has
@@ -4785,8 +4941,7 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
                     }
                 }
             }
-            if (any)
-                ++LS.solids_out;
+            LS.count_body(any_solid, any_surface);
 
             r.clear_geom_cache();
             if (++local % 128 == 0)
@@ -4804,7 +4959,7 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
         ifc_out.merge(ifc_lanes[t]);
         step_out.merge(step_lanes[t]);
     }
-    solids_in_out = solids_in.load();
+    solids_in_out = solids_in.load() - step_out.surfaces_only;
     total_instances_out = total_instances.load();
 }
 
@@ -5851,10 +6006,8 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_ifc_impl(nb::iterable records
             ++fs.solids_in;
             apply_record_meta(root, rec);
             size_t before = proxies.size();
-            const long n = emit_solid_ifc(em, buf, root, sid, (uint64_t) sid, proxies, &proxy_paths);
+            const long n = emit_solid_ifc(em, buf, root, sid, (uint64_t) sid, proxies, &proxy_paths, fs);
             refused += n;
-            if (proxies.size() > before)
-                ++fs.solids_out;
             if (proxies.size() == before || n)
                 ++fs.products_skipped; // not written, or not in every place
             fs.instances_out += (long) (proxies.size() - before);
@@ -7205,7 +7358,9 @@ void cad_module(nb::module_ &m) {
         .def_ro("shape", &StepShapeData::shape)
         .def_ro("name", &StepShapeData::name)
         .def_ro("color", &StepShapeData::color)
-        .def_ro("has_color", &StepShapeData::has_color);
+        .def_ro("has_color", &StepShapeData::has_color)
+        .def_ro("made_by", &StepShapeData::made_by)
+        .def_ro("reason", &StepShapeData::reason);
 
     // Opaque handle: no readable attributes / methods. Callers obtain instances
     // via factory functions (make_box, ...) and pass them to consumers
@@ -7253,11 +7408,14 @@ void cad_module(nb::module_ &m) {
             adacpp::ngeom::NgeomRoot root = r.resolve_root(roots[index]);
             std::string out;
             adacpp::ifc_emit::BrepEmitter em(start_id);
-            em.emit_advanced_brep(out, root);
+            std::string rep_type;
+            if (!root.faces.empty())
+                em.emit_bodies(out, root, rep_type);
             return out;
         },
         "path"_a, "index"_a = 0, "start_id"_a = 100,
-        "Emit one solid's IFC4 IfcAdvancedBrep SPF lines (string) from the native NGEOM reader. "
+        "Emit one solid's IFC4 IfcAdvancedBrep SPF lines (string) from the native NGEOM reader, or an "
+        "IfcShellBasedSurfaceModel's if the file calls its shells open. "
         "Phase 1 test entry for the native STEP->IFC writer; returns '' if the solid was skipped.");
 
     // Phase 2: full single-threaded STEP->IFC file. Returns a dict with the losslessness audit
@@ -7274,6 +7432,7 @@ void cad_module(nb::module_ &m) {
             d["solids_in"] = fs.solids_in;
             d["unit_scale"] = fs.unit_scale;
             d["solids_out"] = fs.solids_out;
+            d["surfaces_out"] = fs.surfaces_out;
             d["faces_in"] = fs.geom.faces_in;
             d["faces_out"] = fs.geom.faces_out;
             d["faces_dropped"] = fs.geom.faces_dropped;
@@ -7290,7 +7449,10 @@ void cad_module(nb::module_ &m) {
         "max_solids"_a = 0, "num_threads"_a = 0,
         "Native STEP->IFC: write a full IFC file (header + spatial block + "
         "one IfcAdvancedBrep+proxy per solid). Returns the losslessness audit dict (solids_in/out, "
-        "faces_in/out/dropped, drop_reasons). schema: 'IFC4X3_ADD2' | 'IFC4'.");
+        "surfaces_out, faces_in/out/dropped, drop_reasons). schema: 'IFC4X3_ADD2' | 'IFC4'.\n\n"
+        "The OPEN_SHELLs of a surface model are written as IfcOpenShells in an IfcShellBasedSurfaceModel, and "
+        "surfaces_out counts the bodies that have any. One without a closed shell is no solid and counts in neither "
+        "solids_in nor solids_out.");
 
     m.def(
         "blobs_to_ifc",
@@ -7351,7 +7513,8 @@ void cad_module(nb::module_ &m) {
         "counts what is missing from the file; shell_notes, face sets that are written but whose shells do not "
         "close, as {'shell:open' | 'shell:edge-of-more-than-two-faces' | 'shell:faces-turned-against-each-other': "
         "count}, and as 'shell:nesting-unknown' solids of which a shell may be a cavity, but its faces don't tell, so "
-        "that it is written as a solid of its own. Both are empty for a clean run.\n\n"
+        "that it is written as a solid of its own. Both are empty for a clean run. A record doesn't say whether its "
+        "faces are a closed shell: they are written as a solid, and one that doesn't close is in shell_notes.\n\n"
         "An extrusion is written as its faces, a closed B-rep: planes, cylinders for arcs, surfaces of linear "
         "extrusion "
         "for ellipses, splines and arcs that the direction isn't square to. native_solids=True writes the definition "
@@ -7551,6 +7714,7 @@ void cad_module(nb::module_ &m) {
             nb::dict d;
             d["solids_in"] = fs.solids_in;
             d["solids_out"] = fs.solids_out;
+            d["surfaces_out"] = fs.surfaces_out;
             d["instances_out"] = fs.instances_out;
             d["unit_scale"] = fs.unit_scale;
             d["faces_in"] = fs.geom.faces_in;
@@ -7586,6 +7750,9 @@ void cad_module(nb::module_ &m) {
         "not_exact are as in stream_ngeom_to_step.\n\n"
         "Returns the losslessness audit dict (instances_out = placed occurrences). shell_notes is as in "
         "stream_ngeom_to_step.\n"
+        "The OPEN_SHELLs of a surface model stay that, in a SHELL_BASED_SURFACE_MODEL, and surfaces_out counts the "
+        "bodies that have any. One without a closed shell is no solid and counts in neither solids_in nor solids_out. "
+        "A shell that the file calls closed is written as a solid, also if it doesn't close: see shell_notes.\n"
         "drop_reasons counts solids and parts of solids. Each solid that is left out has one reason there, whatever "
         "its "
         "type, and counts in solids_in: 'not-read:<type>' for a type that isn't read, also one that this library "
@@ -7628,6 +7795,7 @@ void cad_module(nb::module_ &m) {
             auto fmt_dict = [](const ParityFormat &f) {
                 nb::dict d;
                 d["solids_out"] = f.solids_out;
+                d["surfaces_out"] = f.surfaces_out;
                 d["instances"] = f.instances;
                 d["faces_in"] = f.geom.faces_in;
                 d["faces_out"] = f.geom.faces_out;
@@ -7651,7 +7819,8 @@ void cad_module(nb::module_ &m) {
         "in_path"_a, "deflection"_a = 2.0, "angular_deg"_a = 20.0, "max_solids"_a = 0, "num_threads"_a = 0,
         "Cross-format STEP parity in a single native parse: resolve every root once and run both the "
         "STEP->IFC and STEP->STEP emitters over it, returning {solids_in, unit_scale, ifc:{...}, step:{...}} "
-        "where each format dict is {solids_out, instances, faces_in, faces_out, faces_dropped, drop_reasons}, "
+        "where each format dict is {solids_out, surfaces_out, instances, faces_in, faces_out, faces_dropped, "
+        "drop_reasons}, "
         "and shell_notes for step (see stream_ngeom_to_step). "
         "No output file is written — the fan-out of stream_step_to_ifc + stream_step_to_step for the parity "
         "check, so the expensive per-solid resolve is shared and nothing is serialised to disk.");
@@ -7666,6 +7835,7 @@ void cad_module(nb::module_ &m) {
             nb::dict d;
             d["solids_in"] = fs.solids_in;
             d["solids_out"] = fs.solids_out;
+            d["surfaces_out"] = fs.surfaces_out;
             d["products_total"] = fs.products_total;
             d["products_skipped"] = fs.products_skipped;
             d["unit_scale"] = fs.unit_scale;
@@ -7698,7 +7868,12 @@ void cad_module(nb::module_ &m) {
         "'extrusion:radius-too-large' is one with a radius, and 'extrusion:slope-too-steep' one with a slope, that the "
         "other sizes of its profile leave no room for, written with one that fits. not_kept "
         "counts what isn't geometry and is missing, by type, e.g. "
-        "{'IFCSTYLEDITEM': 1} for a second colour in one product.");
+        "{'IFCSTYLEDITEM': 1} for a second colour in one product.\n\n"
+        "An IfcOpenShell is written as an OPEN_SHELL in a SHELL_BASED_SURFACE_MODEL. So are faces that the file calls "
+        "neither open nor closed, where they don't close: those of an IfcFaceBasedSurfaceModel, and of a tessellated "
+        "face set unless Closed is .T.; where they close, they are a solid. surfaces_out counts the products with "
+        "such a surface. One without a solid counts in neither solids_in nor solids_out. A shell that the file calls "
+        "closed is written as a solid, also if it doesn't close: see shell_notes.");
 
     m.def("stream_step_to_meshes", &stream_step_to_meshes_impl, "path"_a, "pipeline"_a = "libtess2",
           "deflection"_a = 0.0, "angular_deg"_a = 20.0,
@@ -7868,6 +8043,10 @@ void cad_module(nb::module_ &m) {
           "exposed here too so the two builds can be held to the same bytes and so a server can "
           "hand a client a scan it has already done.");
 
+    m.def("_step_shape_list", &step_shape_list_impl, "data"_a,
+          "Test hook: the entries read_step_shapes gives, as the native STEP reader lists them.");
+    m.def("_step_shapes_native", &step_shapes_native_impl, "data"_a,
+          "Test hook: why the native reader leaves a file to OCCT's, and its shapes, without asking that one.");
     m.def("_step_index_parity", &step_index_parity_impl, "path"_a,
           "Debug: build the STEP offset index via mmap scan and via the wasm-safe pread scan, returning "
           "a dict of per-field equality (ids/offs/roots/units/styled/absr/srr/cdsr/sdr).");
@@ -7966,7 +8145,7 @@ void cad_module(nb::module_ &m) {
           "produced by `int(pyocc_shape.this)`) into a ShapeHandle.");
 
     m.def("read_step_bytes", &read_step_bytes_impl, "data"_a,
-          "Parse a STEP file from a bytes buffer into a ShapeHandle.");
+          "Parse a STEP file from a bytes buffer into a ShapeHandle, in millimetres whatever the file's length unit.");
 
     m.def("read_step_shapes", &read_step_shapes_impl, "data"_a, "unit"_a = "M", "matrix"_a = nb::none(),
           "each_solid_once"_a = false,
@@ -7982,6 +8161,12 @@ void cad_module(nb::module_ &m) {
           "solids, each with its own colour, else the part's, and its own name, else the part's; loose "
           "shells, faces and wires beside them follow as one compound with the part's name and colour. "
           "Any other part is one entry. Colours of single faces, edges and shells are left out then. "
+          "With the environment variable ADACPP_STEP_SHAPES=native the shapes are made from this library's own STEP "
+          "reader, which is faster and needs less memory, if it can make all of them: one part that it refuses "
+          "leaves the whole file to OCCT's reader. It takes solids with faces on planes, cylinders, cones and tori "
+          "between lines, circles and ellipses. `made_by` of each shape says which reader made it, 'native' or "
+          "'occt', and `reason` why it wasn't the native one: the first thing in the file that it refused, with "
+          "the number of the record where there is one, or that it wasn't asked for. "
           "Backs adapy's StepStore under the adacpp doc backend.");
 
     m.def("write_glb_bytes", &write_glb_bytes_impl, "shape"_a, "linear_deflection"_a = 0.1,

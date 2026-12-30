@@ -252,6 +252,11 @@ public:
                 out[type_names[t]] = n[t];
         return out;
     }
+    // Where in the file the record is; past every other if it isn't there.
+    size_t offset_of(long id) const {
+        const auto lo = std::lower_bound(ids.begin(), ids.end(), id);
+        return lo == ids.end() || *lo != id ? static_cast<size_t>(-1) : offs[(size_t) (lo - ids.begin())];
+    }
     std::string_view type_name(long id) const {
         auto lo = std::lower_bound(ids.begin(), ids.end(), id);
         if (lo == ids.end() || *lo != id || types.empty())
@@ -887,6 +892,9 @@ private:
 };
 
 class Resolver {
+    friend class ShapeLister;  // step_shape_list.h
+    friend class SolidRecords; // step_shape_solids.h
+
 public:
     // Full-parse mode (tests / small files): the caller pre-parsed every instance into `by_id`.
     explicit Resolver(const std::unordered_map<long, const Instance *> &by_id) : m_(&by_id) {}
@@ -1128,6 +1136,7 @@ public:
             in = nullptr;
         } else {
             std::vector<long> shell_ids;
+            const bool solid = in->type == "MANIFOLD_SOLID_BREP" || in->type == "BREP_WITH_VOIDS";
             if (in->type == "MANIFOLD_SOLID_BREP") {
                 if (in->args[1].is_ref())
                     shell_ids.push_back(in->args[1].i); // arg1 = the CLOSED_SHELL
@@ -1143,9 +1152,19 @@ public:
                     if (sh.is_ref())
                         shell_ids.push_back(sh.i);
             }
+            const bool may_be_open = in->type == "SHELL_BASED_SURFACE_MODEL";
             in = nullptr; // shell_into below may clear parse_cache_ and invalidate `in`
-            for (long shid : shell_ids)
+            root.shells.reserve(shell_ids.size());
+            for (long shid : shell_ids) {
+                using Kind = ng::ShellN::Kind;
+                const Kind kind = !solid ? Kind::Sheet : root.shells.empty() ? Kind::Outer : Kind::Cavity;
+                const Instance *sh = may_be_open ? inst(shid) : nullptr;
+                const bool open = sh && (sh->type == "OPEN_SHELL" || sh->type == "ORIENTED_OPEN_SHELL");
+                const size_t first = root.faces.size();
                 shell_into(shid, root.faces);
+                using Called = ng::ShellN::Called;
+                root.shells.push_back({kind, first, root.faces.size() - first, open ? Called::Open : Called::Closed});
+            }
         } // end B-rep branch
         root.unread = std::move(unread_);
         unread_.clear();
@@ -1195,7 +1214,7 @@ public:
             const Instance *sh = inst(shell_id);
             if (!sh)
                 return;
-            if (sh->type == "ORIENTED_CLOSED_SHELL") {
+            if (is_oriented_shell(sh->type)) {
                 if (sh->args.size() > 2 && sh->args[2].is_ref())
                     count_shell(sh->args[2].i);
             } else if (sh->args.size() > 1 && sh->args[1].kind == Kind::List) {
@@ -1263,7 +1282,7 @@ public:
             const Instance *sh = inst(shell_id);
             if (!sh)
                 return;
-            if (sh->type == "ORIENTED_CLOSED_SHELL") {
+            if (is_oriented_shell(sh->type)) {
                 if (sh->args.size() > 2 && sh->args[2].is_ref())
                     sample_shell(sh->args[2].i);
                 return;
@@ -1299,6 +1318,90 @@ public:
         if (sampled == 0)
             return faces;
         return faces * weight / sampled; // extrapolate the sampled average weight to all faces
+    }
+
+    // Where a root is placed, as the file's numbers give it: what NgeomRoot::transforms holds rounded to 32 bits, for
+    // those that need its axes at right angles to more than 7 digits. Empty: once, where it is. Valid until the
+    // metadata is built again.
+    const std::vector<Mat4> &placements_of(long sid) const {
+        static const std::vector<Mat4> none;
+        const auto it = xform_map_.find(sid);
+        return it == xform_map_.end() ? none : it->second;
+    }
+
+    // Whether it is a CARTESIAN_POINT or DIRECTION, as `kind` says, with its three coordinates: this reader takes 0 for
+    // one that is missing.
+    bool in_space(const Value &ref, std::string_view kind) {
+        const Instance *in = ref.is_ref() ? inst(ref.i) : nullptr;
+        return in && in->type == kind && in->args.size() == 2 && in->args[1].items.size() == 3 &&
+               std::all_of(in->args[1].items.begin(), in->args[1].items.end(),
+                           [](const Value &v) { return v.kind == Kind::Real || v.kind == Kind::Int; }) &&
+               (in->type != "DIRECTION" || vec3_of(in->args[1]).norm() > 0);
+    }
+    // The same for an AXIS2_PLACEMENT_3D. With one of its two directions alone readers choose the other as they like.
+    bool placed_in_space(const Value &ref) {
+        const Instance *in = ref.is_ref() ? inst(ref.i) : nullptr;
+        if (!in || in->type != "AXIS2_PLACEMENT_3D" || in->args.size() != 4)
+            return false;
+        const std::vector<Value> args = in->args; // the record may leave the cache
+        return in_space(args[1], "CARTESIAN_POINT") &&
+               ((args[2].kind == Kind::Null && args[3].kind == Kind::Null) ||
+                (in_space(args[2], "DIRECTION") && in_space(args[3], "DIRECTION")));
+    }
+
+    // The kind of the surface that the file gives a face; empty for a complex record or none.
+    std::string_view surface_type_of_face(long face) {
+        const Instance *in = inst(face);
+        in = in && in->args.size() > 2 && in->args[2].is_ref() ? inst(in->args[2].i) : nullptr;
+        return in && !in->complex ? in->type : std::string_view(); // valid until clear_geom_cache
+    }
+    bool surface_is_placed(long face) {
+        const Instance *in = inst(face);
+        in = in && in->args.size() > 2 && in->args[2].is_ref() ? inst(in->args[2].i) : nullptr;
+        if (!in || in->args.size() < 2)
+            return false;
+        const Value at = in->args[1]; // the record may leave the cache
+        return placed_in_space(at);
+    }
+
+    // Whether an EDGE_CURVE runs between two points of the file, on a line or a conic with a whole placement.
+    bool has_its_points(long edge) {
+        for (const size_t end : {1, 2}) {
+            const Instance *in = inst(edge);
+            if (!in || in->type != "EDGE_CURVE" || in->args.size() < 5 || !in->args[end].is_ref())
+                return false;
+            in = inst(in->args[end].i);
+            if (!in || in->type != "VERTEX_POINT" || in->args.size() != 2 || !in->args[1].is_ref())
+                return false;
+            if (!in_space(Value(in->args[1]), "CARTESIAN_POINT"))
+                return false;
+        }
+        const Instance *in = inst(edge);
+        in = in && in->args[3].is_ref() ? curve_in_space(in->args[3].i) : nullptr;
+        if (!in || in->complex || in->args.size() < 2)
+            return false;
+        const bool line = in->type == "LINE";
+        const Value at = in->args[1];
+        return line ? in_space(at, "CARTESIAN_POINT") : placed_in_space(at);
+    }
+
+    // The line under an EDGE_CURVE, which its edge in memory has no curve for; null if it is on another curve, among
+    // them those that this reader knows nothing of and leaves out as well.
+    std::shared_ptr<const ng::LineCurve> line_of_edge(long edge) {
+        const Instance *in = inst(edge);
+        if (!in || in->type != "EDGE_CURVE" || in->args.size() < 4 || !in->args[3].is_ref())
+            return nullptr;
+        in = curve_in_space(in->args[3].i);
+        if (!in || in->complex || in->type != "LINE" || in->args.size() < 3 || !in->args[1].is_ref() ||
+            !in->args[2].is_ref())
+            return nullptr;
+        const long at = in->args[1].i, vector = in->args[2].i;
+        const ng::Vec3 from = point(at);
+        in = inst(vector);
+        if (!in || in->type != "VECTOR" || in->args.size() < 2 || !in_space(Value(in->args[1]), "DIRECTION"))
+            return nullptr;
+        in = inst(vector);
+        return std::make_shared<ng::LineCurve>(from, point(in->args[1].i));
     }
 
     double unit_scale() const {
@@ -2116,8 +2219,10 @@ private:
         auto bn = std::make_shared<ng::BooleanN>();
         std::string_view op = (in->args[1].kind == Kind::Enum) ? in->args[1].s : std::string_view("DIFFERENCE");
         bn->op = (op == "UNION") ? 1 : (op == "INTERSECTION") ? 2 : 0;
-        bn->a = build_solid_item(in->args[2].is_ref() ? in->args[2].i : 0);
-        bn->b = build_solid_item(in->args[3].is_ref() ? in->args[3].i : 0);
+        const long first = in->args[2].is_ref() ? in->args[2].i : 0, second = in->args[3].is_ref() ? in->args[3].i : 0;
+        in = nullptr; // and `op` with it: shell_into may clear parse_cache_ while it reads an operand
+        bn->a = build_solid_item(first);
+        bn->b = build_solid_item(second);
         auto ok = [](const ng::SolidItemN &it) {
             return it.extrusion || it.revolve || it.sweep || it.sphere || it.boolean || !it.faces.empty();
         };
@@ -2607,14 +2712,18 @@ private:
         out.push_back(std::move(f));
     }
 
+    static bool is_oriented_shell(std::string_view type) {
+        return type == "ORIENTED_CLOSED_SHELL" || type == "ORIENTED_OPEN_SHELL";
+    }
     // CLOSED_SHELL / OPEN_SHELL('',(#face,...)) -> append its faces, turned if `turned`.
     // ORIENTED_CLOSED_SHELL('',*,#base_shell,orient) (BREP_WITH_VOIDS void shells) -> its base shell, whose
     // faces .F. turns: a cavity's shell may look out of the cavity by itself, into the material.
+    // ORIENTED_OPEN_SHELL is the same of an open one.
     void shell_into(long id, std::vector<std::shared_ptr<ng::FaceSurfaceN>> &out, bool turned = false) {
         const Instance *in = inst(id);
         if (!in)
             return;
-        if (in->type == "ORIENTED_CLOSED_SHELL") {
+        if (is_oriented_shell(in->type)) {
             if (in->args.size() > 2 && in->args[2].is_ref())
                 shell_into(in->args[2].i, out, turned != (in->args.size() > 3 && !enum_true(in->args[3])));
             return;

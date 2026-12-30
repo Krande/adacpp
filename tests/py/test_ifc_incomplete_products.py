@@ -242,7 +242,9 @@ def test_a_complete_product_is_not_counted(items, part_area, threads, tmp_path, 
     assert area(tris) == pytest.approx(BOX_AREA + part_area, rel=1e-5)
     assert dropped_line(err) == []
     stats, _, err = to_step(ifc, tmp_path, capfd)
-    assert stats["products_skipped"] == 0 and stats["solids_out"] == 2 and dropped_line(err) == []
+    assert stats["products_skipped"] == 0 and dropped_line(err) == []
+    surfaces = int(items == [60])  # an open shell is a surface, not a solid
+    assert (stats["solids_out"], stats["surfaces_out"]) == (2 - surfaces, surfaces)
     stream = cad.IfcNgeomStream(ifc)
     assert len(list(stream)) == 2 and stream.products_skipped == 0
 

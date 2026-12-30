@@ -527,6 +527,25 @@ struct SweepN {
 struct BooleanN; // fwd (recursive)
 struct SphereN;
 
+// One shell of a body: the faces [first, first + count) of its faces.
+struct ShellN {
+    // What the body is that the shell belongs to.
+    enum class Kind {
+        Outer,  // what bounds a solid from the outside
+        Cavity, // what bounds a hollow in that solid, its faces turned into the hollow
+        Sheet,  // of a surface model: no solid, even if it is closed
+    };
+    // What the source calls the shell itself, whether or not its faces do close.
+    enum class Called {
+        Closed,
+        Open,
+        Neither, // it doesn't say: the edges of the faces tell whether they close
+    };
+    Kind kind = Kind::Outer;
+    size_t first = 0, count = 0;
+    Called called = Called::Closed;
+};
+
 // One operand of a boolean (or a root): any of the supported solids.
 struct SolidItemN {
     std::shared_ptr<ExtrusionN> extrusion;
@@ -535,6 +554,7 @@ struct SolidItemN {
     std::shared_ptr<BooleanN> boolean;
     std::shared_ptr<SphereN> sphere;
     std::vector<std::shared_ptr<FaceSurfaceN>> faces; // shell operand
+    std::vector<ShellN> shells;                       // as in NgeomRoot; an operand is a solid whatever they say
 };
 
 // A CSG boolean: op(a, b). op 0=difference (cut), 1=union (fuse), 2=intersection (common).
@@ -560,13 +580,16 @@ struct TriMeshN {
 struct NgeomRoot {
     std::string id;
     std::vector<std::shared_ptr<FaceSurfaceN>> faces; // flattened (a CFS expands to its faces)
-    std::shared_ptr<ExtrusionN> extrusion;            // set if this root is an extruded solid
-    std::shared_ptr<RevolveN> revolve;                // set if this root is a revolved solid
-    std::shared_ptr<SweepN> sweep;                    // set if this root is a fixed-ref swept solid
-    std::shared_ptr<BooleanN> boolean;                // set if this root is a boolean result
-    std::shared_ptr<SphereN> sphere;                  // set if this root is a sphere primitive
-    std::vector<std::vector<Vec3>> polylines;         // set if this root is a curve-only body (GL_LINES)
-    std::shared_ptr<TriMeshN> trimesh;                // set if this root is a pre-triangulated body
+    // Which of the faces form a shell together, in the order of the faces. Set by the STEP and IFC readers, and in no
+    // record. Of a face that is in none it isn't known, and the writers take it for one of a closed shell.
+    std::vector<ShellN> shells;
+    std::shared_ptr<ExtrusionN> extrusion;    // set if this root is an extruded solid
+    std::shared_ptr<RevolveN> revolve;        // set if this root is a revolved solid
+    std::shared_ptr<SweepN> sweep;            // set if this root is a fixed-ref swept solid
+    std::shared_ptr<BooleanN> boolean;        // set if this root is a boolean result
+    std::shared_ptr<SphereN> sphere;          // set if this root is a sphere primitive
+    std::vector<std::vector<Vec3>> polylines; // set if this root is a curve-only body (GL_LINES)
+    std::shared_ptr<TriMeshN> trimesh;        // set if this root is a pre-triangulated body
     // The product's representation WAS recognized but resolved to no drawable geometry because it is
     // degenerate (e.g. a zero-length DISCONTINUOUS IfcCurveSegment — a topological end-marker the
     // reference kernel also refuses). Distinguishes "intentionally empty" from "unsupported": the
