@@ -184,9 +184,8 @@ inline std::shared_ptr<ngeom::SweepN> revolve_as_sweep(const ngeom::RevolveN &rv
     return sw;
 }
 
-// `it` under `m`, in `out`; the solids of `it` stay as they are. False for a body made of faces and for a matrix that
-// flattens.
-inline bool transform(const ngeom::SolidItemN &it, const Mat4 &m, ngeom::SolidItemN &out) {
+// A solid that is no boolean, see transform.
+inline bool transform_one(const ngeom::SolidItemN &it, const Mat4 &m, ngeom::SolidItemN &out) {
     const ifc_transform::Split s = ifc_transform::split(m);
     if (s.fit == ifc_transform::Fit::Degenerate)
         return false;
@@ -259,15 +258,33 @@ inline bool transform(const ngeom::SolidItemN &it, const Mat4 &m, ngeom::SolidIt
         out.sweep = std::move(r);
         return true;
     }
-    if (it.boolean) {
-        auto r = std::make_shared<ngeom::BooleanN>();
-        r->op = it.boolean->op;
-        if (!transform(it.boolean->a, m, r->a) || !transform(it.boolean->b, m, r->b))
-            return false;
-        out.boolean = std::move(r);
-        return true;
-    }
     return false;
+}
+
+// `it` under `m`, in `out`; the solids of `it` stay as they are. False for a body made of faces and for a matrix that
+// flattens.
+inline bool transform(const ngeom::SolidItemN &it, const Mat4 &m, ngeom::SolidItemN &out) {
+    if (!it.boolean)
+        return transform_one(it, m, out);
+    bool whole = true;
+    out = ngeom::fold_boolean(
+        *it.boolean,
+        [&](const ngeom::SolidItemN &part) {
+            ngeom::SolidItemN placed;
+            whole = whole && transform_one(part, m, placed);
+            return placed;
+        },
+        [](const ngeom::BooleanN &of, ngeom::SolidItemN a, ngeom::SolidItemN b) {
+            ngeom::SolidItemN joined;
+            joined.boolean = std::make_shared<ngeom::BooleanN>();
+            joined.boolean->op = of.op;
+            joined.boolean->a = std::move(a);
+            joined.boolean->b = std::move(b);
+            return joined;
+        });
+    if (!whole)
+        out = {};
+    return whole;
 }
 
 } // namespace adacpp::solid_transform

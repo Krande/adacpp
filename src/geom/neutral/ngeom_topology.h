@@ -6,6 +6,7 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -541,7 +542,58 @@ struct SolidItemN {
 struct BooleanN {
     int op = 0;
     SolidItemN a, b;
+
+    BooleanN() = default;
+    BooleanN(const BooleanN &) = default;
+    BooleanN &operator=(const BooleanN &) = default;
+    // Frees the operands one after another: by themselves they would take stack for each level.
+    ~BooleanN() {
+        std::vector<std::shared_ptr<BooleanN>> open;
+        const auto take = [&](BooleanN &of) {
+            for (std::shared_ptr<BooleanN> *part : {&of.a.boolean, &of.b.boolean})
+                if (*part)
+                    open.push_back(std::move(*part));
+        };
+        take(*this);
+        while (!open.empty()) {
+            const std::shared_ptr<BooleanN> part = std::move(open.back());
+            open.pop_back();
+            if (part.use_count() == 1)
+                take(*part);
+        }
+    }
 };
+
+// Works a tree of booleans out from its ends: leaf(item) for each operand that is no boolean, and join(boolean, a, b)
+// with what its two operands gave, in the order in which a function that calls itself would do it. A plate with a
+// thousand openings is a thousand levels deep, and a call for each is more than the stack of some threads holds.
+template <class Leaf, class Join> auto fold_boolean(const BooleanN &root, Leaf leaf, Join join) {
+    using Result = std::decay_t<decltype(leaf(root.a))>;
+    struct Open {
+        const BooleanN *boolean = nullptr;
+        bool has_first = false;
+        Result first{};
+    };
+    std::vector<Open> open;
+    open.push_back({&root});
+    const SolidItemN *item = &root.a;
+    for (;;) {
+        while (item->boolean) {
+            open.push_back({item->boolean.get()});
+            item = &open.back().boolean->a;
+        }
+        Result result = leaf(*item);
+        while (open.back().has_first) {
+            result = join(*open.back().boolean, std::move(open.back().first), std::move(result));
+            open.pop_back();
+            if (open.empty())
+                return result;
+        }
+        open.back().first = std::move(result);
+        open.back().has_first = true;
+        item = &open.back().boolean->b;
+    }
+}
 
 // A sphere primitive (centre = frame.o, radius). Taxonomy has no sphere solid, so it's
 // meshed analytically (libtess2) / via BRepPrimAPI_MakeSphere (occ/cgal).

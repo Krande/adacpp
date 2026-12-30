@@ -485,7 +485,11 @@ static void test_nesting() {
         }
         return e.finish({{4, "r"}});
     };
-    for (int t : {tag::BOOLEAN_RESULT, tag::TRIMMED_CURVE, tag::COMPOSITE_CURVE}) {
+    { // booleans take no stack
+        auto buf = chain(tag::BOOLEAN_RESULT, 100000, false);
+        CHECK(decode(buf.data(), buf.size()).roots.size() == 1, "booleans nested 100000 deep");
+    }
+    for (int t : {tag::TRIMMED_CURVE, tag::COMPOSITE_CURVE}) {
         auto buf = chain(t, MAX_NESTING, false);
         CHECK(decode(buf.data(), buf.size()).roots.size() == 1, "nested as deep as the limit");
         refused(chain(t, MAX_NESTING + 1, false), "nested " + std::to_string(MAX_NESTING + 1) +

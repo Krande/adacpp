@@ -554,12 +554,15 @@ private:
         return emit(out, "IfcFacetedBrep(" + ref(shell) + ")");
     }
     long emit_boolean(std::string &out, const BooleanN &b) {
-        const long a = brep_emit::emit_operand(*this, out, b.a), bb = brep_emit::emit_operand(*this, out, b.b);
-        if (!a || !bb)
-            return 0;
-        const char *op = b.op == 1 ? ".UNION." : (b.op == 2 ? ".INTERSECTION." : ".DIFFERENCE.");
-        return emit(out,
-                    std::string("IfcBooleanResult(") + op + ",#" + std::to_string(a) + ",#" + std::to_string(bb) + ")");
+        return ngeom::fold_boolean(
+            b, [&](const ngeom::SolidItemN &it) { return brep_emit::emit_operand(*this, out, it); },
+            [&](const BooleanN &of, long first, long second) -> long {
+                if (!first || !second)
+                    return 0;
+                const char *op = of.op == 1 ? ".UNION." : (of.op == 2 ? ".INTERSECTION." : ".DIFFERENCE.");
+                return emit(out, std::string("IfcBooleanResult(") + op + ",#" + std::to_string(first) + ",#" +
+                                     std::to_string(second) + ")");
+            });
     }
 
     long emit(std::string &out, const std::string &body) {

@@ -3354,20 +3354,8 @@ void tessellate_sphere(const SphereN &sp, const TessParams &tp, Mesh &mesh) {
         }
 }
 
-// Tessellate one boolean operand into its own world-space mesh (recursive for nested booleans).
-TessMesh tessellate_solid_item(const SolidItemN &it, const TessParams &tp);
-
-TessMesh tessellate_boolean_item(const BooleanN &bn, const TessParams &tp) {
-    TessMesh a = tessellate_solid_item(bn.a, tp);
-    TessMesh b = tessellate_solid_item(bn.b, tp);
-    TessMesh out;
-    mesh_boolean(bn.op, a, b, out); // Manifold (native) / no-op stub (wasm)
-    return out;
-}
-
+// Tessellate one boolean operand that is no boolean itself into its own world-space mesh.
 TessMesh tessellate_solid_item(const SolidItemN &it, const TessParams &tp) {
-    if (it.boolean)
-        return tessellate_boolean_item(*it.boolean, tp);
     TessMesh m;
     if (it.extrusion) {
         Mesh mesh(m);
@@ -3389,6 +3377,16 @@ TessMesh tessellate_solid_item(const SolidItemN &it, const TessParams &tp) {
     return m;
 }
 
+TessMesh tessellate_boolean_item(const BooleanN &bn, const TessParams &tp) {
+    return fold_boolean(
+        bn, [&](const SolidItemN &it) { return tessellate_solid_item(it, tp); },
+        [](const BooleanN &of, const TessMesh &a, const TessMesh &b) {
+            TessMesh out;
+            mesh_boolean(of.op, a, b, out); // Manifold (native) / no-op stub (wasm)
+            return out;
+        });
+}
+
 // Concatenate src into dst, offsetting src's indices by dst's current vertex count.
 void append_mesh(TessMesh &dst, const TessMesh &src) {
     uint32_t base = (uint32_t) (dst.positions.size() / 3);
@@ -3398,9 +3396,6 @@ void append_mesh(TessMesh &dst, const TessMesh &src) {
         dst.indices.push_back(base + i);
 }
 } // namespace
-
-// A point on (or at the placement of) a solid operand, for root_origin. False when there is none.
-static bool item_anchor(const SolidItemN &it, Vec3 &p);
 
 static bool face_anchor(const std::vector<std::shared_ptr<FaceSurfaceN>> &faces, Vec3 &p) {
     for (const auto &f : faces) {
@@ -3422,9 +3417,8 @@ static bool face_anchor(const std::vector<std::shared_ptr<FaceSurfaceN>> &faces,
     return false;
 }
 
+// A point on (or at the placement of) a solid operand that is no boolean itself. False when there is none.
 static bool item_anchor(const SolidItemN &it, Vec3 &p) {
-    if (it.boolean)
-        return item_anchor(it.boolean->a, p) || item_anchor(it.boolean->b, p);
     if (it.extrusion) {
         p = it.extrusion->frame.o;
         return true;
@@ -3441,6 +3435,22 @@ static bool item_anchor(const SolidItemN &it, Vec3 &p) {
     return face_anchor(it.faces, p);
 }
 
+// The same of the first operand that has one.
+static bool boolean_anchor(const BooleanN &bn, Vec3 &p) {
+    std::vector<const SolidItemN *> open{&bn.b, &bn.a};
+    while (!open.empty()) {
+        const SolidItemN *it = open.back();
+        open.pop_back();
+        if (it->boolean) {
+            open.push_back(&it->boolean->b);
+            open.push_back(&it->boolean->a);
+        } else if (item_anchor(*it, p)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // The local origin a root is meshed about (see tls_origin): for a boolean root, a point of its
 // first operand snapped to whole model units, so local + origin is exact in double and the move
 // back rounds once. A boolean within kLocalOriginMin units of the origin keeps the world origin --
@@ -3449,10 +3459,8 @@ static Vec3 root_origin(const NgeomRoot &root) {
     constexpr double kLocalOriginMin = 16.0;
     if (!root.boolean)
         return {0, 0, 0};
-    SolidItemN it;
-    it.boolean = root.boolean;
     Vec3 p{0, 0, 0};
-    if (!item_anchor(it, p) || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+    if (!boolean_anchor(*root.boolean, p) || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
         return {0, 0, 0};
     if (std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)}) < kLocalOriginMin)
         return {0, 0, 0};

@@ -102,8 +102,12 @@ public:
             return -1;
         open_lane(lane_dir, lane);
         long ntri = 0;
-        for (long i = std::max(0L, begin); i < end && i < (long) order_.size(); ++i)
+        adacpp::step::CircularSolids circular;
+        for (long i = std::max(0L, begin); i < end && i < (long) order_.size(); ++i) {
             ntri += step_bake_root_single(*r_, order_[(size_t) i], tp_, *lane_);
+            circular.add(order_[(size_t) i], *r_);
+        }
+        circular.report("the GLB", order_.size() + huge_.size());
         return ntri;
     }
 
@@ -121,6 +125,8 @@ public:
         r_->set_face_window((size_t) f0, (size_t) f1);
         ngeom::NgeomDoc one;
         one.roots.push_back(r_->resolve_root(huge_[(size_t) h].first));
+        if (!r_->circular_solid().empty()) // the other parts have faces: tell the worker that joins them
+            adacpp::step::binio::Out(circular_path(parts_dir, h)).str(r_->circular_solid());
         r_->clear_face_window();
         ngeom::TessParams tpu = tp_;
         tpu.weld = false; // welded once over the whole root by assemble_huge
@@ -137,6 +143,15 @@ public:
         ngeom::TessMesh tm;
         if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm))
             return -1;
+        std::string named;
+        const std::string circular = circular_path(parts_dir, h);
+        if (adacpp::step::binio::In in{circular})
+            in.str(named);
+        if (!named.empty()) {
+            std::remove(circular.c_str());
+            std::fprintf(stderr, "[STEP-DROPPED] a solid refers to itself and is NOT in the GLB: %s\n", named.c_str());
+            return 0;
+        }
         open_lane(lane_dir, lane);
         r_->set_face_window(0, 0); // colour, transforms and names only
         ngeom::NgeomRoot rr = r_->resolve_root(huge_[(size_t) h].first);
@@ -152,6 +167,9 @@ public:
 
 private:
     static constexpr uint64_t kMagic = 0x3358444950455453ull; // "STEPIDX3"
+    static std::string circular_path(const std::string &parts_dir, long h) {
+        return shard::part_path(parts_dir, h, -1);
+    }
     void open_lane(const std::string &lane_dir, int lane) {
         if (!lane_)
             lane_ = std::make_unique<adacpp::glb::GlbSpillWriter>(lane_dir, lane);

@@ -272,13 +272,15 @@ public:
     // ng::BooleanN -> BOOLEAN_RESULT('',op,#first,#second). Operands keep their analytic STEP form (the
     // CSG tree is preserved, not evaluated); a kernel-equipped consumer evaluates it.
     long emit_boolean(std::string &out, const BooleanN &bn) {
-        const long a = brep_emit::emit_operand(*this, out, bn.a);
-        const long b = brep_emit::emit_operand(*this, out, bn.b);
-        if (!a || !b)
-            return 0;
-        const char *op = bn.op == 1 ? "UNION" : bn.op == 2 ? "INTERSECTION" : "DIFFERENCE";
-        return emit(out, "BOOLEAN_RESULT('',." + std::string(op) + ".,#" + std::to_string(a) + ",#" +
-                             std::to_string(b) + ")");
+        return ngeom::fold_boolean(
+            bn, [&](const ngeom::SolidItemN &it) { return brep_emit::emit_operand(*this, out, it); },
+            [&](const BooleanN &of, long a, long b) -> long {
+                if (!a || !b)
+                    return 0;
+                const char *op = of.op == 1 ? "UNION" : of.op == 2 ? "INTERSECTION" : "DIFFERENCE";
+                return emit(out, "BOOLEAN_RESULT('',." + std::string(op) + ".,#" + std::to_string(a) + ",#" +
+                                     std::to_string(b) + ")");
+            });
     }
 
     // True if the baked transform is a rotation and a move (orthonormal axes, right-handed), which is all an
