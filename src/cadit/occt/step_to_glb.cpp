@@ -1,3 +1,5 @@
+#include "static_param_guard.h"
+
 #include <STEPCAFControl_Reader.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
 #include <RWGltf_CafWriter.hxx>
@@ -13,6 +15,9 @@
 
 void stp_to_glb(const std::string &stp_file, const std::string &glb_file, const double linearDeflection = 0.1,
                 const double angularDeflection = 0.5, const bool relativeDeflection = false) {
+    // linearDeflection is in millimetres, so the shapes have to be too, whatever unit the process is left at.
+    const InterfaceStaticCValGuard cascade_unit_guard("xstep.cascade.unit", "MM");
+
     // Initialize the STEPCAFControl_Reader
     STEPCAFControl_Reader reader;
     reader.SetColorMode(true);
