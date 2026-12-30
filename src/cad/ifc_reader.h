@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -21,6 +22,7 @@
 #include "../cadit/step/step_reader.h" // StreamIndex
 #include "../geom/neutral/ngeom_bspline.h"
 #include "../geom/neutral/ngeom_curves.h"
+#include "../geom/neutral/ngeom_outline.h"
 #include "../geom/neutral/ngeom_surfaces.h"
 #include "../geom/neutral/ngeom_topology.h"
 #include "solid_transform.h"
@@ -113,6 +115,14 @@ inline std::string dropped_text(const std::vector<DroppedProduct> &products, siz
             out += " (" + p.reason + ")";
     }
     return total > DroppedProduct::MAX_NAMED ? out + ", ..." : out;
+}
+// Name on stderr the `n` products that are written with another size than the one stated (IfcResolver::misfit).
+inline void report_misfits(const std::vector<DroppedProduct> &products, size_t n, long total) {
+    if (n)
+        std::fprintf(stderr,
+                     "[IFC-CHANGED] %zu of %ld products have a profile with a size that the others leave no room for, "
+                     "and one that fits instead: %s\n",
+                     n, total, dropped_text(products, n).c_str());
 }
 
 // One member of a structural model, as an IFC file states it -- NOT as geometry.
@@ -862,20 +872,31 @@ public:
             root.polylines.clear();
             if (n_dropped_++ < DroppedProduct::MAX_NAMED) // the rest are only counted
                 dropped_.push_back({pid, product_guid(pid), product_name(pid), product_type(pid), loss_.text()});
+        } else if (misfit_ && n_misfits_++ < DroppedProduct::MAX_NAMED) {
+            misfits_.push_back({pid, product_guid(pid), product_name(pid), product_type(pid), misfit_});
         }
         return root;
     }
-    // Name on stderr the products resolve_product() withheld since the last call, out of `total`.
+    // Name on stderr the products resolve_product() withheld since the last call, out of `total`, and those it changed.
     void report_dropped(const char *output, long total) {
         if (n_dropped_)
             std::fprintf(stderr, "[IFC-DROPPED] %zu of %ld products can't be read whole and are NOT in %s: %s\n",
                          n_dropped_, total, output, dropped_text(dropped_, n_dropped_).c_str());
         dropped_.clear();
         n_dropped_ = 0;
+        report_misfits(misfits_, n_misfits_, total);
+        misfits_.clear();
+        n_misfits_ = 0;
     }
     // What the last resolve_product_partial() left out (of the face window's faces, where one is set).
     const ProductLoss &loss() const {
         return loss_;
+    }
+
+    // Why the solid of the last resolved product isn't quite the one its profile states: a radius or a slope that the
+    // profile's other sizes leave no room for. Null if it is.
+    const char *misfit() const {
+        return misfit_;
     }
 
     // resolve_product, but keeping what could be read of an incomplete product, for a caller with no
@@ -883,6 +904,7 @@ public:
     NgeomRoot resolve_product_partial(long pid) {
         NgeomRoot root;
         loss_.clear();
+        misfit_ = nullptr;
         face_seen_ = 0;
         solid_src_ = 0;
         mixed_ = false;
@@ -1224,10 +1246,8 @@ public:
                     // consumer's plate has the boundary the renderer would have drawn, rather than
                     // a second interpretation of the same entities.
                     if (auto pf_face = profile_face(prof_id)) {
-                        if (!pf_face->bounds.empty() && pf_face->bounds[0].loop && pf_face->bounds[0].loop->is_poly) {
-                            for (const Vec3 &pt : pf_face->bounds[0].loop->polygon)
-                                m.outline.push_back({pt.x * us, pt.y * us});
-                        }
+                        for (const Vec3 &pt : corners_of(*pf_face))
+                            m.outline.push_back({pt.x * us, pt.y * us});
                     }
                     fill_profile(prof_id, m, us);
                     m.cuts = std::move(cuts);
@@ -1754,9 +1774,12 @@ private:
     std::set<long> face_items_;           // the items whose faces the root has: used again, only their placement is new
     bool mixed_ = false;                  // product has >1 distinct solid / mixes brep+procedural -> skip (OCC)
     ProductLoss loss_;                    // of the product being resolved
+    const char *misfit_ = nullptr;        // a size in its profile that had to be made to fit the others
     std::vector<DroppedProduct> dropped_; // the first products resolve_product() withheld (report_dropped)
-    size_t n_dropped_ = 0;                // how many there were
-    double angle_scale_ = 0.0;            // radians per model plane-angle unit (0 => not yet computed)
+    std::vector<DroppedProduct> misfits_; // ... and those of which it changed a size (misfit)
+    size_t n_misfits_ = 0;
+    size_t n_dropped_ = 0;     // how many there were
+    double angle_scale_ = 0.0; // radians per model plane-angle unit (0 => not yet computed)
     std::unordered_map<long, std::array<float, 4>> colour_map_; // rep-item id -> rgba (IfcStyledItem)
     bool colour_map_built_ = false;
     std::unordered_map<long, long> contained_of_;       // product -> containing spatial element (IfcRelContained…)
@@ -2161,156 +2184,184 @@ private:
             f.surface = std::make_shared<PlaneSurface>(Frame::from_axis_ref(o, across, Vec3{1, 0, 0}));
         }
     }
-    // An IfcProfileDef -> a planar profile FaceSurfaceN (local XY, z=0, poly loop) for an extrusion's
-    // SweptArea. Supports IfcRectangleProfileDef + IfcArbitraryClosedProfileDef (polygonal OuterCurve);
-    // returns null for parametric/curved profiles not yet covered (-> the product is skipped -> OCC).
+    // An IfcProfileDef -> its outlines in one flat FaceSurfaceN (local XY, z=0), for a swept solid's SweptArea:
+    // polygons where all sides are straight, else edges with the profile's own circles. Null, with the loss noted, for
+    // a profile that isn't read. A size that doesn't fit the others is made to, and noted in misfit_.
     std::shared_ptr<FaceSurfaceN> profile_face(long pid) {
+        using Corners = std::vector<ArcOutline::Corner>;
         const Instance *in = inst(pid);
         if (!in)
             return nullptr;
-        std::vector<Vec3> poly;
-        if (iequals(in->type, "IFCRECTANGLEPROFILEDEF")) {
-            // (ProfileType, ProfileName, Position, XDim, YDim) — centred on Position (or origin if $).
-            double hx = (in->args.size() > 3 ? in->args[3].as_double() : 0.0) / 2;
-            double hy = (in->args.size() > 4 ? in->args[4].as_double() : 0.0) / 2;
-            if (hx <= 0 || hy <= 0)
-                return nullptr;
-            poly = {{-hx, -hy, 0}, {hx, -hy, 0}, {hx, hy, 0}, {-hx, hy, 0}};
-            apply_placement2d(ref_arg(*in, 2), poly);
-        } else if (iequals(in->type, "IFCROUNDEDRECTANGLEPROFILEDEF")) {
-            // (ProfileType, Name, Position, XDim, YDim, RoundingRadius) — a rectangle whose four
-            // corners are quarter-circle arcs of RoundingRadius (matches the adapy Python reader).
-            double hx = ad(in, 3) / 2, hy = ad(in, 4) / 2, r = ad(in, 5);
-            if (hx <= 0 || hy <= 0)
-                return nullptr;
-            r = std::min(r, std::min(hx, hy));
-            if (r <= 1e-12) {
-                poly = {{-hx, -hy, 0}, {hx, -hy, 0}, {hx, hy, 0}, {-hx, hy, 0}};
-            } else {
-                auto corner = [&](double cx, double cy, double a0) { // quarter arc, centre (cx,cy), CCW
-                    int n = std::max(2, (int) std::ceil(0.25 * 64));
-                    for (int i = 0; i <= n; ++i) {
-                        double t = a0 + (PI / 2) * i / n;
-                        poly.push_back({cx + r * std::cos(t), cy + r * std::sin(t), 0});
-                    }
-                };
-                corner(hx - r, -(hy - r), -PI / 2); // bottom-right
-                corner(hx - r, hy - r, 0);          // top-right
-                corner(-(hx - r), hy - r, PI / 2);  // top-left
-                corner(-(hx - r), -(hy - r), PI);   // bottom-left
+        auto is = [&](const char *type) { return iequals(in->type, type); };
+        auto rounded = [&](const Corners &corners) {
+            bool fits = true;
+            ArcOutline o = ArcOutline::rounded(corners, fits);
+            if (!fits)
+                misfit_ = "radius-too-large";
+            return o;
+        };
+        // From here on the parameterized ones: (ProfileType, ProfileName, Position, sizes...), centred on Position.
+        auto placed = [&](ArcOutline outer, std::vector<ArcOutline> holes = {}) {
+            const Placement2d at = placement2d(ref_arg(*in, 2));
+            if (!at.flat)
+                return std::shared_ptr<FaceSurfaceN>();
+            if (at.stated) {
+                outer.place(at.c, at.s, at.o, at.mirrored);
+                for (ArcOutline &h : holes)
+                    h.place(at.c, at.s, at.o, at.mirrored);
             }
-            apply_placement2d(ref_arg(*in, 2), poly);
-        } else if (iequals(in->type, "IFCDERIVEDPROFILEDEF")) {
+            return profile_of(std::move(outer), std::move(holes));
+        };
+        auto box = [&](double hx, double hy, double r) {
+            return rounded({{{-hx, -hy, 0}, r}, {{hx, -hy, 0}, r}, {{hx, hy, 0}, r}, {{-hx, hy, 0}, r}});
+        };
+        // How much a face with this slope, an angle, rises over a length of 1. Not a number from a right angle on,
+        // where the tangent begins again: no check on what comes of it passes.
+        auto slope = [&](size_t i) {
+            const double a = ad(in, i) * plane_angle_scale();
+            return a == 0 ? 0.0 : std::abs(a) < PI / 2 ? std::tan(a) : std::numeric_limits<double>::quiet_NaN();
+        };
+        // Whether y, at an end of the inner face of a flange, leaves the flange a thickness and is on its side of the
+        // middle.
+        auto in_half = [](double y, double hy) { return y > 0 && y < hy; };
+
+        if (is("IFCRECTANGLEPROFILEDEF") || is("IFCROUNDEDRECTANGLEPROFILEDEF")) { // (.., XDim, YDim[, RoundingRadius])
+            const double hx = ad(in, 3) / 2, hy = ad(in, 4) / 2;
+            if (hx <= 0 || hy <= 0)
+                return nullptr;
+            return placed(box(hx, hy, is("IFCRECTANGLEPROFILEDEF") ? 0.0 : ad(in, 5)));
+        }
+        if (is("IFCRECTANGLEHOLLOWPROFILEDEF")) {
+            // (.., XDim, YDim, WallThickness, InnerFilletRadius, OuterFilletRadius)
+            const double hx = ad(in, 3) / 2, hy = ad(in, 4) / 2, t = ad(in, 5);
+            if (hx <= 0 || hy <= 0 || t <= 0 || t >= hx || t >= hy)
+                return nullptr;
+            return placed(box(hx, hy, ad(in, 7)), {box(hx - t, hy - t, ad(in, 6))});
+        }
+        if (is("IFCCIRCLEPROFILEDEF")) { // (.., Radius)
+            const double r = ad(in, 3);
+            return r > 0 ? placed(ArcOutline::circle({}, r)) : nullptr;
+        }
+        if (is("IFCCIRCLEHOLLOWPROFILEDEF")) { // (.., Radius, WallThickness)
+            const double r = ad(in, 3), t = ad(in, 4);
+            if (r <= 0 || t <= 0 || t >= r)
+                return nullptr;
+            return placed(ArcOutline::circle({}, r), {ArcOutline::circle({}, r - t)});
+        }
+        if (is("IFCISHAPEPROFILEDEF")) {
+            // (.., OverallWidth, OverallDepth, WebThickness, FlangeThickness, FilletRadius, FlangeEdgeRadius,
+            // FlangeSlope)
+            const double bx = ad(in, 3) / 2, hy = ad(in, 4) / 2, wx = ad(in, 5) / 2, tf = ad(in, 6);
+            if (bx <= 0 || hy <= 0 || wx <= 0 || tf <= 0)
+                return nullptr;
+            // The thickness of a tapered flange is the one at a quarter of the width, as for a T.
+            const double k = slope(9);
+            double tip = hy - tf + k * bx / 2, root = hy - tf - k * (bx / 2 - wx); // y of the flange's inner face
+            if (k != 0 && !(in_half(tip, hy) && in_half(root, hy)))
+                tip = root = too_steep(hy - tf);
+            const double r = ad(in, 7), re = ad(in, 8);
+            return placed(rounded({{{bx, -hy, 0}},
+                                   {{bx, -tip, 0}, re},
+                                   {{wx, -root, 0}, r},
+                                   {{wx, root, 0}, r},
+                                   {{bx, tip, 0}, re},
+                                   {{bx, hy, 0}},
+                                   {{-bx, hy, 0}},
+                                   {{-bx, tip, 0}, re},
+                                   {{-wx, root, 0}, r},
+                                   {{-wx, -root, 0}, r},
+                                   {{-bx, -tip, 0}, re},
+                                   {{-bx, -hy, 0}}}));
+        }
+        if (is("IFCTSHAPEPROFILEDEF")) {
+            // (.., Depth, FlangeWidth, WebThickness, FlangeThickness, FilletRadius, FlangeEdgeRadius, WebEdgeRadius,
+            // WebSlope, FlangeSlope). Flange at +y, web hanging to -y.
+            const double hy = ad(in, 3) / 2, fx = ad(in, 4) / 2, wx = ad(in, 5) / 2, tf = ad(in, 6);
+            if (hy <= 0 || fx <= 0 || wx <= 0 || tf <= 0)
+                return nullptr;
+            // Tapered, the flange has its thickness at a quarter of the width, and the web its own at half the depth:
+            // y = fy + kf (x - fx / 2) and x = wx + kw y, which meet in (rx, ry).
+            const double kf = slope(11), kw = slope(10), fy = hy - tf;
+            double tip = fy + kf * fx / 2, foot = wx - kw * hy;
+            double ry = (fy + kf * (wx - fx / 2)) / (1 - kf * kw), rx = kw != 0 ? wx + kw * ry : wx;
+            // At both its ends the flange has a thickness and is above the foot, and the web a width; the two faces
+            // meet on the outside of the web and not, when both are steep, on the other side.
+            if (!(tip < hy && tip > -hy && foot > 0 && rx > 0 && rx < fx && ry > -hy && ry < hy && kf * kw < 1)) {
+                if (kf != 0 || kw != 0)
+                    too_steep(0);
+                tip = ry = fy;
+                foot = rx = wx;
+            }
+            const double r = ad(in, 7), re = ad(in, 8), rw = ad(in, 9);
+            return placed(rounded({{{foot, -hy, 0}, rw},
+                                   {{rx, ry, 0}, r},
+                                   {{fx, tip, 0}, re},
+                                   {{fx, hy, 0}},
+                                   {{-fx, hy, 0}},
+                                   {{-fx, tip, 0}, re},
+                                   {{-rx, ry, 0}, r},
+                                   {{-foot, -hy, 0}, rw}}));
+        }
+        if (is("IFCUSHAPEPROFILEDEF")) {
+            // (.., Depth, FlangeWidth, WebThickness, FlangeThickness, FilletRadius, EdgeRadius, FlangeSlope). Open to
+            // +x.
+            const double hy = ad(in, 3) / 2, w = ad(in, 4), tw = ad(in, 5), tf = ad(in, 6);
+            if (hy <= 0 || w <= 0 || tw <= 0 || tf <= 0)
+                return nullptr;
+            const double x0 = -w / 2, x1 = w / 2, wx = -w / 2 + tw;
+            const double k = slope(9); // tapered, the flange has its thickness at half its width
+            double tip = hy - tf + k * x1, root = hy - tf + k * wx;
+            if (k != 0 && !(in_half(tip, hy) && in_half(root, hy)))
+                tip = root = too_steep(hy - tf);
+            const double r = ad(in, 7), re = ad(in, 8);
+            return placed(rounded({{{x0, -hy, 0}},
+                                   {{x1, -hy, 0}},
+                                   {{x1, -tip, 0}, re},
+                                   {{wx, -root, 0}, r},
+                                   {{wx, root, 0}, r},
+                                   {{x1, tip, 0}, re},
+                                   {{x1, hy, 0}},
+                                   {{x0, hy, 0}}}));
+        }
+        if (is("IFCDERIVEDPROFILEDEF")) {
             // (ProfileType, Name, ParentProfile, Operator=IfcCartesianTransformationOperator2D, Label)
+            const long op = ref_arg(*in, 3);
             auto base = profile_face(ref_arg(*in, 2));
             if (!base || base->bounds.empty())
                 return nullptr;
-            const long op = ref_arg(*in, 3);
             const Mat4 m = op_matrix(op);
             if (flattens(narrow(m))) {
                 lose(op, "a profile flattened by its operator");
                 return nullptr;
             }
-            for (auto &b : base->bounds)
-                if (b.loop && b.loop->is_poly)
-                    for (Vec3 &p : b.loop->polygon)
-                        p = solid_transform::point(m, p);
+            solid_transform::map_loops(*base, {m[0], m[1], 0}, {m[4], m[5], 0}, {m[12], m[13], 0});
             return base;
-        } else if (iequals(in->type, "IFCARBITRARYCLOSEDPROFILEDEF")) {
-            poly = curve_points2d(ref_arg(*in, 2)); // (ProfileType, ProfileName, OuterCurve)
-        } else if (iequals(in->type, "IFCISHAPEPROFILEDEF")) {
-            // (.., Position, OverallWidth, OverallDepth, WebThickness, FlangeThickness, FilletRadius, ...)
-            // Centred on the bounding box. Outline CCW from bottom-right; the four reentrant web/flange
-            // corners are rounded by FilletRadius (arg 7) when present, else left sharp.
-            double bx = ad(in, 3) / 2, hy = ad(in, 4) / 2, wx = ad(in, 5) / 2, tf = ad(in, 6);
-            if (bx <= 0 || hy <= 0 || wx <= 0 || tf <= 0)
-                return nullptr;
-            double fy = hy - tf;
-            double rf = std::min(ad(in, 7), std::min(bx - wx, fy)); // clamp fillet to what fits
-            if (rf > 1e-9) {
-                int nf = std::max(3, (int) std::ceil((PI / 2) / 0.30)); // ~17deg chord, like circle_poly
-                poly = {{bx, -hy, 0}, {bx, -fy, 0}};
-                append_fillet_arc(poly, {wx + rf, -fy + rf, 0}, {wx + rf, -fy, 0}, {wx, -fy + rf, 0}, nf);
-                append_fillet_arc(poly, {wx + rf, fy - rf, 0}, {wx, fy - rf, 0}, {wx + rf, fy, 0}, nf);
-                poly.push_back({bx, fy, 0});
-                poly.push_back({bx, hy, 0});
-                poly.push_back({-bx, hy, 0});
-                poly.push_back({-bx, fy, 0});
-                append_fillet_arc(poly, {-wx - rf, fy - rf, 0}, {-wx - rf, fy, 0}, {-wx, fy - rf, 0}, nf);
-                append_fillet_arc(poly, {-wx - rf, -fy + rf, 0}, {-wx, -fy + rf, 0}, {-wx - rf, -fy, 0}, nf);
-                poly.push_back({-bx, -fy, 0});
-                poly.push_back({-bx, -hy, 0});
-            } else {
-                poly = {{bx, -hy, 0}, {bx, -fy, 0}, {wx, -fy, 0}, {wx, fy, 0},   {bx, fy, 0},   {bx, hy, 0},
-                        {-bx, hy, 0}, {-bx, fy, 0}, {-wx, fy, 0}, {-wx, -fy, 0}, {-bx, -fy, 0}, {-bx, -hy, 0}};
-            }
-            apply_placement2d(ref_arg(*in, 2), poly);
-        } else if (iequals(in->type, "IFCTSHAPEPROFILEDEF")) {
-            // (.., Position, Depth, FlangeWidth, WebThickness, FlangeThickness, ...). Flange at +y (top),
-            // web hangs to -y; centred on the bounding box.
-            double hy = ad(in, 3) / 2, fx = ad(in, 4) / 2, wx = ad(in, 5) / 2, tf = ad(in, 6);
-            if (hy <= 0 || fx <= 0 || wx <= 0 || tf <= 0)
-                return nullptr;
-            double fy = hy - tf;
-            poly = {{wx, -hy, 0}, {wx, fy, 0},  {fx, fy, 0},  {fx, hy, 0},
-                    {-fx, hy, 0}, {-fx, fy, 0}, {-wx, fy, 0}, {-wx, -hy, 0}};
-            apply_placement2d(ref_arg(*in, 2), poly);
-        } else if (iequals(in->type, "IFCCIRCLEPROFILEDEF")) {
-            // (.., Position, Radius). 64-gon (vertices on the axes -> bbox == analytic 2R).
-            double rad = ad(in, 3);
-            if (rad <= 0)
-                return nullptr;
-            poly = circle_poly(rad);
-            apply_placement2d(ref_arg(*in, 2), poly);
-        } else if (iequals(in->type, "IFCUSHAPEPROFILEDEF")) {
-            // (.., Position, Depth, FlangeWidth, WebThickness, FlangeThickness, ...). Channel opening +x.
-            double hy = ad(in, 3) / 2, w = ad(in, 4), tw = ad(in, 5), tf = ad(in, 6);
-            if (hy <= 0 || w <= 0 || tw <= 0 || tf <= 0)
-                return nullptr;
-            double x0 = -w / 2, x1 = w / 2, fy = hy - tf, wx = -w / 2 + tw;
-            poly = {{x0, -hy, 0}, {x1, -hy, 0}, {x1, -fy, 0}, {wx, -fy, 0},
-                    {wx, fy, 0},  {x1, fy, 0},  {x1, hy, 0},  {x0, hy, 0}};
-            apply_placement2d(ref_arg(*in, 2), poly);
-        } else if (iequals(in->type, "IFCCIRCLEHOLLOWPROFILEDEF")) {
-            // (.., Position, Radius, WallThickness) -> outer + inner circle (void).
-            double R = ad(in, 3), tw = ad(in, 4);
-            if (R <= 0 || tw <= 0 || tw >= R)
-                return nullptr;
-            std::vector<Vec3> outer = circle_poly(R), inner = circle_poly(R - tw);
-            apply_placement2d(ref_arg(*in, 2), outer);
-            apply_placement2d(ref_arg(*in, 2), inner);
-            return make_profile(std::move(outer), {std::move(inner)});
-        } else if (iequals(in->type, "IFCRECTANGLEHOLLOWPROFILEDEF")) {
-            // (.., Position, XDim, YDim, WallThickness, ...) -> outer + inner rectangle (void).
-            double hx = ad(in, 3) / 2, hy = ad(in, 4) / 2, t = ad(in, 5);
-            if (hx <= 0 || hy <= 0 || t <= 0 || t >= hx || t >= hy)
-                return nullptr;
-            std::vector<Vec3> outer = {{-hx, -hy, 0}, {hx, -hy, 0}, {hx, hy, 0}, {-hx, hy, 0}};
-            std::vector<Vec3> inner = {
-                {-hx + t, -hy + t, 0}, {hx - t, -hy + t, 0}, {hx - t, hy - t, 0}, {-hx + t, hy - t, 0}};
-            apply_placement2d(ref_arg(*in, 2), outer);
-            apply_placement2d(ref_arg(*in, 2), inner);
-            return make_profile(std::move(outer), {std::move(inner)});
-        } else if (iequals(in->type, "IFCARBITRARYPROFILEDEFWITHVOIDS")) {
-            // (.., OuterCurve, InnerCurves[list]) -> outer polygon + void polygons.
-            std::vector<Vec3> outer = curve_points2d(ref_arg(*in, 2));
-            std::vector<std::vector<Vec3>> holes;
-            if (in->args.size() > 3 && in->args[3].is_list())
-                for (const Value &cr : in->args[3].items)
-                    if (cr.is_ref()) {
-                        const size_t told = loss_.calls;
-                        auto h = curve_points2d(cr.i);
-                        if (h.size() >= 3)
-                            holes.push_back(std::move(h));
-                        else
-                            lose_unless(told, cr.i);
-                    }
-            return make_profile(std::move(outer), std::move(holes));
-        } else {
-            lose_unreadable(pid);
-            return nullptr;
         }
-        return make_poly_profile(std::move(poly));
+        const bool voids = is("IFCARBITRARYPROFILEDEFWITHVOIDS");
+        if (voids || is("IFCARBITRARYCLOSEDPROFILEDEF")) { // (ProfileType, ProfileName, OuterCurve[, InnerCurves])
+            std::vector<long> inner;
+            if (voids && in->args.size() > 3 && in->args[3].is_list())
+                for (const Value &cr : in->args[3].items)
+                    if (cr.is_ref())
+                        inner.push_back(cr.i);
+            ArcOutline outer = closed_curve2d(ref_arg(*in, 2));
+            std::vector<ArcOutline> holes;
+            for (const long id : inner) {
+                const size_t told = loss_.calls;
+                ArcOutline h = closed_curve2d(id);
+                if (h.bounds())
+                    holes.push_back(std::move(h));
+                else
+                    lose_unless(told, id);
+            }
+            return profile_of(std::move(outer), std::move(holes));
+        }
+        lose_unreadable(pid);
+        return nullptr;
+    }
+    double too_steep(double without) {
+        misfit_ = "slope-too-steep";
+        return without;
     }
     // Wrap a 2D outer polygon + optional hole polygons (z=0) as a planar profile FaceSurfaceN. Holes are
     // reversed (opposite winding) so the cap triangulates the void and the swept side bands face right.
@@ -2356,73 +2407,38 @@ private:
         }
         return p;
     }
-    // Append a fillet arc (in z=0) sweeping the SHORT way from `from` to `to` about `center`, used to
-    // round the reentrant web/flange corners of I/T/U profiles (IfcIShapeProfileDef.FilletRadius etc.).
-    // Both endpoints are emitted; call sites lay out points so no consecutive duplicate is produced.
-    static void append_fillet_arc(std::vector<Vec3> &out, Vec3 center, Vec3 from, Vec3 to, int n) {
-        double r = std::hypot(from.x - center.x, from.y - center.y);
-        double a0 = std::atan2(from.y - center.y, from.x - center.x);
-        double a1 = std::atan2(to.y - center.y, to.x - center.x);
-        double d = a1 - a0;
-        while (d > PI)
-            d -= TWO_PI;
-        while (d < -PI)
-            d += TWO_PI;
-        for (int i = 0; i <= n; ++i) {
-            double a = a0 + d * i / n;
-            out.push_back({center.x + r * std::cos(a), center.y + r * std::sin(a), 0});
+    // On through `m` to `b` along the circle through `a` and both, or by straight sides if the three are on one line.
+    static void arc_through(ArcOutline &out, const Vec3 &a, const Vec3 &m, const Vec3 &b) {
+        const Vec3 u = m - a, v = b - a;
+        const double turn = u.cross(v).z, wide = std::max({u.norm(), v.norm(), (b - m).norm()});
+        if (!(std::abs(turn) > 1e-9 * wide * wide)) {
+            for (const Vec3 &p : {a, m, b})
+                out.line_to(p);
+            return;
         }
+        const double uu = u.dot(u), vv = v.dot(v);
+        const Vec3 to_centre = Vec3{v.y * uu - u.y * vv, u.x * vv - v.x * uu, 0} * (0.5 / turn);
+        out.arc_to(a + to_centre, to_centre.norm(), turn > 0, a, b);
     }
-    // A 3-point (start, mid, end) circular arc in the z=0 plane, discretized to a polyline (matches
-    // the adapy Python reader's IfcArcIndex -> ArcLine, which the tessellator later rings). Falls
-    // back to the chord [a, m, b] when the three points are collinear (degenerate circumcircle).
-    static std::vector<Vec3> arc_poly_2d(const Vec3 &a, const Vec3 &m, const Vec3 &b) {
-        double ax = a.x, ay = a.y, mx = m.x, my = m.y, bx = b.x, by = b.y;
-        double d = 2.0 * (ax * (my - by) + mx * (by - ay) + bx * (ay - my));
-        if (std::abs(d) < 1e-12)
-            return {a, m, b};
-        double a2 = ax * ax + ay * ay, m2 = mx * mx + my * my, b2 = bx * bx + by * by;
-        double ux = (a2 * (my - by) + m2 * (by - ay) + b2 * (ay - my)) / d;
-        double uy = (a2 * (bx - mx) + m2 * (ax - bx) + b2 * (mx - ax)) / d;
-        double r = std::hypot(ax - ux, ay - uy);
-        double ta = std::atan2(ay - uy, ax - ux);
-        double tm = std::atan2(my - uy, mx - ux);
-        double tb = std::atan2(by - uy, bx - ux);
-        auto wrap = [](double x) {
-            while (x < 0)
-                x += 2.0 * PI;
-            while (x >= 2.0 * PI)
-                x -= 2.0 * PI;
-            return x;
-        };
-        double dab = wrap(tb - ta), dam = wrap(tm - ta);
-        double sweep = (dam <= dab) ? dab : dab - 2.0 * PI; // the direction a->b passing through m
-        int n = std::max(2, (int) std::ceil(std::abs(sweep) / (2.0 * PI) * 64.0));
-        std::vector<Vec3> out;
-        out.reserve(n + 1);
-        for (int i = 0; i <= n; ++i) {
-            double t = ta + sweep * i / n;
-            out.push_back({ux + r * std::cos(t), uy + r * std::sin(t), 0});
-        }
-        return out;
+    // An outline's curve: IfcPolyline, IfcIndexedPolyCurve, IfcCompositeCurve and IfcTrimmedCurve of these, IfcLine and
+    // IfcCircle, or a whole IfcCircle.
+    ArcOutline closed_curve2d(long cid) {
+        ArcOutline o = curve2d(cid);
+        o.close();
+        return o;
     }
-    // OuterCurve (IfcPolyline of IfcCartesianPoint, or IfcIndexedPolyCurve over an IfcCartesianPointList2D)
-    // -> the profile's 2D polygon (z=0), drop the closing duplicate point.
-    std::vector<Vec3> curve_points2d(long cid) {
-        std::vector<Vec3> pts;
+    // The curve from its start to its end, in the plane of x and y.
+    ArcOutline curve2d(long cid, int depth = 0) {
+        ArcOutline out;
         const Instance *in = inst(cid);
         if (!in)
-            return pts;
-        auto push = [&](const Vec3 &p) {
-            if (pts.empty() || (pts.back() - p).norm() > 1e-9)
-                pts.push_back(p);
-        };
+            return out;
         if (iequals(in->type, "IFCPOLYLINE")) {
             if (!in->args.empty() && in->args[0].is_list())
                 for (const Value &pr : in->args[0].items)
                     if (pr.is_ref()) {
                         Vec3 p = point(pr.i);
-                        push({p.x, p.y, 0});
+                        out.line_to({p.x, p.y, 0});
                     }
         } else if (iequals(in->type, "IFCINDEXEDPOLYCURVE")) {
             const Instance *pl = inst(ref_arg(*in, 0)); // IfcCartesianPointList2D(CoordList)
@@ -2435,9 +2451,8 @@ private:
                 return (i1 >= 1 && (size_t) i1 < coords.size()) ? coords[i1] : Vec3{0, 0, 0};
             };
             // Segments (arg 1): a list of typed [Keyword, ((indices))] pairs. IfcLineIndex is a
-            // polyline through ALL its points; IfcArcIndex is a 3-point circular arc (discretized).
-            // Ignoring them (the old behaviour) collapsed every arc to the chord between listed
-            // points — sharp corners on filleted profiles. Absent Segments -> the raw coord polygon.
+            // polyline through ALL its points; IfcArcIndex is a circular arc through three.
+            // Absent Segments -> the raw coord polygon.
             const Value *segs = (in->args.size() > 1 && in->args[1].is_list()) ? &in->args[1] : nullptr;
             if (segs && !segs->items.empty()) {
                 for (size_t k = 0; k + 1 < segs->items.size(); k += 2) {
@@ -2448,22 +2463,19 @@ private:
                         continue;
                     const std::vector<Value> &ix = al.items[0].items;
                     if (iequals(kw.s, "IFCARCINDEX") && ix.size() == 3) {
-                        for (const Vec3 &q : arc_poly_2d(at(ix[0].i), at(ix[1].i), at(ix[2].i)))
-                            push(q);
+                        arc_through(out, at(ix[0].i), at(ix[1].i), at(ix[2].i));
                     } else {
                         for (const Value &iv : ix)
-                            push(at(iv.kind == adacpp::step::Kind::Int ? iv.i : (long) iv.as_double()));
+                            out.line_to(at(iv.kind == adacpp::step::Kind::Int ? iv.i : (long) iv.as_double()));
                     }
                 }
             } else {
                 for (size_t i = 1; i < coords.size(); ++i)
-                    push(coords[i]);
+                    out.line_to(coords[i]);
             }
-        } else if (iequals(in->type, "IFCCOMPOSITECURVE")) {
+        } else if (iequals(in->type, "IFCCOMPOSITECURVE") && depth < 16) {
             // (Segments=list of IfcCompositeCurveSegment, SelfIntersect). Each segment is
-            // (Transition, SameSense, ParentCurve); sample each parent (line/arc/polyline) and
-            // reverse it when SameSense=.F. so the outline stays continuous. This is how a curved
-            // profile outline (e.g. a semicircle of a trimmed arc + a closing trimmed line) is built.
+            // (Transition, SameSense, ParentCurve), run through backwards if SameSense=.F.
             if (!in->args.empty() && in->args[0].is_list())
                 for (const Value &sref : in->args[0].items) {
                     if (!sref.is_ref())
@@ -2474,32 +2486,34 @@ private:
                         continue;
                     }
                     bool same = !(seg->args[1].kind == adacpp::step::Kind::Enum && seg->args[1].s == "F");
-                    std::vector<Vec3> sp = curve_points2d(seg->args[2].i);
+                    ArcOutline part = curve2d(seg->args[2].i, depth + 1);
                     if (!same)
-                        std::reverse(sp.begin(), sp.end());
-                    for (const Vec3 &q : sp)
-                        push(q);
+                        part.reverse();
+                    out.append(part);
                 }
         } else if (iequals(in->type, "IFCTRIMMEDCURVE")) {
-            for (const Vec3 &q : trimmed_curve_points2d(*in))
-                push(q);
+            trimmed_curve2d(*in, out);
+        } else if (iequals(in->type, "IFCCIRCLE") && ad(in, 1) > 0) {
+            const Placement2d at = placement2d(ref_arg(*in, 0));
+            if (!at.flat)
+                return out;
+            const double r = ad(in, 1);
+            const Vec3 start = at.o + Vec3{at.c * r, at.s * r, 0};
+            out.arc_to(at.o, r, !at.mirrored, start, start);
         } else {
             lose_unreadable(cid); // a whole outline, or the stretch of one that a segment covers
         }
-        if (pts.size() > 1 && (pts.front() - pts.back()).norm() < 1e-9)
-            pts.pop_back();
-        return pts;
+        return out;
     }
-    // Sample an IfcTrimmedCurve (BasisCurve, Trim1, Trim2, SenseAgreement, MasterRepresentation) as a
-    // 2D profile-outline polyline. Supports an IfcLine basis (straight span) and an IfcCircle basis
-    // (arc; PARAMETER trims are angles in the model plane-angle unit). CARTESIAN trims give the
-    // endpoints directly. SenseAgreement=.F. reverses the traversal direction.
-    std::vector<Vec3> trimmed_curve_points2d(const Instance &in) {
-        std::vector<Vec3> out;
+    // An IfcTrimmedCurve (BasisCurve, Trim1, Trim2, SenseAgreement, MasterRepresentation) in the plane of x and y, on
+    // an IfcLine or an IfcCircle. A trim is a parameter (on a circle an angle in the model's unit), a point, or both:
+    // then a line goes by the point, and a circle by the parameter unless MasterRepresentation prefers the point.
+    // SenseAgreement=.F. runs from Trim1 to Trim2 against the basis curve.
+    void trimmed_curve2d(const Instance &in, ArcOutline &out) {
         const Instance *basis = inst(ref_arg(in, 0));
         if (!basis) {
             lose_unreadable(ref_arg(in, 0));
-            return out;
+            return;
         }
         bool sense = !(in.args.size() > 3 && in.args[3].kind == adacpp::step::Kind::Enum && in.args[3].s == "F");
         // Trim1/Trim2 are SETs of IfcTrimmingSelect: an IfcParameterValue ([Keyword, List[Real]] or a
@@ -2543,57 +2557,74 @@ private:
             Vec3 a = at(t1, hc1, c1), b = at(t2, hc2, c2);
             if (!sense)
                 std::swap(a, b);
-            out = {a, b};
-        } else if (iequals(basis->type, "IFCCIRCLE")) {
-            Vec3 center{0, 0, 0};
-            double phi0 = 0.0, r = ad(basis, 1);
-            const Instance *pos = inst(ref_arg(*basis, 0)); // IfcAxis2Placement2D(Location, RefDirection)
-            if (pos) {
-                if (pos->args.size() > 0 && pos->args[0].is_ref())
-                    center = point(pos->args[0].i);
-                if (pos->args.size() > 1 && pos->args[1].is_ref()) {
-                    Vec3 rd = dir(pos->args[1].i);
-                    phi0 = std::atan2(rd.y, rd.x);
+            out.line_to(a);
+            out.line_to(b);
+        } else if (iequals(basis->type, "IFCCIRCLE") && ad(basis, 1) > 0) {
+            const double r = ad(basis, 1), sc = plane_angle_scale();
+            const Placement2d pos = placement2d(ref_arg(*basis, 0));
+            if (!pos.flat)
+                return;
+            const double hand = pos.mirrored ? -1 : 1;
+            const bool by_point =
+                in.args.size() > 4 && in.args[4].kind == adacpp::step::Kind::Enum && in.args[4].s == "CARTESIAN";
+            auto angle = [&](double t, bool hp, bool hc, const Vec3 &p) { // from the placement's x axis
+                if (hc && (by_point || !hp)) {
+                    const Vec3 d = p - pos.o;
+                    return std::atan2(hand * (pos.c * d.y - pos.s * d.x), pos.c * d.x + pos.s * d.y);
                 }
-            }
-            double sc = plane_angle_scale();
-            double a1 = t1 * sc, a2 = t2 * sc; // angles measured from the placement's local X axis
-            if (sense) {                       // CCW from a1 to a2
-                while (a2 <= a1 + 1e-9)
-                    a2 += 2 * PI;
-            } else { // CW from a1 to a2
-                while (a2 >= a1 - 1e-9)
-                    a2 -= 2 * PI;
-            }
-            int n = std::max(2, (int) std::ceil(std::abs(a2 - a1) / (PI / 32)));
-            for (int i = 0; i <= n; ++i) {
-                double a = phi0 + a1 + (a2 - a1) * i / n;
-                out.push_back({center.x + r * std::cos(a), center.y + r * std::sin(a), 0});
-            }
+                return t * sc;
+            };
+            const double a1 = angle(t1, hp1, hc1, c1), a2 = angle(t2, hp2, hc2, c2);
+            auto at = [&](double a) {
+                const double x = r * std::cos(a), y = hand * r * std::sin(a);
+                return Vec3{pos.o.x + pos.c * x - pos.s * y, pos.o.y + pos.s * x + pos.c * y, 0};
+            };
+            const double way = wrap_2pi(a2 - a1); // equal ends: all the way round
+            const Vec3 start = at(a1);
+            out.arc_to(pos.o, r, sense != pos.mirrored, start, way < 1e-9 || way > TWO_PI - 1e-9 ? start : at(a2));
         } else {
             lose_unreadable(ref_arg(in, 0));
         }
-        return out;
     }
-    // Translate/rotate a profile polygon by an IfcAxis2Placement2D (Location, RefDirection); $ = identity.
-    void apply_placement2d(long pid, std::vector<Vec3> &poly) {
+    struct Placement2d {
+        Vec3 o{0, 0, 0};
+        double c = 1, s = 0; // of the angle from x to its own x
+        bool stated = false;
+        bool mirrored = false; // its y is on the right of its x
+        bool flat = true;      // false: it isn't in the plane of x and y, which is noted as a loss
+    };
+    // An IfcAxis2Placement2D (Location, RefDirection); $ is the origin. An IfcAxis2Placement3D has its Axis between
+    // them: with one along -z its y runs the other way.
+    Placement2d placement2d(long pid) {
+        Placement2d at;
         const Instance *in = inst(pid);
         if (!in)
-            return;
-        Vec3 loc = (in->args.size() > 0 && in->args[0].is_ref()) ? point(in->args[0].i) : Vec3{0, 0, 0};
-        double cx = 1, sx = 0;
-        if (in->args.size() > 1 && in->args[1].is_ref()) {
-            Vec3 rd = dir(in->args[1].i);
+            return at;
+        at.stated = true;
+        const bool spatial = iequals(in->type, "IFCAXIS2PLACEMENT3D");
+        const size_t ref = spatial ? 2 : 1;
+        if (spatial && in->args.size() > 1 && in->args[1].is_ref()) {
+            const Vec3 z = dir(in->args[1].i);
+            if (std::hypot(z.x, z.y) > ifc_transform::TOLERANCE * z.norm()) {
+                lose(pid, "a placement in a profile that leans out of its plane");
+                at.flat = false;
+                return at;
+            }
+            at.mirrored = z.z < 0;
+        }
+        if (!in->args.empty() && in->args[0].is_ref()) {
+            const Vec3 p = point(in->args[0].i);
+            at.o = {p.x, p.y, 0};
+        }
+        if (in->args.size() > ref && in->args[ref].is_ref()) {
+            Vec3 rd = dir(in->args[ref].i);
             double n = std::hypot(rd.x, rd.y);
             if (n > 1e-12) {
-                cx = rd.x / n;
-                sx = rd.y / n;
+                at.c = rd.x / n;
+                at.s = rd.y / n;
             }
         }
-        for (Vec3 &p : poly) {
-            double x = p.x, y = p.y;
-            p = {loc.x + cx * x - sx * y, loc.y + sx * x + cx * y, 0};
-        }
+        return at;
     }
     // One procedural solid per root. False (+ flags mixed_) if a brep or a DIFFERENT solid is already
     // present; mapped instances of the same solid (same id) are allowed (their transforms accumulate).
@@ -2659,7 +2690,7 @@ private:
             if (H <= 0 || R <= 0)
                 return out;
             auto ex = std::make_shared<ExtrusionN>();
-            ex->profile = make_poly_profile(circle_poly(R));
+            ex->profile = profile_of(ArcOutline::circle({}, R));
             ex->frame = axis2(ref_arg(*in, 0));
             ex->direction = {0, 0, 1};
             ex->depth = H;
@@ -2831,6 +2862,11 @@ private:
             sw->origin[i] = pts[i];
             sw->dir_x[i] = dx;
             sw->dir_y[i] = t.cross(dx);
+        }
+        // The radii of a disk are noted beside its circles, as those of an IfcSweptDiskSolid are (mk_swept_disk).
+        if (const auto disk = brep_emit::swept_disk(*sw, 0.0, 0.3, false)) {
+            sw->disk_radius = disk->radius;
+            sw->disk_inner = disk->inner;
         }
         return sw;
     }
@@ -3298,6 +3334,12 @@ private:
         }
         return bn;
     }
+    // A profile's outer outline as a polygon, with points along its arcs.
+    static std::vector<Vec3> corners_of(const FaceSurfaceN &profile) {
+        if (profile.bounds.empty() || !profile.bounds[0].loop)
+            return {};
+        return profile.bounds[0].loop->discretize(0.0, PI / 32);
+    }
     // Loose world bbox of a SolidItemN (over-estimate is fine — only used to size a half-space box).
     bool solid_item_bbox(const SolidItemN &it, Vec3 &mn, Vec3 &mx) {
         std::vector<Vec3> pts;
@@ -3305,7 +3347,7 @@ private:
             it.extrusion->profile->bounds[0].loop) {
             const auto &ex = *it.extrusion;
             Vec3 d = ex.direction * ex.depth;
-            for (const Vec3 &p : ex.profile->bounds[0].loop->polygon) {
+            for (const Vec3 &p : corners_of(*ex.profile)) {
                 pts.push_back(ex.frame.to_world(p.x, p.y, 0));
                 pts.push_back(ex.frame.to_world(p.x + d.x, p.y + d.y, d.z));
             }
@@ -3315,7 +3357,7 @@ private:
             Vec3 axd = rv.axis_dir.norm() > 1e-9 ? rv.axis_dir.normalized() : Vec3{0, 1, 0};
             double rmax = 0;
             std::vector<Vec3> w;
-            for (const Vec3 &p : rv.profile->bounds[0].loop->polygon) {
+            for (const Vec3 &p : corners_of(*rv.profile)) {
                 Vec3 rel = p - rv.axis_origin;
                 rmax = std::max(rmax, (rel - axd * axd.dot(rel)).norm());
                 w.push_back(rv.frame.to_world(p.x, p.y, p.z));
@@ -3653,7 +3695,10 @@ private:
     // operands (no single frame to move) so the caller skips that cut rather than misplace it.
     bool xform_solid_item(SolidItemN &it, const std::array<float, 16> &M) {
         if (it.extrusion) {
-            xform_frame(it.extrusion->frame, M);
+            Frame &f = it.extrusion->frame;
+            xform_frame(f, M);
+            if (it.extrusion->profile && ngeom::has_arcs(*it.extrusion->profile))
+                f = Frame::from_axis_ref(f.o, f.z, f.x); // M is in single precision, which leaves no circle round
             return true;
         }
         if (it.revolve) {

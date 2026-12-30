@@ -27,6 +27,8 @@ for t in test_analytic test_bspline test_decode test_weld; do
     g++ -std=c++20 -O2 -Wall $INC "tests/ngeom/$t.cpp" -o "$obj/$t"
     "$obj/$t"
 done
+g++ -std=c++20 -O2 -Wall $INC -I src/cad tests/ngeom/test_outline.cpp -o "$obj/test_outline"
+"$obj/test_outline"
 # ngeom_glb pulls ngeom_meshopt (the inline meshopt option) -> link the meshopt impl
 g++ -std=c++20 -O2 -Wall $INC -I third_party/meshoptimizer/src tests/ngeom/test_ngeom_glb.cpp "$obj/mo"/*.o \
     -o "$obj/test_ngeom_glb"
@@ -61,6 +63,9 @@ g++ -std=c++20 -O1 -g -Wall -pthread -fsanitize=address,undefined -fno-sanitize-
 g++ -std=c++20 -O1 -g -Wall -pthread -fsanitize=address,undefined -fno-sanitize-recover=undefined $INC \
     -I src/cadit/step tests/step/test_reader_caches.cpp -o "$obj/test_reader_caches"
 "$obj/test_reader_caches"
+
+# Cuts of large bodies; a script of its own, as the CI runs it too.
+bash tests/step/run.sh -fsanitize=address,undefined
 
 # prismatic extrusion: the section builder links the tessellator (it triangulates caps through
 # libtess2); the expander it tests is header-only.

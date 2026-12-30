@@ -2215,8 +2215,10 @@ private:
         auto bn = std::make_shared<ng::BooleanN>();
         std::string_view op = (in->args[1].kind == Kind::Enum) ? in->args[1].s : std::string_view("DIFFERENCE");
         bn->op = (op == "UNION") ? 1 : (op == "INTERSECTION") ? 2 : 0;
-        bn->a = build_solid_item(in->args[2].is_ref() ? in->args[2].i : 0);
-        bn->b = build_solid_item(in->args[3].is_ref() ? in->args[3].i : 0);
+        const long first = in->args[2].is_ref() ? in->args[2].i : 0, second = in->args[3].is_ref() ? in->args[3].i : 0;
+        in = nullptr; // and `op` with it: shell_into may clear parse_cache_ while it reads an operand
+        bn->a = build_solid_item(first);
+        bn->b = build_solid_item(second);
         auto ok = [](const ng::SolidItemN &it) {
             return it.extrusion || it.revolve || it.sweep || it.sphere || it.boolean || !it.faces.empty();
         };

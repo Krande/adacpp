@@ -7524,7 +7524,11 @@ void cad_module(nb::module_ &m) {
         "type, e.g. {'REVOLVED_AREA_SOLID': 1}: they are complete, but many readers open B-reps only. not_exact counts "
         "why extrusions aren't exact faces though these were asked for, e.g. {'extrusion:outlines-cross': 1} for one "
         "that crosses itself or its hole; and as 'extrusion:outlines-touch' those with a slit or a corner on a side, "
-        "which have their faces, but may not pass as valid.");
+        "which have their faces, but may not pass as valid. 'outline-is-a-polygon' after 'extrusion:', 'revolve:', "
+        "'sweep:' or 'boolean:' counts the solids, native ones too, of which an outline that is curved in the source "
+        "is "
+        "written as a polygon, whose corners are on the curve: the exact faces of an extrusion have the curve itself. "
+        "A solid with two reasons counts under both.");
 
     m.def(
         "stream_ngeom_to_ifc",
@@ -7851,11 +7855,12 @@ void cad_module(nb::module_ &m) {
         "native_solids"_a = false,
         "Native IFC->STEP (AP242): read an IFC advanced-B-rep file (IfcAdvancedBrep + analytic "
         "surfaces/curves + IfcMappedItem instancing) and re-export as STEP MANIFOLD_SOLID_BREP parts with their "
-        "colours, no OCC. An extrusion whose outlines are straight lines becomes a B-rep too, other solids keep their "
+        "colours, no OCC. An extrusion becomes a B-rep too, with its exact faces, other solids keep their "
         "definition. Returns the losslessness audit dict (shell_notes as in stream_ngeom_to_step). not_brep counts the "
         "solids that are written as a definition, by its type, e.g. {'EXTRUDED_AREA_SOLID': 1}: they are complete, "
         "but many readers open B-reps only. native_solids and not_exact are as in stream_ngeom_to_step; "
-        "'extrusion:outline-is-a-polygon' is one with a curved outline, of which only a polygon is read. not_kept "
+        "'extrusion:radius-too-large' is one with a radius, and 'extrusion:slope-too-steep' one with a slope, that the "
+        "other sizes of its profile leave no room for, written with one that fits. not_kept "
         "counts what isn't geometry and is missing, by type, e.g. "
         "{'IFCSTYLEDITEM': 1} for a second colour in one product.");
 
