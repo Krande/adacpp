@@ -11,7 +11,7 @@ import struct
 
 import numpy as np
 import pytest
-from round_solids import Ifc, R, Step, across, ball, unit
+from round_solids import Ifc, R, Step, across, ball, number, unit
 
 cad = pytest.importorskip("adacpp.cad")
 
@@ -138,6 +138,15 @@ BALLS = {
     "cut on all six sides": {"cuts": [(s * a, 40.0) for a in (X, Y, Z) for s in (1, -1)]},
     "a hole and four cuts": {"cuts": [(s * a, 38.0) for a in (Y, Z) for s in (1, -1)], "holes": [(X, 15.0)]},
 }
+
+
+def same_counts(got, was):
+    """As many triangles as before, but for rounding: where a length lies on the edge of being divided once more, the
+    compiler and its maths library decide. The other way of meshing is far outside of this: 1154 triangles for the
+    ball's 1592, 36 and 401 for the cones' 277 to 1494, 1458 for the torus's 2240."""
+    return got == pytest.approx(was, rel=0.02, abs=4)
+
+
 COARSE = {"cut flat past its middle": 0.04}  # a shallow cap: 18 chords round its edge
 # No face of these is one that was wrong, so they stay as they were: the right part, but the band round the ball divides
 # the edge it shares with the flat face, which doesn't.
@@ -188,7 +197,7 @@ def test_ball_that_was_right_stays_as_it_was(tmp_path):
     for track in TRACKS:
         mesh = convert(tmp_path / "ball.step", tmp_path / "ball.glb", track)
         check(mesh, volume, exact, scale=1000.0)
-        assert np.bincount(mesh[2]).tolist() == WAS[track]
+        assert same_counts(np.bincount(mesh[2]).tolist(), WAS[track])
 
 
 def small_rods(f, n):
@@ -258,17 +267,36 @@ def test_whole_torus(tube, mirror, deg, track, tmp_path):
 @pytest.mark.parametrize("track", TRACKS)
 @pytest.mark.parametrize("mirror", [False, True], ids=["as built", "mirrored"])
 def test_whole_ball(mirror, track, tmp_path):
+    """OCCT writes it with a point for a loop, no edges: all of the surface, in a grid as fine as asked for."""
     solid = placed(cad.build_sphere((0, 0, 0), 1.0), Z, mirror=mirror)
     mesh = step_mesh(solid, tmp_path, track)
     check(mesh, 4 / 3 * math.pi, [4 * math.pi], rel=0.05)
     assert open_edges(*mesh[:2]) == 0
-    assert len(mesh[1]) == 324  # as before
+    assert same_counts(len(mesh[1]), 324)  # 756 in the finer grid of a ball with a seam
+
+
+@pytest.mark.parametrize("track", TRACKS)
+@pytest.mark.parametrize("up_first", [True, False])
+def test_whole_ball_with_a_seam(up_first, track, tmp_path):
+    """Its loop is half a circle from pole to pole, along and back: its mesh was open there."""
+    f = Step()
+    poles = [f.add(f.name("VERTEX_POINT", f.point(R * z))) for z in (-Z, Z)]
+    circle = f.add(f.name("CIRCLE", f"{f.axes((0, 0, 0), -Y, -Z)},{number(R)}"))  # from the lower pole by way of X
+    seam = f.add(f.name("EDGE_CURVE", f"{poles[0]},{poles[1]},{circle},.T."))
+    ways = ".T.", ".F."
+    uses = [f.add(f.name("ORIENTED_EDGE", f"*,*,{seam},{way}")) for way in (ways if up_first else ways[::-1])]
+    bound = f.add(f.name("FACE_OUTER_BOUND", f"{f.add(f.name('EDGE_LOOP', f'({uses[0]},{uses[1]})'))},.T."))
+    surface = f.add(f.name("SPHERICAL_SURFACE", f"{f.axes((0, 0, 0), Z, X)},{number(R)}"))
+    f.write(tmp_path / "ball.step", [f.add(f.name("ADVANCED_FACE", f"({bound}),{surface},.T."))])
+    mesh = convert(tmp_path / "ball.step", tmp_path / "ball.glb", track)
+    check(mesh, 4 / 3 * math.pi * R**3, [4 * math.pi * R * R], scale=1000.0, rel=0.05)
+    assert open_edges(*mesh[:2]) == 0
 
 
 def test_torus_that_was_right_stays_as_it_was(tmp_path):
     """On the other track the mesh of a whole torus was closed already."""
     mesh = step_mesh(cad.build_torus((0, 0, 0), (0, 0, 1), 1.2, 0.4), tmp_path, "cdt")
-    assert len(mesh[1]) == 2240
+    assert same_counts(len(mesh[1]), 2240)
 
 
 def placed(shape, z, at=(0.0, 0.0, 0.0), mirror=False):
@@ -426,4 +454,4 @@ def test_cone_that_was_right_stays_as_it_was(name, tmp_path):
     for track in TRACKS:
         mesh = step_mesh(solid, tmp_path, track)
         check(mesh, cad.volume(solid), [cad.area(f) for f in cad.faces(solid)])
-        assert np.bincount(mesh[2]).tolist() == CONE_WAS[name][track]
+        assert same_counts(np.bincount(mesh[2]).tolist(), CONE_WAS[name][track])
