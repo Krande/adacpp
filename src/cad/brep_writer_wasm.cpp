@@ -20,9 +20,10 @@
 
 namespace {
 
-// Both tell on stderr (Module.printErr) what is missing in the file they wrote: see report_left_out.
+// Both tell on stderr (Module.printErr) what is missing in the file they wrote, and how many of its bodies are open
+// surfaces: see report_left_out and report_surfaces.
 
-// STEP → IFC. schema = "IFC4X3_ADD2" | "IFC4". Returns the number of solids written (>0 success,
+// STEP → IFC. schema = "IFC4X3_ADD2" | "IFC4". Returns the number of solids and surfaces written (>0 success,
 // 0 = nothing emitted / I/O error). deflection/angular_deg only affect face-set fallbacks.
 long step_to_ifc(const std::string &in_path, const std::string &out_path, const std::string &schema, double deflection,
                  double angular_deg, long max_solids) {
@@ -30,7 +31,8 @@ long step_to_ifc(const std::string &in_path, const std::string &out_path, const 
         const adacpp::ifc_emit::FileStats fs =
             adacpp::brep_convert::write_ifc_file_impl(in_path, out_path, schema, deflection, angular_deg, max_solids);
         adacpp::brep_convert::report_left_out(fs);
-        return fs.solids_out;
+        adacpp::brep_convert::report_surfaces(fs);
+        return fs.bodies_out();
     });
 }
 
@@ -43,7 +45,8 @@ long ifc_to_step_as(const std::string &in_path, const std::string &out_path, dou
             in_path, out_path, deflection, angular_deg, max_solids, native_solids);
         fs.report_not_brep();
         adacpp::brep_convert::report_left_out(fs, fs.not_kept);
-        return fs.solids_out;
+        adacpp::brep_convert::report_surfaces(fs);
+        return fs.bodies_out();
     });
 }
 long ifc_to_step(const std::string &in_path, const std::string &out_path, double deflection, double angular_deg,

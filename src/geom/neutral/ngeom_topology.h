@@ -527,6 +527,13 @@ struct SweepN {
 struct BooleanN; // fwd (recursive)
 struct SphereN;
 
+// Faces of a body that its source doesn't call a closed shell: `count` of them, from `from` on.
+struct SurfaceFaces {
+    size_t from = 0, count = 0;
+    // The source calls them an open shell. False: it doesn't say, and their edges tell whether they close.
+    bool open = true;
+};
+
 // One operand of a boolean (or a root): any of the supported solids.
 struct SolidItemN {
     std::shared_ptr<ExtrusionN> extrusion;
@@ -535,6 +542,7 @@ struct SolidItemN {
     std::shared_ptr<BooleanN> boolean;
     std::shared_ptr<SphereN> sphere;
     std::vector<std::shared_ptr<FaceSurfaceN>> faces; // shell operand
+    std::vector<SurfaceFaces> surfaces;               // as in NgeomRoot; an operand is a solid whatever they say
 };
 
 // A CSG boolean: op(a, b). op 0=difference (cut), 1=union (fuse), 2=intersection (common).
@@ -560,13 +568,16 @@ struct TriMeshN {
 struct NgeomRoot {
     std::string id;
     std::vector<std::shared_ptr<FaceSurfaceN>> faces; // flattened (a CFS expands to its faces)
-    std::shared_ptr<ExtrusionN> extrusion;            // set if this root is an extruded solid
-    std::shared_ptr<RevolveN> revolve;                // set if this root is a revolved solid
-    std::shared_ptr<SweepN> sweep;                    // set if this root is a fixed-ref swept solid
-    std::shared_ptr<BooleanN> boolean;                // set if this root is a boolean result
-    std::shared_ptr<SphereN> sphere;                  // set if this root is a sphere primitive
-    std::vector<std::vector<Vec3>> polylines;         // set if this root is a curve-only body (GL_LINES)
-    std::shared_ptr<TriMeshN> trimesh;                // set if this root is a pre-triangulated body
+    // Which of `faces` aren't called closed, in their order. Set by the STEP and IFC readers; NGEOM records don't
+    // say it.
+    std::vector<SurfaceFaces> surfaces;
+    std::shared_ptr<ExtrusionN> extrusion;    // set if this root is an extruded solid
+    std::shared_ptr<RevolveN> revolve;        // set if this root is a revolved solid
+    std::shared_ptr<SweepN> sweep;            // set if this root is a fixed-ref swept solid
+    std::shared_ptr<BooleanN> boolean;        // set if this root is a boolean result
+    std::shared_ptr<SphereN> sphere;          // set if this root is a sphere primitive
+    std::vector<std::vector<Vec3>> polylines; // set if this root is a curve-only body (GL_LINES)
+    std::shared_ptr<TriMeshN> trimesh;        // set if this root is a pre-triangulated body
     // The product's representation WAS recognized but resolved to no drawable geometry because it is
     // degenerate (e.g. a zero-length DISCONTINUOUS IfcCurveSegment — a topological end-marker the
     // reference kernel also refuses). Distinguishes "intentionally empty" from "unsupported": the

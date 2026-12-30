@@ -75,6 +75,7 @@ public:
         // look the other way than the rest. Overused: an edge has more than two faces, or no way of turning the
         // faces makes them agree.
         State state = State::Closed;
+        bool ends = false; // some edge has one face only: there is a boundary, whatever else is wrong
 
         bool closes() const {
             return state == State::Closed || state == State::Turned;
@@ -172,6 +173,7 @@ public:
                                                   : Shell::State::Turned;
             if (s.closes() || state == Shell::State::Overused)
                 s.state = state;
+            s.ends |= n < 2;
         }
         return out;
     }

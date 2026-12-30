@@ -166,7 +166,7 @@ int main(int argc, char *argv[]) {
     }
 
     const auto start = std::chrono::high_resolution_clock::now();
-    long count = -1;   // solids (GLB) / solids_out (IFC, STEP); <0 = failure
+    long count = -1;   // solids (GLB) / solids and surfaces (IFC, STEP); <0 = failure
     long skipped = 0;  // IFC->STEP: products with non-analytic geometry the native path had to drop
     bool brep = false; // an IFC/STEP writer path (vs a GLB tessellation path)
     try {
@@ -180,13 +180,15 @@ int main(int argc, char *argv[]) {
             brep = true;
             adacpp::ifc_emit::FileStats fs =
                 adacpp::brep_convert::write_ifc_file_impl(input, output, schema, deflection, angular_deg, max_solids);
-            count = fs.solids_out;
+            count = fs.bodies_out();
+            adacpp::brep_convert::report_surfaces(fs);
             adacpp::brep_convert::report_left_out(fs);
         } else { // IFC -> STEP
             brep = true;
             const adacpp::brep_convert::IfcToStepStats fs = adacpp::brep_convert::write_ifc_to_step_impl(
                 input, output, deflection, angular_deg, max_solids, native_solids);
-            count = fs.solids_out;
+            count = fs.bodies_out();
+            adacpp::brep_convert::report_surfaces(fs);
             skipped = fs.products_skipped;
             fs.report_not_brep();
             adacpp::brep_convert::report_left_out(fs, fs.not_kept);

@@ -1143,9 +1143,16 @@ public:
                     if (sh.is_ref())
                         shell_ids.push_back(sh.i);
             }
+            const bool may_be_open = in->type == "SHELL_BASED_SURFACE_MODEL";
             in = nullptr; // shell_into below may clear parse_cache_ and invalidate `in`
-            for (long shid : shell_ids)
+            for (long shid : shell_ids) {
+                const Instance *sh = may_be_open ? inst(shid) : nullptr;
+                const bool open = sh && (sh->type == "OPEN_SHELL" || sh->type == "ORIENTED_OPEN_SHELL");
+                const size_t from = root.faces.size();
                 shell_into(shid, root.faces);
+                if (open && root.faces.size() > from)
+                    root.surfaces.push_back({from, root.faces.size() - from});
+            }
         } // end B-rep branch
         root.unread = std::move(unread_);
         unread_.clear();
@@ -1195,7 +1202,7 @@ public:
             const Instance *sh = inst(shell_id);
             if (!sh)
                 return;
-            if (sh->type == "ORIENTED_CLOSED_SHELL") {
+            if (is_oriented_shell(sh->type)) {
                 if (sh->args.size() > 2 && sh->args[2].is_ref())
                     count_shell(sh->args[2].i);
             } else if (sh->args.size() > 1 && sh->args[1].kind == Kind::List) {
@@ -1263,7 +1270,7 @@ public:
             const Instance *sh = inst(shell_id);
             if (!sh)
                 return;
-            if (sh->type == "ORIENTED_CLOSED_SHELL") {
+            if (is_oriented_shell(sh->type)) {
                 if (sh->args.size() > 2 && sh->args[2].is_ref())
                     sample_shell(sh->args[2].i);
                 return;
@@ -2607,14 +2614,18 @@ private:
         out.push_back(std::move(f));
     }
 
+    static bool is_oriented_shell(std::string_view type) {
+        return type == "ORIENTED_CLOSED_SHELL" || type == "ORIENTED_OPEN_SHELL";
+    }
     // CLOSED_SHELL / OPEN_SHELL('',(#face,...)) -> append its faces, turned if `turned`.
     // ORIENTED_CLOSED_SHELL('',*,#base_shell,orient) (BREP_WITH_VOIDS void shells) -> its base shell, whose
     // faces .F. turns: a cavity's shell may look out of the cavity by itself, into the material.
+    // ORIENTED_OPEN_SHELL is the same of an open one.
     void shell_into(long id, std::vector<std::shared_ptr<ng::FaceSurfaceN>> &out, bool turned = false) {
         const Instance *in = inst(id);
         if (!in)
             return;
-        if (in->type == "ORIENTED_CLOSED_SHELL") {
+        if (is_oriented_shell(in->type)) {
             if (in->args.size() > 2 && in->args[2].is_ref())
                 shell_into(in->args[2].i, out, turned != (in->args.size() > 3 && !enum_true(in->args[3])));
             return;
