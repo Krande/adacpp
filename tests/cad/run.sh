@@ -20,11 +20,11 @@ g++ -std=c++20 -O1 -g -Wall "$@" -I src/cad tests/cad/test_sweep_brep.cpp -o "$o
 g++ -std=c++20 -O1 -g -Wall "$@" -I src/cad tests/cad/test_ifc_guid.cpp -o "$obj/guid"
 "$obj/guid"
 
-# the layer between the project and the CAD kernels, with OCCT and without a kernel
+# when the mesh cut grows its cutter, and the layer between the project and the CAD kernels, with OCCT and without a kernel
 dir="${KERNEL_BUILD_DIR:-build-kernel-tests}"
 cmake -S tests/cad -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE=-O1 -DFLAGS="$*" \
     -DCMAKE_PREFIX_PATH="$P"
 cmake --build "$dir" -j "${JOBS:-2}"
-for t in test_kernel test_kernel_none test_series test_series_none; do
+for t in test_mesh_cut test_kernel test_kernel_none test_series test_series_none; do
     "$dir/$t"
 done
