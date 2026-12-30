@@ -28,6 +28,10 @@ unset(Clipper2_FOUND CACHE)
 set(BUILD_SHARED_LIBS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+# manifold fetches Clipper2 itself, at a commit that its own version fixes: hence the same version for both copies.
+include(${CMAKE_CURRENT_LIST_DIR}/source_cache.cmake)
+adacpp_reuse_source(https://github.com/elalish/manifold.git v3.5.1 TAG v3.5.1)
+adacpp_reuse_source(https://github.com/AngusJohnson/Clipper2.git for-manifold-v3.5.1)
 FetchContent_Declare(
     manifold
     GIT_REPOSITORY https://github.com/elalish/manifold.git
