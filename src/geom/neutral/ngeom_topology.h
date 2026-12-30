@@ -554,17 +554,31 @@ struct TriMeshN {
     std::vector<int> indices;
 };
 
+// One shell of a root: the faces [first, first + count) of NgeomRoot::faces.
+struct ShellN {
+    enum class Kind {
+        Outer,  // what bounds a solid from the outside
+        Cavity, // what bounds a hollow in that solid, its faces turned into the hollow
+        Sheet,  // of a surface model: no solid, even if it is closed
+    };
+    Kind kind = Kind::Outer;
+    size_t first = 0, count = 0;
+};
+
 // One top-level streamed Geometry instance + its stable id (for Mesh grouping).
 struct NgeomRoot {
     std::string id;
     std::vector<std::shared_ptr<FaceSurfaceN>> faces; // flattened (a CFS expands to its faces)
-    std::shared_ptr<ExtrusionN> extrusion;            // set if this root is an extruded solid
-    std::shared_ptr<RevolveN> revolve;                // set if this root is a revolved solid
-    std::shared_ptr<SweepN> sweep;                    // set if this root is a fixed-ref swept solid
-    std::shared_ptr<BooleanN> boolean;                // set if this root is a boolean result
-    std::shared_ptr<SphereN> sphere;                  // set if this root is a sphere primitive
-    std::vector<std::vector<Vec3>> polylines;         // set if this root is a curve-only body (GL_LINES)
-    std::shared_ptr<TriMeshN> trimesh;                // set if this root is a pre-triangulated body
+    // Which of the faces form a shell together, in the order of the faces. Set by the STEP reader only, and in no
+    // record: empty says that it isn't known.
+    std::vector<ShellN> shells;
+    std::shared_ptr<ExtrusionN> extrusion;    // set if this root is an extruded solid
+    std::shared_ptr<RevolveN> revolve;        // set if this root is a revolved solid
+    std::shared_ptr<SweepN> sweep;            // set if this root is a fixed-ref swept solid
+    std::shared_ptr<BooleanN> boolean;        // set if this root is a boolean result
+    std::shared_ptr<SphereN> sphere;          // set if this root is a sphere primitive
+    std::vector<std::vector<Vec3>> polylines; // set if this root is a curve-only body (GL_LINES)
+    std::shared_ptr<TriMeshN> trimesh;        // set if this root is a pre-triangulated body
     // The product's representation WAS recognized but resolved to no drawable geometry because it is
     // degenerate (e.g. a zero-length DISCONTINUOUS IfcCurveSegment — a topological end-marker the
     // reference kernel also refuses). Distinguishes "intentionally empty" from "unsupported": the
