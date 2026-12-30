@@ -24,6 +24,7 @@
 #include "../geom/neutral/ngeom_curves.h"
 #include "../geom/neutral/ngeom_surfaces.h"
 #include "../geom/neutral/ngeom_topology.h"
+#include "profile_outline.h"
 #include "solid_form.h"
 #include "vertex_key.h"
 
@@ -90,6 +91,27 @@ struct EmitStats {
     void skip(const std::string &why) { // a whole solid that isn't written, or lacks something
         ++reasons;
         ++drop_reasons[why];
+    }
+    // Of a solid that isn't written: one reason for all of it, the most frequent, however many of its faces or
+    // operands have one, so that the solids that are left out can be counted by these.
+    EmitStats of_one_left_out() const {
+        EmitStats o = *this;
+        std::string why;
+        long most = 0;
+        for (const auto &[reason, n] : drop_reasons)
+            if (n > most || (n == most && reason < why)) {
+                why = reason;
+                most = n;
+            }
+        o.drop_reasons.clear();
+        o.reasons = 0;
+        if (most)
+            o.count(why, 1);
+        return o;
+    }
+    void count(const std::string &why, long n) {
+        reasons += n;
+        drop_reasons[why] += n;
     }
     void add(const EmitStats &o) {
         faces_in += o.faces_in;
@@ -254,29 +276,75 @@ private:
             ids.push_back(pt(out, p));
         return emit(out, "IfcPolyline(" + refs(ids) + ")");
     }
+    // One of a profile's outlines as a closed curve: a whole circle as IfcCircle, straight sides and arcs of circles as
+    // IfcIndexedPolyCurve, anything else as a polyline. 0 if it bounds nothing.
+    long outline2d(std::string &out, const LoopN &loop, bool rot90) {
+        auto turned = [rot90](const Vec3 &p) { return rot90 ? Vec3{p.y, -p.x, p.z} : p; };
+        if (const long id = round_outline2d(out, loop, turned))
+            return id;
+        std::vector<Vec3> pts = loop.discretize(deflection_, angular_);
+        for (Vec3 &p : pts)
+            p = turned(p);
+        return pts.size() < 3 ? 0 : polyline2d(out, pts);
+    }
+    template <class Turned> long round_outline2d(std::string &out, const LoopN &loop, const Turned &turned) {
+        if (loop.is_poly)
+            return 0;
+        const brep_emit::Outline sides = brep_emit::exact_outline(loop).outline;
+        bool curved = false;
+        for (const brep_emit::OutlineSide &s : sides)
+            if (s.curve) {
+                const double r = s.curve->p.norm();
+                if (s.curve->spline || std::abs(s.curve->q.norm() - r) > 1e-9 * r ||
+                    std::abs(s.curve->p.dot(s.curve->q)) > 1e-9 * r * r)
+                    return 0;
+                curved = true;
+            }
+        if (!curved)
+            return 0;
+        if (sides.size() == 2) {
+            const auto &a = sides[0].curve, &b = sides[1].curve;
+            if (a && b && (a->centre - b->centre).norm() <= 1e-9 * a->p.norm() &&
+                std::abs(a->t1 + b->t1 - a->t0 - b->t0) > 6.28) {
+                const long at =
+                    emit(out, "IfcAxis2Placement2D(#" + std::to_string(pt2d(out, turned(a->centre))) + ",$)");
+                return emit(out, "IfcCircle(#" + std::to_string(at) + "," + ifc_real(a->p.norm()) + ")");
+            }
+        }
+        std::string points, segments;
+        size_t n = 0;
+        auto add = [&](const Vec3 &p) {
+            const Vec3 q = turned(p);
+            points += (n++ ? ",(" : "(") + ifc_real(q.x) + "," + ifc_real(q.y) + ")";
+        };
+        for (const brep_emit::OutlineSide &s : sides) {
+            const bool last = &s == &sides.back();
+            add(s.from);
+            const size_t from = n;
+            if (s.curve)
+                add(s.curve->along(0.5));
+            segments += (segments.empty() ? "" : ",") + std::string(s.curve ? "IfcArcIndex((" : "IfcLineIndex((") +
+                        std::to_string(from) + (s.curve ? "," + std::to_string(n) : "") + "," +
+                        std::to_string(last ? 1 : n + 1) + "))";
+        }
+        const long list = emit(out, "IfcCartesianPointList2D((" + points + (ifc4x3_ ? "),$)" : "))"));
+        return emit(out, "IfcIndexedPolyCurve(#" + std::to_string(list) + ",(" + segments + "),.F.)");
+    }
     // planar profile face -> IfcArbitraryClosedProfileDef (+ voids). 0 if no usable outer loop.
     // `rot90`: the outline turned a quarter (u, v) -> (v, -u), for a sweep whose fixed reference is
     // the profile's local y rather than its x (see emit_sweep).
     long profile_def(std::string &out, const FaceSurfaceN &pf, bool rot90 = false) {
         if (pf.bounds.empty() || !pf.bounds[0].loop)
             return 0;
-        auto turned = [rot90](std::vector<Vec3> pts) {
-            if (rot90)
-                for (Vec3 &p : pts)
-                    p = Vec3{p.y, -p.x, p.z};
-            return pts;
-        };
-        std::vector<Vec3> outer = turned(pf.bounds[0].loop->discretize(deflection_, angular_));
-        if (outer.size() < 3)
+        const long curve = outline2d(out, *pf.bounds[0].loop, rot90);
+        if (!curve)
             return 0;
-        long curve = polyline2d(out, outer);
         std::vector<long> holes;
         for (size_t i = 1; i < pf.bounds.size(); ++i) {
             if (!pf.bounds[i].loop)
                 continue;
-            std::vector<Vec3> h = turned(pf.bounds[i].loop->discretize(deflection_, angular_));
-            if (h.size() >= 3)
-                holes.push_back(polyline2d(out, h));
+            if (const long h = outline2d(out, *pf.bounds[i].loop, rot90))
+                holes.push_back(h);
             else
                 stats_.skip("profile:void-not-written");
         }

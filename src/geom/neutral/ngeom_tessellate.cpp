@@ -4259,6 +4259,9 @@ TessMesh tessellate_solid_item(const SolidItemN &it, const TessParams &tp) {
     } else if (it.sweep) {
         Mesh mesh(m);
         tessellate_sweep(*it.sweep, tp, mesh);
+    } else if (it.sphere) {
+        Mesh mesh(m);
+        tessellate_sphere(*it.sphere, tp, mesh);
     } else {
         for (const auto &f : it.faces)
             if (f)

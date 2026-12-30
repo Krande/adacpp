@@ -162,6 +162,10 @@ const products = mod.ifcToStep("/in.ifc", "/out.stp", 2.0, 20.0, 0);            
 // a sixth argument, true, writes extrusions as definitions (EXTRUDED_AREA_SOLID) and not as faces
 ```
 
+What is missing in the written file is told on stderr, which `printErr` in the factory's argument receives: a line
+`[BREP-DROPPED] ...: <n> <reason>, ...` for geometry and, from IFC, `[BREP-NOT-KEPT] ...: <n> <type>, ...` for the rest.
+The numbers and names are those of `drop_reasons` and `not_kept` in Python. No line, nothing missing.
+
 FEA load combinations, via `adacpp_fea` -- the same C++ the server's Python module (`adacpp.fea`)
 runs, so a combination materialised in the browser is byte-identical to one the server writes. Inputs
 are baked field blobs (AFBL nodal / AFEL per element type: a 1 KB header, then float32

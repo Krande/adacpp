@@ -152,7 +152,7 @@ public:
     }
 
 private:
-    static constexpr uint64_t kMagic = 0x3258444950455453ull; // "STEPIDX2"
+    static constexpr uint64_t kMagic = 0x3358444950455453ull; // "STEPIDX3"
     void open_lane(const std::string &lane_dir, int lane) {
         if (!lane_)
             lane_ = std::make_unique<adacpp::glb::GlbSpillWriter>(lane_dir, lane);

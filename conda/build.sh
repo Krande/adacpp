@@ -2,6 +2,14 @@
 
 set -ex
 
+if [ -n "${ADACPP_CCACHE:-}" ]; then
+    export CMAKE_C_COMPILER_LAUNCHER="$ADACPP_CCACHE" CMAKE_CXX_COMPILER_LAUNCHER="$ADACPP_CCACHE"
+    # The compiler is what the packages of this build environment are, each with its version and build: the driver ccache
+    # sees runs other programs and loads libraries.
+    compiler=$(ls "$BUILD_PREFIX"/conda-meta/*.json)
+    export CCACHE_COMPILERCHECK="string:$compiler"
+fi
+
 # Build with CMake
 cmake -B build -S . -G Ninja ${CMAKE_ARGS} \
     -DCMAKE_INSTALL_PREFIX="${PREFIX}" \

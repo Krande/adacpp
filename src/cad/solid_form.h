@@ -87,13 +87,19 @@ inline double circle_radius(const ngeom::LoopN *loop, double deflection, double 
 
 // The disk or concentric annulus that `sw` sweeps, centred on its path; none for any other section. A record
 // says so by its section's edges being arcs of that circle: a polygon is a polygon, however many sides it has.
-// A swept disk read from a file has a polygon to mesh for its section, and its radii beside it
-// (SweepN::disk_radius). `noted_radii`: whether those count. They do for IFC, which gets the swept disk back;
-// not for STEP, whose SWEPT_DISK_SOLID OCCT opens as an empty shape: there the section's edges alone decide, and a
-// swept disk from a file is written as the B-rep of its polygon.
+// A disk read from a file has its radii beside its section (SweepN::disk_radius), which may be a polygon to mesh.
+// `noted_radii`: whether those make it a disk. They do for IFC, which gets the swept disk back; not for STEP, whose
+// SWEPT_DISK_SOLID OCCT opens as an empty shape: there it is written as the B-rep of a polygon, and only a section
+// without them is a disk by its edges. Stations that stretch the section make it an ellipse, and no disk.
 inline std::optional<Disk> swept_disk(const ngeom::SweepN &sw, double deflection, double angular, bool noted_radii) {
-    if (noted_radii && sw.disk_radius > 0)
-        return sw.disk_inner < sw.disk_radius ? std::optional<Disk>({sw.disk_radius, sw.disk_inner}) : std::nullopt;
+    if (sw.disk_radius > 0)
+        return noted_radii && sw.disk_inner < sw.disk_radius ? std::optional<Disk>({sw.disk_radius, sw.disk_inner})
+                                                             : std::nullopt;
+    for (size_t i = 0; i < std::min(sw.dir_x.size(), sw.dir_y.size()); ++i) {
+        const ngeom::Vec3 &x = sw.dir_x[i], &y = sw.dir_y[i];
+        if (std::abs(x.norm() - 1) > 1e-4 || std::abs(y.norm() - 1) > 1e-4 || std::abs(x.dot(y)) > 1e-4)
+            return std::nullopt;
+    }
     if (!sw.profile || sw.profile->bounds.empty() || sw.profile->bounds.size() > 2)
         return std::nullopt;
     Disk d;
@@ -132,7 +138,7 @@ template <class Emitter> long emit_operand(Emitter &em, std::string &out, const 
 }
 
 // Why nothing was written for `root`, where its emitter gave no reason of its own.
-inline const char *skip_reason(const ngeom::NgeomRoot &root) {
+inline std::string skip_reason(const ngeom::NgeomRoot &root) {
     if (root.extrusion)
         return "extrusion:degenerate-profile";
     if (root.revolve)
@@ -147,7 +153,7 @@ inline const char *skip_reason(const ngeom::NgeomRoot &root) {
         return "trimesh:no-step-form";
     if (!root.polylines.empty())
         return "curves:not-a-solid";
-    return "root:no-geometry";
+    return root.unread.empty() ? "root:no-geometry" : root.unread;
 }
 
 } // namespace adacpp::brep_emit

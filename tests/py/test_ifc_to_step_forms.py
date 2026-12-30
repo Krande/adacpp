@@ -1,8 +1,8 @@
 """The form and the colour of what cad.stream_ifc_to_step writes.
 
 A solid's colour was read and not written, and an extrusion was written as an EXTRUDED_AREA_SOLID, in which OCC finds
-no solid, while the counts said that all solids were there. Now one with straight edges only is written as its faces;
-what still is a definition is counted in `not_brep`, as its outline is known as a polygon only (`not_exact`).
+no solid, while the counts said that all solids were there. Now one is written as its faces, those with arcs too
+(test_ifc_round_profiles.py); what still is a definition is counted in `not_brep`.
 
 The files are made here, and measured with OCC. The two in tests/fixtures/brep_writer are also converted by the browser's
 module, which has to write the same (tools/test_brep_writer_wasm.mjs).
@@ -323,26 +323,7 @@ def test_a_second_colour_in_a_product_is_counted(mapped, tmp_path):
 # -- what stays a definition ---------------------------------------------------------------------------------------
 
 
-def arc(m):
-    points = m.add(f"IFCCARTESIANPOINTLIST2D((({numbers((0, 0))}),({numbers((1, 1))}),({numbers((0, 2))})))")
-    line = m.add(f"IFCINDEXEDPOLYCURVE({points},(IFCARCINDEX((1,2,3)),IFCLINEINDEX((3,1))),.F.)")
-    return m.add(f"IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,{line})")
-
-
-POLYGON = "extrusion:outline-is-a-polygon"
 DEFINITIONS = {
-    "round bar": ("EXTRUDED_AREA_SOLID", lambda m: m.extrusion(m.profile("CIRCLE", 0.5))),
-    "cylinder": ("EXTRUDED_AREA_SOLID", lambda m: m.add(f"IFCRIGHTCIRCULARCYLINDER(#2,{m.size(2, 0.5)})")),
-    "arc": ("EXTRUDED_AREA_SOLID", lambda m: m.extrusion(arc(m))),
-    "rounded": ("EXTRUDED_AREA_SOLID", lambda m: m.extrusion(m.profile("ROUNDEDRECTANGLE", 1, 2, 0.1))),
-    "fillets": (
-        "EXTRUDED_AREA_SOLID",
-        lambda m: m.extrusion(m.profile("ISHAPE", 1, 2, 0.2, 0.2, 0.1, more=",$,$")),
-    ),
-    "fillets that the reader leaves out": (
-        "EXTRUDED_AREA_SOLID",
-        lambda m: m.extrusion(m.profile("USHAPE", 2, 1, 0.2, 0.2, 0.1, more=",$,$")),
-    ),
     "ring": ("REVOLVED_AREA_SOLID", lambda m: m.ring(1, 2, 1, 3.0)),
     "bent bar": ("SWEPT_DISK_SOLID", lambda m: m.disk([(0, 0, 0), (0, 0, 2)], 0.1)),
     "cut": (
@@ -361,7 +342,7 @@ def test_a_definition_is_counted(name, tmp_path):
     stats, out = written(m, tmp_path)
     brep = name == "bent bar"  # the reader gives a polygon for its section, and that is written as faces
     assert stats["not_brep"] == ({} if brep else {kind: 1})
-    assert stats["not_exact"] == ({POLYGON: 1} if kind == "EXTRUDED_AREA_SOLID" else {})
+    assert stats["not_exact"] == ({"sweep:outline-is-a-polygon": 1} if brep else {})
     assert (kind in out.read_text()) == (not brep)
     assert (records(out, "COLOUR_RGB"), records(out, "STYLED_ITEM")) == (1, 1)
 
@@ -372,15 +353,6 @@ def test_an_outline_that_bounds_nothing_keeps_its_definition(tmp_path):
     stats, out = written(m, tmp_path)
     assert stats["not_brep"] == {"EXTRUDED_AREA_SOLID": 1} and records(out, "EXTRUDED_AREA_SOLID") == 1
     assert stats["not_exact"] == {"extrusion:degenerate-profile": 1}
-
-
-def test_a_hollow_section_with_a_polygon_for_a_circle_is_counted(tmp_path):
-    m = Model()
-    m.part("tube", m.extrusion(m.profile("CIRCLEHOLLOW", 0.5, 0.1)))
-    m.part("box", SECTIONS["hollow"][0](m), at=PLACED)
-    stats, out = written(m, tmp_path)
-    assert (stats["not_brep"], stats["not_exact"]) == ({}, {POLYGON: 1})
-    assert [n for n, *_ in solids(out)] == [1, 1]
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -418,7 +390,7 @@ def forms(unit=0.001):
     m = Model(unit)
     parts = []
     makers = [make for make, _, _ in SECTIONS.values()] + [Model.drilled]
-    makers += [DEFINITIONS[name][1] for name in ("round bar", "cut", "ring")]
+    makers += [lambda m: m.extrusion(m.profile("CIRCLE", 0.5)), *(DEFINITIONS[name][1] for name in ("cut", "ring"))]
     for i, (make, colour) in enumerate(zip(makers, itertools.cycle((RED, CLEAR, None)))):
         solid = make(m)
         if colour:

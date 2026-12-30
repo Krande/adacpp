@@ -516,10 +516,12 @@ struct SweepN {
     std::vector<Vec3> origin;              // per-station directrix point (local)
     std::vector<Vec3> dir_x;               // per-station profile local-x axis in 3D (fixed-ref "up")
     std::vector<Vec3> dir_y;               // per-station profile local-y axis in 3D (lateral)
-    // Set when the section stands for a disk (inner 0) or an annulus of these radii about the path, read
-    // from a file's swept disk: the profile is then a polygon to mesh. 0: the profile is the section.
+    // Set when the section is a disk (inner 0) or an annulus of these radii about the path, read from a file. The
+    // profile then has the circles, or polygons that stand for them.
     // Which writers use them: swept_disk (solid_form.h).
     double disk_radius = 0, disk_inner = 0;
+    // The profile's polygons stand for outlines with curves, which are known no more.
+    bool curves_as_polygons = false;
 };
 
 struct BooleanN; // fwd (recursive)
@@ -554,22 +556,38 @@ struct TriMeshN {
     std::vector<int> indices;
 };
 
+// One shell of a root: the faces [first, first + count) of NgeomRoot::faces.
+struct ShellN {
+    enum class Kind {
+        Outer,  // what bounds a solid from the outside
+        Cavity, // what bounds a hollow in that solid, its faces turned into the hollow
+        Sheet,  // of a surface model: no solid, even if it is closed
+    };
+    Kind kind = Kind::Outer;
+    size_t first = 0, count = 0;
+};
+
 // One top-level streamed Geometry instance + its stable id (for Mesh grouping).
 struct NgeomRoot {
     std::string id;
     std::vector<std::shared_ptr<FaceSurfaceN>> faces; // flattened (a CFS expands to its faces)
-    std::shared_ptr<ExtrusionN> extrusion;            // set if this root is an extruded solid
-    std::shared_ptr<RevolveN> revolve;                // set if this root is a revolved solid
-    std::shared_ptr<SweepN> sweep;                    // set if this root is a fixed-ref swept solid
-    std::shared_ptr<BooleanN> boolean;                // set if this root is a boolean result
-    std::shared_ptr<SphereN> sphere;                  // set if this root is a sphere primitive
-    std::vector<std::vector<Vec3>> polylines;         // set if this root is a curve-only body (GL_LINES)
-    std::shared_ptr<TriMeshN> trimesh;                // set if this root is a pre-triangulated body
+    // Which of the faces form a shell together, in the order of the faces. Set by the STEP reader only, and in no
+    // record: empty says that it isn't known.
+    std::vector<ShellN> shells;
+    std::shared_ptr<ExtrusionN> extrusion;    // set if this root is an extruded solid
+    std::shared_ptr<RevolveN> revolve;        // set if this root is a revolved solid
+    std::shared_ptr<SweepN> sweep;            // set if this root is a fixed-ref swept solid
+    std::shared_ptr<BooleanN> boolean;        // set if this root is a boolean result
+    std::shared_ptr<SphereN> sphere;          // set if this root is a sphere primitive
+    std::vector<std::vector<Vec3>> polylines; // set if this root is a curve-only body (GL_LINES)
+    std::shared_ptr<TriMeshN> trimesh;        // set if this root is a pre-triangulated body
     // The product's representation WAS recognized but resolved to no drawable geometry because it is
     // degenerate (e.g. a zero-length DISCONTINUOUS IfcCurveSegment — a topological end-marker the
     // reference kernel also refuses). Distinguishes "intentionally empty" from "unsupported": the
     // stream must NOT count these as products_skipped (they'd else drive a pointless OCC fallback).
     bool recognized_empty = false;
+    // Why the reader made no solid of the record, e.g. "extrusion:area-not-flat"; empty if it gave no reason.
+    std::string unread;
     // Presentation colour (STYLED_ITEM -> COLOUR_RGB), populated by the native STEP reader; the
     // NGEOM byte decoder leaves has_color=false (colour travels out-of-band on that path).
     bool has_color = false;

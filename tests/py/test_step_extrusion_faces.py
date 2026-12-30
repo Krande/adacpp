@@ -448,13 +448,16 @@ def test_the_mesh_of_a_longer_direction_is_the_same(tmp_path):
 
 # -- definitions -------------------------------------------------------------------------------------------------
 
+POLYGON = "extrusion:outline-is-a-polygon"  # in a definition, where the record has a curve
+
 
 @pytest.mark.parametrize("name", ["rectangle", "I with fillets", "bar"])
 def test_native_solids(name, tmp_path):
     stats, out = write(tmp_path, section(name), PLACES["turned"], native_solids=True)
     text = out.read_text()
     assert len(re.findall("=EXTRUDED_AREA_SOLID", text)) == 1 and "BREP" not in text
-    assert (stats["not_brep"], stats["not_exact"]) == ({"EXTRUDED_AREA_SOLID": 1}, {})
+    not_exact = {} if name == "rectangle" else {POLYGON: 1}
+    assert (stats["not_brep"], stats["not_exact"]) == ({"EXTRUDED_AREA_SOLID": 1}, not_exact)
 
 
 def test_native_solids_of_a_triangle(tmp_path):
@@ -505,7 +508,8 @@ def test_what_has_no_exact_faces_is_counted(why, tmp_path):
     g = Ngeom()
     stats, out = write(tmp_path, g.blob(extrusion(g, REFUSED[why](g))), PLACES["twice"][:1] * 2)
     assert stats["not_brep"] == {"EXTRUDED_AREA_SOLID": 1}
-    assert stats["not_exact"] == {f"extrusion:{why}": 1}
+    curved = {POLYGON: 1} if why == "outline-of-another-curve" else {}
+    assert stats["not_exact"] == {f"extrusion:{why}": 1, **curved}
     assert out.read_text().count("=EXTRUDED_AREA_SOLID(") == 2
 
 
@@ -515,7 +519,7 @@ def test_a_hole_that_leaves_no_area_is_counted(hole, tmp_path):
     g = Ngeom()
     stats, _ = write(tmp_path, g.blob(extrusion(g, [bound(g, circle(0.3)), bound(g, circle(0.1, (centre, 0)))])))
     why = "extrusion:hole-outside" if hole == "lies outside" else "extrusion:outlines-cross"
-    assert (stats["not_brep"], stats["not_exact"]) == ({"EXTRUDED_AREA_SOLID": 1}, {why: 1})
+    assert (stats["not_brep"], stats["not_exact"]) == ({"EXTRUDED_AREA_SOLID": 1}, {why: 1, POLYGON: 1})
 
 
 def test_a_hole_in_the_notch_of_the_outline_is_counted(tmp_path):
@@ -523,7 +527,8 @@ def test_a_hole_in_the_notch_of_the_outline_is_counted(tmp_path):
     g = Ngeom()
     sides = polygon([(0, 0), (4, 0), (4, 1), (1, 1), (1, 4), (0, 4)])
     stats, _ = write(tmp_path, g.blob(extrusion(g, [bound(g, sides), bound(g, circle(0.5, (2.5, 2.5)))])))
-    assert (stats["not_brep"], stats["not_exact"]) == ({"EXTRUDED_AREA_SOLID": 1}, {"extrusion:hole-outside": 1})
+    not_exact = {"extrusion:hole-outside": 1, POLYGON: 1}
+    assert (stats["not_brep"], stats["not_exact"]) == ({"EXTRUDED_AREA_SOLID": 1}, not_exact)
 
 
 SLIT = [(0, 0), (4, 0), (4, 4), (0, 4), (0, 2), (1, 2), (1, 3), (3, 3), (3, 1), (1, 1), (1, 2), (0, 2)]
@@ -581,7 +586,7 @@ def test_a_definition_in_the_source(native, tmp_path):
     more = {} if native is None else {"native_solids": native}
     stats = cad.stream_step_to_step(str(source), str(out), num_threads=1, **more)
     assert (stats["solids_out"], stats["not_exact"]) == (1, {})
-    if native is not False:  # as the source has it
+    if native:
         assert stats["not_brep"] == {"EXTRUDED_AREA_SOLID": 1}
         assert out.read_text().count("=EXTRUDED_AREA_SOLID(") == 1
         return

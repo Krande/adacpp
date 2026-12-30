@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import re
 import time
 
 import pytest
@@ -103,6 +104,46 @@ def test_the_grid_has_one_edge_per_axis_and_no_extra_topology():
     assert all(len(s) == 1 for s in res.sources)
     assert all(len(s) == 1 for s in res.curve_sources)
     assert list(res.free_edges) == []
+
+
+def test_sources_of_split_merged_and_untouched_plates():
+    outlines = [
+        _sq(0, 0, 4, 4),  # split by the web below
+        [(2, 0, 0), (2, 4, 0), (2, 4, 3), (2, 0, 3)],
+        _sq(10, 0, 12, 2),  # three times the same plate, once reversed
+        _sq(10, 0, 12, 2)[::-1],
+        _sq(10, 0, 12, 2),
+        _sq(20, 0, 24, 4),  # partly on top of each other
+        _sq(22, 0, 26, 4),
+        _sq(30, 0, 32, 2),  # alone
+    ]
+    res = cad.imprint_planar_faces(outlines)
+    sources = [set(s) for s in res.sources]
+    assert [len(s) for s in res.sources] == [2, 1, 1, 1, 1, 2, 2, 1]
+    assert sources[2] == sources[3] == sources[4]
+    assert len(sources[5] & sources[6]) == 1
+    assert set().union(*sources) == set(range(len(res.faces)))
+    assert len(res.faces) == 8
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.skipif(not (ROOT / "pyproject.toml").is_file(), reason="reads the sources; a packaged test run has none")
+@pytest.mark.parametrize("name", ["imprint_planar_faces_impl", "non_manifold_merge_impl"])
+def test_the_fuse_of_many_plates_fills_no_history(name):
+    """OCCT's history looks through all contacts once for each edge and face. That is quadratic, but only about 1 ns a
+    step: it takes 14,400 plates to be half of the time, so no timing of a few seconds tells it from noise."""
+    head = re.compile(rf"^\w[^\n;]*\b{name}\(", re.MULTILINE)
+    bodies = []
+    for path in sorted((ROOT / "src").rglob("*")):
+        if path.suffix in {".h", ".cpp"}:
+            text = path.read_text(encoding="utf-8")
+            bodies += [text[m.start() : text.index("\n}\n", m.start())] for m in head.finditer(text)]
+    (body,) = bodies
+    before, performed, _ = body.partition(".Perform();")
+    assert performed
+    assert ".SetToFillHistory(false);" in before
 
 
 def _best_of(n, outlines, curves, **kw):

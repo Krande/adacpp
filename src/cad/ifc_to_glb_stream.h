@@ -307,6 +307,7 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
     // below, never silent). Curves are left out of a GLB by design, so a lost one is no loss here; a solid
     // lost beside a curve is.
     std::vector<std::pair<long, std::string>> dropped, incomplete;
+    std::vector<std::pair<long, std::string>> misfits; // complete, but not quite as stated (IfcResolver::misfit)
     auto account = [&](IfcBake st, long pid, const adacpp::ifc_read::ProductLoss &loss) {
         if (st == IfcBake::Written)
             nwritten.fetch_add(1, std::memory_order_relaxed);
@@ -331,6 +332,10 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
                            const TessParams &tpp) {
             const IfcBake st = ifc_bake_product_status(r, roots[i], tpp, usc, lane, &prof);
             account(st, roots[i], r.loss());
+            if (r.misfit() && st == IfcBake::Written) {
+                std::lock_guard<std::mutex> lk(drop_mu);
+                misfits.emplace_back(roots[i], r.misfit());
+            }
         };
 
         // Phase A — the huge prefix, one product at a time with every thread on its faces.
@@ -423,6 +428,15 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
                          adacpp::ifc_read::dropped_text(to, to.size()).c_str());
     };
     name_products(dropped, rep.dropped, "tessellated to nothing and are NOT in the GLB");
+    if (!misfits.empty()) {
+        std::vector<IfcDroppedProduct> named;
+        named.reserve(misfits.size());
+        std::sort(misfits.begin(), misfits.end());
+        for (const auto &[pid, reason] : misfits)
+            named.push_back(
+                {pid, master.product_guid(pid), master.product_name(pid), master.product_type(pid), reason});
+        adacpp::ifc_read::report_misfits(named, named.size(), rep.total);
+    }
     name_products(incomplete, rep.incomplete, "are in the GLB WITHOUT a part of their body");
     set_last_ifc_glb_report(std::move(rep));
     return ok ? nwritten.load() : -1;

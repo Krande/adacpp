@@ -14,6 +14,7 @@
 // *_parallel_impl, step_parity_impl) call these via `using namespace adacpp::brep_convert;`.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -350,17 +351,19 @@ struct StepForms {
     // False: an extrusion as its faces, in which every reader finds a solid. True: as its definition, an
     // EXTRUDED_AREA_SOLID, if it has no voids and its placement is a rotation and a move.
     bool native_solids = false;
-    // Its outline is a polygon that stands for a curve in the source: no faces if there is a definition.
-    bool outline_is_approximate = false;
-    std::string why; // out: why the last solid isn't written as exact faces though they were asked for
+    // Why the solid isn't quite the one in the source, whichever way it is written; null: nothing the reader knows of.
+    const char *misfit = nullptr;
+    // out: why the last solid isn't written as exact faces though they were asked for, or isn't quite the one in the
+    // source; each of these once
+    std::vector<std::string> why;
 };
 
 // The solids of a file that aren't written as exact faces. All of them are in it, so nothing of this is a drop reason.
 struct StepFormCounts {
     // Those written as their definition, by its entity type: many readers open B-reps only.
     std::map<std::string, long> not_brep;
-    // Why an extrusion is a definition, has a polygon for an outline, or may not pass as a valid solid, though its
-    // exact faces were asked for.
+    // Why an extrusion is a definition, or may not pass as a valid solid, though its exact faces were asked for; and
+    // why a solid isn't quite the one in the source. A solid with two reasons counts under both.
     std::map<std::string, long> not_exact;
 
     void add(const StepFormCounts &o) {
@@ -374,10 +377,11 @@ struct StepFormCounts {
 // One solid's part of these counts, over all its placements.
 class StepFormOfSolid {
 public:
-    void placed(bool brep, const std::string &why) {
+    void placed(bool brep, const std::vector<std::string> &why) {
         defined_ = defined_ || !brep;
-        if (why_.empty())
-            why_ = why;
+        for (const std::string &w : why)
+            if (std::find(why_.begin(), why_.end(), w) == why_.end())
+                why_.push_back(w);
     }
     void count(const adacpp::ngeom::NgeomRoot &root, StepFormCounts &counts) const {
         if (defined_)
@@ -386,13 +390,13 @@ public:
                               : root.sweep   ? "SWEPT_DISK_SOLID"
                               : root.sphere  ? "CSG_SOLID"
                                              : "BOOLEAN_RESULT"];
-        if (!why_.empty())
-            ++counts.not_exact[why_];
+        for (const std::string &w : why_)
+            ++counts.not_exact[w];
     }
 
 private:
     bool defined_ = false;
-    std::string why_;
+    std::vector<std::string> why_;
 };
 
 // Emit the geometry of one solid (baked by `em`'s transform), named `nm` (SPF text), and return its items: the
@@ -407,15 +411,22 @@ inline std::vector<long> emit_solid_items(adacpp::step_emit::StepBrepEmitter &em
     std::vector<long> solids;
     rep_kw = STEP_BREP_REP;
     forms.why.clear();
+    auto because = [&](const char *what) {
+        forms.why.push_back(std::string(root.extrusion ? "extrusion:"
+                                        : root.revolve ? "revolve:"
+                                        : root.sweep   ? "sweep:"
+                                                       : "boolean:") +
+                            what);
+    };
     if (root.extrusion) {
         bool hollow = root.extrusion->profile && root.extrusion->profile->bounds.size() > 1;
-        const char *why = forms.outline_is_approximate ? "outline-is-a-polygon" : nullptr;
-        bool define = em.tf_rigid() && !hollow && (forms.native_solids || why);
+        const char *why = nullptr;
+        bool define = em.tf_rigid() && !hollow && forms.native_solids;
         if (!define) {
             const char *refused = nullptr;
             solid = em.emit_extrusion_brep(buf, *root.extrusion, nm, refused);
             define = refused && !solid;
-            why = refused ? refused : why;
+            why = refused;
         }
         if (define) {
             solid = em.emit_extrusion(buf, *root.extrusion, nm);
@@ -423,7 +434,7 @@ inline std::vector<long> emit_solid_items(adacpp::step_emit::StepBrepEmitter &em
                 rep_kw = STEP_SHAPE_REP;
         }
         if (why && !forms.native_solids)
-            forms.why = std::string("extrusion:") + why;
+            because(why);
     } else if (root.revolve) { // a mirror or an equal scale goes into the definition, else a B-rep
         bool brep = false;
         solid = em.emit_revolve(buf, *root.revolve, nm, &brep);
@@ -443,6 +454,10 @@ inline std::vector<long> emit_solid_items(adacpp::step_emit::StepBrepEmitter &em
     } else {
         solids = em.emit_faces_breps(buf, root.faces, nm);
     }
+    if (forms.misfit)
+        because(forms.misfit);
+    if (em.take_curves_as_polygons())
+        because("outline-is-a-polygon");
     if (solid)
         solids.push_back(solid);
     if (solids.empty()) {
@@ -783,6 +798,27 @@ void emit_step_assembly_tree(adacpp::step_emit::StepBrepEmitter &em, std::string
     }
 }
 
+// "2 loop:empty, 1 surface:null": what `counts` has, in alphabetical order. `total` becomes their sum.
+template <class Counts> std::string counted_kinds(const Counts &counts, long &total) {
+    total = 0;
+    std::string kinds;
+    for (const auto &[kind, n] : std::map<std::string, long>(counts.begin(), counts.end())) {
+        total += n;
+        kinds += (kinds.empty() ? "" : ", ") + std::to_string(n) + " " + kind;
+    }
+    return kinds;
+}
+
+// Name on stderr what the written file lacks, for a caller that returns no dict: a line for drop_reasons and one for
+// not_kept, each only if there is something in it. The numbers and names are those of the dicts.
+inline void report_left_out(const adacpp::ifc_emit::FileStats &fs, const std::map<std::string, long> &not_kept = {}) {
+    long n = 0;
+    if (const std::string kinds = counted_kinds(fs.geom.drop_reasons, n); n)
+        std::fprintf(stderr, "[BREP-DROPPED] geometry of the solids is missing in %ld places: %s\n", n, kinds.c_str());
+    if (const std::string kinds = counted_kinds(not_kept, n); n)
+        std::fprintf(stderr, "[BREP-NOT-KEPT] %ld records of the source have no counterpart: %s\n", n, kinds.c_str());
+}
+
 struct IfcToStepStats : adacpp::ifc_emit::FileStats, StepFormCounts {
     // What the source has and the file hasn't, by entity type. Geometry is not here but in drop_reasons.
     std::map<std::string, long> not_kept;
@@ -790,12 +826,7 @@ struct IfcToStepStats : adacpp::ifc_emit::FileStats, StepFormCounts {
     // Name on stderr what not_brep counts, for a caller that returns no dict.
     void report_not_brep() const {
         long n = 0;
-        std::string kinds;
-        for (const auto &[type, count] : not_brep) {
-            n += count;
-            kinds += (kinds.empty() ? "" : ", ") + std::to_string(count) + " " + type;
-        }
-        if (n)
+        if (const std::string kinds = counted_kinds(not_brep, n); n)
             std::fprintf(stderr,
                          "[STEP-NOT-BREP] %ld of %ld solids are written as their definition, not as faces: %s\n", n,
                          solids_out, kinds.c_str());
@@ -805,9 +836,9 @@ struct IfcToStepStats : adacpp::ifc_emit::FileStats, StepFormCounts {
 // Native IFC->STEP (AP242): IfcResolver reads each product's analytic B-rep -> ng::, then the STEP
 // emitter re-writes it (instances baked). Serial (per-product resolve is cheap; the shared
 // IfcRepresentationMap brep is re-resolved per instance = baked). Round-trip with the STEP->IFC writer.
-// An extrusion with straight edges only is written as its faces, which is exact, unless `native_solids` asks for its
-// definition. Any other solid that isn't one of faces already keeps its definition: its outline is a polygon here, but
-// not in the source.
+// An extrusion is written as its faces, which are exact, unless `native_solids` asks for its definition. Any other
+// solid that isn't one of faces already keeps its definition. A curved outline is a polygon in all but the exact faces,
+// and counted as such.
 inline IfcToStepStats write_ifc_to_step_impl(const std::string &in_path, const std::string &out_path, double deflection,
                                              double angular_deg, long max_solids, bool native_solids = false) {
     using adacpp::ngeom::NgeomRoot;
@@ -859,7 +890,7 @@ inline IfcToStepStats write_ifc_to_step_impl(const std::string &in_path, const s
         const std::array<float, 4> rgba{root.cr, root.cg, root.cb, root.ca};
         StepForms forms;
         forms.native_solids = native_solids;
-        forms.outline_is_approximate = root.extrusion && !source.straight_extrusion(pid);
+        forms.misfit = r.misfit();
         for (size_t k = 0; k < ninst; ++k) {
             double tf[16];
             const double *tfp = nullptr;

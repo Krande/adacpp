@@ -1,0 +1,16 @@
+{
+    "losses.ifc": {
+        "drop_reasons": {
+            "sweep:zero-length-path": 1
+        },
+        "not_kept": {
+            "IFCSTYLEDITEM": 1
+        }
+    },
+    "losses.step": {
+        "drop_reasons": {
+            "face:no-bounds": 1
+        },
+        "not_kept": {}
+    }
+}

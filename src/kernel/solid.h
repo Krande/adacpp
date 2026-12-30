@@ -39,13 +39,19 @@ template <class F> void for_each_face(const Solid &s, F &&f) {
 // shell is closed. An edge without an id counts as open, and so does a side of a polygon.
 size_t open_edges(const Solid &s);
 
+// The first plane face whose loops don't run as its normal says: the outer one counter-clockwise about it, the holes
+// clockwise. Null if there is none. Such a face spans everything but what it should: a kernel makes an invalid shape
+// of it, and neither open_edges nor its volume shows it. For whoever hands such shapes on; the kernels don't ask. A
+// loop without an area says nothing.
+const ngeom::FaceSurfaceN *turned_plane(const Shell &s);
+
 // The solid moved by `by`. Shares nothing with `s`.
 Solid moved(const Solid &s, const ngeom::Vec3 &by);
 
 // From corner to corner of the axes; empty as it starts.
 struct Box {
-    static constexpr double FAR = std::numeric_limits<double>::infinity();
-    ngeom::Vec3 low{FAR, FAR, FAR}, high{-FAR, -FAR, -FAR};
+    static constexpr double ENDLESS = std::numeric_limits<double>::infinity();
+    ngeom::Vec3 low{ENDLESS, ENDLESS, ENDLESS}, high{-ENDLESS, -ENDLESS, -ENDLESS};
 
     void add(const ngeom::Vec3 &p);
     void add(const Box &b);

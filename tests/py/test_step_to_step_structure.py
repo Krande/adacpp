@@ -584,7 +584,7 @@ def test_part_in_another_length_unit(model, tmp_path):
 
 
 def test_placed_extrusion(model, tmp_path):
-    """A solid that is no B-rep keeps its form and is placed by its products too."""
+    """A solid that is no B-rep is placed by its products too. It becomes one, or keeps its form on request."""
 
     def build(m):
         points = [m.add(f"CARTESIAN_POINT('',({x}.,{y}.))") for x, y in ((0, 0), (2, 0), (2, 1), (0, 1), (0, 0))]
@@ -595,10 +595,14 @@ def test_placed_extrusion(model, tmp_path):
         m.part("whole", uses=[(m.part("part", solid), MOVED, "a")] * 2)
 
     src, out = model(build), tmp_path / "out.stp"
-    convert(src, out)
-    assert by_stream(out) == by_stream(src)
-    assert count(out, *STRUCTURE, "EXTRUDED_AREA_SOLID") == (2, 2, 2, 1)
-    assert styles(out) == [("EXTRUDED_AREA_SOLID", (*BLUE, 1.0))]
+    for more, kind, other in (
+        ({}, "MANIFOLD_SOLID_BREP", "EXTRUDED_AREA_SOLID"),
+        ({"native_solids": True}, "EXTRUDED_AREA_SOLID", "MANIFOLD_SOLID_BREP"),
+    ):
+        convert(src, out, **more)
+        assert by_stream(out) == by_stream(src)
+        assert count(out, *STRUCTURE, kind, other) == (2, 2, 2, 1, 0)
+        assert styles(out) == [(kind, (*BLUE, 1.0))]
 
 
 def test_solids_in_no_product_stay_small(tmp_path):

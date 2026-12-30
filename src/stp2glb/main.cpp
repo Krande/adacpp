@@ -181,6 +181,7 @@ int main(int argc, char *argv[]) {
             adacpp::ifc_emit::FileStats fs =
                 adacpp::brep_convert::write_ifc_file_impl(input, output, schema, deflection, angular_deg, max_solids);
             count = fs.solids_out;
+            adacpp::brep_convert::report_left_out(fs);
         } else { // IFC -> STEP
             brep = true;
             const adacpp::brep_convert::IfcToStepStats fs = adacpp::brep_convert::write_ifc_to_step_impl(
@@ -188,6 +189,7 @@ int main(int argc, char *argv[]) {
             count = fs.solids_out;
             skipped = fs.products_skipped;
             fs.report_not_brep();
+            adacpp::brep_convert::report_left_out(fs, fs.not_kept);
         }
     } catch (const std::exception &ex) {
         std::cerr << "Error: " << ex.what() << "\n";
