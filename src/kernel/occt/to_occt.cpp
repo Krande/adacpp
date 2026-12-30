@@ -286,6 +286,10 @@ public:
         return s;
     }
 
+    size_t edges() const {
+        return edges_.size();
+    }
+
 private:
     struct Edge {
         TopoDS_Edge edge;
@@ -511,7 +515,7 @@ private:
 
 } // namespace
 
-Taken to_occt(const Solid &s, double tolerance) {
+Taken to_occt(const Solid &s, double tolerance, bool plane_curves) {
     BRep_Builder b;
     TopoDS_Compound all;
     b.MakeCompound(all);
@@ -531,10 +535,11 @@ Taken to_occt(const Solid &s, double tolerance) {
         add(p.outer, false);
         for (const Shell &c : p.cavities)
             add(c, true);
+        out.edges += builder.edges();
         b.Add(all, solid);
     }
     // Plane faces do without their edges' 2D curves, but OCCT then makes them anew in every operation and check.
-    for (TopExp_Explorer f(all, TopAbs_FACE); f.More(); f.Next())
+    for (TopExp_Explorer f(plane_curves ? TopoDS_Shape(all) : TopoDS_Shape(), TopAbs_FACE); f.More(); f.Next())
         for (TopExp_Explorer e(f.Current(), TopAbs_EDGE); e.More(); e.Next())
             BRepLib::BuildPCurveForEdgeOnPlane(TopoDS::Edge(e.Current()), TopoDS::Face(f.Current()));
     out.shape = s.pieces.size() == 1 ? TopoDS_Shape(solid) : TopoDS_Shape(all);

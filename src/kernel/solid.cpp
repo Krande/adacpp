@@ -31,6 +31,90 @@ size_t open_edges(const Solid &s) {
 
 namespace {
 
+// Twice what a path spans with `about`, and its length.
+struct Span {
+    Vec3 about, area;
+    double length = 0;
+
+    void line(const Vec3 &p, const Vec3 &q) {
+        area = area + (p - about).cross(q - about);
+        length += (q - p).norm();
+    }
+    // The piece of an ellipse between its chord and the edge, which goes round `f.z` from the one end of the edge to
+    // the other, all round if they are one point.
+    void ellipse(const OrientedEdgeN &e, const Frame &f, double a, double b) {
+        const auto angle = [&](const Vec3 &p) {
+            const Vec3 q = f.to_local(p);
+            return ellipse_param(a, b, q.x, q.y);
+        };
+        const Vec3 &from = e.same_sense ? e.e_start : e.e_end, &to = e.same_sense ? e.e_end : e.e_start;
+        double turn = TWO_PI;
+        if ((from - to).norm() >= 1e-9 * (1 + std::abs(a))) {
+            turn = angle(to) - angle(from);
+            while (turn <= 1e-12)
+                turn += TWO_PI;
+        }
+        line(e.start, e.end);
+        area = area + f.z * (a * b * (turn - std::sin(turn)) * (e.same_sense == e.orientation ? 1 : -1));
+        length += turn * std::max(std::abs(a), std::abs(b));
+    }
+    void edge(const OrientedEdgeN &e) {
+        const Curve *c = e.geometry.get();
+        if (!c || dynamic_cast<const LineCurve *>(c)) {
+            line(e.start, e.end);
+        } else if (const auto *k = dynamic_cast<const CircleCurve *>(c)) {
+            ellipse(e, k->f, k->r, k->r);
+        } else if (const auto *l = dynamic_cast<const EllipseCurve *>(c)) {
+            ellipse(e, l->f, l->a1, l->a2);
+        } else {
+            const std::vector<Vec3> points = e.discretize(1e-3 * (e.end - e.start).norm(), 0.1);
+            for (size_t i = 0; i + 1 < points.size(); ++i)
+                line(points[i], points[i + 1]);
+        }
+    }
+    void loop(const LoopN &l) {
+        for (size_t i = 0; i < l.polygon.size(); ++i)
+            line(l.polygon[i], l.polygon[(i + 1) % l.polygon.size()]);
+        for (const OrientedEdgeN &e : l.edges)
+            edge(e);
+    }
+};
+
+bool runs_against_its_normal(const FaceSurfaceN &face, const PlaneSurface &plane) {
+    double outer = 0; // the largest, which needn't be the first
+    bool wrong_hole = false;
+    for (const FaceBoundN &b : face.bounds) {
+        if (!b.loop)
+            continue;
+        Span s;
+        s.about = !b.loop->edges.empty()     ? b.loop->edges[0].start
+                  : !b.loop->polygon.empty() ? b.loop->polygon[0]
+                                             : Vec3{};
+        s.loop(*b.loop);
+        const double area = s.area.dot(plane.f.z) * (b.orientation == face.same_sense ? 1 : -1);
+        if (!(std::abs(area) > 1e-9 * s.length * s.length))
+            continue;
+        if (std::abs(area) > std::abs(outer)) {
+            wrong_hole = wrong_hole || outer > 0; // what was the outer one is a hole
+            outer = area;
+        } else
+            wrong_hole = wrong_hole || area > 0;
+    }
+    return outer < 0 || wrong_hole;
+}
+
+} // namespace
+
+const FaceSurfaceN *turned_plane(const Shell &s) {
+    for (const auto &face : s)
+        if (const auto *plane = dynamic_cast<const PlaneSurface *>(face->surface.get());
+            plane && runs_against_its_normal(*face, *plane))
+            return face.get();
+    return nullptr;
+}
+
+namespace {
+
 // A copy of `from` with `change` applied, if it is a T.
 template <class T, class Base, class F>
 bool copy_as(const std::shared_ptr<Base> &from, std::shared_ptr<Base> &to, F change) {
@@ -135,8 +219,8 @@ struct Boxer {
     Box box;
 
     void endless() {
-        box.add({-Box::FAR, -Box::FAR, -Box::FAR});
-        box.add({Box::FAR, Box::FAR, Box::FAR});
+        box.add({-Box::ENDLESS, -Box::ENDLESS, -Box::ENDLESS});
+        box.add({Box::ENDLESS, Box::ENDLESS, Box::ENDLESS});
     }
     void around(const Vec3 &o, const Vec3 &d) {
         box.add(o - d);

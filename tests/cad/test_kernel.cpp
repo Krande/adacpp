@@ -399,6 +399,79 @@ static void bad_input(const Kernel *k) {
     }
 }
 
+// Plane faces whose loops go round the wrong way: the shell stays closed, and its volume positive.
+static void turned_planes(const Kernel *k) {
+    g_test = "turned planes";
+    const auto same_plane = [](const FaceSurfaceN &f) { return std::dynamic_pointer_cast<PlaneSurface>(f.surface); };
+    const auto turn_plane =
+        [&](FaceSurfaceN &f) { // the surface alone, as a file has it whose axis points the other way
+            auto plane = std::make_shared<PlaneSurface>(*same_plane(f));
+            plane->f.z = plane->f.z * -1.0;
+            plane->f.y = plane->f.y * -1.0;
+            f.surface = plane;
+        };
+    // Between two half circles and two lines; the same with elliptic ends; and as a spline all round.
+    const auto slot = [](double rx) {
+        const Vec3 h{0, 0, 1};
+        std::vector<OrientedEdgeN> top;
+        const auto end = [&](double x, double from) {
+            const Frame f = Frame::from_axis_ref({x, 0, 1}, h, {1, 0, 0});
+            std::shared_ptr<Curve> c = std::make_shared<EllipseCurve>(f, rx, 1.0);
+            if (rx == 1)
+                c = std::make_shared<CircleCurve>(f, 1.0);
+            top.push_back(edge({x, from, 1}, {x, -from, 1}, c));
+        };
+        end(3, -1);
+        top.push_back(edge({3, 1, 1}, {0, 1, 1}));
+        end(0, 1);
+        top.push_back(edge({0, -1, 1}, {3, -1, 1}));
+        return Shell{face(std::make_shared<PlaneSurface>(Frame::from_axis_ref({0, 0, 1}, h, {1, 0, 0})), {bound(top)})};
+    };
+    const std::vector<Vec3> ring = {{1, 0, 0}, {1, 1, 0}, {-1, 1, 0}, {-1, -1, 0}, {1, -1, 0}, {1, 0, 0}};
+    const auto around = std::make_shared<BSplineCurve>(1, ring, std::vector<double>{0, 1, 2, 3, 4, 5},
+                                                       std::vector<int>{2, 1, 1, 1, 1, 2}, std::vector<double>{}, true);
+    const Shell spline = {face(std::make_shared<PlaneSurface>(Frame{}), {bound({edge(ring[0], ring[0], around)})})};
+    const Shell pipe = tube({1, 2, 3}, {1, 2, 3}, 2, 1.9).pieces[0].outer;
+    for (const auto &[what, shell] :
+         std::vector<std::pair<std::string, Shell>>{{"a box", box({0, 0, 0}, {4, 3, 2}).pieces[0].outer},
+                                                    {"far away", box({1e6, 1e6, 1e6}, {4, 3, 2}).pieces[0].outer},
+                                                    {"a cylinder", cylinder({1, 2, 3}, {1, 2, 3}, 1).pieces[0].outer},
+                                                    {"a pipe", pipe},
+                                                    {"half circles", slot(1)},
+                                                    {"half ellipses", slot(2)},
+                                                    {"a closed spline", spline}}) {
+        check(!turned_plane(shell), what + ": found though right");
+        for (const auto &one : shell) {
+            if (!same_plane(*one))
+                continue;
+            FaceSurfaceN f = *one;
+            f.same_sense = false; // the face and its plane look different ways
+            turn_plane(f);
+            check(!turned_plane({std::make_shared<FaceSurfaceN>(f)}), what + ": found though its sense is turned too");
+            f.same_sense = true;
+            check(turned_plane({std::make_shared<FaceSurfaceN>(f)}), what + ": a turned normal overlooked");
+            f = *one;
+            f.bounds.back().orientation = !f.bounds.back().orientation;
+            check(turned_plane({std::make_shared<FaceSurfaceN>(f)}), what + ": a turned loop overlooked");
+            std::reverse(f.bounds.begin(), f.bounds.end());
+            check(turned_plane({std::make_shared<FaceSurfaceN>(f)}), what + ": overlooked with the outer loop last");
+        }
+    }
+    const Vec3 a{0, 0, 0}, b{1, 0, 0};
+    check(!turned_plane({face(std::make_shared<PlaneSurface>(Frame{}), {bound({edge(a, b), edge(b, a)})})}),
+          "a loop without an area");
+    Solid s = moved(box({0, 0, 0}, {4, 3, 2}), {});
+    turn_plane(*s.pieces[0].outer[2]);
+    check(turned_plane(s.pieces[0].outer) == s.pieces[0].outer[2].get(), "another face named");
+    if (k) {
+        const auto in = k->take_in(s, 1e-6); // it can still be measured, but not cut
+        const auto volume = in ? k->volume(*in) : Outcome<double>(in.error());
+        check(volume && std::abs(*volume - 24) < 1e-9, "not measured");
+        const CutResult r = cut(k, Op::Difference, s, box({-1, -1, -1}, {2, 2, 2}), {});
+        check(r.way != Way::Exact, "an exact cut of it");
+    }
+}
+
 // A face of a solid with flat sides: its loops' corners, the outer loop first, each round the outward normal.
 struct Flat {
     std::vector<std::vector<Vec3>> loops;
@@ -705,6 +778,7 @@ int main() {
     wrong_volumes();
     far_apart();
     bad_input(exact);
+    turned_planes(exact);
     default_tolerance(exact);
     read_from_files(exact);
     if (exact) {

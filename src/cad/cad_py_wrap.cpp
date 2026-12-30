@@ -35,6 +35,11 @@
 #include "../geom/neutral/ngeom_tessellate.h"
 #include "../geom/neutral/ngeom_meshopt.h"
 #include "../cadit/step/step_reader.h"
+#include "../cadit/step/step_shape_list.h"
+#include "../cadit/step/step_shape_solids.h"
+#include "../cadit/step/step_whole_file.h"
+#include "../kernel/occt/convert.h"
+#include "../occt_compat.h"
 #include "sweep_cut.h"          // conformal general fuse of bodies + cut tools, for hex-sweep partitioning
 #include "split_plates.h"       // batch per-plate split (threaded natively)
 #include "plate_core.h"         // per-plate partition state: cells, face adjacency, checked splits
@@ -248,6 +253,8 @@ struct StepShapeData {
     std::string name;
     std::array<double, 3> color{0.5, 0.5, 0.5};
     bool has_color = false;
+    std::string made_by = "occt"; // the reader that made the shape: "occt" or "native"
+    std::string reason;           // why it wasn't the native one
 };
 
 // ----------------------------------------------------------------------------
@@ -614,6 +621,26 @@ nb::dict step_index_parity_impl(const std::string &path) {
     d["cdsr_match"] = (a.lists.cdsr == b.lists.cdsr);
     d["sdr_match"] = (a.lists.sdr == b.lists.sdr);
     return d;
+}
+
+// Parity hook: the entries of read_step_shapes as our own reader lists them, without their shapes. Each is (name,
+// linear colour or None, ids of its bodies or of the one sub-shape, column-major matrix from the numbers of its records
+// to the file's unit, whether it is a sub-shape), after the metres of that unit and why the list wasn't taken, if so.
+nb::tuple step_shape_list_impl(nb::bytes data) {
+    const adacpp::step::StreamIndex idx(std::string_view(data.c_str(), data.size()));
+    adacpp::step::Resolver r(idx);
+    const adacpp::step::ShapeList list = adacpp::step::shape_list(idx, r);
+    nb::list out;
+    for (const auto &use : list.uses) {
+        const auto &part = list.parts[use.part];
+        adacpp::step::Mat4 to_file = use.placement;
+        for (const int k : {0, 1, 2, 4, 5, 6, 8, 9, 10})
+            to_file[k] *= part.scale;
+        out.append(nb::make_tuple(part.name, part.colour, part.bodies, to_file, false));
+        for (const auto &sub : part.subs)
+            out.append(nb::make_tuple("", sub.colour, std::vector<long>{sub.id}, to_file, true));
+    }
+    return nb::make_tuple(list.metres, list.not_taken, out);
 }
 
 // Streaming NGEOM emitter for the from_step hydrate path: resolve + encode ONE solid per __next__,
@@ -1499,6 +1526,117 @@ void collect_step_shapes(const Handle(XCAFDoc_ShapeTool) & st, const Handle(XCAF
     }
 }
 
+// The shapes of read_step_shapes from our own reader, without `matrix`; or why not, for the file as a whole: OCCT's
+// reader can't read the rest of a file alone.
+std::string native_step_shapes(std::string_view data, const std::string &unit, bool each_solid_once,
+                               std::vector<StepShapeData> &out) {
+    static const std::map<std::string, double> units = {{"M", 1.0}, {"CM", 0.01}, {"MM", 0.001}};
+    const auto asked = units.find(unit);
+    if (asked == units.end())
+        return "the unit " + unit;
+    if (std::string why = adacpp::step::WholeFile(data).why_not(); !why.empty())
+        return why;
+    const adacpp::step::StreamIndex idx(data);
+    adacpp::step::Resolver r(idx);
+    const adacpp::step::ShapeList list = adacpp::step::shape_list(idx, r);
+    if (!list.not_taken.empty())
+        return list.not_taken;
+    const double to_unit = list.metres / asked->second;
+    const auto entry = [](const TopoDS_Shape &shape, const std::string &name,
+                          const std::optional<adacpp::step::ShapeList::Rgb> &colour) {
+        StepShapeData d{ShapeHandle(shape), name};
+        d.made_by = "native";
+        d.has_color = colour.has_value();
+        d.color = colour.value_or(d.color);
+        return d;
+    };
+    std::vector<std::vector<StepShapeData>> entries; // of each part, where it was made
+    for (const auto &part : list.parts) {
+        std::map<long, TopoDS_Shape> made; // solids, and faces if one has a colour
+        std::set<int> edges;
+        TopoDS_Compound all;
+        BRep_Builder().MakeCompound(all);
+        for (const long body : part.bodies) {
+            const std::string number = "#" + std::to_string(body) + ": ";
+            const adacpp::step::ShapeSolid s =
+                adacpp::step::shape_solid(r, body, part.scale * list.metres * 1000, part.scale * to_unit);
+            if (!s.why.empty())
+                return s.why;
+            r.clear_geom_cache();
+            if (part.bodies.size() > 1)
+                for (const int e : s.edges)
+                    if (!edges.insert(e).second)
+                        return number + "an edge of two solids or shells";
+            try {
+                const adacpp::kernel::occt::Taken taken =
+                    adacpp::kernel::occt::to_occt(s.solid, Precision::Confusion(), false);
+                if (taken.edges != s.edges.size())
+                    return number + "edges in one place";
+                made[body] = taken.shape;
+                BRep_Builder().Add(all, taken.shape);
+            } catch (const adacpp::kernel::occt::Refusal &no) {
+                return number + no.error.detail;
+            } catch (const Standard_OutOfMemory &) {
+                throw; // no reason to try OCCT's reader, which needs more
+            } catch (const Standard_Failure &no) {
+                return number + occt_failure_type(no);
+            }
+            if (!part.subs.empty()) {
+                size_t i = 0;
+                for (TopExp_Explorer f(made[body], TopAbs_FACE); f.More(); f.Next(), ++i)
+                    if (i < s.faces.size())
+                        made[s.faces[i]] = f.Current();
+                if (i != s.faces.size())
+                    return number + "a face in several parts";
+            }
+        }
+        std::vector<StepShapeData> &of_part = entries.emplace_back();
+        const auto solid = [&](long id) {
+            return std::find(part.bodies.begin(), part.bodies.end(), id) != part.bodies.end();
+        };
+        std::map<long, adacpp::step::ShapeList::Rgb> solid_colours;
+        for (const auto &sub : part.subs) {
+            if (!made.count(sub.id))
+                return "#" + std::to_string(sub.id) + ": a colour of a shell";
+            if (sub.colour && solid(sub.id))
+                solid_colours[sub.id] = *sub.colour;
+        }
+        if (each_solid_once && !solid_colours.empty()) {
+            for (const long body : part.bodies) {
+                const auto own = solid_colours.find(body);
+                of_part.push_back(entry(made[body], part.name, own == solid_colours.end() ? part.colour : own->second));
+            }
+            continue;
+        }
+        of_part.push_back(
+            entry(part.bodies.size() == 1 ? made[part.bodies[0]] : TopoDS_Shape(all), part.name, part.colour));
+        for (const auto &sub : part.subs)
+            if (!each_solid_once)
+                of_part.push_back(entry(made[sub.id], "", sub.colour));
+    }
+    for (const auto &use : list.uses) {
+        const adacpp::step::Mat4 &m = use.placement;
+        gp_Trsf at;
+        const bool moved = !adacpp::step::mat4::is_identity(m);
+        if (moved)
+            at.SetValues(m[0], m[4], m[8], m[12] * to_unit, m[1], m[5], m[9], m[13] * to_unit, m[2], m[6], m[10],
+                         m[14] * to_unit);
+        for (StepShapeData d : entries[use.part]) {
+            if (moved)
+                d.shape = ShapeHandle(BRepBuilderAPI_Transform(d.shape.topods(), at).Shape());
+            out.push_back(std::move(d));
+        }
+    }
+    return {};
+}
+
+// Test hook: (why not, shapes) of the native reader alone, in the file's order.
+nb::tuple step_shapes_native_impl(nb::bytes data) {
+    std::vector<StepShapeData> out;
+    const std::string why = native_step_shapes(std::string_view(data.c_str(), data.size()), "M", false, out);
+    return nb::make_tuple(why, out);
+}
+
 // Read a STEP file (from bytes) via OCAF, returning each shape with its name +
 // color. Port of StepStore + read_step_file_with_names_colors for the adacpp
 // doc backend (STEP import with no pythonocc).
@@ -1513,6 +1651,35 @@ std::vector<StepShapeData> read_step_shapes_impl(nb::bytes data, const std::stri
                                                  bool each_solid_once) {
     // Validate before reading the file: a bad matrix is caller error, not a bad STEP.
     const gp_Trsf user_trsf = matrix ? trsf_from_affine12(*matrix, "read_step_shapes") : gp_Trsf();
+
+    const auto moved_by_user = [&](std::vector<StepShapeData> &shapes) {
+        // copy=true: a scaled gp_Trsf cannot live in a TopLoc_Location, so the geometry
+        // itself is rewritten -- the same thing transform_impl does for one shape.
+        if (matrix)
+            for (auto &d : shapes)
+                d.shape = ShapeHandle(BRepBuilderAPI_Transform(d.shape.topods(), user_trsf, true).Shape());
+    };
+    std::vector<StepShapeData> out;
+    std::string reason = "not asked for: ADACPP_STEP_SHAPES isn't native";
+    if (const char *way = std::getenv("ADACPP_STEP_SHAPES"); way && std::string_view(way) == "native") {
+        // The C++ runtime allocates what a thread needs for exceptions at its first one, and ends the process if it
+        // can't. Without this that is so when the first one says that memory has run out.
+        [[maybe_unused]] const volatile int ready = std::uncaught_exceptions(); // volatile, or it isn't called
+        try {
+            reason = native_step_shapes(std::string_view(data.c_str(), data.size()), unit, each_solid_once, out);
+            if (reason.empty()) {
+                moved_by_user(out);
+                return out;
+            }
+        } catch (const Standard_OutOfMemory &) {
+            throw std::bad_alloc();
+        } catch (const std::bad_alloc &) { // OCCT's reader needs more
+            throw;
+        } catch (const std::exception &no) { // of the parser
+            reason = no.what();
+            out.clear();
+        }
+    }
 
     // Restore the caller's value on exit — "xstep.cascade.unit" is a process-
     // global Interface_Static parameter; leaving it set leaks into later reads.
@@ -1544,17 +1711,12 @@ std::vector<StepShapeData> read_step_shapes_impl(nb::bytes data, const std::stri
     Handle(XCAFDoc_ColorTool) ct = XCAFDoc_DocumentTool::ColorTool(doc->Main());
     TDF_LabelSequence free_shapes;
     st->GetFreeShapes(free_shapes);
-    std::vector<StepShapeData> out;
     for (int i = 1; i <= free_shapes.Length(); ++i) {
         collect_step_shapes(st, ct, free_shapes.Value(i), TopLoc_Location(), each_solid_once, out);
     }
-    if (matrix) {
-        // copy=true: a scaled gp_Trsf cannot live in a TopLoc_Location, so the geometry
-        // itself is rewritten -- the same thing transform_impl does for one shape.
-        for (auto &d : out) {
-            d.shape = ShapeHandle(BRepBuilderAPI_Transform(d.shape.topods(), user_trsf, true).Shape());
-        }
-    }
+    for (StepShapeData &d : out)
+        d.reason = reason;
+    moved_by_user(out);
     return out;
 }
 
@@ -7205,7 +7367,9 @@ void cad_module(nb::module_ &m) {
         .def_ro("shape", &StepShapeData::shape)
         .def_ro("name", &StepShapeData::name)
         .def_ro("color", &StepShapeData::color)
-        .def_ro("has_color", &StepShapeData::has_color);
+        .def_ro("has_color", &StepShapeData::has_color)
+        .def_ro("made_by", &StepShapeData::made_by)
+        .def_ro("reason", &StepShapeData::reason);
 
     // Opaque handle: no readable attributes / methods. Callers obtain instances
     // via factory functions (make_box, ...) and pass them to consumers
@@ -7868,6 +8032,10 @@ void cad_module(nb::module_ &m) {
           "exposed here too so the two builds can be held to the same bytes and so a server can "
           "hand a client a scan it has already done.");
 
+    m.def("_step_shape_list", &step_shape_list_impl, "data"_a,
+          "Test hook: the entries read_step_shapes gives, as the native STEP reader lists them.");
+    m.def("_step_shapes_native", &step_shapes_native_impl, "data"_a,
+          "Test hook: why the native reader leaves a file to OCCT's, and its shapes, without asking that one.");
     m.def("_step_index_parity", &step_index_parity_impl, "path"_a,
           "Debug: build the STEP offset index via mmap scan and via the wasm-safe pread scan, returning "
           "a dict of per-field equality (ids/offs/roots/units/styled/absr/srr/cdsr/sdr).");
@@ -7982,6 +8150,12 @@ void cad_module(nb::module_ &m) {
           "solids, each with its own colour, else the part's, and its own name, else the part's; loose "
           "shells, faces and wires beside them follow as one compound with the part's name and colour. "
           "Any other part is one entry. Colours of single faces, edges and shells are left out then. "
+          "With the environment variable ADACPP_STEP_SHAPES=native the shapes are made from this library's own STEP "
+          "reader, which is faster and needs less memory, if it can make all of them: one part that it refuses "
+          "leaves the whole file to OCCT's reader. It takes solids with faces on planes, cylinders, cones and tori "
+          "between lines, circles and ellipses. `made_by` of each shape says which reader made it, 'native' or "
+          "'occt', and `reason` why it wasn't the native one: the first thing in the file that it refused, with "
+          "the number of the record where there is one, or that it wasn't asked for. "
           "Backs adapy's StepStore under the adacpp doc backend.");
 
     m.def("write_glb_bytes", &write_glb_bytes_impl, "shape"_a, "linear_deflection"_a = 0.1,
