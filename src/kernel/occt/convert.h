@@ -19,6 +19,7 @@ struct Taken {
     TopoDS_Shape shape; // a solid, or a compound of solids; null for nothing
     double volume = 0;  // NaN: not measured yet
     std::shared_ptr<const FaceVolumes> faces;
+    size_t edges = 0; // of to_occt: how many different ones its solid had, before any was split or a seam added
 };
 
 double volume_of(const TopoDS_Shape &s);
@@ -34,7 +35,8 @@ struct Refusal : std::exception {
 // A cylinder's or cone's face with its edges' curves in (u, v), and its seam, where it is a rectangle there. Null, and
 // nothing changed, for any other.
 TopoDS_Face round_face(const TopoDS_Face &f);
-Taken to_occt(const Solid &s, double tolerance);
+// Without `plane_curves` the edges of plane faces have no 2D curves: smaller, but an operation then makes them anew.
+Taken to_occt(const Solid &s, double tolerance, bool plane_curves = true);
 Solid from_occt(const TopoDS_Shape &s);
 
 } // namespace adacpp::kernel::occt

@@ -158,12 +158,13 @@ public:
         long surface = 0; // the SHELL_BASED_SURFACE_MODEL of all its open shells
     };
     // The faces of a root. Those that its source calls closed are B-reps, as emit_faces_breps writes them, whether or
-    // not they close. The others are in `surfaces`: each open shell is an OPEN_SHELL, with the faces it has in the
-    // source, and faces that aren't called anything are solids where they close, and open shells where they don't.
-    Bodies emit_bodies(std::string &out, const Faces &faces, const std::vector<SurfaceFaces> &surfaces,
+    // not they close. Of the others each open shell is an OPEN_SHELL, with the faces it has in the source, and faces
+    // that aren't called anything are solids where they close, and open shells where they don't.
+    Bodies emit_bodies(std::string &out, const Faces &faces, const std::vector<ShellN> &source_shells,
                        const std::string &name) {
         Bodies b;
-        if (surfaces.empty()) {
+        const auto closed = [](const ShellN &s) { return s.called == ShellN::Called::Closed; };
+        if (std::all_of(source_shells.begin(), source_shells.end(), closed)) {
             b.solids = emit_faces_breps(out, faces, name);
             return b;
         }
@@ -175,15 +176,18 @@ public:
             to.insert(to.end(), faces.begin() + from, faces.begin() + end);
         };
         size_t at = 0;
-        for (const SurfaceFaces &s : surfaces) {
-            const size_t end = s.from + s.count;
-            add(called_closed, at, s.from);
-            add(rest, at, s.from);
-            add(s.open ? open : unnamed, s.from, end);
-            if (s.open)
+        for (const ShellN &s : source_shells) {
+            if (closed(s) || !s.count)
+                continue;
+            const size_t end = s.first + s.count;
+            add(called_closed, at, s.first);
+            add(rest, at, s.first);
+            const bool is_open = s.called == ShellN::Called::Open;
+            add(is_open ? open : unnamed, s.first, end);
+            if (is_open)
                 ends.push_back(open.size());
             else
-                add(rest, s.from, end);
+                add(rest, s.first, end);
             at = end;
         }
         add(called_closed, at, faces.size());

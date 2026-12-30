@@ -259,6 +259,26 @@ def test_step_to_step(source, num_threads, tmp_path):
     check_step(again, more, *STEP[source][1:])
 
 
+@step_sources
+def test_a_surface_is_never_a_solid_to_the_native_reader(source, tmp_path, monkeypatch):
+    """read_step_shapes, asked for native shapes, takes whole solids alone: OCC reads anything else, as before."""
+    if not hasattr(cad.StepShapeData, "made_by"):
+        pytest.skip("a build without native shapes")
+    src, out = step_file(tmp_path / "in.stp", source), tmp_path / "out.stp"
+    cad.stream_step_to_step(str(src), str(out))
+    as_occ = {path: by_kernel(path) for path in (src, out)}
+    monkeypatch.setenv("ADACPP_STEP_SHAPES", "native")
+    # the only one of these that is written as a solid that closes, and nothing else
+    for path, native in ((src, False), (out, source == "closed in a model")):
+        shapes = cad.read_step_shapes(path.read_bytes(), "M")
+        assert {s.made_by for s in shapes} == {"native" if native else "occt"}
+        assert all(bool(s.reason) != native for s in shapes)
+        found = by_kernel(path)
+        assert found[:2] == as_occ[path][:2]
+        assert found[2] == pytest.approx(as_occ[path][2], rel=1e-9)
+        assert found[3] == pytest.approx(as_occ[path][3], abs=1e-6)
+
+
 @threads
 @step_sources
 def test_step_to_ifc(source, num_threads, tmp_path):

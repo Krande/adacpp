@@ -64,6 +64,9 @@ g++ -std=c++20 -O1 -g -Wall -pthread -fsanitize=address,undefined -fno-sanitize-
     -I src/cadit/step tests/step/test_reader_caches.cpp -o "$obj/test_reader_caches"
 "$obj/test_reader_caches"
 
+# Cuts of large bodies; a script of its own, as the CI runs it too.
+bash tests/step/run.sh -fsanitize=address,undefined
+
 # prismatic extrusion: the section builder links the tessellator (it triangulates caps through
 # libtess2); the expander it tests is header-only.
 g++ -std=c++20 -O2 -Wall -pthread $INC tests/ngeom/test_extrude.cpp src/geom/neutral/ngeom_extrude.cpp \

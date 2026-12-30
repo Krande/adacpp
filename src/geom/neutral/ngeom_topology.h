@@ -527,11 +527,23 @@ struct SweepN {
 struct BooleanN; // fwd (recursive)
 struct SphereN;
 
-// Faces of a body that its source doesn't call a closed shell: `count` of them, from `from` on.
-struct SurfaceFaces {
-    size_t from = 0, count = 0;
-    // The source calls them an open shell. False: it doesn't say, and their edges tell whether they close.
-    bool open = true;
+// One shell of a body: the faces [first, first + count) of its faces.
+struct ShellN {
+    // What the body is that the shell belongs to.
+    enum class Kind {
+        Outer,  // what bounds a solid from the outside
+        Cavity, // what bounds a hollow in that solid, its faces turned into the hollow
+        Sheet,  // of a surface model: no solid, even if it is closed
+    };
+    // What the source calls the shell itself, whether or not its faces do close.
+    enum class Called {
+        Closed,
+        Open,
+        Neither, // it doesn't say: the edges of the faces tell whether they close
+    };
+    Kind kind = Kind::Outer;
+    size_t first = 0, count = 0;
+    Called called = Called::Closed;
 };
 
 // One operand of a boolean (or a root): any of the supported solids.
@@ -542,7 +554,7 @@ struct SolidItemN {
     std::shared_ptr<BooleanN> boolean;
     std::shared_ptr<SphereN> sphere;
     std::vector<std::shared_ptr<FaceSurfaceN>> faces; // shell operand
-    std::vector<SurfaceFaces> surfaces;               // as in NgeomRoot; an operand is a solid whatever they say
+    std::vector<ShellN> shells;                       // as in NgeomRoot; an operand is a solid whatever they say
 };
 
 // A CSG boolean: op(a, b). op 0=difference (cut), 1=union (fuse), 2=intersection (common).
@@ -568,9 +580,9 @@ struct TriMeshN {
 struct NgeomRoot {
     std::string id;
     std::vector<std::shared_ptr<FaceSurfaceN>> faces; // flattened (a CFS expands to its faces)
-    // Which of `faces` aren't called closed, in their order. Set by the STEP and IFC readers; NGEOM records don't
-    // say it.
-    std::vector<SurfaceFaces> surfaces;
+    // Which of the faces form a shell together, in the order of the faces. Set by the STEP and IFC readers, and in no
+    // record. Of a face that is in none it isn't known, and the writers take it for one of a closed shell.
+    std::vector<ShellN> shells;
     std::shared_ptr<ExtrusionN> extrusion;    // set if this root is an extruded solid
     std::shared_ptr<RevolveN> revolve;        // set if this root is a revolved solid
     std::shared_ptr<SweepN> sweep;            // set if this root is a fixed-ref swept solid

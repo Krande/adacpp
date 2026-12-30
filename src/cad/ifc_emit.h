@@ -176,7 +176,8 @@ public:
     // IfcShellBasedSurfaceModel. Faces that aren't called anything are part of the solid.
     Bodies emit_bodies(std::string &out, const NgeomRoot &root, std::string &rep_type) {
         Bodies b;
-        if (std::none_of(root.surfaces.begin(), root.surfaces.end(), [](const SurfaceFaces &s) { return s.open; })) {
+        const auto open = [](const ShellN &s) { return s.called == ShellN::Called::Open; };
+        if (std::none_of(root.shells.begin(), root.shells.end(), open)) {
             b.solid = emit_solid(out, root, rep_type);
             return b;
         }
@@ -184,17 +185,17 @@ public:
         vcache_.clear();
         std::vector<std::shared_ptr<FaceSurfaceN>> closed;
         size_t at = 0;
-        for (const SurfaceFaces &s : root.surfaces)
-            if (s.open) {
-                closed.insert(closed.end(), root.faces.begin() + at, root.faces.begin() + s.from);
-                at = s.from + s.count;
+        for (const ShellN &s : root.shells)
+            if (open(s)) {
+                closed.insert(closed.end(), root.faces.begin() + at, root.faces.begin() + s.first);
+                at = s.first + s.count;
             }
         closed.insert(closed.end(), root.faces.begin() + at, root.faces.end());
         b.solid = emit_faces_brep(out, closed);
         std::vector<long> shells;
-        for (const SurfaceFaces &s : root.surfaces) {
+        for (const ShellN &s : root.shells) {
             std::vector<long> faces;
-            for (size_t f = s.from; s.open && f < s.from + s.count; ++f)
+            for (size_t f = s.first; open(s) && f < s.first + s.count; ++f)
                 if (const long id = root.faces[f] ? face(out, *root.faces[f]) : 0)
                     faces.push_back(id);
             if (!faces.empty())

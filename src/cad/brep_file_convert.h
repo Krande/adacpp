@@ -470,7 +470,7 @@ inline std::vector<long> emit_solid_items(adacpp::step_emit::StepBrepEmitter &em
         solid = em.emit_boolean(buf, *root.boolean);
         rep_kw = STEP_SHAPE_REP;
     } else {
-        step_emit::StepBrepEmitter::Bodies bodies = em.emit_bodies(buf, root.faces, root.surfaces, nm);
+        step_emit::StepBrepEmitter::Bodies bodies = em.emit_bodies(buf, root.faces, root.shells, nm);
         solids = std::move(bodies.solids);
         forms.solid = !solids.empty();
         forms.surface = bodies.surface != 0;
