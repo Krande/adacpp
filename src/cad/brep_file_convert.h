@@ -46,19 +46,26 @@ namespace adacpp::brep_convert {
 // one IfcRepresentationMap + one IfcMappedItem+IfcCartesianTransformationOperator3D+proxy per world
 // placement (geometry shared). Appends every proxy id to `proxies`. guid_solid must be unique per
 // solid (guid_number: a flat solid has its id 0, placement k its id 1 + k). Returns how many placements are left out
-// because no operator holds them (sheared or flattened): the caller reports them.
+// because no operator holds them (sheared or flattened): the caller reports them. `counts` gets the root if it is in
+// the file.
 using IfcPath = std::vector<std::pair<int, std::string>>; // root-first (rep_id, product_name) levels
 // The drop reason emit_solid_ifc's callers count its refused placements under.
 inline constexpr const char *IFC_PLACEMENT_REFUSED = "placement:sheared-or-flattened";
 
 inline long emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, const adacpp::ngeom::NgeomRoot &root,
-                           long sid, uint64_t guid_solid, std::vector<long> &proxies,
-                           std::vector<IfcPath> *proxy_paths) {
+                           long sid, uint64_t guid_solid, std::vector<long> &proxies, std::vector<IfcPath> *proxy_paths,
+                           adacpp::ifc_emit::BodyCounts &counts) {
     using namespace adacpp::ifc_emit;
     std::string rep_type = "AdvancedBrep";
-    long solid = em.emit_solid(buf, root, rep_type); // brep for face sets, else the analytic IFC solid
-    if (!solid)
+    // a brep for face sets, else the analytic IFC solid; a surface model for open shells
+    const BrepEmitter::Bodies bodies = em.emit_bodies(buf, root, rep_type);
+    if (!bodies.solid && !bodies.surface)
         return 0;
+    const size_t proxies_before = proxies.size();
+    std::vector<long> items;
+    for (const long id : {bodies.solid, bodies.surface})
+        if (id)
+            items.push_back(id);
     // Presentation colour: style the shared solid item so it colours every (mapped) instance. The
     // NgeomRoot already carries the colour resolved by the STEP/IFC reader (has_color/cr/cg/cb/ca) —
     // emit it as IfcStyledItem -> IfcSurfaceStyle -> IfcColourRgb (was dropped; the viewer fell back
@@ -68,7 +75,8 @@ inline long emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
         long col = em.emit_entity(buf, "IfcColourRgb($," + R(root.cr) + "," + R(root.cg) + "," + R(root.cb) + ")");
         long sh = em.emit_entity(buf, "IfcSurfaceStyleShading(#" + std::to_string(col) + "," + R(1.0f - root.ca) + ")");
         long ss = em.emit_entity(buf, "IfcSurfaceStyle($,.BOTH.,(#" + std::to_string(sh) + "))");
-        em.emit_entity(buf, "IfcStyledItem(#" + std::to_string(solid) + ",(#" + std::to_string(ss) + "),$)");
+        for (const long item : items)
+            em.emit_entity(buf, "IfcStyledItem(#" + std::to_string(item) + ",(#" + std::to_string(ss) + "),$)");
     }
     std::string nm = root.id.empty() ? ("solid_" + std::to_string(sid)) : spf::text(root.id);
     auto record = [&](long proxy, size_t k) {
@@ -87,13 +95,16 @@ inline long emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
         }
         return nm;
     };
-    long mrep =
-        em.emit_entity(buf, "IfcShapeRepresentation(#6,'Body','" + rep_type + "',(#" + std::to_string(solid) + "))");
+    std::string refs;
+    for (const long item : items)
+        refs += (refs.empty() ? "(#" : ",#") + std::to_string(item);
+    long mrep = em.emit_entity(buf, "IfcShapeRepresentation(#6,'Body','" + rep_type + "'," + refs + "))");
     if (root.transforms.empty()) {
         long pds = em.emit_entity(buf, "IfcProductDefinitionShape($,$,(#" + std::to_string(mrep) + "))");
         long proxy = em.emit_entity(buf, "IfcBuildingElementProxy('" + ifc_guid(guid_number(guid_solid, 0)) + "',$,'" +
                                              leaf_name(0) + "',$,$,#11,#" + std::to_string(pds) + ",$,$)");
         record(proxy, 0);
+        counts.count_body(bodies.solid, bodies.surface);
         return 0;
     }
     long repmap = em.emit_entity(buf, "IfcRepresentationMap(#4,#" + std::to_string(mrep) + ")");
@@ -123,6 +134,8 @@ inline long emit_solid_ifc(adacpp::ifc_emit::BrepEmitter &em, std::string &buf, 
         record(proxy, k);
         ++k;
     }
+    if (proxies.size() > proxies_before)
+        counts.count_body(bodies.solid, bodies.surface);
     return refused;
 }
 
@@ -279,10 +292,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
         adacpp::ngeom::NgeomRoot root = r.resolve_root(sid);
         ++fs.solids_in;
         prof.solid(root.faces.size());
-        size_t before = proxies.size();
-        refused += emit_solid_ifc(em, buf, root, sid, (uint64_t) fs.solids_in, proxies, &proxy_paths);
-        if (proxies.size() > before)
-            ++fs.solids_out;
+        refused += emit_solid_ifc(em, buf, root, sid, (uint64_t) fs.solids_in, proxies, &proxy_paths, fs);
         r.clear_geom_cache();
         flush(false);
     }
@@ -293,6 +303,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
     std::fclose(fp);
     fp = nullptr;
     prof.phase("spatial_tree+write");
+    fs.solids_in -= fs.surfaces_only;
     fs.geom = em.stats();
     if (refused)
         fs.geom.drop_reasons[IFC_PLACEMENT_REFUSED] += refused;
@@ -344,7 +355,10 @@ inline long emit_step_product(adacpp::step_emit::StepBrepEmitter &em, std::strin
     return pd;
 }
 
-constexpr const char *STEP_BREP_REP = "ADVANCED_BREP_SHAPE_REPRESENTATION", *STEP_SHAPE_REP = "SHAPE_REPRESENTATION";
+// The kinds of representation: of B-reps only, of surface models only, and of anything.
+constexpr const char *STEP_BREP_REP = "ADVANCED_BREP_SHAPE_REPRESENTATION",
+                     *STEP_SURFACE_REP = "MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
+                     *STEP_SHAPE_REP = "SHAPE_REPRESENTATION";
 
 // How a solid is written that has a definition as well as faces.
 struct StepForms {
@@ -356,6 +370,8 @@ struct StepForms {
     // out: why the last solid isn't written as exact faces though they were asked for, or isn't quite the one in the
     // source; each of these once
     std::vector<std::string> why;
+    // out: what the last body is written as, a definition being a solid too
+    bool solid = false, surface = false, definition = false;
 };
 
 // The solids of a file that aren't written as exact faces. All of them are in it, so nothing of this is a drop reason.
@@ -400,9 +416,10 @@ private:
 };
 
 // Emit the geometry of one solid (baked by `em`'s transform), named `nm` (SPF text), and return its items: the
-// EXTRUDED_AREA_SOLID, ..., or a MANIFOLD_SOLID_BREP for each separate piece. `rep_kw` receives the kind of
-// representation that holds them. None if nothing can be written: then `buf` is as before and the reason is counted.
-// `forms`: which solids to write as their faces, and why some aren't.
+// EXTRUDED_AREA_SOLID, ..., or a MANIFOLD_SOLID_BREP for each separate piece, and a SHELL_BASED_SURFACE_MODEL last if
+// the source has open shells. `rep_kw` receives the kind of representation that holds them. None if nothing can be
+// written: then `buf` is as before and the reason is counted. `forms`: which solids to write as their faces, why some
+// aren't, and what was written.
 inline std::vector<long> emit_solid_items(adacpp::step_emit::StepBrepEmitter &em, std::string &buf,
                                           const adacpp::ngeom::NgeomRoot &root, const std::string &nm,
                                           const char *&rep_kw, StepForms &forms) {
@@ -411,6 +428,7 @@ inline std::vector<long> emit_solid_items(adacpp::step_emit::StepBrepEmitter &em
     std::vector<long> solids;
     rep_kw = STEP_BREP_REP;
     forms.why.clear();
+    forms.solid = forms.surface = forms.definition = false;
     auto because = [&](const char *what) {
         forms.why.push_back(std::string(root.extrusion ? "extrusion:"
                                         : root.revolve ? "revolve:"
@@ -452,14 +470,24 @@ inline std::vector<long> emit_solid_items(adacpp::step_emit::StepBrepEmitter &em
         solid = em.emit_boolean(buf, *root.boolean);
         rep_kw = STEP_SHAPE_REP;
     } else {
-        solids = em.emit_faces_breps(buf, root.faces, nm);
+        step_emit::StepBrepEmitter::Bodies bodies = em.emit_bodies(buf, root.faces, root.shells, nm);
+        solids = std::move(bodies.solids);
+        forms.solid = !solids.empty();
+        forms.surface = bodies.surface != 0;
+        if (forms.surface) {
+            rep_kw = forms.solid ? STEP_SHAPE_REP : STEP_SURFACE_REP;
+            solids.push_back(bodies.surface);
+        }
     }
     if (forms.misfit)
         because(forms.misfit);
     if (em.take_curves_as_polygons())
         because("outline-is-a-polygon");
-    if (solid)
+    if (solid) {
         solids.push_back(solid);
+        forms.solid = true;
+        forms.definition = rep_kw == STEP_SHAPE_REP;
+    }
     if (solids.empty()) {
         // Take back what was written before it failed (a boolean's first operand, a B-rep's surfaces): the
         // caller goes on numbering from where this solid began, so those records would share their ids with
@@ -478,7 +506,7 @@ inline std::vector<long> emit_solid_items(adacpp::step_emit::StepBrepEmitter &em
 // the solid's SHAPE_REPRESENTATION — the mapped-instance emitter needs it as the CDSR child rep.
 // `solids_out` (optional) receives the ids of the solid geometry items themselves (the EXTRUDED_AREA_SOLID, ...,
 // or a MANIFOLD_SOLID_BREP for each separate piece) — the presentation-colour emitter styles those items.
-// `forms` as in emit_solid_items; `brep_out` (optional): whether all of them are B-reps.
+// `forms` as in emit_solid_items; `brep_out` (optional): whether they are faces, and no definition.
 inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string &buf,
                             const adacpp::ngeom::NgeomRoot &root, long sid, long *rep_out,
                             std::vector<long> *solids_out, StepForms &forms, bool *brep_out = nullptr) {
@@ -486,7 +514,7 @@ inline long emit_solid_step(adacpp::step_emit::StepBrepEmitter &em, std::string 
     const char *rep_kw = nullptr;
     std::vector<long> solids = emit_solid_items(em, buf, root, nm, rep_kw, forms);
     if (brep_out)
-        *brep_out = rep_kw == STEP_BREP_REP;
+        *brep_out = !forms.definition;
     if (solids.empty())
         return 0;
     std::string items = "(#13";
@@ -819,6 +847,13 @@ inline void report_left_out(const adacpp::ifc_emit::FileStats &fs, const std::ma
         std::fprintf(stderr, "[BREP-NOT-KEPT] %ld records of the source have no counterpart: %s\n", n, kinds.c_str());
 }
 
+// Say on stderr how many bodies are written as open surfaces, for a caller that returns no dict.
+inline void report_surfaces(const adacpp::ifc_emit::FileStats &fs) {
+    if (fs.surfaces_out)
+        std::fprintf(stderr, "[BREP-SURFACES] %ld of %ld bodies have open shells, which are written as surfaces\n",
+                     fs.surfaces_out, fs.bodies_out());
+}
+
 struct IfcToStepStats : adacpp::ifc_emit::FileStats, StepFormCounts {
     // What the source has and the file hasn't, by entity type. Geometry is not here but in drop_reasons.
     std::map<std::string, long> not_kept;
@@ -885,7 +920,7 @@ inline IfcToStepStats write_ifc_to_step_impl(const std::string &in_path, const s
         ++fs.solids_in;
         prof.solid(root.faces.size());
         size_t ninst = root.transforms.empty() ? 1 : root.transforms.size();
-        bool any = false, skipped = false;
+        bool any = false, any_solid = false, any_surface = false, skipped = false;
         StepFormOfSolid form;
         const std::array<float, 4> rgba{root.cr, root.cg, root.cb, root.ca};
         StepForms forms;
@@ -921,6 +956,8 @@ inline IfcToStepStats write_ifc_to_step_impl(const std::string &in_path, const s
                         colours.add(em, buf, rgba, item);
                 nid = em.current_id();
                 any = true;
+                any_solid |= forms.solid;
+                any_surface |= forms.surface;
                 form.placed(brep, forms.why);
                 leaves.add(pd, rep_id, k < root.instance_paths.size() ? &root.instance_paths[k] : nullptr);
             }
@@ -929,14 +966,14 @@ inline IfcToStepStats write_ifc_to_step_impl(const std::string &in_path, const s
                 fs.geom.add(em.stats());
             }
         }
-        if (any)
-            ++fs.solids_out;
+        fs.count_body(any_solid, any_surface);
         form.count(root, fs);
         if (any && root.has_color)
             if (const long n = source.other_colours(r, pid, rgba))
                 fs.not_kept["IFCSTYLEDITEM"] += n;
         flush(false);
     }
+    fs.solids_in -= fs.surfaces_only;
     r.report_dropped("the STEP file", fs.products_total);
     prof.phase("resolve+emit");
     // NAUO assembly tree over all emitted leaves (STEP counterpart of the IFC spatial tree).

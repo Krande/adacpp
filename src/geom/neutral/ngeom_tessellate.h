@@ -19,6 +19,9 @@
 
 namespace adacpp::ngeom {
 
+// A solid of fewer faces is always meshed as a whole: never in slices of its faces, nor by several threads.
+inline constexpr size_t SLICED_FACES = 64;
+
 struct TessParams {
     double deflection = 0.0;          // chord tolerance for boundary discretization (0 => auto)
     double max_angle = 0.35;          // ~20 deg, max turn between boundary samples
@@ -39,6 +42,7 @@ struct TessParams {
                                       // GLB writer can emit clickable per-face regions. Opt-in (bloats
                                       // the output) and forces serial face tessellation for stable
                                       // face-order ranges. Off => no per-face bookkeeping.
+    bool whole_solids = true;         // a root has all faces of its solid; false for a slice of them
     // Which tessellation track runs (ngeom_tess_track.h), plus each track's own options. Defaults
     // are today's behaviour, byte-for-byte. Each opts struct is read only on its own track. All POD,
     // so TessParams stays trivially copyable for the per-root/per-face copies.

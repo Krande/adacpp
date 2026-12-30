@@ -277,7 +277,7 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
                     r0.clear_face_window();
                     r0.clear_geom_cache();
                     const size_t nf = r0.root_faces_seen();
-                    if (nf < 64) {
+                    if (nf < SLICED_FACES) {
                         process_root(r0, lanes[0], i, tph);
                         r0.clear_geom_cache();
                         continue;
