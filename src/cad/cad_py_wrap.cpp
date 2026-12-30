@@ -1383,6 +1383,9 @@ ShapeHandle read_step_bytes_impl(nb::bytes data) {
         }
     }
 
+    // Millimetres, whatever the unit of the file and whatever unit the process is left at: other code that uses the
+    // same OCCT libraries sets this process-wide parameter too, and need not put it back.
+    const InterfaceStaticCValGuard cascade_unit_guard("xstep.cascade.unit", "MM");
     STEPControl_Reader reader;
     const IFSelect_ReturnStatus status = reader.ReadFile(tmpname.c_str());
     std::error_code ec;
@@ -1681,9 +1684,11 @@ std::vector<StepShapeData> read_step_shapes_impl(nb::bytes data, const std::stri
         }
     }
 
-    // Restore the caller's value on exit — "xstep.cascade.unit" is a process-
-    // global Interface_Static parameter; leaving it set leaks into later reads.
-    const InterfaceStaticCValGuard cascade_unit_guard("xstep.cascade.unit");
+    // Convert the STEP file's native length unit to `unit` on read — mirrors
+    // StepStore's "xstep.cascade.unit" so e.g. a 10 m plate reads as 10.0 not
+    // 10000. A process-global Interface_Static parameter: the guard puts the
+    // caller's value back on exit, or it leaks into later reads.
+    const InterfaceStaticCValGuard cascade_unit_guard("xstep.cascade.unit", unit.c_str());
     const std::filesystem::path tmp = make_temp_path("adacpp_step_read", ".stp");
     {
         std::ofstream f(tmp.string(), std::ios::binary);
@@ -1692,11 +1697,6 @@ std::vector<StepShapeData> read_step_shapes_impl(nb::bytes data, const std::stri
     STEPCAFControl_Reader reader;
     reader.SetColorMode(Standard_True);
     reader.SetNameMode(Standard_True);
-    // Convert the STEP file's native length unit to `unit` on read — mirrors
-    // StepStore's "xstep.cascade.unit" so e.g. a 10 m plate reads as 10.0 not
-    // 10000. Set AFTER constructing the reader (its ctor resets the static),
-    // before ReadFile — same order as StepStore.create_step_reader.
-    Interface_Static::SetCVal("xstep.cascade.unit", unit.c_str());
     if (reader.ReadFile(tmp.string().c_str()) != IFSelect_RetDone) {
         std::filesystem::remove(tmp);
         throw std::runtime_error("read_step_shapes: STEPCAFControl_Reader could not parse the input");
@@ -1733,9 +1733,9 @@ nb::bytes step_bytes_to_glb_bytes_impl(nb::bytes data, double linear_deflection,
                                        const std::string &unit) {
     if (linear_deflection <= 0.0)
         linear_deflection = 0.1;
-    // Restore the caller's value on exit — "xstep.cascade.unit" is a process-global
-    // Interface_Static parameter; leaving it set leaks into later reads.
-    const InterfaceStaticCValGuard cascade_unit_guard("xstep.cascade.unit");
+    // The unit to read in. A process-global Interface_Static parameter: the guard puts the caller's
+    // value back on exit, or it leaks into later reads.
+    const InterfaceStaticCValGuard cascade_unit_guard("xstep.cascade.unit", unit.c_str());
 
     const std::filesystem::path tmp_in = make_temp_path("adacpp_step_glb_in", ".stp");
     {
@@ -1749,9 +1749,6 @@ nb::bytes step_bytes_to_glb_bytes_impl(nb::bytes data, double linear_deflection,
         reader.SetColorMode(Standard_True);
         reader.SetNameMode(Standard_True);
         reader.SetLayerMode(Standard_True);
-        // Set AFTER constructing the reader (its ctor resets the static), before ReadFile —
-        // same order as read_step_shapes / StepStore.create_step_reader.
-        Interface_Static::SetCVal("xstep.cascade.unit", unit.c_str());
         const IFSelect_ReturnStatus st = reader.ReadFile(tmp_in.string().c_str());
         if (st != IFSelect_RetDone) {
             std::error_code ec;
@@ -8148,7 +8145,7 @@ void cad_module(nb::module_ &m) {
           "produced by `int(pyocc_shape.this)`) into a ShapeHandle.");
 
     m.def("read_step_bytes", &read_step_bytes_impl, "data"_a,
-          "Parse a STEP file from a bytes buffer into a ShapeHandle.");
+          "Parse a STEP file from a bytes buffer into a ShapeHandle, in millimetres whatever the file's length unit.");
 
     m.def("read_step_shapes", &read_step_shapes_impl, "data"_a, "unit"_a = "M", "matrix"_a = nb::none(),
           "each_solid_once"_a = false,
