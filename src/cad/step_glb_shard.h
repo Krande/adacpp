@@ -123,7 +123,8 @@ public:
         one.roots.push_back(r_->resolve_root(huge_[(size_t) h].first));
         r_->clear_face_window();
         ngeom::TessParams tpu = tp_;
-        tpu.weld = false; // welded once over the whole root by assemble_huge
+        tpu.weld = false;         // welded once over the whole root by assemble_huge
+        tpu.whole_solids = false; // see SLICED_FACES
         ngeom::TessMesh tm = ngeom::tessellate_doc(one, tpu);
         one.roots.clear();
         r_->clear_geom_cache();

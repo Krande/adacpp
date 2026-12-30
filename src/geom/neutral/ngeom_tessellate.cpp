@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <string>
@@ -264,8 +265,22 @@ inline Vec3 &tls_origin() {
 }
 
 // ---- mesh accumulator with checkpoint/rollback (TriMesh) ----------------------------
+class RoundPart;
+
+// What the face just meshed says to the rest of its solid, and what the solid asks of a face (tessellate_one_root).
+struct FaceNotes {
+    bool repaired = false;     // mesh_round_face made it: it ends at the points of its own edges
+    bool band = false;         // emit_band_loft made it: new points may lie on its border
+    bool keep_borders = false; // asked: a band without new points on its border
+};
+FaceNotes &face_notes() {
+    static thread_local FaceNotes n;
+    return n;
+}
+
 struct Mesh {
     TessMesh &m;
+    RoundPart *part = nullptr; // what the triangles are held against, where set
     explicit Mesh(TessMesh &mm) : m(mm) {}
     uint32_t base() const {
         return (uint32_t) (m.positions.size() / 3);
@@ -390,6 +405,170 @@ std::pair<double, double> metric_scale(const Surface &s, double umin, double uma
     double size = std::max(std::max(lu * du, lv * dv), 1e-12);
     return {std::max(lu / size, 1e-9 / du), std::max(lv / size, 1e-9 / dv)};
 }
+
+// ---- round faces, up to their own edges -------------------------------------------------------
+//
+// tessellate_periodic_band, _winding and _complement and the grid of a v-winding face mesh the band or the box round
+// the loops of a face. On a sphere, cone or torus that isn't always the part the loops bound: a ball with a hole
+// beside its poles lost both caps. So there what a path covered is held against what the loops say (RoundPart), and
+// only a face that got another part is meshed a second time, by mesh_round_face: opened so that nothing goes round
+// any more, triangulated between the points of its own edges.
+
+// Which part of a sphere, cone or torus is left of its loops, seen from outside (`side` 1) or right of them (-1): its
+// area by Green's theorem, without a triangle.
+class RoundPart {
+public:
+    static bool known(const Surface &s) {
+        return dynamic_cast<const ConeSurface *>(&s) || dynamic_cast<const SphereSurface *>(&s) ||
+               dynamic_cast<const TorusSurface *>(&s);
+    }
+    RoundPart(const Surface &s, const std::vector<LoopUv> &loops, bool same_sense) : side_(same_sense ? 1 : -1) {
+        double from = 0; // the v areas are measured from
+        if (const auto *c = dynamic_cast<const ConeSurface *>(&s)) {
+            from_ = from = loops.empty() || loops[0].uv.empty() ? 0.0 : loops[0].uv[0][1];
+            slope_ = std::tan(c->semi_angle);
+            r_ = c->radius_at(from);
+            stretch_ = 1.0 / std::cos(c->semi_angle);
+        } else if (const auto *b = dynamic_cast<const SphereSurface *>(&s)) {
+            round_ = b->r * b->r;
+            whole_ = 2.0 * TWO_PI * round_;
+        } else if (const auto *t = dynamic_cast<const TorusSurface *>(&s)) {
+            round_ = t->r * t->r;
+            r_ = t->R * t->r;
+            whole_ = TWO_PI * TWO_PI * t->R * t->r;
+            pv_ = TWO_PI;
+        }
+        for (const LoopUv &l : loops) {
+            const size_t n = l.uv.size();
+            if (n < 3)
+                continue;
+            const Uv &a = l.uv[0], &z = l.uv[n - 1];
+            const int wv = pv_ > 0 ? (int) std::lround((z[1] - a[1]) / pv_) : 0;
+            for (size_t i = 0; i + 1 < n; ++i)
+                lines_.push_back({l.uv[i], l.uv[i + 1]});
+            lines_.push_back({z, {a[0] + l.w * TWO_PI, a[1] + wv * pv_}});
+            turns_ += l.w;
+            area_ += a[0] * wv * TWO_PI * r_ * (pv_ > 0 ? 1.0 : 0.0);
+        }
+        for (const auto &[p, q] : lines_)
+            area_ -= under(p, q);
+        if (whole_ > 0)
+            area_ -= pv_ > 0 ? 0.0 : turns_ * TWO_PI * round_; // from the lower pole
+        else if (turns_ != 0 && slope_ != 0)
+            area_ -= turns_ * TWO_PI * r_ * r_ / (2.0 * slope_) * stretch_; // from the tip
+        area_ *= side_;
+        if (whole_ > 0)
+            area_ -= std::floor(area_ / whole_) * whole_;
+    }
+
+    // How many times a path is going to cover a piece; one, unless it says so.
+    void expect(size_t pieces) {
+        pieces_ = pieces;
+    }
+    // False once all pieces are there and are not this part: no use to refine them.
+    bool cover(const std::vector<Uv> &verts, const std::vector<Tri> &tris) {
+        for (const Tri &t : tris) {
+            const Uv &a = verts[t[0]], &b = verts[t[1]], &c = verts[t[2]];
+            const double x = std::abs(under(a, b) + under(b, c) + under(c, a)); // folds count twice
+            covered_ += x;
+            if (x > most_) {
+                most_ = x;
+                inside_ = {(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0};
+            }
+        }
+        return ++covered_pieces_ < pieces_ || fits();
+    }
+    // The triangles were used up before all were as small as asked for: how large the angles they span are.
+    void ran_out(const std::vector<Uv> &verts, const std::vector<Tri> &tris, double max_du, double max_dv) {
+        const bool both = std::isfinite(max_dv);
+        const double asked = both ? std::max(max_du, max_dv) : max_du;
+        double all = 0, squares = 0;
+        for (const Tri &t : tris) {
+            const Uv &a = verts[t[0]], &b = verts[t[1]], &c = verts[t[2]];
+            const auto span = [&](int i) { return std::max({a[i], b[i], c[i]}) - std::min({a[i], b[i], c[i]}); };
+            const double x = std::abs(under(a, b) + under(b, c) + under(c, a));
+            const double angle = both ? std::max(span(0), span(1)) : span(0);
+            all += x;
+            squares += x * angle * angle;
+        }
+        // Chords of an angle x leave out x^2 / 6 of a round section.
+        coarse_ = coarse_ || (squares > 2.0 * asked * asked * all && squares > 6.0 * LOST * all);
+    }
+    bool is_right() const {
+        return !coarse_ && fits();
+    }
+    // The loops bound nothing or everything, by the area: perhaps they are seams only.
+    bool all_or_nothing() const {
+        return whole_ > 0 && std::min(area_, whole_ - area_) <= PART * whole_;
+    }
+    double whole() const {
+        return whole_;
+    }
+
+private:
+    static constexpr double PART = 1e-3; // of the area
+    static constexpr double LOST = 0.02; // of a round section
+    bool coarse_ = false;
+    size_t pieces_ = 1, covered_pieces_ = 0;
+    int side_;
+    int turns_ = 0;
+    double from_ = 0, r_ = 0, slope_ = 0, stretch_ = 1, round_ = 0, whole_ = 0, pv_ = 0; // whole_ 0: it has no end
+    double area_ = 0, covered_ = 0, most_ = 0;
+    Uv inside_{};
+    std::vector<std::pair<Uv, Uv>> lines_; // the loops
+
+    // Equal areas can still be the two halves of a surface: one point tells.
+    bool fits() const {
+        double off = covered_ - area_;
+        if (whole_ > 0)
+            off -= std::round(off / whole_) * whole_;
+        return std::abs(off) <= PART * std::max(covered_, area_) && (most_ == 0 || has(inside_));
+    }
+    // The area between a straight line in (u, v) and a fixed v.
+    double under(const Uv &p, const Uv &q) const {
+        const double du = q[0] - p[0];
+        if (du == 0.0)
+            return 0.0;
+        const double m = (p[1] + q[1]) / 2.0, h = (q[1] - p[1]) / 2.0;
+        if (whole_ == 0) {
+            const double x = m - from_;
+            return du * stretch_ * (r_ * x + slope_ * (x * x + h * h / 3.0) / 2.0);
+        }
+        const double sine = std::sin(m) * (std::abs(h) < 1e-4 ? 1.0 - h * h / 6.0 : std::sin(h) / h); // its mean
+        return du * (r_ * m + round_ * sine);
+    }
+    // Whether the face is where p is: the next line above or below says it, or to the left or right.
+    bool has(const Uv &p) const {
+        std::vector<std::pair<double, int>> met; // how far, and what it says
+        for (const int along : {1, 0}) {
+            const int across = 1 - along;
+            const double period = across == 0 ? TWO_PI : pv_, back = along == 0 ? TWO_PI : pv_;
+            if (!(period > 0))
+                break;
+            met.clear();
+            for (const auto &[a, b] : lines_) {
+                const double d = b[across] - a[across], low = std::min(a[across], b[across]);
+                const double at = p[across] + std::ceil((low - p[across]) / period) * period;
+                if (d == 0.0 || at >= low + std::abs(d))
+                    continue;
+                double far = a[along] + (at - a[across]) / d * (b[along] - a[along]) - p[along];
+                if (back > 0)
+                    far -= std::round(far / back) * back;
+                met.push_back({std::abs(far), ((far > 0) != (d > 0)) == (along == 1) ? side_ : -side_});
+            }
+            std::sort(met.begin(), met.end());
+            for (size_t i = 0; i < met.size();) { // both sides of a seam are one line, which says nothing
+                const double far = met[i].first;
+                int says = 0;
+                for (; i < met.size() && met[i].first - far < 1e-9; ++i)
+                    says += met[i].second;
+                if (says != 0)
+                    return says > 0;
+            }
+        }
+        return true;
+    }
+};
 
 // ---- tess2 plumbing --------------------------------------------------------------------------
 // Build tess2's flat (scaled) contour, dropping coincident points + closing dup (
@@ -640,7 +819,8 @@ void delaunay_flip(const std::vector<Uv> &verts, std::vector<Tri> &tris, double 
     }
 }
 
-void refine_uv(const Surface &s, std::vector<Uv> &verts, std::vector<Tri> &tris, double max_du, double max_dv,
+// Whether every edge became as short as asked for: false when the triangles were used up first.
+bool refine_uv(const Surface &s, std::vector<Uv> &verts, std::vector<Tri> &tris, double max_du, double max_dv,
                double defl, bool have_metric, double su, double sv, double max_angle, bool freeze = false,
                double converged_frac = 0.0) {
     std::vector<Vec3> pts3(verts.size());
@@ -858,9 +1038,12 @@ void refine_uv(const Surface &s, std::vector<Uv> &verts, std::vector<Tri> &tris,
         // 578k unfrozen, for only 3.7% more marks. Stop once a pass marks a negligible fraction.
         if (freeze && converged_frac > 0.0 && marked.size() * converged_frac < tris.size())
             break;
-        if (!split_any || tris.size() > budget)
+        if (!split_any)
             break;
+        if (tris.size() > budget)
+            return false;
     }
+    return true;
 }
 
 // Shared tail of every UV tessellation (the GRID paths call this too): drop zero-area tris,
@@ -875,7 +1058,7 @@ void refine_uv(const Surface &s, std::vector<Uv> &verts, std::vector<Tri> &tris,
 // Empty pin (the default track) => `is_pinned` is never consulted and the emit loop is unchanged.
 void refine_and_emit(const Surface &s, std::vector<Uv> verts, std::vector<Tri> tris, double su, double sv,
                      const TessParams &tp, bool same_sense, Mesh &mesh, const std::vector<Vec3> &pin = {},
-                     bool freeze = false, double converged_frac = 0.0) {
+                     bool freeze = false, double converged_frac = 0.0, bool keep_thin = false) {
     double umin = INF, umax = -INF, vmin = INF, vmax = -INF;
     for (const Uv &p : verts) {
         umin = std::min(umin, p[0]);
@@ -894,21 +1077,27 @@ void refine_and_emit(const Surface &s, std::vector<Uv> verts, std::vector<Tri> t
     kept.reserve(tris.size());
     for (Tri &t : tris) {
         double a2 = uv_area2(t);
-        if (std::abs(a2) <= eps_a)
+        // Without a triangle between corners almost on one line its neighbour across the edge meets a gap.
+        if (std::abs(a2) <= eps_a && !keep_thin)
             continue;
         if (a2 < 0.0)
             std::swap(t[1], t[2]);
         kept.push_back(t);
     }
     tris.swap(kept);
+    if (mesh.part && !mesh.part->cover(verts, tris))
+        return;
 
     double max_du = s.u_step(tp.deflection, tp.max_angle);
     double max_dv = s.v_step(tp.deflection, tp.max_angle);
     bool needs_dev = dynamic_cast<const PlaneSurface *>(&s) == nullptr;
     size_t pre_refine = tris.size();
     if (std::isfinite(max_du) || std::isfinite(max_dv) || needs_dev) {
-        refine_uv(s, verts, tris, max_du, max_dv, tp.deflection, needs_dev, su, sv, tp.max_angle, freeze,
-                  converged_frac);
+        // No flips where thin triangles stay: those come from detria and have the best diagonals already.
+        const bool fine = refine_uv(s, verts, tris, max_du, max_dv, tp.deflection, needs_dev && !keep_thin, su, sv,
+                                    tp.max_angle, freeze, converged_frac);
+        if (!fine && mesh.part)
+            mesh.part->ran_out(verts, tris, max_du, max_dv);
     }
     if (TESSDBG) {
         std::fprintf(stderr, "TESSDBG   refine_and_emit surf=%s", surf_kind(s));
@@ -1019,7 +1208,8 @@ bool uv_inside(const std::vector<std::vector<Uv>> &loops, const Uv &p) {
 }
 
 Tess2Out run_detria(const Surface &surf, const std::vector<std::vector<Uv>> &loops_uv,
-                    const std::vector<std::vector<Vec3>> *loops_p3, const TessParams &tp, double su, double sv) {
+                    const std::vector<std::vector<Vec3>> *loops_p3, const TessParams &tp, double su, double sv,
+                    const std::vector<Uv> *inner = nullptr) {
     Tess2Out out;
     if (loops_uv.empty() || loops_uv[0].size() < 3)
         return out;
@@ -1034,6 +1224,7 @@ Tess2Out run_detria(const Surface &surf, const std::vector<std::vector<Uv>> &loo
     pts.clear();
     loop_idx.clear();
 
+    std::map<Uv, uint32_t> met;
     // Loop vertices FIRST (indices [0,N)), Steiner after ([N,end)) — that keeps `out.pin`
     // index-aligned by construction, with no vertex-index indirection at all.
     double umin = INF, umax = -INF, vmin = INF, vmax = -INF;
@@ -1046,6 +1237,13 @@ Tess2Out run_detria(const Surface &surf, const std::vector<std::vector<Uv>> &loo
             umax = std::max(umax, p[0]);
             vmin = std::min(vmin, p[1]);
             vmax = std::max(vmax, p[1]);
+            if (inner) { // loops may touch
+                const auto [was, is_new] = met.emplace(p, (uint32_t) pts.size());
+                if (!is_new) {
+                    idx.push_back(was->second);
+                    continue;
+                }
+            }
             idx.push_back((uint32_t) pts.size());
             pts.push_back({p[0] * su, p[1] * sv});
             out.verts.push_back({p[0], p[1]});
@@ -1062,7 +1260,13 @@ Tess2Out run_detria(const Surface &surf, const std::vector<std::vector<Uv>> &loo
     // Interior Steiner points: the surface's own curvature grid, classifier-filtered to the trim
     // region. Skipping any point that coincides with a loop vertex is not optional — detria's dedup
     // runs BEFORE constraints, so DuplicatePointsFound is the first error you hit in practice.
-    if (tp.cdt.grid_steiner) {
+    if (inner) {
+        for (const Uv &p : *inner) {
+            pts.push_back({p[0] * su, p[1] * sv});
+            out.verts.push_back(p);
+            out.pin.push_back(nan_vec());
+        }
+    } else if (tp.cdt.grid_steiner) {
         int nu = 0, nv = 0;
         uv_grid_res(surf, nu, nv);
         const double du = umax - umin, dv = vmax - vmin;
@@ -1644,7 +1848,8 @@ bool tessellate_full_patch(const Surface &s, const std::vector<std::vector<Uv>> 
 }
 
 // Full-domain tessellation for a closed quadric / B-spline whose only boundary is a slit/seam.
-bool tessellate_unbounded(const Surface &s, const TessParams &tp, bool same_sense, Mesh &mesh) {
+// `finer`: how many times finer than asked for, on a sphere or torus.
+bool tessellate_unbounded(const Surface &s, const TessParams &tp, bool same_sense, Mesh &mesh, double finer = 1.0) {
     double u0, u1, v0, v1;
     if (dynamic_cast<const SphereSurface *>(&s)) {
         u0 = 0;
@@ -1670,8 +1875,8 @@ bool tessellate_unbounded(const Surface &s, const TessParams &tp, bool same_sens
     }
     // Angular parameter grid for the closed quadrics (u/v are both angles here, so the
     // isotropy clamp is sound).
-    double du = s.u_step(tp.deflection, tp.max_angle);
-    double dv = std::min(s.v_step(tp.deflection, tp.max_angle), du);
+    double du = s.u_step(tp.deflection, tp.max_angle) / finer;
+    double dv = std::min(s.v_step(tp.deflection, tp.max_angle) / finer, du);
     int nu = std::max(4, (int) std::ceil((u1 - u0) / du));
     int nv = std::max(3, (int) std::ceil((v1 - v0) / dv));
     uint32_t base = mesh.base();
@@ -1943,8 +2148,10 @@ bool emit_band_loft(const Surface &s, const std::vector<Uv> &bottom, const std::
         vmin = std::min(vmin, p[1]);
         vmax = std::max(vmax, p[1]);
     }
+    face_notes().band = true;
+    const bool keep = tp.libtess2.freeze_boundary || face_notes().keep_borders;
     auto [su, sv] = metric_scale(s, umin, umax, vmin, vmax);
-    refine_and_emit(s, std::move(verts), std::move(tris), su, sv, tp, same_sense, mesh, {}, tp.libtess2.freeze_boundary,
+    refine_and_emit(s, std::move(verts), std::move(tris), su, sv, tp, same_sense, mesh, {}, keep,
                     tp.libtess2.converged_frac);
     return true;
 }
@@ -2056,6 +2263,8 @@ bool tessellate_periodic_band(const Surface &s, const std::vector<LoopUv> &loops
             return false;
         }
     }
+    if (mesh.part)
+        mesh.part->expect(curves.size() / 2);
     bool any = false;
     for (size_t i = 0; i + 1 < curves.size(); i += 2) {
         const BandCurve &bottom = curves[i];
@@ -2214,10 +2423,646 @@ std::shared_ptr<PlaneSurface> fit_plane(const std::vector<Loop3> &loops) {
     return plane;
 }
 
+// A sphere as seen from a point of it: all others have one place each in a plane, with no seam and no pole, and circles
+// stay circles, so a Delaunay triangulation there is one on the sphere.
+struct SeenSphere : Surface {
+    Frame f; // z towards the eye
+    double r;
+    SeenSphere(const SphereSurface &s, const Vec3 &eye)
+        : f(Frame::from_axis_ref(s.f.o, eye, any_across(eye))), r(s.r) {}
+    static Vec3 any_across(const Vec3 &d) {
+        return std::abs(d.x) < 0.6 ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
+    }
+    Vec3 normal(double u, double v) const override {
+        const double q = u * u + v * v, k = 1.0 / (q + 1.0);
+        return f.x * (2.0 * u * k) - f.y * (2.0 * v * k) + f.z * ((q - 1.0) * k);
+    }
+    Vec3 point(double u, double v) const override {
+        return f.o + normal(u, v) * r;
+    }
+    bool uv(const Vec3 &p, double, double, double &u, double &v) const override {
+        const Vec3 l = f.to_local(p).normalized();
+        const double k = 1.0 - l.z;
+        if (!(k > 1e-14))
+            return false;
+        u = l.x / k;
+        v = -l.y / k;
+        return true;
+    }
+    double approx_size() const override {
+        return std::abs(r) * 2.0;
+    }
+};
+
+// A cone as seen along its axis: no seam, a tip like any other point, and a straight line stays one.
+struct SeenCone : Surface {
+    const ConeSurface &c;
+    double nappe, turn; // +-1 each: side of the tip, and whether y is turned to keep outside up
+    SeenCone(const ConeSurface &cone, double v)
+        : c(cone), nappe(cone.radius_at(v) < 0 ? -1.0 : 1.0), turn(cone.semi_angle > 0 ? -1.0 : 1.0) {}
+    double around(double x, double y) const {
+        return std::atan2(turn * y * nappe, x * nappe);
+    }
+    Vec3 point(double x, double y) const override {
+        return c.f.to_world(x, turn * y, (nappe * std::hypot(x, y) - c.r0) / std::tan(c.semi_angle));
+    }
+    Vec3 normal(double x, double y) const override {
+        return c.normal(around(x, y), 0);
+    }
+    bool uv(const Vec3 &p, double, double, double &x, double &y) const override {
+        const Vec3 l = c.f.to_local(p);
+        x = l.x;
+        y = turn * l.y;
+        return true;
+    }
+    double approx_size() const override {
+        return c.approx_size();
+    }
+};
+
+// What a triangulation between fixed points starts from: outline first, holes after it.
+struct Opened {
+    std::vector<std::vector<Uv>> loops;
+    std::vector<std::vector<Vec3>> pins;
+    std::vector<Uv> inner;
+};
+
+double about_corner_area(const std::vector<Uv> &c) { // digits: far from (0, 0) poly_area has few
+    double a = 0;
+    for (size_t i = 1; i + 1 < c.size(); ++i)
+        a += (c[i][0] - c[0][0]) * (c[i + 1][1] - c[0][1]) - (c[i][1] - c[0][1]) * (c[i + 1][0] - c[0][0]);
+    return a / 2.0;
+}
+
+// The loops as seen: one of them has to be the outline, with the face inside it, and all others holes in it.
+bool open_seen(const Surface &seen, const std::vector<Loop3> &loops, int side, Opened &out) {
+    out = {};
+    size_t outer = 0, outlines = 0;
+    for (const Loop3 &l : loops) {
+        std::vector<Uv> uv(l.pts.size());
+        for (size_t i = 0; i < l.pts.size(); ++i)
+            if (!seen.uv(l.pts[i], 0, 0, uv[i][0], uv[i][1]))
+                return false;
+        if (about_corner_area(uv) * side > 0) {
+            outer = out.loops.size();
+            ++outlines;
+        }
+        out.loops.push_back(std::move(uv));
+        out.pins.push_back(l.pts);
+    }
+    if (outlines != 1)
+        return false;
+    std::swap(out.loops[0], out.loops[outer]);
+    std::swap(out.pins[0], out.pins[outer]);
+    return std::all_of(out.loops.begin() + 1, out.loops.end(), [&](const std::vector<Uv> &hole) {
+        const auto in =
+            std::count_if(hole.begin(), hole.end(), [&](const Uv &p) { return point_in_poly(p, out.loops[0]); });
+        return 2 * in > (long) hole.size(); // some may lie on the outline
+    });
+}
+
+// The face of a sphere, seen from a point that isn't on it: from there it has one outline, and all else are holes.
+bool open_sphere(const SphereSurface &s, const std::vector<Loop3> &loops, const TessParams &tp, int side,
+                 std::optional<SeenSphere> &seen, Opened &out) {
+    std::vector<Vec3> all;
+    for (const Loop3 &l : loops)
+        for (const Vec3 &p : l.pts)
+            all.push_back((p - s.f.o).normalized());
+    // The middle of what each loop leaves out; beside its longest sides, where that is no simple shape.
+    std::vector<std::pair<double, Vec3>> eyes;
+    const auto add = [&](const Vec3 &d) {
+        if (!(d.norm() > 1e-9))
+            return;
+        const Vec3 e = d.normalized();
+        double near = INF;
+        for (const Vec3 &p : all)
+            near = std::min(near, (p - e).dot(p - e));
+        eyes.push_back({-near, e});
+    };
+    size_t from = 0;
+    for (const Loop3 &l : loops) {
+        const size_t n = l.pts.size();
+        Vec3 middle{0, 0, 0};
+        std::vector<std::pair<double, size_t>> sides;
+        for (size_t i = 0; i < n; ++i) {
+            const Vec3 &p = all[from + i], &q = all[from + (i + 1) % n];
+            middle = middle + (p - all[from]).cross(q - all[from]);
+            sides.push_back({-(q - p).norm(), i});
+        }
+        add(middle * (double) -side);
+        const size_t some = std::min<size_t>(n, 8);
+        std::partial_sort(sides.begin(), sides.begin() + (long) some, sides.end());
+        for (size_t k = 0; k < some; ++k) {
+            const Vec3 &p = all[from + sides[k].second], &q = all[from + (sides[k].second + 1) % n];
+            add(p + q + p.cross(q - p) * (double) -side); // off by half its length
+        }
+        from += n;
+    }
+    std::sort(eyes.begin(), eyes.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    for (const auto &[near, eye] : eyes) {
+        if (!(near < -1e-12))
+            break;
+        seen.emplace(s, eye);
+        if (!open_seen(*seen, loops, side, out))
+            continue;
+        // Rings about the eye's axis, from the far side towards it.
+        const double step = 0.85 * s.u_step(tp.deflection, tp.max_angle);
+        const int rings = (int) std::ceil(PI / step);
+        for (int j = 0; j < rings; ++j) {
+            const double away = PI * j / rings, far = std::tan(away / 2.0);
+            const int n = j == 0 ? 1 : std::max(3, (int) std::ceil(TWO_PI * std::sin(away) / step));
+            for (int i = 0; i < n; ++i) {
+                const double a = TWO_PI * (i + 0.5 * (j % 2)) / n;
+                const Uv p{far * std::cos(a), far * std::sin(a)};
+                if (!uv_inside(out.loops, p))
+                    continue;
+                const Vec3 at = seen->normal(p[0], p[1]);
+                bool clear = true; // of the edges' points: no slivers
+                for (size_t k = 0; k < all.size() && clear; ++k)
+                    clear = (all[k] - at).dot(all[k] - at) > 0.16 * step * step;
+                if (clear)
+                    out.inner.push_back(p);
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+// The face of a cone or torus in (u, v), cut open along one seam where it goes round.
+class Unrolled {
+public:
+    Unrolled(const Surface &s, const TessParams &tp, int side)
+        : s_(s), side_(side), pu_(s.u_period().value_or(TWO_PI)), pv_(s.v_period().value_or(0.0)),
+          du_(s.u_step(tp.deflection, tp.max_angle)), dv_(s.v_step(tp.deflection, tp.max_angle)) {
+        if (const auto caps = s.v_caps()) {
+            has_tip_ = true;
+            tip_ = std::isfinite(caps->first) ? caps->first : caps->second;
+            at_tip_ = s.point(0, tip_);
+        }
+    }
+
+    bool open(const std::vector<Loop3> &loops, Opened &out) {
+        std::vector<Line> around, holes, outer;
+        for (const Loop3 &l : loops) {
+            Line o;
+            if (!read(l.pts, o))
+                return false;
+            const bool left = about_corner_area(o.uv) * side_ > 0;
+            (o.wu != 0 || o.wv != 0 ? around : left ? outer : holes).push_back(std::move(o));
+        }
+        if (outer.size() + (around.empty() ? 0 : 1) > 1)
+            return false; // two faces
+        Line all;
+        if (!outer.empty())
+            all = std::move(outer[0]);
+        else if (around.empty() ? !everything(holes, all) : !band(around, holes, all))
+            return false;
+        out = {};
+        out.loops.push_back(std::move(all.uv));
+        out.pins.push_back(std::move(all.pin));
+        for (Line &h : holes) {
+            if (!bring_inside(h, out.loops[0]))
+                return false;
+            out.loops.push_back(std::move(h.uv));
+            out.pins.push_back(std::move(h.pin));
+        }
+        if (pv_ > 0) // a cone is straight in one direction: its edges' points do
+            fill(out);
+        return true;
+    }
+
+private:
+    struct Line {
+        std::vector<Uv> uv;
+        std::vector<Vec3> pin;
+        int wu = 0, wv = 0; // how often it goes round
+
+        void add(const Uv &p, const Vec3 &at) {
+            uv.push_back(p);
+            pin.push_back(at);
+        }
+        void shift(double du, double dv) {
+            for (Uv &p : uv)
+                p = {p[0] + du, p[1] + dv};
+        }
+    };
+    const Surface &s_;
+    int side_; // of a loop on which the face lies: 1 for the left, in parameters
+    double pu_, pv_, du_, dv_;
+    bool has_tip_ = false;
+    double tip_ = 0; // its v
+    Vec3 at_tip_{0, 0, 0};
+
+    static double nearest(double x, double to, double period) {
+        return period > 0 ? x + std::round((to - x) / period) * period : x;
+    }
+    bool is_tip(const Vec3 &p) const {
+        return has_tip_ && (p - at_tip_).norm() < 1e-7 * std::max(s_.approx_size(), 1.0);
+    }
+    // Along the tip from u by d.
+    void along_tip(Line &o, double u, double d) const {
+        const int n = std::max(1, (int) std::ceil(std::abs(d) / du_));
+        for (int k = 0; k <= n; ++k)
+            o.add({u + d * k / n, tip_}, at_tip_);
+    }
+    bool read(const std::vector<Vec3> &pts, Line &o) const {
+        const size_t n = pts.size();
+        size_t start = 0;
+        while (start < n && is_tip(pts[start]))
+            ++start;
+        if (start == n)
+            return false;
+        double u = 0, v = 0, u0 = 0, v0 = 0;
+        for (size_t i = 0; i <= n; ++i) {
+            const Vec3 &p = pts[(start + i) % n], &before = pts[(start + i + n - 1) % n];
+            if (i > 0 && i < n && is_tip(p))
+                continue; // drawn when it is left
+            double a = 0, b = 0;
+            if (!s_.uv(p, Surface::NAN_HINT, Surface::NAN_HINT, a, b))
+                return false;
+            if (i == 0) {
+                u0 = a;
+                v0 = b;
+            } else if (is_tip(before)) { // the face lies to one side of its loop, so there is one way round only
+                const int way = tip_ > v ? -side_ : side_;
+                double d = nearest(a, u, pu_) - u;
+                if (std::abs(d) < 1e-9)
+                    d = way * pu_;
+                else if (d * way < 0)
+                    d += way * pu_;
+                along_tip(o, u, d);
+                a = u + d;
+            } else {
+                a = nearest(a, u, pu_);
+                b = nearest(b, v, pv_);
+            }
+            u = a;
+            v = b;
+            if (i < n)
+                o.add({u, v}, p);
+        }
+        o.wu = (int) std::lround((u - u0) / pu_);
+        o.wv = pv_ > 0 ? (int) std::lround((v - v0) / pv_) : 0;
+        return o.uv.size() >= 3;
+    }
+    // Points between two, the same for both sides of the seam.
+    std::vector<Uv> between(const Uv &a, const Uv &b) const {
+        const double by_u = std::isfinite(du_) ? std::abs(b[0] - a[0]) / du_ : 0;
+        const double by_v = std::isfinite(dv_) ? std::abs(b[1] - a[1]) / dv_ : 0;
+        const int n = std::max(1, (int) std::ceil(std::max(by_u, by_v)));
+        std::vector<Uv> out;
+        for (int k = 1; k < n; ++k)
+            out.push_back({a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n});
+        return out;
+    }
+    bool crosses(const Uv &from, const Uv &to, const std::vector<Line> &loops) const {
+        const Uv d{(to[0] - from[0]) * 1e-6, (to[1] - from[1]) * 1e-6}; // it begins and ends on them
+        const Uv a{from[0] + d[0], from[1] + d[1]}, b{to[0] - d[0], to[1] - d[1]};
+        const double low = std::min(a[0], b[0]), high = std::max(a[0], b[0]);
+        for (const Line &l : loops)
+            for (size_t i = 0; i < l.uv.size(); ++i) {
+                Uv p = l.uv[i], q = l.uv[(i + 1) % l.uv.size()];
+                if (i + 1 == l.uv.size())
+                    q = {q[0] + l.wu * pu_, q[1] + l.wv * pv_};
+                const double lo = std::min(p[0], q[0]), hi = std::max(p[0], q[0]);
+                for (int k = (int) std::floor((low - hi) / pu_); k <= (int) std::ceil((high - lo) / pu_); ++k)
+                    for (int m = pv_ > 0 ? -2 : 0; m <= (pv_ > 0 ? 2 : 0); ++m)
+                        if (segments_cross(a, b, {p[0] + k * pu_, p[1] + m * pv_}, {q[0] + k * pu_, q[1] + m * pv_}))
+                            return true;
+            }
+        return false;
+    }
+    void start_at(Line &o, size_t to) const { // its first point at both ends
+        Line r;
+        r.wu = o.wu;
+        r.wv = o.wv;
+        const size_t n = o.uv.size();
+        for (size_t i = 0; i <= n; ++i) {
+            const size_t at = (to + i) % n;
+            const size_t k = (to + i) / n; // how often it has gone round by then
+            r.add({o.uv[at][0] + (double) k * o.wu * pu_, o.uv[at][1] + (double) k * o.wv * pv_}, o.pin[at]);
+        }
+        o = std::move(r);
+    }
+    void seam(Line &all, const std::vector<Uv> &points, double du, double dv, bool back) const {
+        for (size_t i = 0; i < points.size(); ++i) {
+            const Uv &p = points[back ? points.size() - 1 - i : i];
+            all.add({p[0] + du, p[1] + dv}, s_.point(p[0], p[1]));
+        }
+    }
+    // One loop round the surface and the tip beside it, or two loops.
+    bool band(std::vector<Line> &around, const std::vector<Line> &holes, Line &all) const {
+        Line &a = around[0];
+        if (around.size() > 2 || std::abs(a.wu) + std::abs(a.wv) != 1)
+            return false;
+        std::vector<Line> in_the_way = holes;
+        in_the_way.insert(in_the_way.end(), around.begin(), around.end());
+        const size_t n = a.uv.size();
+        const int axis = a.wu != 0 ? 0 : 1; // the parameter that goes round
+        const int up = axis == 0 ? side_ * a.wu : -side_ * a.wv;
+        struct Try {
+            double far;
+            size_t i, j;
+            Uv to;
+        };
+        std::vector<Try> tries;
+        if (around.size() == 1) {
+            if (axis != 0 || !has_tip_ || (tip_ > a.uv[0][1]) != (up > 0))
+                return false;
+            for (size_t i = 0; i < n; ++i)
+                tries.push_back({std::abs(tip_ - a.uv[i][1]), i, 0, {a.uv[i][0], tip_}});
+        } else {
+            const Line &b = around[1];
+            if (a.wu + b.wu != 0 || a.wv + b.wv != 0)
+                return false;
+            const auto [su, sv] = metric_scale(s_, a.uv[0][0], a.uv[0][0] + pu_, a.uv[0][1] - 0.5, a.uv[0][1] + 0.5);
+            const double wide = axis == 0 ? pv_ : pu_; // the period across
+            for (size_t i = 0; i < n; ++i) {
+                Try best{INF, i, 0, {}};
+                for (size_t j = 0; j < b.uv.size(); ++j) {
+                    Uv q = b.uv[j];
+                    q[axis] = nearest(q[axis], a.uv[i][axis], axis == 0 ? pu_ : pv_);
+                    double across = (q[1 - axis] - a.uv[i][1 - axis]) * up;
+                    if (wide > 0)
+                        across -= std::floor(across / wide) * wide;
+                    if (across <= 0)
+                        continue;
+                    q[1 - axis] = a.uv[i][1 - axis] + across * up;
+                    const double far = std::hypot((q[0] - a.uv[i][0]) * su, (q[1] - a.uv[i][1]) * sv);
+                    if (far < best.far)
+                        best = {far, i, j, q};
+                }
+                if (std::isfinite(best.far))
+                    tries.push_back(best);
+            }
+        }
+        std::sort(tries.begin(), tries.end(), [](const Try &x, const Try &y) { return x.far < y.far; });
+        size_t t = 0;
+        while (t < tries.size() && crosses(a.uv[tries[t].i], tries[t].to, in_the_way))
+            ++t;
+        if (t == tries.size())
+            return false;
+        const Uv from = a.uv[tries[t].i], to = tries[t].to;
+        const std::vector<Uv> points = between(from, to);
+        const double du = a.wu * pu_, dv = a.wv * pv_;
+        start_at(a, tries[t].i);
+        all = std::move(a);
+        seam(all, points, du, dv, false);
+        if (around.size() == 1) {
+            along_tip(all, to[0] + du, -du);
+        } else {
+            Line &b = around[1];
+            start_at(b, tries[t].j);
+            b.shift(to[0] + du - b.uv[0][0], to[1] + dv - b.uv[0][1]);
+            for (size_t i = 0; i < b.uv.size(); ++i)
+                all.add(b.uv[i], b.pin[i]);
+        }
+        seam(all, points, 0, 0, true);
+        all.wu = all.wv = 0;
+        return true;
+    }
+    // The middle of the widest stretch of one parameter in which no loop lies.
+    static bool gap(const std::vector<Line> &loops, int axis, double period, double &middle) {
+        std::vector<std::pair<double, double>> spans;
+        for (const Line &l : loops) {
+            double lo = INF, hi = -INF;
+            for (const Uv &p : l.uv) {
+                lo = std::min(lo, p[axis]);
+                hi = std::max(hi, p[axis]);
+            }
+            const double k = std::floor(lo / period) * period;
+            spans.push_back({lo - k, hi - k});
+            spans.push_back({lo - k + period, hi - k + period});
+        }
+        std::sort(spans.begin(), spans.end());
+        double best = 1e-6, high = spans[0].second;
+        for (const auto &[lo, hi] : spans) {
+            if (lo - high > best) {
+                best = lo - high;
+                middle = (lo + high) / 2;
+            }
+            high = std::max(high, hi);
+        }
+        return best > 1e-6;
+    }
+    // A torus but for what is inside the loops.
+    bool everything(const std::vector<Line> &holes, Line &all) const {
+        double u = 0, v = 0;
+        if (holes.empty() || !(pv_ > 0) || !gap(holes, 0, pu_, u) || !gap(holes, 1, pv_, v))
+            return false;
+        const std::vector<Uv> right = between({u, v}, {u + pu_, v}), up = between({u, v}, {u, v + pv_});
+        const Vec3 corner = s_.point(u, v);
+        all.add({u, v}, corner);
+        seam(all, right, 0, 0, false);
+        all.add({u + pu_, v}, corner);
+        seam(all, up, pu_, 0, false);
+        all.add({u + pu_, v + pv_}, corner);
+        seam(all, right, 0, pv_, true);
+        all.add({u, v + pv_}, corner);
+        seam(all, up, 0, 0, true);
+        return true;
+    }
+    bool bring_inside(Line &h, const std::vector<Uv> &outer) const {
+        const Uv p = h.uv[0];
+        double lo[2] = {INF, INF}, hi[2] = {-INF, -INF};
+        for (const Uv &q : outer)
+            for (int i = 0; i < 2; ++i) {
+                lo[i] = std::min(lo[i], q[i]);
+                hi[i] = std::max(hi[i], q[i]);
+            }
+        const auto first = [](double x, double low, double period) { return (int) std::ceil((low - x) / period); };
+        for (int k = first(p[0], lo[0], pu_); p[0] + k * pu_ <= hi[0]; ++k)
+            for (int m = pv_ > 0 ? first(p[1], lo[1], pv_) : 0; p[1] + m * pv_ <= hi[1]; ++m) {
+                if (point_in_poly({p[0] + k * pu_, p[1] + m * pv_}, outer)) {
+                    h.shift(k * pu_, m * pv_);
+                    return true;
+                }
+                if (!(pv_ > 0))
+                    break;
+            }
+        return false;
+    }
+    // Points inside, clear of the edges' points. In rows and columns, near enough for the diagonals to keep the angle:
+    // with every other row moved by half, edges would join points two rows apart, and all be divided once more.
+    void fill(Opened &out) const {
+        double lo[2] = {INF, INF}, hi[2] = {-INF, -INF};
+        for (const Uv &q : out.loops[0])
+            for (int i = 0; i < 2; ++i) {
+                lo[i] = std::min(lo[i], q[i]);
+                hi[i] = std::max(hi[i], q[i]);
+            }
+        const int nu = std::max(1, (int) std::ceil((hi[0] - lo[0]) / (0.7 * du_)));
+        const int nv = std::max(1, (int) std::ceil((hi[1] - lo[1]) / (0.7 * dv_)));
+        const double hu = (hi[0] - lo[0]) / nu, hv = (hi[1] - lo[1]) / nv;
+        for (int j = 1; j < nv; ++j)
+            for (int i = 1; i <= nu; ++i) {
+                const Uv p{lo[0] + hu * (i - 0.5), lo[1] + hv * j};
+                if (!uv_inside(out.loops, p))
+                    continue;
+                bool clear = true;
+                for (const auto &l : out.loops)
+                    for (size_t k = 0; k < l.size() && clear; ++k)
+                        clear = std::hypot((l[k][0] - p[0]) / hu, (l[k][1] - p[1]) / hv) > 0.4;
+                if (clear)
+                    out.inner.push_back(p);
+            }
+    }
+};
+
+// The loops, each closed where it comes back to a point: what it runs along and back, as a seam, is gone.
+std::vector<Loop3> without_slits(const std::vector<Loop3> &loops) {
+    std::vector<Loop3> out;
+    for (const Loop3 &l : loops) {
+        std::vector<Vec3> way;
+        std::map<std::array<double, 3>, size_t> at;
+        const auto cut = [&](size_t from) {
+            if (way.size() - from >= 3)
+                out.push_back({{way.begin() + (long) from, way.end()}});
+            for (size_t i = from; i < way.size(); ++i)
+                at.erase({way[i].x, way[i].y, way[i].z});
+            way.resize(from);
+        };
+        for (const Vec3 &p : l.pts) {
+            if (const auto was = at.find({p.x, p.y, p.z}); was != at.end())
+                cut(was->second);
+            at[{p.x, p.y, p.z}] = way.size();
+            way.push_back(p);
+        }
+        cut(0);
+    }
+    return out;
+}
+
+bool mesh_opened(const Surface &s, const Opened &face, double su, double sv, const TessParams &tp, bool same_sense,
+                 Mesh &mesh) {
+    Tess2Out r = run_detria(s, face.loops, &face.pins, tp, su, sv, &face.inner);
+    if (!r.ok)
+        return false;
+    // To the last long edge: between many points on the border a few can be most of the face.
+    refine_and_emit(s, std::move(r.verts), std::move(r.tris), su, sv, tp, same_sense, mesh, r.pin, /*freeze=*/true,
+                    /*converged_frac=*/0.0, /*keep_thin=*/true);
+    return true;
+}
+
+// The face up to its own edges, whichever way its loops lie. False, and nothing in the mesh: it can't be opened.
+bool mesh_round_face(const Surface &s, const std::vector<Loop3> &loops, const TessParams &tp, bool same_sense,
+                     Mesh &mesh) {
+    const int side = same_sense ? 1 : -1;
+    const std::vector<Loop3> plain = without_slits(loops);
+    Opened face;
+    if (const auto *ball = dynamic_cast<const SphereSurface *>(&s)) {
+        std::optional<SeenSphere> seen;
+        return open_sphere(*ball, plain, tp, side, seen, face) && seen &&
+               mesh_opened(*seen, face, 1.0, 1.0, tp, same_sense, mesh);
+    }
+    if (const auto *cone = dynamic_cast<const ConeSurface *>(&s); cone && s.v_caps() && !plain.empty()) {
+        const Vec3 to = plain[0].pts[0] - cone->f.o, next = plain[0].pts[1] - cone->f.o; // one of them isn't the tip
+        const double v = to.dot(cone->f.z), w = next.dot(cone->f.z);
+        const SeenCone seen(*cone, std::abs(cone->radius_at(v)) > std::abs(cone->radius_at(w)) ? v : w);
+        if (open_seen(seen, plain, side, face)) {
+            if (uv_inside(face.loops, {0.0, 0.0}))
+                face.inner.push_back({0.0, 0.0});
+            if (mesh_opened(seen, face, 1.0, 1.0, tp, same_sense, mesh))
+                return true;
+        }
+    }
+    Unrolled cut(s, tp, side);
+    if (!cut.open(loops, face) && !cut.open(plain, face))
+        return false;
+    Uv lo{INF, INF}, hi{-INF, -INF};
+    for (const Uv &p : face.loops[0])
+        for (int i = 0; i < 2; ++i) {
+            lo[i] = std::min(lo[i], p[i]);
+            hi[i] = std::max(hi[i], p[i]);
+        }
+    const auto [su, sv] = metric_scale(s, lo[0], hi[0], lo[1], hi[1]);
+    return mesh_opened(s, face, su, sv, tp, same_sense, mesh);
+}
+
+// Whether the loops run each piece of theirs as often back as along: they are seams, and the face is all of the
+// surface.
+bool cancel_out(const std::vector<Loop3> &loops) {
+    std::map<std::array<double, 6>, int> uses;
+    for (const Loop3 &l : loops)
+        for (size_t i = 0; i < l.pts.size(); ++i) {
+            const Vec3 &p = l.pts[i], &q = l.pts[(i + 1) % l.pts.size()];
+            const std::array<double, 3> a{p.x, p.y, p.z}, b{q.x, q.y, q.z};
+            if (a < b)
+                ++uses[{p.x, p.y, p.z, q.x, q.y, q.z}];
+            else if (b < a)
+                --uses[{q.x, q.y, q.z, p.x, p.y, p.z}];
+        }
+    return !uses.empty() && std::all_of(uses.begin(), uses.end(), [](const auto &u) { return u.second == 0; });
+}
+
+// Whether what the mesh got since `cp` is a closed surface of about that area. A seam has two rows of points: they are
+// one where they lie together.
+bool is_closed(const Mesh &mesh, const std::array<size_t, 2> &cp, double area) {
+    const std::vector<float> &at = mesh.m.positions;
+    const auto point = [&](uint32_t i) { return Vec3{at[3 * i], at[3 * i + 1], at[3 * i + 2]}; };
+    std::vector<std::array<uint32_t, 3>> edges; // the ends, the lower first, and which way it ran
+    const auto left_over = [&] {                // the edges not used as often back as along
+        std::sort(edges.begin(), edges.end());
+        size_t kept = 0;
+        for (size_t i = 0; i < edges.size();) {
+            const std::array<uint32_t, 3> e = edges[i];
+            long uses = 0;
+            for (; i < edges.size() && edges[i][0] == e[0] && edges[i][1] == e[1]; ++i)
+                uses += edges[i][2] ? 1 : -1;
+            for (long k = std::abs(uses); k > 0; --k)
+                edges[kept++] = {e[0], e[1], uses > 0 ? 1u : 0u};
+        }
+        edges.resize(kept);
+    };
+    double got = 0;
+    for (size_t t = cp[1]; t + 2 < mesh.m.indices.size(); t += 3) {
+        const uint32_t *c = &mesh.m.indices[t];
+        got += (point(c[1]) - point(c[0])).cross(point(c[2]) - point(c[0])).norm() / 2.0;
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t a = c[k], b = c[(k + 1) % 3];
+            edges.push_back({std::min(a, b), std::max(a, b), a < b ? 1u : 0u});
+        }
+    }
+    if (got < 0.5 * area) // the largest angles still leave more
+        return false;
+    left_over();
+    std::vector<uint32_t> ends;
+    for (const auto &e : edges)
+        ends.insert(ends.end(), {e[0], e[1]});
+    std::sort(ends.begin(), ends.end(),
+              [&](uint32_t a, uint32_t b) { return std::make_pair(at[3 * a], a) < std::make_pair(at[3 * b], b); });
+    ends.erase(std::unique(ends.begin(), ends.end()), ends.end());
+    double far = 0;
+    for (const uint32_t i : ends)
+        far = std::max(
+            {far, std::abs((double) at[3 * i]), std::abs((double) at[3 * i + 1]), std::abs((double) at[3 * i + 2])});
+    const double near = std::max(2e-6 * std::sqrt(area), 2.5e-7 * far); // two steps of a float
+    std::map<uint32_t, uint32_t> one;
+    for (size_t i = 0; i < ends.size(); ++i) {
+        one.emplace(ends[i], ends[i]);
+        for (size_t j = i + 1; j < ends.size() && at[3 * ends[j]] - at[3 * ends[i]] <= near; ++j)
+            if ((point(ends[j]) - point(ends[i])).norm() <= near)
+                one.emplace(ends[j], one[ends[i]]);
+    }
+    size_t kept = 0;
+    for (const auto &e : edges) {
+        const uint32_t a = one[e[0]], b = one[e[1]];
+        if (a != b)
+            edges[kept++] = {std::min(a, b), std::max(a, b), (a < b) == (e[2] == 1u) ? 1u : 0u};
+    }
+    edges.resize(kept);
+    left_over();
+    return edges.empty();
+}
+
 // ---- face mesher (face_to_mesh) -----------------------------------------------------
+const char *loops_to_mesh(const Surface &surf, std::vector<LoopUv> &loops_uv, const TessParams &tp, bool same_sense,
+                          Mesh &mesh);
+
 // returns empty string on success, else a failure reason
 const char *face_to_mesh(const Surface &surf, const std::vector<Loop3> &loops3d, const TessParams &tp, bool same_sense,
-                         Mesh &mesh) {
+                         Mesh &mesh, bool any_part = false) {
     if (surf.is_quadric()) {
         double tol = std::max(surf.approx_size(), 1.0);
         for (const Loop3 &l : loops3d)
@@ -2447,6 +3292,41 @@ const char *face_to_mesh(const Surface &surf, const std::vector<Loop3> &loops3d,
         }
     }
 
+    if (any_part || !RoundPart::known(surf))
+        return loops_to_mesh(surf, loops_uv, tp, same_sense, mesh);
+
+    const auto cp = mesh.checkpoint();
+    RoundPart part(surf, loops_uv, same_sense);
+    mesh.part = &part;
+    const char *reason = loops_to_mesh(surf, loops_uv, tp, same_sense, mesh);
+    mesh.part = nullptr;
+    const bool right = !reason && part.is_right();
+    if (part.all_or_nothing() && cancel_out(loops3d)) {
+        // The seams of a torus go round it one way or the other, and the other way it seemed to be nothing.
+        if (right && is_closed(mesh, cp, part.whole()))
+            return nullptr;
+        mesh.rollback(cp);
+        diag_set_path("whole");
+        face_notes().band = false;
+        // Finer than asked for: about as many triangles as the other paths make of a whole torus.
+        return tessellate_unbounded(surf, tp, same_sense, mesh, 1.5) ? nullptr : "full-surface tessellation failed";
+    }
+    if (right)
+        return nullptr;
+    mesh.rollback(cp);
+    if (mesh_round_face(surf, loops3d, tp, same_sense, mesh)) {
+        diag_set_path("round");
+        face_notes().repaired = true;
+        face_notes().band = false; // what a band made of it is gone
+        return nullptr;
+    }
+    return face_to_mesh(surf, loops3d, tp, same_sense, mesh, /*any_part=*/true); // better than a hole
+}
+
+// The path that takes the face, by what its loops do. It takes the points of `loops_uv` with it.
+const char *loops_to_mesh(const Surface &surf, std::vector<LoopUv> &loops_uv, const TessParams &tp, bool same_sense,
+                          Mesh &mesh) {
+    const auto per_u = surf.u_period(), per_v = surf.v_period();
     // ISO 10303-42 material-side selection for a single non-winding loop on a periodic surface. STEP
     // defines the face's material via same_sense + FACE_OUTER_BOUND.orientation relative to the
     // surface normal; the loop is INTERIOR-material iff sign(signed UV area) * sign(du x dv . normal)
@@ -2823,6 +3703,7 @@ bool tessellate_face_impl(const FaceSurfaceN &face, const TessParams &tp, TessMe
     // NOTE: do NOT bail on empty bounds — a closed quadric (full sphere/torus) or B-spline patch
     // with no FACE_BOUND tessellates via tessellate_unbounded below (tessellate_face: it
     // never short-circuits on empty bounds; empty loops3d -> tessellate_unbounded).
+    face_notes().repaired = face_notes().band = false;
     if (!face.surface)
         return false;
     Mesh mesh(outm);
@@ -3467,6 +4348,77 @@ static void place_at_origin(TessMesh &m, const Vec3 &o) {
     }
 }
 
+// A repaired face ends at the points of its own edges, but a band beside it may have divided the edge they share. So
+// the bands of a solid with a repaired face are meshed once more, up to the edges' points; every other solid stays as
+// it is. Not from SLICED_FACES on: such a solid may come in slices, depending on the threads and the rest of the file,
+// and a slice doesn't know of a repaired face in another one. It gets the right part of each face, but may stay open.
+struct BandFaces {
+    struct At {
+        size_t face, v0, v1, i0, i1; // its vertices and indices in the mesh
+    };
+    bool wanted = false, repaired = false;
+    std::vector<At> at;
+
+    BandFaces(const NgeomRoot &root, const TessParams &tp)
+        : wanted(tp.whole_solids && root.faces.size() < SLICED_FACES) {}
+    void add(const FaceNotes &n, size_t face, size_t v0, size_t i0, const TessMesh &m) {
+        repaired = repaired || n.repaired;
+        if (wanted && n.band)
+            at.push_back({face, v0, m.positions.size() / 3, i0, m.indices.size()});
+    }
+    void keep_borders(const NgeomRoot &root, const TessParams &tp, TessMesh &m) const {
+        if (!repaired || at.empty())
+            return;
+        TessMesh out;
+        out.mesh_type = m.mesh_type;
+        out.face_ranges = std::move(m.face_ranges);
+        size_t v = 0, i = 0;
+        const auto copy = [&](size_t v1, size_t i1) {
+            const uint32_t base = (uint32_t) (out.positions.size() / 3), from = (uint32_t) v;
+            out.positions.insert(out.positions.end(), m.positions.begin() + 3 * v, m.positions.begin() + 3 * v1);
+            out.normals.insert(out.normals.end(), m.normals.begin() + 3 * v, m.normals.begin() + 3 * v1);
+            for (; i < i1; ++i)
+                out.indices.push_back(m.indices[i] - from + base);
+            v = v1;
+        };
+        auto range = out.face_ranges.begin();
+        long moved = 0; // how much further on the indices are now
+        struct Asked {  // until it is left, however it is left
+            Asked() {
+                face_notes().keep_borders = true;
+            }
+            ~Asked() {
+                face_notes().keep_borders = false;
+            }
+            Asked(const Asked &) = delete;
+            Asked &operator=(const Asked &) = delete;
+        } const asked;
+        for (const At &a : at) {
+            copy(a.v0, a.i0);
+            TessMesh again;
+            tessellate_face_impl(*root.faces[a.face], tp, again); // not counted twice
+            face_health() = FaceHealth{};
+            if (again.indices.empty()) {
+                copy(a.v1, a.i1);
+            } else {
+                append_mesh(out, again);
+                v = a.v1;
+                i = a.i1;
+            }
+            for (; range != out.face_ranges.end() && range->first_index < a.i1; ++range) {
+                if (range->first_index == a.i0)
+                    range->index_count = (uint32_t) (out.indices.size() - (a.i0 + moved));
+                range->first_index = (uint32_t) (range->first_index + moved);
+            }
+            moved = (long) out.indices.size() - (long) a.i1;
+        }
+        for (; range != out.face_ranges.end(); ++range)
+            range->first_index = (uint32_t) (range->first_index + moved);
+        copy(m.positions.size() / 3, m.indices.size());
+        m = std::move(out);
+    }
+};
+
 // Tessellate ONE root's geometry into `out` (no group bookkeeping — the caller records ranges).
 // `out` is left about root_origin(root), which is returned: the caller moves it back with
 // place_at_origin once it has welded the root (the weld, too, is better off in small numbers).
@@ -3569,7 +4521,7 @@ static Vec3 tessellate_one_root(const NgeomRoot &root, const TessParams &tp, Tes
         // Face-range capture happens in the in-order merge below, so it no longer forces the serial
         // path — big colour-bearing solids stay parallel. DIAG still forces serial (its per-face
         // residual accumulator is thread_local and would scatter across face workers).
-        if (tp.threads > 1 && root.faces.size() >= 64 && !DIAG) {
+        if (tp.threads > 1 && root.faces.size() >= SLICED_FACES && !DIAG) {
             const size_t n = root.faces.size();
             TessParams tpl = tp;
             tpl.threads = 1; // no nested pools inside a face
@@ -3627,10 +4579,12 @@ static Vec3 tessellate_one_root(const NgeomRoot &root, const TessParams &tp, Tes
             } // locals freed here -> next batch's peak is one batch, not all n faces
             return origin;
         }
+        BandFaces bands(root, tp);
         for (size_t fi = 0; fi < root.faces.size(); ++fi) {
             const auto &face = root.faces[fi];
             if (!face)
                 continue;
+            const size_t v0 = out.positions.size() / 3, i0 = out.indices.size();
             if (tp.capture_face_ranges) {
                 const uint32_t s = (uint32_t) out.indices.size();
                 tessellate_face(*face, tp, out);
@@ -3641,7 +4595,9 @@ static Vec3 tessellate_one_root(const NgeomRoot &root, const TessParams &tp, Tes
             } else {
                 tessellate_face(*face, tp, out);
             }
+            bands.add(face_notes(), fi, v0, i0, out);
         }
+        bands.keep_borders(root, tp, out);
     }
     return origin;
 }

@@ -122,7 +122,8 @@ public:
         report_loss(huge_[(size_t) h].first);
         r_->clear_cache();
         ngeom::TessParams tpu = tp_;
-        tpu.weld = false; // welded once over the whole product by assemble_huge
+        tpu.weld = false;         // welded once over the whole product by assemble_huge
+        tpu.whole_solids = false; // see SLICED_FACES
         ngeom::TessMesh tm = ngeom::tessellate_doc(one, tpu);
         return shard::write_part(shard::part_path(parts_dir, h, f0), tm);
     }

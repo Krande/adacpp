@@ -349,7 +349,7 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
             std::vector<std::unique_ptr<adacpp::ifc_read::IfcResolver>> rs;
             for (size_t i = 0; i < n_huge; ++i) {
                 const size_t nf = r0.splittable_faces(roots[i]);
-                if (nf < 64) {
+                if (nf < SLICED_FACES) {
                     process(r0, lanes[0], i, tph);
                     continue;
                 }
