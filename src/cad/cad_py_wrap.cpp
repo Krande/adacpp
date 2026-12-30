@@ -4630,10 +4630,7 @@ blobs_to_ifc_impl(const std::vector<nb::bytes> &blobs, const std::vector<std::ar
                 root.transforms = transforms[i];
             if (i < paths.size())
                 root.instance_paths = paths[i];
-            size_t before = proxies.size();
-            refused += emit_solid_ifc(em, buf, root, sid, (uint64_t) sid, proxies, &proxy_paths);
-            if (proxies.size() > before)
-                ++fs.solids_out;
+            refused += emit_solid_ifc(em, buf, root, sid, (uint64_t) sid, proxies, &proxy_paths, fs);
         }
         flush(false);
     }
@@ -4711,7 +4708,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
         std::vector<long> proxies;
         std::vector<IfcPath> proxy_paths; // assembly path per proxy (parallel to proxies)
         EmitStats stats;
-        long solids_out = 0;
+        BodyCounts bodies;
     };
     std::vector<Lane> lanes(nth);
     for (int t = 0; t < nth; ++t) {
@@ -4754,7 +4751,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
             BrepEmitter em(K, nullptr, deflection, angular_deg);
             std::vector<long> local_proxies;
             std::vector<IfcPath> local_paths;
-            if (long n = emit_solid_ifc(em, sb, root, roots[i], (uint64_t) i, local_proxies, &local_paths))
+            if (long n = emit_solid_ifc(em, sb, root, roots[i], (uint64_t) i, local_proxies, &local_paths, L.bodies))
                 L.stats.drop_reasons[IFC_PLACEMENT_REFUSED] += n;
             long n = em.current_id() - K; // local ids K+1..K+n
             if (!local_proxies.empty()) {
@@ -4765,7 +4762,6 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
                     L.proxies.push_back(p + offset);
                 for (auto &pth : local_paths)
                     L.proxy_paths.push_back(std::move(pth));
-                ++L.solids_out;
             }
             const EmitStats &s = em.stats();
             L.stats.add(s);
@@ -4809,10 +4805,10 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
         all_proxies.insert(all_proxies.end(), L.proxies.begin(), L.proxies.end());
         for (auto &pth : L.proxy_paths)
             all_paths.push_back(std::move(pth));
-        fs.solids_out += L.solids_out;
+        fs.add_bodies(L.bodies);
         fs.geom.add(L.stats);
     }
-    fs.solids_in = solids_in.load();
+    fs.solids_in = solids_in.load() - fs.surfaces_only;
     // Nested IfcElementAssembly tree over all proxies (ids from the shared atomic counter).
     std::string tree;
     emit_spatial_tree(tree, [&]() { return id_counter.fetch_add(1); }, all_proxies, all_paths);
@@ -4832,12 +4828,11 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
 // serialise multi-GB output just so the parity check can count it; here the expensive per-solid
 // resolve_root is shared and nothing is serialised to disk. Bounded memory (one resolved solid +
 // a per-solid throwaway buffer per worker), parallel across roots.
-struct ParityFormat {
-    long solids_out = 0; // roots that emitted at least one solid in this format
-    long instances = 0;  // placed occurrences written (proxies / baked parts) — the parity metric
+struct ParityFormat : adacpp::ifc_emit::BodyCounts { // roots, by what they emitted in this format
+    long instances = 0; // placed occurrences written (proxies / baked parts) — the parity metric
     adacpp::ifc_emit::EmitStats geom;
     void merge(const ParityFormat &o) {
-        solids_out += o.solids_out;
+        add_bodies(o);
         instances += o.instances;
         geom.add(o.geom);
     }
@@ -4894,22 +4889,24 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
             sb.clear();
             BrepEmitter emi(17, nullptr, deflection, angular_deg);
             std::vector<long> proxies;
-            if (long n = emit_solid_ifc(emi, sb, root, roots[i], (uint64_t) i, proxies, nullptr))
+            if (long n = emit_solid_ifc(emi, sb, root, roots[i], (uint64_t) i, proxies, nullptr, LI))
                 LI.geom.drop_reasons[IFC_PLACEMENT_REFUSED] += n;
-            if (!proxies.empty())
-                ++LI.solids_out;
             LI.instances += (long) proxies.size();
             LI.geom.add(emi.stats());
 
             // ── STEP: mirror write_step_file_impl — geometry once, instances = placements, or one
             // baked part per instance ──
-            bool any = false;
+            bool any_solid = false, any_surface = false;
             StepForms forms;
+            const auto written = [&] {
+                any_solid |= forms.solid;
+                any_surface |= forms.surface;
+            };
             if (!bake_forced) {
                 sb.clear();
                 StepBrepEmitter ems(13, nullptr, deflection, angular_deg);
                 if (emit_solid_step(ems, sb, root, roots[i], nullptr, nullptr, forms)) {
-                    any = true;
+                    written();
                     LS.instances += (long) std::max<size_t>(1, root.transforms.size());
                 }
                 LS.geom.add(ems.stats());
@@ -4938,7 +4935,7 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
                     sb.clear();
                     StepBrepEmitter ems(13, tfp, deflection, angular_deg);
                     if (emit_solid_step(ems, sb, root, roots[i], nullptr, nullptr, forms)) {
-                        any = true;
+                        written();
                         ++LS.instances;
                         LS.geom.add(ems.stats());
                     } else if (!skipped) { // the reason once, however many placements the solid has
@@ -4947,8 +4944,7 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
                     }
                 }
             }
-            if (any)
-                ++LS.solids_out;
+            LS.count_body(any_solid, any_surface);
 
             r.clear_geom_cache();
             if (++local % 128 == 0)
@@ -4966,7 +4962,7 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
         ifc_out.merge(ifc_lanes[t]);
         step_out.merge(step_lanes[t]);
     }
-    solids_in_out = solids_in.load();
+    solids_in_out = solids_in.load() - step_out.surfaces_only;
     total_instances_out = total_instances.load();
 }
 
@@ -6013,10 +6009,8 @@ static adacpp::ifc_emit::FileStats stream_ngeom_to_ifc_impl(nb::iterable records
             ++fs.solids_in;
             apply_record_meta(root, rec);
             size_t before = proxies.size();
-            const long n = emit_solid_ifc(em, buf, root, sid, (uint64_t) sid, proxies, &proxy_paths);
+            const long n = emit_solid_ifc(em, buf, root, sid, (uint64_t) sid, proxies, &proxy_paths, fs);
             refused += n;
-            if (proxies.size() > before)
-                ++fs.solids_out;
             if (proxies.size() == before || n)
                 ++fs.products_skipped; // not written, or not in every place
             fs.instances_out += (long) (proxies.size() - before);
@@ -7417,11 +7411,14 @@ void cad_module(nb::module_ &m) {
             adacpp::ngeom::NgeomRoot root = r.resolve_root(roots[index]);
             std::string out;
             adacpp::ifc_emit::BrepEmitter em(start_id);
-            em.emit_advanced_brep(out, root);
+            std::string rep_type;
+            if (!root.faces.empty())
+                em.emit_bodies(out, root, rep_type);
             return out;
         },
         "path"_a, "index"_a = 0, "start_id"_a = 100,
-        "Emit one solid's IFC4 IfcAdvancedBrep SPF lines (string) from the native NGEOM reader. "
+        "Emit one solid's IFC4 IfcAdvancedBrep SPF lines (string) from the native NGEOM reader, or an "
+        "IfcShellBasedSurfaceModel's if the file calls its shells open. "
         "Phase 1 test entry for the native STEP->IFC writer; returns '' if the solid was skipped.");
 
     // Phase 2: full single-threaded STEP->IFC file. Returns a dict with the losslessness audit
@@ -7438,6 +7435,7 @@ void cad_module(nb::module_ &m) {
             d["solids_in"] = fs.solids_in;
             d["unit_scale"] = fs.unit_scale;
             d["solids_out"] = fs.solids_out;
+            d["surfaces_out"] = fs.surfaces_out;
             d["faces_in"] = fs.geom.faces_in;
             d["faces_out"] = fs.geom.faces_out;
             d["faces_dropped"] = fs.geom.faces_dropped;
@@ -7454,7 +7452,10 @@ void cad_module(nb::module_ &m) {
         "max_solids"_a = 0, "num_threads"_a = 0,
         "Native STEP->IFC: write a full IFC file (header + spatial block + "
         "one IfcAdvancedBrep+proxy per solid). Returns the losslessness audit dict (solids_in/out, "
-        "faces_in/out/dropped, drop_reasons). schema: 'IFC4X3_ADD2' | 'IFC4'.");
+        "surfaces_out, faces_in/out/dropped, drop_reasons). schema: 'IFC4X3_ADD2' | 'IFC4'.\n\n"
+        "The OPEN_SHELLs of a surface model are written as IfcOpenShells in an IfcShellBasedSurfaceModel, and "
+        "surfaces_out counts the bodies that have any. One without a closed shell is no solid and counts in neither "
+        "solids_in nor solids_out.");
 
     m.def(
         "blobs_to_ifc",
@@ -7515,7 +7516,8 @@ void cad_module(nb::module_ &m) {
         "counts what is missing from the file; shell_notes, face sets that are written but whose shells do not "
         "close, as {'shell:open' | 'shell:edge-of-more-than-two-faces' | 'shell:faces-turned-against-each-other': "
         "count}, and as 'shell:nesting-unknown' solids of which a shell may be a cavity, but its faces don't tell, so "
-        "that it is written as a solid of its own. Both are empty for a clean run.\n\n"
+        "that it is written as a solid of its own. Both are empty for a clean run. A record doesn't say whether its "
+        "faces are a closed shell: they are written as a solid, and one that doesn't close is in shell_notes.\n\n"
         "An extrusion is written as its faces, a closed B-rep: planes, cylinders for arcs, surfaces of linear "
         "extrusion "
         "for ellipses, splines and arcs that the direction isn't square to. native_solids=True writes the definition "
@@ -7715,6 +7717,7 @@ void cad_module(nb::module_ &m) {
             nb::dict d;
             d["solids_in"] = fs.solids_in;
             d["solids_out"] = fs.solids_out;
+            d["surfaces_out"] = fs.surfaces_out;
             d["instances_out"] = fs.instances_out;
             d["unit_scale"] = fs.unit_scale;
             d["faces_in"] = fs.geom.faces_in;
@@ -7750,6 +7753,9 @@ void cad_module(nb::module_ &m) {
         "not_exact are as in stream_ngeom_to_step.\n\n"
         "Returns the losslessness audit dict (instances_out = placed occurrences). shell_notes is as in "
         "stream_ngeom_to_step.\n"
+        "The OPEN_SHELLs of a surface model stay that, in a SHELL_BASED_SURFACE_MODEL, and surfaces_out counts the "
+        "bodies that have any. One without a closed shell is no solid and counts in neither solids_in nor solids_out. "
+        "A shell that the file calls closed is written as a solid, also if it doesn't close: see shell_notes.\n"
         "drop_reasons counts solids and parts of solids. Each solid that is left out has one reason there, whatever "
         "its "
         "type, and counts in solids_in: 'not-read:<type>' for a type that isn't read, also one that this library "
@@ -7792,6 +7798,7 @@ void cad_module(nb::module_ &m) {
             auto fmt_dict = [](const ParityFormat &f) {
                 nb::dict d;
                 d["solids_out"] = f.solids_out;
+                d["surfaces_out"] = f.surfaces_out;
                 d["instances"] = f.instances;
                 d["faces_in"] = f.geom.faces_in;
                 d["faces_out"] = f.geom.faces_out;
@@ -7815,7 +7822,8 @@ void cad_module(nb::module_ &m) {
         "in_path"_a, "deflection"_a = 2.0, "angular_deg"_a = 20.0, "max_solids"_a = 0, "num_threads"_a = 0,
         "Cross-format STEP parity in a single native parse: resolve every root once and run both the "
         "STEP->IFC and STEP->STEP emitters over it, returning {solids_in, unit_scale, ifc:{...}, step:{...}} "
-        "where each format dict is {solids_out, instances, faces_in, faces_out, faces_dropped, drop_reasons}, "
+        "where each format dict is {solids_out, surfaces_out, instances, faces_in, faces_out, faces_dropped, "
+        "drop_reasons}, "
         "and shell_notes for step (see stream_ngeom_to_step). "
         "No output file is written — the fan-out of stream_step_to_ifc + stream_step_to_step for the parity "
         "check, so the expensive per-solid resolve is shared and nothing is serialised to disk.");
@@ -7830,6 +7838,7 @@ void cad_module(nb::module_ &m) {
             nb::dict d;
             d["solids_in"] = fs.solids_in;
             d["solids_out"] = fs.solids_out;
+            d["surfaces_out"] = fs.surfaces_out;
             d["products_total"] = fs.products_total;
             d["products_skipped"] = fs.products_skipped;
             d["unit_scale"] = fs.unit_scale;
@@ -7862,7 +7871,12 @@ void cad_module(nb::module_ &m) {
         "'extrusion:radius-too-large' is one with a radius, and 'extrusion:slope-too-steep' one with a slope, that the "
         "other sizes of its profile leave no room for, written with one that fits. not_kept "
         "counts what isn't geometry and is missing, by type, e.g. "
-        "{'IFCSTYLEDITEM': 1} for a second colour in one product.");
+        "{'IFCSTYLEDITEM': 1} for a second colour in one product.\n\n"
+        "An IfcOpenShell is written as an OPEN_SHELL in a SHELL_BASED_SURFACE_MODEL. So are faces that the file calls "
+        "neither open nor closed, where they don't close: those of an IfcFaceBasedSurfaceModel, and of a tessellated "
+        "face set unless Closed is .T.; where they close, they are a solid. surfaces_out counts the products with "
+        "such a surface. One without a solid counts in neither solids_in nor solids_out. A shell that the file calls "
+        "closed is written as a solid, also if it doesn't close: see shell_notes.");
 
     m.def("stream_step_to_meshes", &stream_step_to_meshes_impl, "path"_a, "pipeline"_a = "libtess2",
           "deflection"_a = 0.0, "angular_deg"_a = 20.0,
