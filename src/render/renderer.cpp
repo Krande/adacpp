@@ -40,7 +40,7 @@ constexpr uint32_t kLineChunk = 64;
 // How many times a plain feature edge is drawn with one sample a pixel, as hosts draw while the camera moves. 2: as two
 // pixels side by side that share its darkness, so that it is as even as with four samples. 1: once, a staircase that
 // breaks up where edges are thin or close together, for less time: the second line's pixels are what the pair costs.
-constexpr uint32_t kEdgeDrawsOneSample = 1;
+constexpr uint32_t kEdgeDrawsOneSample = 2;
 constexpr uint32_t kNoItems = 0xffffffffu;      // Instance::items_base: its cull items are written nowhere
 constexpr size_t kInstanceBytes = 144;          // WGSL `Instance`
 constexpr size_t kFrameBytes = 832;             // WGSL `Frame`

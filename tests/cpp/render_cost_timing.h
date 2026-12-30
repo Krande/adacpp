@@ -273,10 +273,11 @@ struct Summary {
             row(v.scene, v.state, v.whole);
         for (const Load &l : loads) {
             row(l.scene, "first frame", l.first_frame);
-            row(l.scene, "loading", l.loading);
         }
+        // ONLY FOR MEASURING, to be taken back: without "loading" and "at rest, edges" (HeldLines::leave_out_times).
         for (const View &v : views)
-            row(v.scene, std::string(v.state) + ", edges", v.edges);
+            if (std::string(v.state) == "moving")
+                row(v.scene, std::string(v.state) + ", edges", v.edges);
     }
 };
 

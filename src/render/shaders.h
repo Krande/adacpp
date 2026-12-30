@@ -874,8 +874,15 @@ fn edge_far_vertex(ii: u32, item: u32, end: u32, half: u32) -> VOut {
     let slope = max(select(0.0, f0.slope, f0.ok), select(0.0, f1.slope, f1.ok));
     // Both together no nearer than that: the plane of a face seen almost edge-on comes towards the camera by metres in
     // half a pixel, past the end of the face, and the line would come through the plate that the face ends at.
-    let pull = min(there + EDGE_FAR_SLOPE * slope, reach) +
-               max(EDGE_PULL * z, select(0.0, 2.4e-7, frame.clip_info.w != 0u));
+    var onto_faces = min(there + EDGE_FAR_SLOPE * slope, reach);
+    if (SMOOTH) {
+        // The second line of a pair lies up to a pixel onto the faces, where a slanted one is nearer than that: so up to
+        // a pixel's worth, but beside the line no nearer than the faces' nearest corner.
+        let ends = select(max(ca.z / ca.w, cb.z / cb.w) - z, 0.0, min(ca.w, cb.w) <= 1e-6);
+        let corner = max(select(0.0, max(f0.bz, 0.0) * f0.extent, f0.ok), select(0.0, max(f1.bz, 0.0) * f1.extent, f1.ok));
+        onto_faces = min(min(there, ends + corner) + min(EDGE_FAR_SLOPE * slope, reach), edge_towards(c, 1.0) - z);
+    }
+    let pull = onto_faces + max(EDGE_PULL * z, select(0.0, 2.4e-7, frame.clip_info.w != 0u));
     var out = edge_linear(
         shade_vertex_at(inst, vi, i32(seg), wp, vec4<f32>(c.xy, clamp(z + pull, 0.0, 1.0) * c.w, c.w)));
     if (SMOOTH && PLAIN_EDGES) {
@@ -1438,7 +1445,13 @@ fn fs_edge(in: EdgeVOut, @builtin(sample_index) si: u32) -> EdgeFrag {
     let p = vec2<f32>(px.x / vp.x * 2.0 - 1.0, 1.0 - px.y / vp.y * 2.0);
     let q = p - in.e0.xy;
     let dir = in.e1.xy;
-    let zl = in.e0.z + in.e0.w * dot(q, dir);
+    var on = dot(q, dir);
+    if (SMOOTH) {
+        // The second line of a pair reaches past the ends of an edge that points at the camera, a pixel long and deep:
+        // its depth goes on no farther than the edge does, or it comes through what the edge ends at.
+        on = clamp(on, 0.0, dot(dir, dir));
+    }
+    let zl = in.e0.z + in.e0.w * on;
     let cr = dir.x * q.y - dir.y * q.x;
     if (SMOOTH && PLAIN_EDGES) {
         // Its distance in pixels, from where edge_line_vertex put the line.

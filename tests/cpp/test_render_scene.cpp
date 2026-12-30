@@ -98,22 +98,28 @@ struct HeldLines {
         text.clear();
     }
 
-    // ONLY FOR MEASURING, to be taken back: leaves out the times that are held, and says which. A report of limited
-    // length then holds the summary of every scene. All is measured as before, in the same order.
+    // ONLY FOR MEASURING, to be taken back: leaves out most of the times that are held, and says which. A report of
+    // limited length then holds the summary of every scene and the times of 'mode ...'. All is measured as before, in
+    // the same order.
     void leave_out_times() {
         std::string rest;
+        bool keeps = false; // the row that the lines indented under it belong to
         for (size_t at = 0; at < text.size();) {
             const size_t end = std::min(text.find('\n', at), text.size() - 1) + 1;
-            if (text.compare(at, 5, "cost:") != 0)
-                rest.append(text, at, end - at);
+            const std::string line = text.substr(at, end - at);
+            if (!line.starts_with("cost:   "))
+                keeps = !line.starts_with("cost:") || (line.starts_with("cost: mode ") &&
+                                                       line.find(", waited for one by one: ") == std::string::npos);
+            if (keeps)
+                rest += line;
             at = end;
         }
         text = rest;
         std::puts(
-            "Measured as before, but not printed: every time of 'mode never on', 'mode never on, later', 'mode on' and "
-            "'mode on, then off' (waited for one by one, 8 submitted before each wait, and on the card with each "
-            "pass), which are judged; the times of a start, and of a model prepared elsewhere; and the long rows of "
-            "the scenes that the summary is made of, 8 submitted before each wait, and with the edges hidden");
+            "Measured as before, but not printed: of 'mode never on', 'mode never on, later', 'mode on' and 'mode on, "
+            "then off' the times waited for one by one without the passes timed; the times of a start, and of a model "
+            "prepared elsewhere; of the summary the rows 'loading' and 'at rest, edges'; and the long rows of the "
+            "scenes that the summary is made of, 8 submitted before each wait, and with the edges hidden");
     }
 } held_lines;
 
@@ -1601,7 +1607,8 @@ void test_edge_fade_wide(NativeDevice &dev) {
     }
 }
 
-// With one sample a pixel an edge is a staircase: about a pixel in every column, no more than half a pixel off.
+// With one sample a pixel an edge is as even as with several: the same darkness in every column, and its middle where
+// the edge is, whatever way the edge runs.
 void test_edge_smooth(NativeDevice &dev) {
     const float eye = 30, h = 2.5f;
     for (const float degrees : {3.0f, 10.0f, 30.0f}) {
@@ -1621,8 +1628,8 @@ void test_edge_smooth(NativeDevice &dev) {
         }
         std::printf("edge at %g degrees, 1 sample: %.2f to %.2f px a column, up to %.2f px off\n", degrees, least, most,
                     off);
-        CHECK(least > 0.7f && most < 2.1f);
-        CHECK(off < 0.6f);
+        CHECK(least > 0.9f && most < 1.35f); // up to 1.29 at 45 degrees: 1.41 pixels a column, less the third pixel
+        CHECK(off < 0.2f);                   // a staircase is up to 0.5 off
     }
 }
 
