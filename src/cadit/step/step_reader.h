@@ -12,24 +12,28 @@
 // B_SPLINE_SURFACE_WITH_KNOTS (+ rational complex records); edge curves CIRCLE / ELLIPSE /
 // B_SPLINE_CURVE_WITH_KNOTS (+ rational) (LINE -> null, straight through endpoints, matching the
 // Python serializer's geom=-1 for Line). Metadata: per-solid colour (STYLED_ITEM -> COLOUR_RGB,
-// BFS style tree) + per-instance world placement matrices (CDSR/SRR/ITEM_DEFINED_TRANSFORMATION
-// assembly graph) on NgeomRoot, and the file length-unit scale (LENGTH_UNIT/SI_UNIT) on NgeomDoc.
-// Mixed-unit files (mm/cm/metre contexts in one file) are handled via per-representation rep_factor
-// (rep_scale/global_scale), baked into placement translations + each solid's rotation block — so a
-// metre-context part in an mm file is sized correctly instead of collapsing 1000x.
-// A B-spline may leave its knots to its type (UNIFORM_, QUASI_UNIFORM_, BEZIER_ .._CURVE and .._SURFACE): they are
-// worked out (ngeom_bspline.h implied_knots), and one that has none is refused like any damaged B-spline.
+// BFS style tree) + per-instance world placement matrices (CDSR/SRR/ITEM_DEFINED_TRANSFORMATION/
+// CARTESIAN_TRANSFORMATION_OPERATOR_3D assembly graph and MAPPED_ITEMs) on NgeomRoot, and the file length-unit scale
+// (LENGTH_UNIT/SI_UNIT) on NgeomDoc. Mixed-unit files (mm/cm/metre contexts in one file) are handled via
+// per-representation rep_factor (rep_scale/global_scale), baked into placement translations + each solid's rotation
+// block — so a metre-context part in an mm file is sized correctly instead of collapsing 1000x. A B-spline may leave
+// its knots to its type (UNIFORM_, QUASI_UNIFORM_, BEZIER_ .._CURVE and .._SURFACE): they are worked out
+// (ngeom_bspline.h implied_knots), and one that has none is refused like any damaged B-spline.
 #pragma once
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
+#include <cstdio>
 #include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -45,6 +49,7 @@
 #include "ngeom_sweep.h"    // make_swept_disk (shared with the IFC reader)
 #include "ngeom_topology.h" // pulls ngeom_curves.h / ngeom_surfaces.h / ngeom_math.h
 #include "step_binio.h"
+#include "operator_axes.h"
 #include "spf_text.h"
 #include "step_part21.h"
 
@@ -105,6 +110,15 @@ inline Mat4 rigid_inverse(const Mat4 &M) {
     r[15] = 1.0;
     return r;
 }
+// Inverse of axes of one length, square to each other, and a move.
+inline Mat4 similar_inverse(const Mat4 &M) {
+    const double k = M[0] * M[0] + M[1] * M[1] + M[2] * M[2];
+    Mat4 r = rigid_inverse(M);
+    for (int c = 0; c < 4; ++c)
+        for (int i = 0; i < 3; ++i)
+            r[c * 4 + i] /= k;
+    return r;
+}
 inline bool is_identity(const Mat4 &m, double tol = 1e-12) {
     Mat4 I = ident();
     for (int k = 0; k < 16; ++k)
@@ -137,8 +151,18 @@ struct TypeLists {
     std::vector<long> sdr;    // SHAPE_DEFINITION_REPRESENTATION
     std::vector<long> nauo;   // NEXT_ASSEMBLY_USAGE_OCCURRENCE (product-tree assembly)
     std::vector<long> units;  // unit complex records / SI_UNIT / CONVERSION_BASED_UNIT
+    std::vector<long> mapped; // MAPPED_ITEM
     // Complex records of no kind that a file has many of (see is_common_complex_name). Only the scan fills this.
     std::vector<long> complexes;
+};
+
+// How a link puts a part into an assembly: a placement in each of the two that are to meet, or an operator that takes
+// the coordinates of one to those of the other. None of these: both have the same coordinates.
+struct LinkPlacement {
+    long in_part = 0, in_assembly = 0; // AXIS2_PLACEMENT_3D; the second may be an operator
+    long part = 0, assembly = 0;       // the representations whose units they are in
+    bool backwards = false;            // the operator takes the assembly's coordinates to the part's
+    bool mapped = false;               // of a MAPPED_ITEM: the origin of its map, and its target
 };
 
 // The products of a file as it links them, and where each solid belongs. A product that is used several times is
@@ -150,8 +174,10 @@ struct ProductStructure {
     };
     struct Link {
         int parent = 0, child = 0; // in nodes
-        long item1 = 0, item2 = 0; // the placements in the child and in the parent; 0: the same place
-        long nauo = 0;             // NEXT_ASSEMBLY_USAGE_OCCURRENCE; 0: none
+        LinkPlacement at;
+        long nauo = 0;      // NEXT_ASSEMBLY_USAGE_OCCURRENCE; 0: none
+        int matrix = -1;    // in matrices, instead of `at`
+        bool again = false; // of an occurrence that another link stands for too
     };
     struct Body {
         int node = -1;      // in nodes; -1: in no product
@@ -160,6 +186,15 @@ struct ProductStructure {
     std::vector<Node> nodes;
     std::vector<Link> links;               // without cycles
     std::unordered_map<long, Body> bodies; // by the solid's id
+    // A placement of STEP is a rotation and a move. What an operator scales or mirrors is a product of its own with
+    // the geometry that size: for each node that is needed in more than its own size, all it is needed in.
+    struct Sized {
+        int node;
+        double scale;
+        bool mirrored; // in z
+    };
+    std::unordered_map<int, std::vector<Sized>> sizes;
+    std::vector<std::array<double, 16>> matrices; // of the links between them
 };
 
 // True for a sub-record name of a unit complex entity: every sub of one is a *_UNIT type
@@ -426,7 +461,7 @@ public:
         o.vec(ids);
         o.vec(offs);
         for (const std::vector<long> *v : {&lists.roots, &lists.styled, &lists.absr, &lists.srr, &lists.cdsr,
-                                           &lists.sdr, &lists.nauo, &lists.units, &lists.complexes})
+                                           &lists.sdr, &lists.nauo, &lists.units, &lists.mapped, &lists.complexes})
             o.vec(*v);
         o.vec(types);
         o.vec(type_names);
@@ -439,8 +474,9 @@ public:
         const size_t fsize = (size_t) in.u64();
         in.vec(si.ids);
         in.vec(si.offs);
-        for (std::vector<long> *v : {&si.lists.roots, &si.lists.styled, &si.lists.absr, &si.lists.srr, &si.lists.cdsr,
-                                     &si.lists.sdr, &si.lists.nauo, &si.lists.units, &si.lists.complexes})
+        for (std::vector<long> *v :
+             {&si.lists.roots, &si.lists.styled, &si.lists.absr, &si.lists.srr, &si.lists.cdsr, &si.lists.sdr,
+              &si.lists.nauo, &si.lists.units, &si.lists.mapped, &si.lists.complexes})
             in.vec(*v);
         in.vec(si.types);
         in.vec(si.type_names);
@@ -844,6 +880,8 @@ private:
             return &lists.sdr;
         if (t == "NEXT_ASSEMBLY_USAGE_OCCURRENCE")
             return &lists.nauo;
+        if (t == "MAPPED_ITEM")
+            return &lists.mapped;
         if (t == "SI_UNIT" || t == "CONVERSION_BASED_UNIT")
             return &lists.units;
         return nullptr;
@@ -935,7 +973,8 @@ public:
         build_product_name_map(tl.sdr);
         unit_scale_ = detect_unit_scale(tl.units, tl.absr); // BEFORE build_transform_map — its rep_factor needs it
         angle_scale_ = detect_angle_scale(tl.units);        // radians per file plane-angle unit (DEGREE etc.)
-        build_transform_map(tl.roots, tl.absr, tl.srr, tl.cdsr, tl.nauo, tl.sdr);
+        build_transform_map(tl);
+        report_lost_places();
         clear_geom_cache();
     }
 
@@ -953,6 +992,8 @@ public:
         };
         std::vector<long> above;      // representations whose links are still to follow
         std::vector<long> by_product; // solids whose place in the tree only the product links tell
+        std::vector<int> tops;        // products that only mapped items put anything in, and nothing places
+        std::unordered_set<int> mapped_into;
         for (const long sid : root_ids) {
             const auto reps = reps_of_solid_.find(sid);
             if (reps == reps_of_solid_.end())
@@ -979,22 +1020,37 @@ public:
             const long rep = above[i];
             const int child = node_of_rep.at(rep);
             for (const Edge &e : edges_.at(rep)) {
+                if (e.state == Edge::Lost)
+                    continue;
                 const size_t known = s.nodes.size();
                 const int parent = node(e.rep_2, 0);
                 if (s.nodes.size() > known && edges_.count(e.rep_2))
                     above.push_back(e.rep_2);
-                const long nauo = occurrence_of(e.cdsr);
-                if (const Instance *in = inst(nauo);
+                if (e.at.mapped && !edges_.count(e.rep_2) && mapped_into.insert(parent).second)
+                    tops.push_back(parent);
+                if (const Instance *in = inst(e.nauo);
                     in && in->args.size() >= 5) { // products without a shape of their own
                     if (!s.nodes[parent].pd && in->args[3].is_ref())
                         s.nodes[parent].pd = in->args[3].i;
                     if (!s.nodes[child].pd && in->args[4].is_ref())
                         s.nodes[child].pd = in->args[4].i;
                 }
-                s.links.push_back({parent, child, e.i1, e.i2, nauo});
+                s.links.push_back({parent, child, e.at, e.nauo});
             }
         }
         std::unordered_set<int> linked; // children whose one link by the products is there
+        for (int child : tops)          // the products above one that nothing but its mapped items places anything in
+            while (linked.insert(child).second) {
+                const auto nauo = nauo_of_child_.find(s.nodes[child].pd);
+                const Instance *in = nauo == nauo_of_child_.end() ? nullptr : inst(nauo->second);
+                if (!in || in->args.size() < 5 || !in->args[3].is_ref())
+                    break;
+                const auto [it, fresh] = node_of_pd.try_emplace(in->args[3].i, static_cast<int>(s.nodes.size()));
+                if (fresh)
+                    s.nodes.push_back({0, in->args[3].i});
+                s.links.push_back({it->second, child, {}, nauo->second});
+                child = it->second;
+            }
         for (const long sid : by_product) {
             int child = s.bodies.at(sid).node;
             const Path &path = path_map_.at(sid).front(); // PRODUCT_DEFINITIONs, then the solid's own representation
@@ -1006,11 +1062,15 @@ public:
                 if (fresh)
                     s.nodes.push_back({0, pd});
                 const auto nauo = nauo_of_child_.find(s.nodes[child].pd);
-                s.links.push_back({it->second, child, 0, 0, nauo == nauo_of_child_.end() ? 0 : nauo->second});
+                s.links.push_back({it->second, child, {}, nauo == nauo_of_child_.end() ? 0 : nauo->second});
                 child = it->second;
             }
         }
+        if (!lost_of_.empty())
+            keep_reached(s);
         break_cycles(s);
+        if (has_operator_)
+            split_sizes(s);
         clear_geom_cache();
         return s;
     }
@@ -1041,8 +1101,37 @@ public:
     }
     // From the child's coordinates to the parent's, both in the file's unit.
     Mat4 link_placement(const ProductStructure &s, const ProductStructure::Link &l) {
-        return l.item1 && l.item2 ? edge_placement(s.nodes[l.child].rep, {s.nodes[l.parent].rep, l.item1, l.item2, 0})
-                                  : mat4::ident();
+        return l.matrix >= 0 ? s.matrices[static_cast<size_t>(l.matrix)] : link_matrix(l.at).value_or(mat4::ident());
+    }
+
+    // What places solids in a file and can't be followed. An occurrence of a solid that has no place for it is left
+    // out, and has a reason here: "not-placed:<type of the record that can't be read>", "circular-reference:<type>" for
+    // one whose place leads back to itself, "not-placed:too-many-places" and "not-placed:nested-too-deep". A solid
+    // without any place comes without geometry, with the first reason in NgeomRoot::unread; that one isn't here.
+    std::map<std::string, long> lost_places(long sid) const {
+        std::map<std::string, long> out;
+        if (const auto it = lost_of_.find(sid); it != lost_of_.end())
+            out = it->second;
+        if (const auto it = unplaced_.find(sid); it != unplaced_.end())
+            if (--out[it->second] <= 0)
+                out.erase(it->second);
+        return out;
+    }
+    // How many solids one is by the mapped items that place it, however often its product is used.
+    long uses_of(long sid) const {
+        const auto it = uses_.find(sid);
+        return it == uses_.end() ? 1 : it->second;
+    }
+    // The MAPPED_ITEMs that place a solid, or that lost_places() counts.
+    const std::unordered_set<long> &mapped_items() const {
+        return placing_;
+    }
+    // Those whose colour a solid without its own has, and these solids.
+    const std::unordered_set<long> &painting() const {
+        return painting_;
+    }
+    const std::unordered_set<long> &painted() const {
+        return painted_;
     }
 
     // Copy the already-built, read-only metadata maps from a master resolver so worker threads can
@@ -1053,6 +1142,7 @@ public:
         xform_map_ = src.xform_map_;
         path_map_ = src.path_map_;
         name_of_rep_ = src.name_of_rep_;
+        unplaced_ = src.unplaced_;
         unit_scale_ = src.unit_scale_;
         angle_scale_ = src.angle_scale_;
     }
@@ -1063,6 +1153,7 @@ public:
         o.map(xform_map_);
         o.map(path_map_);
         o.map(name_of_rep_);
+        o.map(unplaced_);
         o.pod(unit_scale_);
         o.pod(angle_scale_);
     }
@@ -1071,6 +1162,7 @@ public:
         in.map(xform_map_);
         in.map(path_map_);
         in.map(name_of_rep_);
+        in.map(unplaced_);
         in.pod(unit_scale_);
         in.pod(angle_scale_);
         return (bool) in;
@@ -1168,6 +1260,16 @@ public:
         } // end B-rep branch
         root.unread = std::move(unread_);
         unread_.clear();
+        if (const auto it = unplaced_.find(sid); it != unplaced_.end()) {
+            root.unread = it->second;
+            root.extrusion = nullptr;
+            root.revolve = nullptr;
+            root.sweep = nullptr;
+            root.sphere = nullptr;
+            root.boolean = nullptr;
+            root.faces.clear();
+            root.shells.clear();
+        }
         auto cit = colour_map_.find(sid); // STYLED_ITEM colour usually targets the solid root
         if (cit != colour_map_.end()) {
             root.has_color = true;
@@ -1458,10 +1560,13 @@ private:
                 tl.sdr.push_back(id);
             else if (t == "NEXT_ASSEMBLY_USAGE_OCCURRENCE")
                 tl.nauo.push_back(id);
+            else if (t == "MAPPED_ITEM")
+                tl.mapped.push_back(id);
             else if (t == "SI_UNIT" || t == "CONVERSION_BASED_UNIT")
                 tl.units.push_back(id);
         }
         std::sort(tl.roots.begin(), tl.roots.end());
+        std::sort(tl.mapped.begin(), tl.mapped.end());
         return tl;
     }
 
@@ -1511,13 +1616,25 @@ private:
     std::unordered_map<long, RGBA> colour_map_; // STYLED_ITEM geometric-item id -> colour
 
     struct Edge {
-        long rep_2, i1, i2, cdsr;
+        enum State : char { Unknown, Good, Lost };
+        long rep_2;       // the assembly
+        LinkPlacement at; // the part in it
+        long from;        // the record that says so: a CONTEXT_DEPENDENT_SHAPE_REPRESENTATION or a MAPPED_ITEM
+        long nauo = 0;    // its NEXT_ASSEMBLY_USAGE_OCCURRENCE
+        long wrong = 0;   // the record that can't be read, if `state` is Lost
+        State state = Unknown;
+        bool used = false; // on the way up from a solid
     };
     using Path = std::vector<std::pair<long, std::string>>; // root-first (rep_id, product_name) levels
     std::unordered_map<long, std::vector<Edge>> edges_;     // rep_1 -> placement edges
     std::unordered_map<long, std::vector<Mat4>> xform_map_; // solid id -> world matrices (>1 placed)
     std::unordered_map<long, std::vector<Path>> path_map_;  // solid id -> per-instance assembly paths
     std::unordered_map<long, std::string> name_of_rep_;     // rep id -> product name
+    std::unordered_map<long, std::string> unplaced_;        // solid id -> why it has no place at all, see lost_places()
+    std::unordered_map<long, std::map<std::string, long>> lost_of_; // solid id -> reason -> occurrences left out
+    std::unordered_map<long, long> uses_;                           // see uses_of(), where it isn't 1
+    std::unordered_set<long> placing_, painting_, painted_;         // see mapped_items(), painting(), painted()
+    bool has_operator_ = false;                                     // in a link
     // for product_structure(), empty without keep_structure()
     bool keep_structure_ = false;
     std::unordered_map<long, std::pair<long, long>> reps_of_solid_; // solid id -> (geometry rep, placement rep)
@@ -1586,16 +1703,118 @@ private:
         const auto it = definition_of_rep_.find(rep);
         return it == definition_of_rep_.end() ? 0 : it->second;
     }
-    // CDSR(#relation, #pds) -> PRODUCT_DEFINITION_SHAPE(name, description, #nauo)
-    long occurrence_of(long cdsr) {
-        const Instance *in = inst(cdsr);
-        in = in && in->args.size() > 1 && in->args[1].is_ref() ? inst(in->args[1].i) : nullptr;
-        if (!in || in->args.size() < 3 || !in->args[2].is_ref())
-            return 0;
-        const long id = in->args[2].i;
-        in = inst(id);
-        return in && in->type == "NEXT_ASSEMBLY_USAGE_OCCURRENCE" ? id : 0;
+    // Leave out the links into products that nothing places, which their solids are left out of, and those that lead
+    // back to a product above.
+    void keep_reached(ProductStructure &s) const {
+        std::vector<std::vector<size_t>> below(s.nodes.size());
+        std::vector<char> top(s.nodes.size(), 1);
+        for (size_t l = 0; l < s.links.size(); ++l) {
+            below[s.links[l].parent].push_back(l);
+            top[s.links[l].child] = 0;
+        }
+        enum : char { New, Open, Done };
+        std::vector<char> state(s.nodes.size(), New), keep(s.links.size(), 0);
+        std::vector<std::pair<int, size_t>> stack; // node, its next link
+        for (int first = 0; first < static_cast<int>(s.nodes.size()); ++first) {
+            if (!top[first] || edges_.count(s.nodes[first].rep))
+                continue;
+            state[first] = Open;
+            stack.push_back({first, 0});
+            while (!stack.empty()) {
+                const auto [n, k] = stack.back();
+                if (k == below[n].size()) {
+                    state[n] = Done;
+                    stack.pop_back();
+                    continue;
+                }
+                ++stack.back().second;
+                const int child = s.links[below[n][k]].child;
+                keep[below[n][k]] = state[child] != Open;
+                if (state[child] == New) {
+                    state[child] = Open;
+                    stack.push_back({child, 0});
+                }
+            }
+        }
+        size_t kept = 0;
+        for (size_t l = 0; l < s.links.size(); ++l)
+            if (keep[l])
+                s.links[kept++] = s.links[l];
+        s.links.resize(kept);
     }
+
+    // Make every link a rotation and a move: see ProductStructure::sizes.
+    void split_sizes(ProductStructure &s) {
+        const auto same_size = [](double k) { return std::abs(k - 1.0) <= 1e-9; };
+        const auto length = [](const Mat4 &m) { return std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]); };
+        const size_t nodes = s.nodes.size();
+        std::vector<std::vector<size_t>> below(nodes);
+        std::vector<char> top(nodes, 1);
+        std::vector<Mat4> placed;
+        bool all_rigid = true;
+        for (size_t l = 0; l < s.links.size(); ++l) {
+            below[s.links[l].parent].push_back(l);
+            top[s.links[l].child] = 0;
+            placed.push_back(link_placement(s, s.links[l]));
+            all_rigid = all_rigid && same_size(length(placed[l])) && !ng::mirrors(placed[l].data());
+        }
+        if (all_rigid)
+            return;
+        using Sized = ProductStructure::Sized;
+        std::vector<ProductStructure::Link> links;
+        std::vector<char> own(nodes, 0), seen(s.links.size(), 0);
+        std::map<std::tuple<int, long long, bool>, int> known; // node, size, hand -> node of that size
+        std::vector<std::pair<int, Sized>> next;               // a node, and what stands for it in a size
+        const auto sized = [&](int node, double scale, bool mirrored) {
+            if (same_size(scale) && !mirrored) {
+                if (!own[node]) {
+                    own[node] = 1;
+                    next.push_back({node, {node, 1.0, false}});
+                }
+                return node;
+            }
+            const auto key = std::make_tuple(node, std::llround(std::log(scale) * 1e8), mirrored);
+            const auto [it, fresh] = known.try_emplace(key, static_cast<int>(s.nodes.size()));
+            if (fresh) {
+                s.nodes.push_back(s.nodes[node]);
+                s.sizes[node].push_back({it->second, scale, mirrored});
+                next.push_back({node, {it->second, scale, mirrored}});
+            }
+            return it->second;
+        };
+        for (int n = 0; n < static_cast<int>(nodes); ++n)
+            if (top[n])
+                sized(n, 1.0, false);
+        while (!next.empty()) {
+            const auto [node, size] = next.back();
+            next.pop_back();
+            for (const size_t l : below[node]) {
+                ProductStructure::Link link = s.links[l];
+                Mat4 size_of = mat4::ident();
+                size_of[0] = size_of[5] = size.scale;
+                size_of[10] = size.mirrored ? -size.scale : size.scale;
+                Mat4 m = size.node == node ? placed[l] : mat4::mul(size_of, placed[l]);
+                const double scale = length(m);
+                const bool mirrored = ng::mirrors(m.data());
+                link.parent = size.node;
+                link.child = sized(link.child, scale, mirrored);
+                if (size.node != node || link.child != s.links[l].child) {
+                    for (int k = 0; k < 12; ++k)
+                        m[k] /= k >= 8 && mirrored ? -scale : scale;
+                    link.matrix = static_cast<int>(s.matrices.size());
+                    s.matrices.push_back(m);
+                }
+                link.again = seen[l] != 0;
+                seen[l] = 1;
+                links.push_back(link);
+            }
+        }
+        for (auto &[node, sizes] : s.sizes)
+            if (own[node])
+                sizes.push_back({node, 1.0, false});
+        s.links = std::move(links);
+    }
+
     // Leave out the links that lead back to a product below: no file may have them, and no reader could follow them.
     static void break_cycles(ProductStructure &s) {
         std::vector<std::vector<size_t>> up(s.nodes.size());
@@ -3170,11 +3389,7 @@ private:
         return f;
     }
 
-    // --- assembly transforms (CDSR / SRR / MAPPED_ITEM-style placement graph) -------------
-    // A port of the Python reader's _build_transform_map / _world_matrices, validated there
-    // against OCC to 1e-9. NOTE: per-representation length scaling (rep_factor, for mixed mm/cm/m
-    // files) is stubbed at 1.0 here — correct for uniform-unit files (the common case); mixed-unit
-    // handling is a follow-up.
+    // --- assembly transforms (CDSR / SRR / MAPPED_ITEM placement graph) -------------------
     Mat4 placement_mat4(long id) {
         return mat4::from_frame(placement(id));
     }
@@ -3218,46 +3433,650 @@ private:
         }
     }
 
-    // From the coordinates of `rep_id` to those of the edge's other rep: inv(M(item_1)) * M(item_2).
-    Mat4 edge_placement(long rep_id, const Edge &e) {
+    // The type of a record, as a reason names it.
+    std::string kind_of(long id) {
+        const Instance *in = inst(id);
+        if (!in)
+            return "missing-record";
+        if (!in->complex)
+            return in->type.empty() ? "unknown-record" : std::string(in->type);
+        for (const auto &[name, args] : in->subs) // what names it best, else its first part
+            if (name.substr(0, 14) == "CARTESIAN_TRAN" || name == "REPRESENTATION_RELATIONSHIP")
+                return std::string(name);
+        return in->subs.empty() ? "unknown-record" : std::string(in->subs.front().first);
+    }
+
+    // An AXIS2_PLACEMENT_3D in the file's unit; none for any other record, or one without a location.
+    std::optional<Mat4> axes_matrix(long id, long rep) {
+        const Instance *in = inst(id);
+        if (!in || in->complex || in->type != "AXIS2_PLACEMENT_3D" || in->args.size() < 2 || !in->args[1].is_ref())
+            return std::nullopt;
+        const Instance *at = inst(in->args[1].i);
+        if (!at || at->args.size() < 2 || at->args[1].kind != Kind::List || at->args[1].items.empty())
+            return std::nullopt;
         // Placement translations are authored in their own rep's unit; bring each into the global
         // unit frame before composing so a mixed-unit child/parent pair maps consistently (R is
         // orthonormal, so rigid_inverse stays valid after only the translation is scaled).
-        Mat4 mc = placement_mat4(e.i1), mp = placement_mat4(e.i2);
-        const double fc = rep_factor(rep_id), fp = rep_factor(e.rep_2);
-        mc[12] *= fc;
-        mc[13] *= fc;
-        mc[14] *= fc;
-        mp[12] *= fp;
-        mp[13] *= fp;
-        mp[14] *= fp;
-        return mat4::mul(mat4::rigid_inverse(mc), mp);
+        Mat4 m = placement_mat4(id);
+        const double f = rep_factor(rep);
+        m[12] *= f;
+        m[13] *= f;
+        m[14] *= f;
+        return m;
     }
 
-    // All (world matrix, assembly path) pairs reaching `rep_id` (which is rep_1 of edges). Each
-    // edge T = inv(M(item_1)) * M(item_2) maps this rep's coords to its parent; recurse to a root
-    // rep (no out-edges). path is root-first; this rep's level is appended after the parent's.
-    std::vector<std::pair<Mat4, Path>> world_matrices(long rep_id, std::unordered_set<long> &on_path) {
+    static bool is_operator(const Instance *in) {
+        return in && (in->complex ? sub(in, "CARTESIAN_TRANSFORMATION_OPERATOR_3D") != nullptr
+                                  : in->type == "CARTESIAN_TRANSFORMATION_OPERATOR_3D");
+    }
+    // CARTESIAN_TRANSFORMATION_OPERATOR_3D(names, axis1, axis2, origin, scale, axis3), the names being one or three
+    // texts, or a complex record of the same; its origin in the unit of `rep`. None for one that flattens or lacks
+    // something. One with a scale for each axis is another type, which isn't read.
+    std::optional<Mat4> operator_matrix(long id, long rep) {
+        const Instance *in = inst(id);
+        if (!is_operator(in))
+            return std::nullopt;
+        std::array<const Value *, 5> arg{}; // axis1, axis2, origin, scale, axis3
+        if (in->complex) {
+            const auto *base = sub(in, "CARTESIAN_TRANSFORMATION_OPERATOR");
+            const auto *own = sub(in, "CARTESIAN_TRANSFORMATION_OPERATOR_3D");
+            const bool other = std::any_of(in->subs.begin(), in->subs.end(), [](const auto &s) {
+                return s.first.size() > 36 && s.first.substr(0, 36) == "CARTESIAN_TRANSFORMATION_OPERATOR_3D";
+            });
+            if (!base || base->size() != 4 || own->size() != 1 || other)
+                return std::nullopt;
+            arg = {&(*base)[0], &(*base)[1], &(*base)[2], &(*base)[3], &(*own)[0]};
+        } else {
+            if (in->args.size() < 6 || in->args.size() > 8)
+                return std::nullopt;
+            for (size_t k = 0; k < 5; ++k)
+                arg[k] = &in->args[in->args.size() - 5 + k];
+        }
+        const auto numbers = [&](const Value &v, std::string_view type) {
+            const Instance *at = v.is_ref() ? inst(v.i) : nullptr;
+            return at && at->type == type && at->args.size() > 1 && at->args[1].kind == Kind::List &&
+                   !at->args[1].items.empty();
+        };
+        std::array<ng::Vec3, 3> given;
+        std::array<const ng::Vec3 *, 3> axis{};
+        for (size_t k = 0; k < 3; ++k) {
+            const Value &v = *arg[k == 2 ? 4 : k];
+            if (v.kind == Kind::Null || v.kind == Kind::Star)
+                continue;
+            if (!numbers(v, "DIRECTION"))
+                return std::nullopt;
+            given[k] = point(v.i);
+            axis[k] = &given[k];
+        }
+        const Value &s = *arg[3];
+        const bool stated = s.kind == Kind::Real || s.kind == Kind::Int;
+        const double scale = stated ? s.as_double() : 1.0;
+        if (!numbers(*arg[2], "CARTESIAN_POINT") || !(scale > 0) || !std::isfinite(scale) ||
+            !(stated || s.kind == Kind::Null || s.kind == Kind::Star))
+            return std::nullopt;
+        const auto whole = [](const std::array<ng::Vec3, 3> &a) {
+            return a[0].norm() > 0.5 && a[1].norm() > 0.5 && a[2].norm() > 0.5;
+        };
+        std::array<ng::Vec3, 3> axes = operator_axes(axis[0], axis[1], axis[2], false);
+        if (!whole(axes) && axis[0] && axis[1] && !axis[2]) {
+            // the default third axis lies in the plane of the two that are given, so that isn't what is meant
+            given[2] = given[0].cross(given[1]);
+            axes = operator_axes(axis[0], axis[1], &given[2], false);
+        }
+        if (!whole(axes))
+            return std::nullopt;
+        const ng::Vec3 o = point(arg[2]->i) * rep_factor(rep);
+        Mat4 m = mat4::ident();
+        for (size_t k = 0; k < 3; ++k) {
+            m[k * 4] = axes[k].x * scale;
+            m[k * 4 + 1] = axes[k].y * scale;
+            m[k * 4 + 2] = axes[k].z * scale;
+        }
+        m[12] = o.x;
+        m[13] = o.y;
+        m[14] = o.z;
+        return m;
+    }
+
+    // From the part's coordinates to the assembly's, both in the file's unit; none, with the record that can't be read
+    // in `wrong`.
+    std::optional<Mat4> link_matrix(const LinkPlacement &l, long *wrong = nullptr) {
+        const auto fail = [&](long id) {
+            if (wrong)
+                *wrong = id;
+            return std::optional<Mat4>();
+        };
+        if (!l.in_assembly && !l.in_part)
+            return mat4::ident();
+        const std::optional<Mat4> part = l.in_part ? axes_matrix(l.in_part, l.part) : mat4::ident();
+        if (!part)
+            return fail(l.in_part);
+        const bool by_operator = (l.mapped || !l.in_part) && is_operator(inst(l.in_assembly));
+        const std::optional<Mat4> to =
+            by_operator ? operator_matrix(l.in_assembly, l.assembly) : axes_matrix(l.in_assembly, l.assembly);
+        if (!to)
+            return fail(l.in_assembly);
+        if (l.mapped) // the origin of the map comes to lie on the target
+            return mat4::mul(*to, mat4::rigid_inverse(*part));
+        if (by_operator)
+            return l.backwards ? mat4::similar_inverse(*to) : *to;
+        return mat4::mul(mat4::rigid_inverse(*part), *to); // T = inv(M(part's)) * M(assembly's)
+    }
+
+    // More places of one solid than this aren't followed, nor parts that are deeper in others: a few parts that each
+    // have the next one twice make billions of them. places_of() calls itself for each level, which takes 0.6 KiB of
+    // stack, or 0.8 without optimisation: DEEPEST has to fit into the 512 KiB that a thread may have.
+    static constexpr size_t MOST_PLACES = 1'000'000, MOST_PLACES_OF_ALL = 10'000'000, DEEPEST = 400;
+    static constexpr size_t MOST_BESIDE_CIRCLES = 100'000;
+
+    struct Place {
+        Mat4 matrix;
+        Path path;       // root-first; this rep's level comes after the parent's
+        bool counts;     // see uses_of(): not for one more place of the product that the solid is mapped into
+        long colour = 0; // the innermost MAPPED_ITEM with one, 0 if there is none
+    };
+    struct Walk {
+        std::unordered_set<long> on_path;
+        std::map<std::string, long> lost; // by reason
+        size_t steps = 0;
+        bool mapped = false;
+        int maps_above = 0;
+        std::string stopped; // why nothing of it counts
+    };
+    // For stderr: some of the records that stand in the way, by reason.
+    std::map<std::string, std::vector<long>> lost_records_;
+    void lose(Walk &w, const std::string &reason, long record) {
+        ++w.lost[reason];
+        name_lost(reason, record);
+    }
+    void name_lost(const std::string &reason, long record) {
+        std::vector<long> &named = lost_records_[reason];
+        if (named.size() < 6 && std::find(named.begin(), named.end(), record) == named.end())
+            named.push_back(record);
+    }
+
+    std::optional<Mat4> edge_matrix(Edge &e) {
+        std::optional<Mat4> m;
+        if (e.state != Edge::Lost)
+            m = link_matrix(e.at, &e.wrong);
+        e.state = m ? Edge::Good : Edge::Lost;
+        return m;
+    }
+
+    std::vector<Place> at_root(long rep_id) {
+        std::vector<Place> out;
+        out.push_back({mat4::ident(), Path{path_level(rep_id)}, true});
+        return out;
+    }
+    std::set<long> closing_; // the records by which products are in each other
+
+    // All places reaching `rep_id` (which is the part of edges): each edge maps this rep's coords to its parent;
+    // recurse to a root rep (no out-edges).
+    std::vector<Place> places_of(long rep_id, Walk &w) {
         auto it = edges_.find(rep_id);
-        if (it == edges_.end() || it->second.empty() || on_path.count(rep_id))
-            return {{mat4::ident(), Path{path_level(rep_id)}}}; // root rep / cycle guard
-        on_path.insert(rep_id);
-        std::vector<std::pair<Mat4, Path>> out;
-        for (const Edge &e : it->second) {
-            const Mat4 t_edge = edge_placement(rep_id, e);
-            for (auto &[t_parent, parent_path] : world_matrices(e.rep_2, on_path)) {
-                Path p = parent_path;
-                p.push_back(path_level(rep_id));
-                out.push_back({mat4::mul(t_parent, t_edge), std::move(p)});
+        if (it == edges_.end() || it->second.empty())
+            return at_root(rep_id);
+        std::vector<Place> out;
+        if (w.on_path.size() >= DEEPEST)
+            w.stopped = "not-placed:nested-too-deep";
+        w.on_path.insert(rep_id);
+        bool counted = false;
+        for (Edge &e : it->second) {
+            if (!w.stopped.empty())
+                break;
+            if (circles_ && ++w.steps > MOST_BESIDE_CIRCLES) { // most_places() doesn't tell then
+                w.stopped = "not-placed:too-many-places";
+                break;
+            }
+            e.used = true;
+            w.mapped = w.mapped || e.at.mapped;
+            const std::optional<Mat4> t_edge = edge_matrix(e);
+            if (!t_edge) {
+                lose(w, "not-placed:" + kind_of(e.wrong), e.wrong);
+                continue;
+            }
+            const bool closes = w.on_path.count(e.rep_2) > 0;
+            if (closes && (e.at.mapped || w.maps_above)) {
+                lose(w, "circular-reference:" + kind_of(e.from), e.from);
+                continue;
+            }
+            if (closes) // products in each other: the solid stays, and stands in the outermost one
+                closing_.insert(e.from);
+            const bool level = !e.at.mapped || name_of_rep_.count(rep_id); // of a map: only if it is a product
+            const long colour = e.at.mapped && colour_map_.count(e.from) ? e.from : 0;
+            w.maps_above += e.at.mapped;
+            std::vector<Place> above = closes ? at_root(e.rep_2) : places_of(e.rep_2, w);
+            w.maps_above -= e.at.mapped;
+            for (Place &p : above) {
+                if (level)
+                    p.path.push_back(path_level(rep_id));
+                p.matrix = mat4::mul(p.matrix, *t_edge);
+                p.colour = colour ? colour : p.colour;
+                if (!e.at.mapped) {
+                    p.counts = !counted;
+                    counted = true;
+                }
+                out.push_back(std::move(p));
             }
         }
-        on_path.erase(rep_id);
+        w.on_path.erase(rep_id);
         return out;
     }
 
-    void build_transform_map(const std::vector<long> &root_ids, const std::vector<long> &absr_ids,
-                             const std::vector<long> &srr_ids, const std::vector<long> &cdsr_ids,
-                             const std::vector<long> &nauo_ids = {}, const std::vector<long> &sdr_ids = {}) {
+    // How many places a rep has at most, before any memory is taken for them; without an answer where one is in itself.
+    // It keeps to a list instead of calling itself, as nobody knows yet how deep they are.
+    std::unordered_map<long, size_t> most_places_;
+    bool circles_ = false;
+    size_t most_places(long rep_id) {
+        if (const auto it = edges_.find(rep_id); it == edges_.end() || it->second.empty())
+            return 1;
+        constexpr size_t OPEN = static_cast<size_t>(-1);
+        std::vector<std::pair<long, size_t>> stack; // rep, its next edge
+        const auto known = [&](long rep) {
+            if (const auto it = edges_.find(rep); it == edges_.end() || it->second.empty())
+                return true;
+            const auto [it, fresh] = most_places_.try_emplace(rep, OPEN);
+            if (fresh)
+                stack.push_back({rep, 0});
+            else if (it->second == OPEN)
+                circles_ = true;
+            return !fresh;
+        };
+        known(rep_id);
+        while (!stack.empty()) {
+            const auto [rep, k] = stack.back();
+            const std::vector<Edge> &edges = edges_.at(rep);
+            if (k < edges.size()) {
+                ++stack.back().second;
+                known(edges[k].rep_2);
+                continue;
+            }
+            size_t n = 0;
+            for (const Edge &e : edges) {
+                const auto it = most_places_.find(e.rep_2);
+                n += it == most_places_.end() ? 1 : it->second == OPEN ? 0 : it->second;
+                n = std::min(n, MOST_PLACES + 1);
+            }
+            most_places_[rep] = n;
+            stack.pop_back();
+        }
+        return most_places_.at(rep_id);
+    }
+
+    // The edges above a rep whose places aren't worked out: their solids are counted, so they aren't once more.
+    void use_all_above(long rep_id) {
+        std::vector<long> open{rep_id};
+        while (!open.empty()) {
+            const long rep = open.back();
+            open.pop_back();
+            const auto it = edges_.find(rep);
+            if (!used_above_.insert(rep).second || it == edges_.end())
+                continue;
+            for (Edge &e : it->second) {
+                e.used = true;
+                open.push_back(e.rep_2);
+            }
+        }
+    }
+    std::unordered_set<long> used_above_;
+
+    // What a CONTEXT_DEPENDENT_SHAPE_REPRESENTATION, or a MAPPED_ITEM, needs to know of the representations.
+    struct RepFacts {
+        std::vector<std::pair<long, long>> shape_of;              // rep, PRODUCT_DEFINITION; sorted
+        std::unordered_map<long, long> place_of;                  // geometry rep -> the rep of its product
+        std::unordered_map<long, std::unordered_set<long>> items; // of those with a long list
+        std::vector<long> read_once;                              // the records of an occurrence, to forget after it
+    };
+    bool is_shape_of(const RepFacts &f, long rep, long pd) const {
+        const auto has = [&](long r) {
+            return std::binary_search(f.shape_of.begin(), f.shape_of.end(), std::make_pair(r, pd));
+        };
+        const auto beside = f.place_of.find(rep);
+        return pd && (has(rep) || (beside != f.place_of.end() && has(beside->second)));
+    }
+    bool lists_item(RepFacts &f, long rep, long item) {
+        const Instance *in = inst(rep);
+        const std::vector<Value> *args = !in ? nullptr : in->complex ? sub(in, "REPRESENTATION") : &in->args;
+        if (!args || args->size() < 2)
+            return false;
+        const std::vector<Value> &items = (*args)[1].items;
+        if (items.size() <= 32)
+            return std::any_of(items.begin(), items.end(), [&](const Value &v) { return v.is_ref() && v.i == item; });
+        const auto [it, fresh] = f.items.try_emplace(rep);
+        if (fresh)
+            for (const Value &v : items)
+                if (v.is_ref())
+                    it->second.insert(v.i);
+        return it->second.count(item) > 0;
+    }
+
+    // CDSR(#relation, #pds): puts rep_1 of the relation into rep_2, or the other way round if the two are the shapes of
+    // the products of its occurrence that way. `same_place`: those by a plain relation, without a transformation.
+    void read_occurrence(long id, RepFacts &f, std::vector<std::pair<long, Edge>> &same_place) {
+        const Instance *in = inst(id);
+        if (!in || in->complex || in->args.empty())
+            return;
+        long nauo = 0, assembly_pd = 0, part_pd = 0;
+        // PRODUCT_DEFINITION_SHAPE(name, desc, #nauo) -> NAUO(id, name, desc, #relating_pd, #related_pd, ref)
+        const Instance *of = in->args.size() > 1 && in->args[1].is_ref() ? inst(in->args[1].i) : nullptr;
+        if (of && !of->complex && of->args.size() > 2 && of->args[2].is_ref())
+            if (const Instance *use = inst(of->args[2].i); use && !use->complex && use->args.size() > 4) {
+                nauo = use->type == "NEXT_ASSEMBLY_USAGE_OCCURRENCE" ? of->args[2].i : 0;
+                assembly_pd = use->args[3].is_ref() ? use->args[3].i : 0;
+                part_pd = use->args[4].is_ref() ? use->args[4].i : 0;
+            }
+        const long relation = in->args[0].is_ref() ? in->args[0].i : 0;
+        f.read_once = {id, of ? in->args[1].i : 0, relation};
+        const Instance *rr = relation ? inst(relation) : nullptr;
+        const std::vector<Value> *rel = !rr                  ? nullptr
+                                        : rr->complex        ? sub(rr, "REPRESENTATION_RELATIONSHIP")
+                                        : relates_shapes(rr) ? &rr->args
+                                                             : nullptr;
+        std::vector<long> refs; // rep_1, rep_2 = first two refs of REPRESENTATION_RELATIONSHIP
+        for (size_t k = 0; rel && k < rel->size(); ++k)
+            if ((*rel)[k].is_ref())
+                refs.push_back((*rel)[k].i);
+        if (!rr || refs.size() < 2) { // the part is known by its product alone
+            const auto shape = std::find_if(f.shape_of.begin(), f.shape_of.end(),
+                                            [&](const auto &s) { return part_pd && s.second == part_pd; });
+            Edge e{0, {}, id, nauo, relation ? relation : id, Edge::Lost};
+            if (shape != f.shape_of.end())
+                edges_[shape->first].push_back(e);
+            else
+                name_lost("not-placed:" + kind_of(e.wrong), e.wrong);
+            return;
+        }
+        long part = refs[0], assembly = refs[1];
+        const bool turned = (is_shape_of(f, assembly, part_pd) || is_shape_of(f, part, assembly_pd)) &&
+                            !is_shape_of(f, part, part_pd) && !is_shape_of(f, assembly, assembly_pd);
+        if (turned)
+            std::swap(part, assembly);
+        Edge e{assembly, {0, 0, part, assembly}, id, nauo};
+        const std::vector<Value> *rrt =
+            rr->complex ? sub(rr, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") : nullptr;
+        if (!rrt) {
+            if (rr->complex)
+                edges_[part].push_back(e);
+            else
+                same_place.push_back({part, e});
+            return;
+        }
+        long by = 0;
+        for (const Value &v : *rrt)
+            if (v.is_ref()) {
+                by = v.i;
+                break;
+            }
+        const Instance *idt = by ? inst(by) : nullptr;
+        f.read_once.push_back(by);
+        if (is_operator(idt)) {
+            e.at.in_assembly = by;
+            e.at.backwards = turned;
+            if (turned) // its origin is one of the part's coordinates
+                std::swap(e.at.part, e.at.assembly);
+            has_operator_ = true;
+        } else if (!idt || idt->complex || idt->type != "ITEM_DEFINED_TRANSFORMATION" || idt->args.size() < 4 ||
+                   !idt->args[2].is_ref() || !idt->args[3].is_ref()) {
+            e.wrong = by ? by : relation;
+            e.state = Edge::Lost;
+        } else {
+            long own = idt->args[2].i, other = idt->args[3].i; // as rep_1 and rep_2
+            if (turned)
+                std::swap(own, other);
+            // Each belongs to the representation that lists it. Not told apart where one is in both or in none.
+            if (lists_item(f, part, other) && lists_item(f, assembly, own) &&
+                !(lists_item(f, part, own) && lists_item(f, assembly, other)))
+                std::swap(own, other);
+            e.at.in_part = own;
+            e.at.in_assembly = other;
+        }
+        edges_[part].push_back(e);
+    }
+    static bool relates_shapes(const Instance *in) {
+        return in->type == "SHAPE_REPRESENTATION_RELATIONSHIP" || in->type == "REPRESENTATION_RELATIONSHIP";
+    }
+
+    // Parts placed by a relation without a transformation have the coordinates of the assembly. One such relation of a
+    // geometry rep is followed as if the assembly's rep were that of its product, which is the same place.
+    void add_same_place(RepFacts &f, const std::vector<std::pair<long, Edge>> &same_place) {
+        std::unordered_map<long, int> uses;
+        for (const auto &[part, e] : same_place)
+            ++uses[part];
+        for (const auto &[part, e] : same_place) {
+            const auto beside = f.place_of.find(part);
+            const bool followed = beside != f.place_of.end() && beside->second == e.rep_2;
+            if (followed && uses[part] == 1 && !edges_.count(part))
+                continue;
+            if (followed)
+                f.place_of.erase(beside);
+            if (const auto of = f.place_of.find(e.rep_2); of != f.place_of.end() && of->second == part)
+                f.place_of.erase(of);
+            edges_[part].push_back(e);
+        }
+    }
+
+    // A product with a rep of its own and one more for the geometry can be named by either. The solids are looked up by
+    // the first.
+    void join_beside(const RepFacts &f) {
+        for (const auto &[geometry, rep] : f.place_of) {
+            const auto named = edges_.find(geometry);
+            if (named == edges_.end() || geometry == rep)
+                continue;
+            std::vector<Edge> moved = std::move(named->second);
+            edges_.erase(named);
+            std::vector<Edge> &own = edges_[rep];
+            std::unordered_set<long> there;
+            for (const Edge &e : own)
+                there.insert(e.nauo);
+            for (const Edge &e : moved)
+                if (!e.nauo || !there.count(e.nauo))
+                    own.push_back(e);
+            if (own.empty())
+                edges_.erase(rep);
+        }
+        if (f.place_of.empty())
+            return;
+        for (auto &[rep, edges] : edges_)
+            for (Edge &e : edges)
+                if (!edges_.count(e.rep_2))
+                    if (const auto it = f.place_of.find(e.rep_2);
+                        it != f.place_of.end() && it->second != rep && edges_.count(it->second))
+                        e.rep_2 = it->second;
+    }
+
+    // The MAPPED_ITEMs that shape representations list, with the representation.
+    std::vector<std::pair<long, long>> listed_mapped_items(const TypeLists &tl) {
+        const std::unordered_set<long> mapped(tl.mapped.begin(), tl.mapped.end());
+        std::unordered_set<long> found;
+        std::vector<std::pair<long, long>> out;
+        const auto look = [&](long rep) {
+            const Instance *in = inst(rep);
+            const std::vector<Value> *args = !in ? nullptr : in->complex ? sub(in, "REPRESENTATION") : &in->args;
+            if (args && args->size() > 1)
+                for (const Value &v : (*args)[1].items)
+                    if (v.is_ref() && mapped.count(v.i)) {
+                        out.push_back({v.i, rep});
+                        found.insert(v.i);
+                    }
+        };
+        for (const long rep : tl.absr)
+            look(rep);
+        if (idx_ && idx_->has_types() && found.size() < mapped.size()) { // the less common types of them
+            constexpr std::string_view SHAPE = "SHAPE_REPRESENTATION";
+            std::vector<char> wanted;
+            wanted.reserve(idx_->type_names.size());
+            for (const std::string &t : idx_->type_names)
+                wanted.push_back(t.find(SHAPE) != t.npos && t.find("RELATIONSHIP") == t.npos &&
+                                 t.find("DEFINITION") == t.npos && t.substr(0, 17) != "CONTEXT_DEPENDENT");
+            const std::unordered_set<long> seen(tl.absr.begin(), tl.absr.end());
+            for (size_t i = 0; i < idx_->ids.size(); ++i)
+                if (wanted[idx_->types[i]] && !seen.count(idx_->ids[i]))
+                    look(idx_->ids[i]);
+        }
+        for (const long id : tl.mapped)
+            if (!found.count(id))
+                unlisted_mapped_.push_back(id);
+        return out;
+    }
+    std::vector<long> unlisted_mapped_; // place nothing: those of a drawing, among others
+
+    // MAPPED_ITEM(name, #map, #target) in a representation, REPRESENTATION_MAP(#origin, #mapped_representation): puts
+    // the mapped one into the other.
+    void add_mapped_items(const TypeLists &tl, const RepFacts &f) {
+        const auto of_product = [&](long rep) {
+            const auto it = f.place_of.find(rep);
+            return it == f.place_of.end() ? rep : it->second;
+        };
+        std::unordered_map<long, std::vector<Edge>> added;
+        std::vector<long> parts; // in the file's order
+        const std::vector<std::pair<long, long>> listed = listed_mapped_items(tl);
+        for (const auto &[id, rep] : listed) {
+            const Instance *in = inst(id);
+            const long map_id = in && in->args.size() > 2 && in->args[1].is_ref() ? in->args[1].i : 0;
+            const Instance *map = map_id ? inst(map_id) : nullptr;
+            if (!map || map->complex || map->args.size() < 2 || !map->args[1].is_ref()) {
+                name_lost("not-placed:MAPPED_ITEM", id);
+                continue;
+            }
+            const long mapped = map->args[1].i;
+            Edge e{of_product(rep), {0, 0, mapped, rep, false, true}, id};
+            if (in->args[2].is_ref() && map->args[0].is_ref()) {
+                e.at.in_part = map->args[0].i;
+                e.at.in_assembly = in->args[2].i;
+                has_operator_ = has_operator_ || is_operator(inst(e.at.in_assembly));
+            } else {
+                e.wrong = in->args[2].is_ref() ? map_id : id;
+                e.state = Edge::Lost;
+            }
+            std::vector<Edge> &of_part = added[of_product(mapped)];
+            if (of_part.empty())
+                parts.push_back(of_product(mapped));
+            of_part.push_back(e);
+        }
+        for (const long part : parts) {
+            std::vector<Edge> &edges = edges_[part];
+            // The same occurrence in both ways counts once.
+            std::map<std::pair<long, std::array<long long, 16>>, long> placed;
+            const auto key = [](const Edge &e, const Mat4 &m) {
+                std::array<long long, 16> k{};
+                for (size_t i = 0; i < k.size(); ++i)
+                    k[i] = std::llround(std::clamp(m[i], -1e12, 1e12) * 1e6);
+                return std::make_pair(e.rep_2, k);
+            };
+            for (Edge &e : edges)
+                if (const std::optional<Mat4> m = edge_matrix(e))
+                    ++placed[key(e, *m)];
+            for (Edge &e : added[part]) {
+                if (const std::optional<Mat4> m = placed.empty() ? std::nullopt : edge_matrix(e))
+                    if (const auto it = placed.find(key(e, *m)); it != placed.end() && it->second > 0) {
+                        --it->second;
+                        placing_.insert(e.from);
+                        continue;
+                    }
+                edges.push_back(e);
+            }
+        }
+    }
+    // Give the mapped items that put one product into another the occurrences of these that nothing else places, in the
+    // file's order.
+    void name_mapped_items(const TypeLists &tl) {
+        std::unordered_set<long> taken;
+        for (const auto &[rep, edges] : edges_)
+            for (const Edge &e : edges)
+                taken.insert(e.nauo);
+        std::map<std::pair<long, long>, std::deque<long>> free; // assembly, part
+        for (const long id : tl.nauo) {
+            const Instance *in = inst(id);
+            if (in && !in->complex && in->args.size() > 4 && in->args[3].is_ref() && in->args[4].is_ref() &&
+                !taken.count(id))
+                free[{in->args[3].i, in->args[4].i}].push_back(id);
+        }
+        if (free.empty())
+            return;
+        for (auto &[rep, edges] : edges_)
+            for (Edge &e : edges) {
+                const auto it = e.at.mapped ? free.find({definition_of(e.rep_2), definition_of(rep)}) : free.end();
+                if (it != free.end() && !it->second.empty()) {
+                    e.nauo = it->second.front();
+                    it->second.pop_front();
+                }
+            }
+    }
+
+    // What only mapped items tell of a solid: how many of it count, and the colour if it has none and they all agree.
+    void note_mapped(long sid, const std::vector<Place> &places) {
+        const long uses = std::count_if(places.begin(), places.end(), [](const Place &p) { return p.counts; });
+        if (uses != 1)
+            uses_.emplace(sid, uses);
+        const auto first = std::find_if(places.begin(), places.end(), [](const Place &p) { return p.colour != 0; });
+        if (colour_map_.count(sid) || first == places.end())
+            return;
+        const RGBA c = colour_map_.at(first->colour);
+        const bool same = std::all_of(places.begin(), places.end(), [&](const Place &p) {
+            const auto it = colour_map_.find(p.colour);
+            return it != colour_map_.end() && it->second.r == c.r && it->second.g == c.g && it->second.b == c.b &&
+                   it->second.a == c.a;
+        });
+        if (!same) {
+            unkept_colours_ = true;
+            return;
+        }
+        colour_map_.emplace(sid, c);
+        painted_.insert(sid);
+        for (const Place &p : places)
+            painting_.insert(p.colour);
+    }
+    bool unkept_colours_ = false;
+
+    // Say on stderr which solids are left out as nothing tells their place, for a caller that returns no dict.
+    void report_lost_places() {
+        std::map<std::string, long> lost;
+        for (const auto &[sid, reasons] : lost_of_)
+            for (const auto &[reason, n] : reasons)
+                lost[reason] += n;
+        long all = 0;
+        std::string text;
+        for (const auto &[reason, records] : lost_records_) {
+            const auto it = lost.find(reason);
+            const long n = it == lost.end() ? 0 : it->second;
+            all += n;
+            text += (text.empty() ? "" : ", ") + reason + " " + std::to_string(n) + " (";
+            for (size_t k = 0; k < records.size(); ++k)
+                text += k == 5 ? ", ..." : (k ? ", #" : "#") + std::to_string(records[k]);
+            text += ')';
+        }
+        if (!text.empty())
+            std::fprintf(stderr,
+                         "[STEP-PLACES] %ld occurrences of solids are left out, as nothing tells their place: %s\n",
+                         all, text.c_str());
+        lost_records_.clear();
+        if (!unlisted_mapped_.empty()) {
+            text.clear();
+            for (size_t k = 0; k < unlisted_mapped_.size() && k < 6; ++k)
+                text += k == 5 ? ", ..." : (k ? ", #" : "#") + std::to_string(unlisted_mapped_[k]);
+            std::fprintf(stderr,
+                         "[STEP-PLACES] %zu mapped items are in no shape representation and place nothing: %s\n",
+                         unlisted_mapped_.size(), text.c_str());
+            unlisted_mapped_.clear();
+        }
+        if (!closing_.empty()) {
+            text.clear();
+            size_t k = 0;
+            for (const long id : closing_)
+                if (++k <= 6)
+                    text += k == 6 ? ", ..." : (k > 1 ? ", #" : "#") + std::to_string(id);
+            std::fprintf(stderr, "[STEP-PLACES] %zu links that close a circle of products are left out: %s\n",
+                         closing_.size(), text.c_str());
+            closing_.clear();
+        }
+        if (unkept_colours_)
+            std::fprintf(stderr,
+                         "[STEP-PLACES] a solid has one colour: those that differ between the mapped items that "
+                         "place it are left out\n");
+    }
+
+    void build_transform_map(const TypeLists &tl) {
+        const std::vector<long> &root_ids = tl.roots, &absr_ids = tl.absr, &nauo_ids = tl.nauo;
         std::unordered_set<long> root_set(root_ids.begin(), root_ids.end());
         // Geometry-rep items -> solid. `absr_ids` holds every rep type that can carry
         // geometry (ABSR, plain SHAPE_REPRESENTATION, ...); a rep counts as a geometry
@@ -3289,55 +4108,62 @@ private:
                     absr_set.insert(id);
             }
         }
-        // Standalone SHAPE_REPRESENTATION_RELATIONSHIP: the non-ABSR side is the placement rep.
-        std::unordered_map<long, long> place_rep_of_geom;
-        for (long id : srr_ids) {
+        RepFacts facts;
+        std::vector<std::pair<long, long>> shape_of; // (rep, PRODUCT_DEFINITION), in the file's order
+        for (long id : tl.sdr) {
+            const Instance *in = inst(id); // SHAPE_DEFINITION_REPRESENTATION(#pds, #rep)
+            if (!in || in->complex || in->args.size() < 2 || !in->args[0].is_ref() || !in->args[1].is_ref())
+                continue;
+            const Instance *pds = inst(in->args[0].i); // PRODUCT_DEFINITION_SHAPE(name, desc, #pd)
+            if (pds && pds->args.size() > 2 && pds->args[2].is_ref())
+                shape_of.push_back({in->args[1].i, pds->args[2].i});
+        }
+        facts.shape_of = shape_of;
+        std::sort(facts.shape_of.begin(), facts.shape_of.end());
+        // Standalone SHAPE_REPRESENTATION_RELATIONSHIP: the non-ABSR side is the placement rep. One that has solids by
+        // mapped items alone is a geometry rep too, beside one that has neither.
+        std::unordered_map<long, long> &place_rep_of_geom = facts.place_of;
+        std::unordered_set<long> with_mapped;
+        if (!tl.mapped.empty()) {
+            const std::unordered_set<long> mapped(tl.mapped.begin(), tl.mapped.end());
+            for (const long id : absr_ids)
+                if (const Instance *in = inst(id); in && !in->complex && in->args.size() > 1 && !absr_set.count(id))
+                    if (std::any_of(in->args[1].items.begin(), in->args[1].items.end(),
+                                    [&](const Value &v) { return v.is_ref() && mapped.count(v.i); }))
+                        with_mapped.insert(id);
+        }
+        for (long id : tl.srr) {
             const Instance *in = inst(id);
             if (!in || in->complex || in->args.size() < 4)
                 continue;
             if (!in->args[2].is_ref() || !in->args[3].is_ref())
                 continue;
             long ra = in->args[2].i, rb = in->args[3].i;
-            if (absr_set.count(ra))
+            const bool solids = absr_set.count(ra) || absr_set.count(rb);
+            const std::unordered_set<long> &with = solids ? absr_set : with_mapped;
+            if (with.count(ra) && (solids || !with.count(rb)))
                 place_rep_of_geom.emplace(ra, rb);
-            else if (absr_set.count(rb))
+            else if (with.count(rb) && !with.count(ra))
                 place_rep_of_geom.emplace(rb, ra);
         }
-        // CDSR -> complex rep_rel -> (rep_1, rep_2, IDT) edge.
         edges_.clear();
-        for (long id : cdsr_ids) {
-            const Instance *in = inst(id);
-            if (!in || in->complex || in->args.empty())
-                continue;
-            if (!in->args[0].is_ref())
-                continue;
-            const Instance *rr = inst(in->args[0].i);
-            if (!rr || !rr->complex)
-                continue;
-            const auto *rel = sub(rr, "REPRESENTATION_RELATIONSHIP");
-            const auto *rrt = sub(rr, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION");
-            if (!rel || !rrt)
-                continue;
-            std::vector<long> refs; // rep_1, rep_2 = first two refs of REPRESENTATION_RELATIONSHIP
-            for (const Value &v : *rel)
-                if (v.is_ref())
-                    refs.push_back(v.i);
-            if (refs.size() < 2)
-                continue;
-            long idt_id = -1;
-            for (const Value &v : *rrt)
-                if (v.is_ref()) {
-                    idt_id = v.i;
-                    break;
-                }
-            const Instance *idt = idt_id >= 0 ? inst(idt_id) : nullptr;
-            if (!idt || idt->complex || idt->type != "ITEM_DEFINED_TRANSFORMATION" || idt->args.size() < 4)
-                continue;
-            if (!idt->args[2].is_ref() || !idt->args[3].is_ref())
-                continue;
-            edges_[refs[0]].push_back({refs[1], idt->args[2].i, idt->args[3].i, id});
+        std::vector<std::pair<long, Edge>> same_place;
+        for (long id : tl.cdsr) {
+            read_occurrence(id, facts, same_place);
+            for (const long once : facts.read_once) // several for each part, which nothing else reads
+                parse_cache_.erase(once);
+            facts.read_once.clear();
+        }
+        add_same_place(facts, same_place);
+        join_beside(facts);
+        if (!tl.mapped.empty()) {
+            add_mapped_items(tl, facts);
+            if (keep_structure_)
+                name_mapped_items(tl);
         }
         // Per solid: walk from its placement rep to the root, keep non-trivial placements.
+        std::unordered_set<long> by_mapping; // solids
+        size_t all_places = 0;
         for (long sid : root_ids) {
             auto git = geomrep_of_solid.find(sid);
             if (git == geomrep_of_solid.end())
@@ -3347,15 +4173,39 @@ private:
             long place_rep = pit != place_rep_of_geom.end() ? pit->second : geom_rep;
             if (keep_structure_)
                 reps_of_solid_.emplace(sid, std::make_pair(geom_rep, place_rep));
-            std::unordered_set<long> on_path;
-            auto pairs = world_matrices(place_rep, on_path);
+            Walk walk;
+            const size_t most = most_places(place_rep);
+            all_places += most;
+            std::vector<Place> places;
+            if (most > MOST_PLACES || all_places > MOST_PLACES_OF_ALL) {
+                walk.stopped = "not-placed:too-many-places";
+                use_all_above(place_rep);
+            } else
+                places = places_of(place_rep, walk);
+            if (!walk.stopped.empty()) {
+                places.clear();
+                walk.lost.clear();
+                lose(walk, walk.stopped, sid);
+            }
+            if (walk.mapped)
+                by_mapping.insert(sid);
+            if (!walk.lost.empty())
+                lost_of_.emplace(sid, walk.lost);
+            if (places.empty()) {
+                const auto main = std::max_element(walk.lost.begin(), walk.lost.end(),
+                                                   [](const auto &a, const auto &b) { return a.second < b.second; });
+                unplaced_.emplace(sid, main == walk.lost.end() ? "not-placed:unknown" : main->first);
+                continue;
+            }
+            if (walk.mapped)
+                note_mapped(sid, places);
             std::vector<Mat4> mats;
             std::vector<Path> paths;
-            mats.reserve(pairs.size());
-            paths.reserve(pairs.size());
-            for (auto &[m, p] : pairs) {
-                mats.push_back(m);
-                paths.push_back(std::move(p));
+            mats.reserve(places.size());
+            paths.reserve(places.size());
+            for (Place &p : places) {
+                mats.push_back(p.matrix);
+                paths.push_back(std::move(p.path));
             }
             // Bake the solid's own length-unit factor into each instance's rotation block (uniform
             // scale commutes with rotation, so this scales the local geometry into the global unit
@@ -3377,6 +4227,11 @@ private:
             if (nontrivial || mats.size() > 1) // skip pure-identity single instance
                 xform_map_[sid] = std::move(mats);
         }
+        if (!tl.mapped.empty())
+            for (const auto &[rep, edges] : edges_)
+                for (const Edge &e : edges)
+                    if (e.used && e.at.mapped)
+                        placing_.insert(e.from);
 
         // NAUO product-assembly tree. A STEP file written with baked per-leaf geometry (e.g. our own
         // IFC->STEP emit) carries no CDSR placement graph, so world_matrices() gives every solid a
@@ -3387,14 +4242,8 @@ private:
         // with the CDSR-derived paths, so the IFC writer zones identically).
         if (!nauo_ids.empty()) {
             std::unordered_map<long, long> rep_pd; // rep -> leaf PRODUCT_DEFINITION
-            for (long id : sdr_ids) {
-                const Instance *in = inst(id); // SHAPE_DEFINITION_REPRESENTATION(#pds, #rep)
-                if (!in || in->complex || in->args.size() < 2 || !in->args[0].is_ref() || !in->args[1].is_ref())
-                    continue;
-                const Instance *pds = inst(in->args[0].i); // PRODUCT_DEFINITION_SHAPE(name, desc, #pd)
-                if (pds && pds->args.size() > 2 && pds->args[2].is_ref())
-                    rep_pd[in->args[1].i] = pds->args[2].i;
-            }
+            for (const auto &[rep, pd] : shape_of)
+                rep_pd[rep] = pd;
             std::unordered_map<long, long> nauo_parent; // child PD -> parent PD
             for (long id : nauo_ids) {
                 const Instance *in = inst(id); // NAUO(id,name,desc,#relating_pd,#related_pd,ref)
@@ -3421,10 +4270,40 @@ private:
                         }
                 return "asm_" + std::to_string(pd_id);
             };
+            // The products above `leaf`, root-first and without it.
+            const auto ancestors_of = [&](long leaf) {
+                std::vector<std::pair<long, std::string>> ancestors;
+                std::unordered_set<long> seen;
+                long cur = leaf;
+                seen.insert(cur);
+                int guard = 0;
+                for (auto pit = nauo_parent.find(cur); pit != nauo_parent.end() && guard++ < 64;
+                     pit = nauo_parent.find(cur)) {
+                    cur = pit->second;
+                    if (!seen.insert(cur).second)
+                        break; // cycle guard
+                    ancestors.push_back({cur, pd_name(cur)});
+                }
+                std::reverse(ancestors.begin(), ancestors.end());
+                return ancestors;
+            };
+            std::unordered_map<long, std::vector<std::pair<long, std::string>>> above_top;
             for (long sid : root_ids) {
                 auto git = geomrep_of_solid.find(sid);
-                if (git == geomrep_of_solid.end())
+                if (git == geomrep_of_solid.end() || unplaced_.count(sid))
                     continue;
+                if (by_mapping.count(sid)) { // the products above the one that the outermost mapped item is in
+                    for (Path &path : path_map_[sid]) {
+                        const auto pd = rep_pd.find(path.front().first);
+                        if (pd == rep_pd.end())
+                            continue;
+                        const auto [it, fresh] = above_top.try_emplace(pd->second);
+                        if (fresh)
+                            it->second = ancestors_of(pd->second);
+                        path.insert(path.begin(), it->second.begin(), it->second.end());
+                    }
+                    continue;
+                }
                 // Only recover hierarchy from NAUO when CDSR/world_matrices left this solid with a
                 // FLAT path (no assembly nesting) — the baked per-leaf case this fallback targets. A
                 // file with a real CDSR placement graph (e.g. the crane: 10795 CDSR) already has
@@ -3438,22 +4317,9 @@ private:
                 auto rit = rep_pd.find(git->second);
                 if (rit == rep_pd.end())
                     continue;
-                // Walk the ancestor PD chain above the leaf PD (root-first, excluding the leaf).
-                std::vector<std::pair<long, std::string>> ancestors;
-                std::unordered_set<long> seen;
-                long cur = rit->second; // leaf PD
-                seen.insert(cur);
-                int guard = 0;
-                for (auto pit = nauo_parent.find(cur); pit != nauo_parent.end() && guard++ < 64;
-                     pit = nauo_parent.find(cur)) {
-                    cur = pit->second;
-                    if (!seen.insert(cur).second)
-                        break; // cycle guard
-                    ancestors.push_back({cur, pd_name(cur)});
-                }
+                std::vector<std::pair<long, std::string>> ancestors = ancestors_of(rit->second);
                 if (ancestors.empty())
-                    continue;                                     // no assembly nesting -> keep the flat path
-                std::reverse(ancestors.begin(), ancestors.end()); // root-first
+                    continue; // no assembly nesting -> keep the flat path
                 Path path = std::move(ancestors);
                 path.push_back(path_level(git->second)); // leaf: solid's own (geom_rep, product_name)
                 path_map_[sid] = {std::move(path)};

@@ -4750,6 +4750,8 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
             std::vector<IfcPath> local_paths;
             if (long n = emit_solid_ifc(em, sb, root, roots[i], (uint64_t) i, local_proxies, &local_paths, L.bodies))
                 L.stats.drop_reasons[IFC_PLACEMENT_REFUSED] += n;
+            for (const auto &[why, lost] : master.lost_places(roots[i]))
+                L.stats.count(why, lost);
             long n = em.current_id() - K; // local ids K+1..K+n
             if (!local_proxies.empty()) {
                 long gbase = id_counter.fetch_add(n, std::memory_order_relaxed); // reserve [gbase, gbase+n-1]
@@ -4881,6 +4883,11 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
             solids_in.fetch_add(1, std::memory_order_relaxed);
             total_instances.fetch_add((long) (root.transforms.empty() ? 1 : root.transforms.size()),
                                       std::memory_order_relaxed);
+
+            for (const auto &[why, lost] : master.lost_places(roots[i])) {
+                LI.geom.count(why, lost);
+                LS.geom.count(why, lost);
+            }
 
             // ── IFC: geometry once + one proxy per instance (IfcMappedItem) ──
             sb.clear();
@@ -7739,7 +7746,9 @@ void cad_module(nb::module_ &m) {
         "num_threads"_a = 0, "native_solids"_a = false,
         "Native parallel STEP->STEP (AP242), no OCC: each solid's analytic B-rep is written once, in the coordinates "
         "of its product, with the products, links and placements of the source above it: a part or an assembly that is "
-        "used several times stays shared. Kept: the id, name and description of a product, those and the reference "
+        "used several times stays shared, and so does a solid that mapped items place. A size or a mirror image, which "
+        "a placement can't have, is written into the solid, once for each that is used. Kept: the id, name and "
+        "description of a product, those and the reference "
         "designator of a link, the name of a solid, and the surface colour and transparency of a solid and of a "
         "single face. A solid in no product gets one of its own, with its name, or its record number if it has "
         "none.\n\n"
@@ -7757,14 +7766,20 @@ void cad_module(nb::module_ &m) {
         "its "
         "type, and counts in solids_in: 'not-read:<type>' for a type that isn't read, also one that this library "
         "doesn't "
-        "know, 'not-read:MAPPED_ITEM' for an occurrence of a solid that a mapped item places, "
+        "know, "
         "'extrusion:area-not-flat' "
-        "and the like for a form of it that isn't read. So solids_in is solids_out and these reasons together. A solid "
+        "and the like for a form of it that isn't read, 'not-placed:<type>' for an occurrence whose place can't be "
+        "read, "
+        "by the type of the record at fault, and 'circular-reference:<type>' for one that leads back to itself. A "
+        "solid "
+        "counts once in each product, and once for each time that mapped items place it. So solids_in is solids_out "
+        "and these reasons together. A solid "
         "that is written but lacks faces counts in solids_out, and has a reason for each of these faces as well "
         "('face:no-bounds', 'surface:null', ...).\n"
         "not_kept counts what is no solid, by entity type: PRODUCT and NEXT_ASSEMBLY_USAGE_OCCURRENCE (no solid below "
         "them, or a link in a circle), STYLED_ITEM (on anything but a written solid or face, without a colour, or a "
-        "second style of the same item), layers, invisibility, colours of a single occurrence, properties, dimensions, "
+        "second style of the same item), layers, invisibility, colours that differ between the occurrences of a solid, "
+        "properties, dimensions, "
         "tolerances, annotations, documents, approvals, features (SHAPE_ASPECT and its subtypes), presentation areas "
         "and "
         "draughting models, and every point, curve, wire frame, surface, mesh without a volume and value that a "

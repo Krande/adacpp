@@ -286,6 +286,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
     std::vector<long> proxies;
     std::vector<IfcPath> proxy_paths;
     long refused = 0;
+    std::map<std::string, long> lost; // see Resolver::lost_places
     for (long sid : idx.lists.roots) {
         if (max_solids > 0 && fs.solids_in >= max_solids)
             break;
@@ -293,6 +294,8 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
         ++fs.solids_in;
         prof.solid(root.faces.size());
         refused += emit_solid_ifc(em, buf, root, sid, (uint64_t) fs.solids_in, proxies, &proxy_paths, fs);
+        for (const auto &[why, n] : r.lost_places(sid))
+            lost[why] += n;
         r.clear_geom_cache();
         flush(false);
     }
@@ -305,6 +308,8 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
     prof.phase("spatial_tree+write");
     fs.solids_in -= fs.surfaces_only;
     fs.geom = em.stats();
+    for (const auto &[why, n] : lost)
+        fs.geom.count(why, n);
     if (refused)
         fs.geom.drop_reasons[IFC_PLACEMENT_REFUSED] += refused;
     return fs;

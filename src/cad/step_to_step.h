@@ -175,7 +175,7 @@ public:
                 continue;
             StepLinkText text;
             if (link.nauo) {
-                ++occurrences_;
+                occurrences_ += !link.again;
                 std::array<std::string, 3> t = source_.leading_texts<3>(link.nauo);
                 text = {spf::text(t[0]), spf::text(t[1]), spf::text(t[2]), spf::text(source_.designator_of(link.nauo))};
             }
@@ -195,7 +195,8 @@ public:
                   [](const Styled &a, const Styled &b) { return std::tie(a.source, a.id) < std::tie(b.source, b.id); });
         StepColours colours;
         for (size_t i = 0; i < styled.size(); ++i) {
-            styled_ += i == 0 || styled[i - 1].source != styled[i].source;
+            styled_ +=
+                (i == 0 || styled[i - 1].source != styled[i].source) && !source_.painted().count(styled[i].source);
             colours.add(em, buf, styled[i].rgba, styled[i].id);
             flush();
         }
@@ -203,6 +204,7 @@ public:
     }
 
     // Call after the two above. `left_out`: from StepLeftOut.
+    // A solid that has the colour of the mapped items that place it stands for their styles.
     std::map<std::string, long> not_kept(const adacpp::step::StreamIndex &idx,
                                          std::map<std::string, long> left_out) const {
         std::map<std::string, long> out = std::move(left_out);
@@ -213,7 +215,8 @@ public:
             if (left > 0)
                 out[type] = left;
         }
-        if (const long left = static_cast<long>(idx.lists.styled.size()) - styled_; left > 0)
+        if (const long left = static_cast<long>(idx.lists.styled.size() - source_.painting().size()) - styled_;
+            left > 0)
             out["STYLED_ITEM"] = left;
         return out;
     }
@@ -336,13 +339,13 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
                 break;
             const long degenerate = r.degenerate_faces_skipped_;
             NgeomRoot root = r.resolve_root(roots[i]);
-            solids_in.fetch_add(1, std::memory_order_relaxed);
             prof.solid(root.faces.size());
             ++w_solids;
             bool skipped = false, any_solid = false, any_surface = false;
             StepFormOfSolid form;
             // Emit the solid under `tf` and shift its ids into a block of the file's. `node`: its product, or -1
             // to write one for it.
+            const long uses = master.uses_of(roots[i]); // solids that this one is
             auto emit = [&](const double *tf, int node) {
                 sb.clear();
                 StepBrepEmitter em(K, tf, deflection, angular_deg);
@@ -375,7 +378,8 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
                 if (!ids.empty())
                     L.stats.add(em.stats());
                 else if (!skipped) // its reason once, however many placements it has
-                    L.stats.add(em.stats().of_one_left_out());
+                    for (long k = 0; k < uses; ++k)
+                        L.stats.add(em.stats().of_one_left_out());
                 skipped = skipped || ids.empty();
                 return !ids.empty();
             };
@@ -385,8 +389,16 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
                 const auto at = structure.bodies.find(roots[i]);
                 const auto body = at == structure.bodies.end() ? adacpp::step::ProductStructure::Body{} : at->second;
                 const double k = body.scale;
-                const std::array<double, 16> scale{k, 0, 0, 0, 0, k, 0, 0, 0, 0, k, 0, 0, 0, 0, 1};
-                any = emit(std::abs(k - 1.0) > 1e-12 ? scale.data() : nullptr, body.node);
+                const auto emit_sized = [&](double size, bool mirrored, int node) {
+                    const double x = k * size, z = mirrored ? -x : x;
+                    const std::array<double, 16> scale{x, 0, 0, 0, 0, x, 0, 0, 0, 0, z, 0, 0, 0, 0, 1};
+                    return emit(mirrored || std::abs(x - 1.0) > 1e-12 ? scale.data() : nullptr, node);
+                };
+                if (const auto sizes = structure.sizes.find(body.node); sizes == structure.sizes.end())
+                    any = emit_sized(1.0, false, body.node);
+                else
+                    for (const auto &s : sizes->second)
+                        any = emit_sized(s.scale, s.mirrored, s.node) || any;
                 L.instances_out += any ? static_cast<long>(ninst) : 0;
             }
             for (size_t k = 0; bake && k < ninst; ++k) {
@@ -399,7 +411,13 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
                     ++L.instances_out;
                 }
             }
-            L.bodies.count_body(any_solid, any_surface);
+            for (long k = 0; k < uses; ++k)
+                L.bodies.count_body(any_solid, any_surface);
+            solids_in.fetch_add(uses, std::memory_order_relaxed);
+            for (const auto &[why, n] : master.lost_places(roots[i])) {
+                solids_in.fetch_add(n, std::memory_order_relaxed);
+                L.stats.count(why, n);
+            }
             if (!any) // counted as a solid
                 r.degenerate_faces_skipped_ = degenerate;
             form.count(root, L.forms);
@@ -459,7 +477,7 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
     StepStructureWriter writer(master, structure);
     writer.emit_products(em, tail, items, flush);
     writer.emit_colours(em, tail, styled, flush);
-    StepLeftOut::Counts left = left_out.count(used, roots.size() == idx.lists.roots.size());
+    StepLeftOut::Counts left = left_out.count(used, roots.size() == idx.lists.roots.size(), master.mapped_items());
     for (const auto &[type, n] : left.solids) {
         fs.solids_in += n;
         fs.geom.count("not-read:" + type, n);

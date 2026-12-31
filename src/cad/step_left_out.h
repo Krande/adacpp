@@ -124,14 +124,18 @@ public:
 
     // `used`: the candidates that solids consist of. `all`: whether every solid was read; if not, nobody knows what
     // the others consist of, and only what is never written is counted.
-    Counts count(const std::unordered_set<long> &used, bool all) const {
+    // `placed`: the MAPPED_ITEMs whose solids were read, and are written or counted by their reader.
+    Counts count(const std::unordered_set<long> &used, bool all, const std::unordered_set<long> &placed) const {
         Counts out;
         out.others = models_;
         for (size_t t = 0; t < types_.size(); ++t) {
             const std::string &type = idx_.type_names[t];
             if (type == "MAPPED_ITEM")
                 each_of([t](size_t k) { return k == t; },
-                        [&](long id) { ++(places_solid(id) ? out.solids : out.others)[type]; });
+                        [&](long id) {
+                            if (!placed.count(id))
+                                ++(places_solid(id) ? out.solids : out.others)[type];
+                        });
             else if (is_counted(types_[t].role) && types_[t].n)
                 out.others[type] = types_[t].n;
         }
