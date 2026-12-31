@@ -7,6 +7,7 @@ set(KERNEL_SOURCES
     ${_kernel}/cut.cpp
     ${_kernel}/cut_common.cpp
     ${_kernel}/series.cpp
+    ${_kernel}/combine.cpp
 )
 set(KERNEL_OCCT_SOURCES
     ${_kernel}/registration_occt.cpp
@@ -16,6 +17,7 @@ set(KERNEL_OCCT_SOURCES
     ${_kernel}/occt/from_occt.cpp
     ${_kernel}/occt/check_cut.cpp
     ${_kernel}/occt/valid.cpp
+    ${_kernel}/occt/solids.cpp
     ${_kernel}/occt/volume.cpp
 )
 set(KERNEL_NONE_SOURCES ${_kernel}/registration_none.cpp)

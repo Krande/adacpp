@@ -49,6 +49,7 @@ Curve3dData = _cad.Curve3dData
 CurvedImprint = _cad.CurvedImprint
 DecomposedEdge = _cad.DecomposedEdge
 DecomposedFace = _cad.DecomposedFace
+DoubtfulResultWarning = _cad.DoubtfulResultWarning
 ExpandedSolids = _cad.ExpandedSolids
 ExtrudedSection = _cad.ExtrudedSection
 GroupReference = _cad.GroupReference
@@ -246,6 +247,7 @@ __all__ = [
     "CurvedImprint",
     "DecomposedEdge",
     "DecomposedFace",
+    "DoubtfulResultWarning",
     "ExpandedSolids",
     "ExtrudedSection",
     "GroupReference",

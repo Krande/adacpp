@@ -1,14 +1,19 @@
 // The volume of a shape, and that of one cut again and again without measuring all of it each time.
+#include <algorithm>
 #include <cmath>
+#include <utility>
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
+#include <BRepBndLib.hxx>
 #include <BRepGProp_Domain.hxx>
 #include <BRepGProp_Face.hxx>
 #include <BRepGProp_Vinert.hxx>
 #include <BRep_Tool.hxx>
+#include <Bnd_Box.hxx>
 #include <Geom2dAdaptor_Curve.hxx>
 #include <GeomAdaptor_Surface.hxx>
+#include <NCollection_Array1.hxx>
 #include <NCollection_DataMap.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopTools_ShapeMapHasher.hxx>
@@ -16,6 +21,7 @@
 #include <gp_Circ.hxx>
 #include <gp_Cone.hxx>
 #include <gp_Cylinder.hxx>
+#include <math.hxx>
 
 #include "convert.h"
 
@@ -122,6 +128,87 @@ double spanned(const TopoDS_Face &f, const gp_Pnt &about) {
     return p.Mass();
 }
 
+// The parts of `edges`, each in `parts` equal ones, that lie between `from` and `to`; and their Gauss points.
+template <class F> double integral(const NCollection_Array1<double> &edges, int parts, double from, double to, F &&f) {
+    constexpr int POINTS = 10;
+    static const auto GAUSS = [] {
+        std::pair<math_Vector, math_Vector> g{math_Vector(1, POINTS), math_Vector(1, POINTS)};
+        math::GaussPoints(POINTS, g.first);
+        math::GaussWeights(POINTS, g.second);
+        return g;
+    }();
+    if (from > to)
+        return -integral(edges, parts, to, from, f);
+    double sum = 0;
+    const auto over = [&](double low, double high) {
+        low = std::max(low, from);
+        high = std::min(high, to);
+        const double half = (high - low) / (2 * parts);
+        if (half > 0)
+            for (int k = 0; k < parts; ++k)
+                for (int i = 1; i <= POINTS; ++i)
+                    sum += half * GAUSS.second(i) * f(low + half * (2 * k + 1 + GAUSS.first(i)));
+    };
+    over(from, edges.First());
+    for (int i = edges.Lower(); i < edges.Upper(); ++i)
+        over(edges(i), edges(i + 1));
+    over(edges.Last(), to);
+    return sum;
+}
+
+// As `spanned`, for a free-form face: by Green's theorem over its boundary in (u, v), span by span of the surface and
+// the curves, and once more with the spans in halves. OCCT's integration by steps can go on without an end on such
+// faces; this one takes a time that is known before, and refuses a face where the two aren't close.
+double spanned_closely(const TopoDS_Face &f, const gp_Pnt &about) {
+    constexpr double CLOSE = 1e-5; // of what the face spans at its size, a tenth of what a check lets pass
+    constexpr double MOST = 4e7;   // points on the surface, some seconds
+    const auto refuse = [] { throw Refusal{{Error::Code::Failed, "a face that can't be measured closely"}}; };
+    const BRepAdaptor_Surface on(f, true);
+    const int spans = on.NbUIntervals(GeomAbs_CN);
+    NCollection_Array1<double> across(1, spans + 1);
+    on.UIntervals(across, GeomAbs_CN);
+    const auto height = [&](double u, double v) {
+        gp_Pnt p;
+        gp_Vec du, dv;
+        on.D1(u, v, p, du, dv);
+        return gp_Vec(about, p).Dot(du.Crossed(dv)) / 3;
+    };
+    double once = 0, twice = 0, work = 0;
+    for (TopExp_Explorer e(f, TopAbs_EDGE); e.More(); e.Next()) {
+        const TopAbs_Orientation way = e.Current().Orientation();
+        if (way != TopAbs_FORWARD && way != TopAbs_REVERSED)
+            continue;
+        double t0 = 0, t1 = 0;
+        const Handle(Geom2d_Curve) c = BRep_Tool::CurveOnSurface(TopoDS::Edge(e.Current()), f, t0, t1);
+        if (c.IsNull())
+            refuse();
+        const Geom2dAdaptor_Curve curve(c, t0, t1);
+        const int pieces = curve.NbIntervals(GeomAbs_CN);
+        if (work += 500.0 *pieces *spans; work > MOST)
+            refuse();
+        NCollection_Array1<double> along(1, pieces + 1);
+        curve.Intervals(along, GeomAbs_CN);
+        const auto by = [&](int parts) {
+            return integral(along, parts, t0, t1, [&](double t) {
+                gp_Pnt2d q;
+                gp_Vec2d d;
+                curve.D1(t, q, d);
+                return d.Y() == 0 ? 0 : d.Y() * integral(across, parts, across.First(), q.X(), [&](double u) {
+                                            return height(u, q.Y());
+                                        });
+            });
+        };
+        once += way == TopAbs_FORWARD ? by(1) : -by(1);
+        twice += way == TopAbs_FORWARD ? by(2) : -by(2);
+    }
+    Bnd_Box box;
+    BRepBndLib::Add(f, box, false);
+    const double size = std::sqrt(box.SquareExtent());
+    if (!(std::abs(twice - once) <= CLOSE * size * size * size))
+        refuse();
+    return twice;
+}
+
 } // namespace
 
 Taken measured(const TopoDS_Shape &s, const Taken &before) {
@@ -140,6 +227,29 @@ Taken measured(const TopoDS_Shape &s, const Taken &before) {
         out.volume += way == TopAbs_FORWARD ? v : -v;
     }
     return out;
+}
+
+double close_volume_of(const std::vector<TopoDS_Shape> &solids) {
+    double sum = 0;
+    for (const TopoDS_Shape &s : solids) {
+        const gp_Pnt about = a_point_of(s); // each about itself: digits, far away
+        for (TopExp_Explorer x(s, TopAbs_FACE); x.More(); x.Next()) {
+            const TopoDS_Face f = TopoDS::Face(x.Current().Oriented(TopAbs_FORWARD));
+            const bool free_form = GeomAdaptor_Surface(BRep_Tool::Surface(f)).GetType() >= GeomAbs_BezierSurface;
+            const double v = free_form ? spanned_closely(f, about) : spanned(f, about);
+            if (x.Current().Orientation() == TopAbs_FORWARD || x.Current().Orientation() == TopAbs_REVERSED)
+                sum += x.Current().Orientation() == TopAbs_FORWARD ? v : -v;
+        }
+    }
+    return sum;
+}
+
+double volume_in(const Taken &whole, const TopoDS_Shape &solid) {
+    double sum = 0;
+    for (TopExp_Explorer x(solid, TopAbs_FACE); x.More(); x.Next())
+        if (const double *v = whole.faces ? whole.faces->of.Seek(x.Current()) : nullptr)
+            sum += x.Current().Orientation() == TopAbs_REVERSED ? -*v : *v;
+    return sum;
 }
 
 double volume_of(const TopoDS_Shape &s) {

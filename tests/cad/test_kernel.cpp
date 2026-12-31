@@ -2,6 +2,7 @@
 // native module and with none (registration_occt.cpp, registration_none.cpp); run by tests/cad/run.sh.
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <limits>
 #include <map>
@@ -767,6 +768,72 @@ static void foreign_shapes(const Kernel &k) {
     check(other.volume(*mine).error().code == Code::ForeignShape, "the other way round");
 }
 
+// The solid's axes given other names, in the same turn: `times` 1 puts x where y was, y where z was and z where x was.
+static Vec3 renamed(Vec3 p, int times) {
+    for (; times > 0; --times)
+        p = {p.z, p.x, p.y};
+    return p;
+}
+
+// A point within the tolerance of two corners joins the one with the smaller x, and the one made first if they have the
+// same x, wherever the solid lies. An hourglass whose waist is 1.6 tolerances wide shows which: its bottom, made last,
+// has a point in the middle of the waist instead of one of the two corners, and is closed only if it joins that one.
+static void between_two_corners(const Kernel &k, int more) { // `more` corners along one side
+    g_test = "between two corners, " + std::to_string(more) + " more";
+    const double tolerance = 1e-3, half = 0.8 * tolerance;
+    for (int times = 0; times < 3; ++times) // the waist lies along x, y and z
+        for (const bool turned : {false, true})
+            for (const size_t moved_corner : {2, 5})
+                for (int step = 0; step < 24; ++step) {
+                    const Vec3 by = Vec3{0.7, 0.9, 1.1} * (step * tolerance);
+                    const double side = turned ? -1 : 1; // which of the two corners has the smaller x
+                    std::vector<Vec3> p{{-1, -1, 0}, {1, -1, 0}, {half, 0, 0}, {1, 1, 0}, {-1, 1, 0}, {-half, 0, 0}};
+                    for (int i = 1; i <= more; ++i)
+                        p.push_back(p[5] + (p[0] - p[5]) * (double(i) / (more + 1)));
+                    for (Vec3 &q : p)
+                        q = renamed({q.x * side, q.y * side, 0}, times) + by;
+                    const Vec3 h = renamed({0, 0, 1}, times), middle = (p[2] + p[5]) * 0.5;
+                    Solid s = prism(p, h);
+                    for (OrientedEdgeN &e : s.pieces[0].outer.back()->bounds[0].loop->edges)
+                        for (Vec3 *q : {&e.start, &e.end, &e.e_start, &e.e_end})
+                            if ((*q - p[moved_corner]).norm() < 1e-9)
+                                *q = middle;
+                    const size_t joins = times == 0 && !turned ? 5 : 2; // corner 2 is made before corner 5
+                    const auto in = k.take_in(s, tolerance);
+                    check(bool(in) == (joins == moved_corner),
+                          "axes " + std::to_string(times) + ", turned " + std::to_string(turned) + ", corner " +
+                              std::to_string(moved_corner) + ", step " + std::to_string(step) + ": " +
+                              (in ? "taken" : in.error().detail));
+                }
+}
+
+// A prism with a toothed side takes as long to hand over whichever axis it stands on. Its ends have all their corners
+// at one x, y or z, and the teeth theirs in rows along another axis: comparing each corner with all others of the same
+// x takes 10 times as long where only one or two different x are left.
+static void many_corners_in_a_plane(const Kernel &k) {
+    g_test = "many corners in a plane";
+    std::array<double, 3> best{};
+    for (int again = 0; again < 3; ++again)
+        for (int times = 0; times < 3; ++times) {
+            std::vector<Vec3> p;
+            const int n = 4000;
+            for (int i = 0; i < n; ++i)
+                p.push_back(renamed({0.1 * i, i % 2 * 0.1, 0}, times));
+            p.push_back(renamed({0.1 * n, 5, 0}, times));
+            p.push_back(renamed({0, 5, 0}, times));
+            const Solid s = prism(p, renamed({0, 0, 1}, times));
+            const auto start = std::chrono::steady_clock::now();
+            const auto in = k.take_in(s, 1e-6);
+            const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            check(bool(in), in ? "" : in.error().detail);
+            best[times] = again ? std::min(best[times], took) : took;
+        }
+    const auto [least, most] = std::minmax_element(best.begin(), best.end());
+    char text[120];
+    std::snprintf(text, sizeof text, "%.3f s along z, %.3f s along x, %.3f s along y", best[0], best[1], best[2]);
+    check(*most < 3 * *least, text);
+}
+
 int main() {
     const Kernel *exact = exact_kernel();
     run_cases(exact ? exact->name() : "no kernel", exact, exact ? Code::None : Code::NotAvailable);
@@ -789,6 +856,9 @@ int main() {
         thin_shells(*exact);
         closed_splines(*exact);
         foreign_shapes(*exact);
+        between_two_corners(*exact, 0);
+        between_two_corners(*exact, 40);
+        many_corners_in_a_plane(*exact);
     }
     std::printf("kernel (%s): %s\n", exact ? exact->name() : "none", g_fail ? "FAILED" : "all passed");
     return g_fail != 0;

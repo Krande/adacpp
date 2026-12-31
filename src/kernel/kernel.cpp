@@ -43,6 +43,21 @@ Outcome<Checked> Kernel::subtract(const Shape &a, const std::vector<Shape> &tool
 Outcome<Checked> Kernel::finish(const Shape &s) const {
     return guarded<Checked>({&s}, [&] { return do_finish(s); });
 }
+Outcome<Combined> Kernel::combine(Op op, const Shape &a, const Shape &b, const CombineOptions &options) const {
+    return guarded<Combined>({&a, &b}, [&] { return do_combine(op, a, b, options); });
+}
+Outcome<std::vector<Shape>> Kernel::tool_faces(const Shape &s) const {
+    return guarded<std::vector<Shape>>({&s}, [&] { return do_tool_faces(s); });
+}
+Outcome<Shape> Kernel::as_solids(const Shape &s) const {
+    return guarded<Shape>({&s}, [&] { return do_as_solids(s); });
+}
+Outcome<double> Kernel::close_volume(const Shape &s) const {
+    return guarded<double>({&s}, [&] { return do_close_volume(s); });
+}
+Outcome<Apart> Kernel::apart(const Shape &s) const {
+    return guarded<Apart>({&s}, [&] { return do_apart(s); });
+}
 
 Outcome<Shape> Kernel::do_take_in(const Solid &, double) const {
     return lacks("take in a solid");
@@ -61,6 +76,21 @@ Outcome<Checked> Kernel::do_subtract(const Shape &, const std::vector<Shape> &, 
 }
 Outcome<Checked> Kernel::do_finish(const Shape &) const {
     return lacks("finish a series");
+}
+Outcome<Combined> Kernel::do_combine(Op, const Shape &, const Shape &, const CombineOptions &) const {
+    return lacks("combine shapes");
+}
+Outcome<std::vector<Shape>> Kernel::do_tool_faces(const Shape &) const {
+    return lacks("tell which faces a tool left");
+}
+Outcome<Shape> Kernel::do_as_solids(const Shape &) const {
+    return lacks("tell whether a shape is a closed solid");
+}
+Outcome<double> Kernel::do_close_volume(const Shape &) const {
+    return lacks("measure a volume closely");
+}
+Outcome<Apart> Kernel::do_apart(const Shape &) const {
+    return lacks("tell whether solids overlap");
 }
 
 } // namespace adacpp::kernel
