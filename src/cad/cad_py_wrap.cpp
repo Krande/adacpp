@@ -40,7 +40,6 @@
 #include "../cadit/step/step_whole_file.h"
 #include "../kernel/combine.h"
 #include "../kernel/occt/handle.h"
-#include "../kernel/occt/occt_kernel.h"
 #include "../occt_compat.h"
 #include "sweep_cut.h"          // conformal general fuse of bodies + cut tools, for hex-sweep partitioning
 #include "split_plates.h"       // batch per-plate split (threaded natively)
@@ -684,8 +683,10 @@ public:
         };
         const auto &roots = idx_->lists.roots;
         while (cursor_ < roots.size()) {
-            NgeomRoot root = r_->resolve_root(roots[cursor_++]);
-            if (root.id.empty()) {
+            const long id = roots[cursor_++];
+            NgeomRoot root = r_->resolve_root(id);
+            const bool left_out = circular_.add(id, *r_);
+            if (left_out || root.id.empty()) {
                 r_->clear_geom_cache();
                 continue;
             }
@@ -704,6 +705,7 @@ public:
             charge();
             return out;
         }
+        circular_.report("the NGEOM stream", roots.size());
         charge();
         PyErr_SetNone(PyExc_StopIteration);
         throw nb::python_error();
@@ -714,6 +716,7 @@ private:
     double work_ms_ = 0;
     std::unique_ptr<adacpp::step::StreamIndex> idx_;
     std::unique_ptr<adacpp::step::Resolver> r_;
+    adacpp::step::CircularSolids circular_;
     size_t cursor_ = 0;
 };
 
@@ -1634,6 +1637,20 @@ nb::tuple step_shapes_native_impl(nb::bytes data) {
     return nb::make_tuple(why, out);
 }
 
+// A solid of the file that refers to itself; empty if there is none. OCCT's reader follows it without an end, or
+// crashes.
+std::string circular_solid_in(std::string_view data) {
+    const adacpp::step::StreamIndex idx(data);
+    adacpp::step::Resolver r(idx);
+    for (const long id : idx.lists.roots) {
+        r.resolve_root(id);
+        if (!r.circular_solid().empty())
+            return r.circular_solid();
+        r.clear_geom_cache();
+    }
+    return {};
+}
+
 // Read a STEP file (from bytes) via OCAF, returning each shape with its name +
 // color. Port of StepStore + read_step_file_with_names_colors for the adacpp
 // doc backend (STEP import with no pythonocc).
@@ -1676,6 +1693,15 @@ std::vector<StepShapeData> read_step_shapes_impl(nb::bytes data, const std::stri
             reason = no.what();
             out.clear();
         }
+        std::string circular;
+        try {
+            circular = circular_solid_in(std::string_view(data.c_str(), data.size()));
+        } catch (const std::bad_alloc &) {
+            throw;
+        } catch (const std::exception &) { // of the parser: left to OCCT's reader
+        }
+        if (!circular.empty())
+            throw std::runtime_error("read_step_shapes: a solid refers to itself: " + circular);
     }
 
     // Convert the STEP file's native length unit to `unit` on read — mirrors
@@ -1905,7 +1931,7 @@ ShapeHandle boolean_impl(const std::string &op, const ShapeHandle &a, const Shap
     if (asked == ops.end())
         throw std::runtime_error("boolean: unknown op '" + op + "'");
     namespace occt = adacpp::kernel::occt;
-    const auto made = adacpp::kernel::combine(adacpp::kernel::occt_kernel(), asked->second, occt::from_handle(a),
+    const auto made = adacpp::kernel::combine(*adacpp::kernel::exact_kernel(), asked->second, occt::from_handle(a),
                                               occt::from_handle(b), compare_volumes);
     if (!made)
         throw std::runtime_error(made.error().detail);
@@ -4489,7 +4515,7 @@ std::vector<SurfData> cut_surfaces_impl(const ShapeHandle &solid, const std::vec
     tools.reserve(cutters.size());
     for (const ShapeHandle &c : cutters)
         tools.push_back(occt::from_handle(c));
-    const auto cut = adacpp::kernel::cut_in_turn(adacpp::kernel::occt_kernel(), occt::from_handle(solid), tools);
+    const auto cut = adacpp::kernel::cut_in_turn(*adacpp::kernel::exact_kernel(), occt::from_handle(solid), tools);
     if (!cut)
         throw std::runtime_error(cut.error().code == adacpp::kernel::Error::Code::BadInput
                                      ? "cut_surfaces: boolean cut failed"

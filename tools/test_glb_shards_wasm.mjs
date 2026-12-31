@@ -163,7 +163,7 @@ check("repeated conversions do not grow any instance's memory", after.every((a, 
       `${before.map((b) => b >> 20)} MB -> ${after.map((a) => a >> 20)} MB`);
 
 // --- 4. the browser protocol: Module.glbShards over a shared OPFS root ------------------------------
-{
+async function browser(input, want, label, said) {
     const root = new DirHandle();
     const ext = ifc ? "ifc" : "stp";
     const jobDir = await root.getDirectoryHandle("job", {create : true});
@@ -172,7 +172,7 @@ check("repeated conversions do not grow any instance's memory", after.every((a, 
     fh.close();
     const P = [];
     for (let k = 0; k < N; ++k) {
-        const M = await create();
+        const M = await create({printErr : (line) => said.push(line)});
         await M.opfsMount("/opfs", {root});
         P.push(M);
     }
@@ -181,9 +181,9 @@ check("repeated conversions do not grow any instance's memory", after.every((a, 
     const infos = [];
     for (let k = 0; k < N; ++k)
         infos.push(await P[k].glbShards.open(job, `in.${ext}`, k));
-    check("every worker opens the index", infos.every((i) => i.roots === infos[0].roots && i.roots >= 0),
+    check(label + "every worker opens the index", infos.every((i) => i.roots === infos[0].roots && i.roots >= 0),
           `${infos.map((i) => i.roots)}`);
-    check("huge roots listed", infos[0].huge.length > 0, `${infos[0].huge}`);
+    check(label + "huge roots listed", infos[0].huge.length > 0, `${infos[0].huge}`);
     for (let h = 0; h < infos[0].huge.length; ++h) {
         const nf = infos[0].huge[h], chunk = Math.max(64, Math.ceil(nf / (N * 4)));
         for (let f0 = 0, k = 0; f0 < nf; f0 += chunk, ++k)
@@ -196,18 +196,42 @@ check("repeated conversions do not grow any instance's memory", after.every((a, 
     for (const M of P)
         await M.glbShards.persist();
     const lanes = await P[0].glbShards.merge(N, false);
-    check("merge over the shared OPFS directory", lanes > 0, `${lanes} lanes`);
+    check(label + "merge over the shared OPFS directory", lanes > 0, `${lanes} lanes`);
     const out = jobDir.children.get("out.glb");
     const glb = out && out.bytes.subarray(0, out.size);
-    check("browser protocol GLB has the single-worker meshes",
+    check(label + "browser protocol GLB has the single-worker meshes",
           !!glb && JSON.stringify(meshes(glb)) === JSON.stringify(want));
     for (const M of P)
         await M.opfsSettle();
     const left = (d) => [...(jobDir.children.get(d)?.children.keys() ?? [])];
-    check("parts and lanes are consumed", left("parts").length === 0 && left("lanes").length === 0,
+    check(label + "parts and lanes are consumed", left("parts").length === 0 && left("lanes").length === 0,
           `parts=${left("parts")} lanes=${left("lanes")}`);
     const inFile = jobDir.children.get(`in.${ext}`);
-    check("the input is released by every worker", inFile.readers === 0 && !inFile.locked);
+    check(label + "the input is released by every worker", inFile.readers === 0 && !inFile.locked);
+}
+const said = [];
+await browser(input, want, "", said);
+check("a good file says nothing on stderr", !said.some((line) => line.includes("DROPPED")));
+
+// A big STEP root of which one face leads back to itself: one worker meets that, and another one joins the parts.
+if (!ifc) {
+    let text = new TextDecoder().decode(input);
+    const faces = text.match(/=CLOSED_SHELL\('',\(([^)]*)\)/)[1].split(",");
+    const face = new RegExp(`(\n${faces[1000]}=FACE_SURFACE\\('',\\(#\\d+\\)),#\\d+`);
+    text = text.replace(face, "$1,#9000011");
+    const at = text.lastIndexOf("ENDSEC;");
+    const bad = new TextEncoder().encode(
+        text.slice(0, at) + "#9000001=DIRECTION('',(0.,0.,1.));\n#9000002=VECTOR('',#9000001,1.);\n" +
+        "#9000010=SURFACE_CURVE('',#9000010,(),.CURVE_3D.);\n" +
+        "#9000011=SURFACE_OF_LINEAR_EXTRUSION('',#9000010,#9000002);\n" + text.slice(at));
+    R.FS.writeFile("/bad", bad);
+    const rest = R.stepToGlb("/bad", "/bad.glb", "/spill", DEFL, ANG, false);
+    check("single worker leaves the big root out", rest > 0 && rest < ref, `${rest} of ${ref} triangles`);
+    said.length = 0;
+    await browser(bad, meshes(R.FS.readFile("/bad.glb")), "a circle in one range: ", said);
+    const named = said.filter((line) => line.includes("[STEP-DROPPED]"));
+    check("the root is named once", named.length === 1 && named[0].includes("circular-reference:SURFACE_CURVE"),
+          `${named.length} times`);
 }
 
 if (failures) {

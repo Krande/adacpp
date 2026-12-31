@@ -174,10 +174,9 @@ private:
     int tag_ = -1;
 };
 
-// Booleans and curves nest by reference (cutting a solid N times nests N levels), and what walks them
-// (the mesher, the writers, their own destructors) calls itself once a level, for up to 0.55 KiB of
-// stack on x86-64. So the limit follows the stack: threads have 8 MiB on Linux, of which 5000 levels
-// take 2.8, and 1 MiB or less elsewhere.
+// Curves nest by reference, and what walks them (the mesher, the writers, their own destructors) calls itself once a
+// level, for up to 0.55 KiB of stack on x86-64. So the limit follows the stack: threads have 8 MiB on Linux, of which
+// 5000 levels take 2.8, and 1 MiB or less elsewhere. Booleans nest too, but take no stack (fold_boolean).
 #ifdef __linux__
 constexpr int MAX_NESTING = 5000;
 #else
@@ -256,8 +255,8 @@ inline NgeomDoc decode(const uint8_t *data, size_t n) {
     // `slot` is made of `child`: count its nesting. A record can name another twice, so its unfolded
     // size can double with every level; no buffer that spells its records out unfolds to more than it
     // has bytes.
-    auto nest = [&](Slot &slot, int child) {
-        slot.levels = std::max(slot.levels, S[child].levels + 1);
+    auto nest = [&](Slot &slot, int child, int levels = 1) {
+        slot.levels = std::max(slot.levels, S[child].levels + levels);
         const int64_t parts = (int64_t) slot.parts + S[child].parts;
         if (slot.levels > MAX_NESTING)
             r.fail("nested " + std::to_string(slot.levels) + " levels deep, the limit is " +
@@ -611,7 +610,7 @@ inline NgeomDoc decode(const uint8_t *data, size_t n) {
             for (SolidItemN *item : {&bn->a, &bn->b}) {
                 int operand = r.i32();
                 *item = solid_item_at(operand);
-                nest(slot, operand);
+                nest(slot, operand, 0);
             }
             slot.boolean = bn;
             break;
