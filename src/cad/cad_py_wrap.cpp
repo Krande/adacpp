@@ -38,7 +38,8 @@
 #include "../cadit/step/step_shape_list.h"
 #include "../cadit/step/step_shape_solids.h"
 #include "../cadit/step/step_whole_file.h"
-#include "../kernel/occt/convert.h"
+#include "../kernel/combine.h"
+#include "../kernel/occt/handle.h"
 #include "../occt_compat.h"
 #include "sweep_cut.h"          // conformal general fuse of bodies + cut tools, for hex-sweep partitioning
 #include "split_plates.h"       // batch per-plate split (threaded natively)
@@ -191,7 +192,6 @@
 #include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopTools_ListOfShape.hxx>
-#include <TopTools_MapOfOrientedShape.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Iterator.hxx>
 #include <TopoDS_Compound.hxx>
@@ -1574,20 +1574,13 @@ std::string native_step_shapes(std::string_view data, const std::string &unit, b
                 for (const int e : s.edges)
                     if (!edges.insert(e).second)
                         return number + "an edge of two solids or shells";
-            try {
-                const adacpp::kernel::occt::Taken taken =
-                    adacpp::kernel::occt::to_occt(s.solid, Precision::Confusion(), false);
-                if (taken.edges != s.edges.size())
-                    return number + "edges in one place";
-                made[body] = taken.shape;
-                BRep_Builder().Add(all, taken.shape);
-            } catch (const adacpp::kernel::occt::Refusal &no) {
-                return number + no.error.detail;
-            } catch (const Standard_OutOfMemory &) {
-                throw; // no reason to try OCCT's reader, which needs more
-            } catch (const Standard_Failure &no) {
-                return number + occt_failure_type(no);
-            }
+            const auto solid = adacpp::kernel::occt::make_handle(s.solid);
+            if (!solid)
+                return number + solid.error().detail;
+            if (solid->edges != s.edges.size())
+                return number + "edges in one place";
+            made[body] = solid->shape.topods();
+            BRep_Builder().Add(all, made[body]);
             if (!part.subs.empty()) {
                 size_t i = 0;
                 for (TopExp_Explorer f(made[body], TopAbs_FACE); f.More(); f.Next(), ++i)
@@ -1908,16 +1901,42 @@ nb::bytes write_glb_bytes_impl(const ShapeHandle &sh, double linear_deflection) 
 // ada.geom.booleans.BoolOpEnum values ("UNION"/"INTERSECTION"/"DIFFERENCE").
 // ----------------------------------------------------------------------------
 
-ShapeHandle boolean_impl(const std::string &op, const ShapeHandle &a, const ShapeHandle &b) {
-    const TopoDS_Shape &sa = a.topods();
-    const TopoDS_Shape &sb = b.topods();
-    if (op == "DIFFERENCE")
-        return ShapeHandle(BRepAlgoAPI_Cut(sa, sb).Shape());
-    if (op == "UNION")
-        return ShapeHandle(BRepAlgoAPI_Fuse(sa, sb).Shape());
-    if (op == "INTERSECTION")
-        return ShapeHandle(BRepAlgoAPI_Common(sa, sb).Shape());
-    throw std::runtime_error("boolean: unknown op '" + op + "'");
+// The warning for a result that a check refuses. Made once, with the module.
+PyObject *doubtful_result_warning = nullptr;
+
+// Tells the caller how a result went: in `list` if there is one, and by a warning if it is refused.
+void tell(const adacpp::kernel::Report &report, const std::string &what, std::optional<nb::list> &list) {
+    using Checked = adacpp::kernel::Report::Checked;
+    if (list) {
+        nb::dict d;
+        d["checked"] = report.checked == Checked::Full     ? "full"
+                       : report.checked == Checked::Usual  ? "usual"
+                       : report.checked == Checked::Bounds ? "bounds"
+                                                           : "none";
+        d["unchecked"] = report.unchecked;
+        d["doubt"] = report.doubt;
+        list->append(d);
+    }
+    if (!report.doubt.empty() &&
+        PyErr_WarnEx(doubtful_result_warning, (what + " may be wrong: " + report.doubt).c_str(), 1) < 0)
+        throw nb::python_error();
+}
+
+ShapeHandle boolean_impl(const std::string &op, const ShapeHandle &a, const ShapeHandle &b, bool compare_volumes,
+                         std::optional<nb::list> report) {
+    using adacpp::kernel::Op;
+    static const std::map<std::string, Op> ops = {
+        {"DIFFERENCE", Op::Difference}, {"UNION", Op::Union}, {"INTERSECTION", Op::Intersection}};
+    const auto asked = ops.find(op);
+    if (asked == ops.end())
+        throw std::runtime_error("boolean: unknown op '" + op + "'");
+    namespace occt = adacpp::kernel::occt;
+    const auto made = adacpp::kernel::combine(*adacpp::kernel::exact_kernel(), asked->second, occt::from_handle(a),
+                                              occt::from_handle(b), compare_volumes);
+    if (!made)
+        throw std::runtime_error(made.error().detail);
+    tell(made->report, "boolean: the " + op, report);
+    return occt::to_handle(made->shape);
 }
 
 // m = the top 3 rows of a 4x4 affine matrix, row-major (12 doubles). The
@@ -4469,58 +4488,45 @@ ShapeHandle make_halfspace_impl(std::array<double, 3> origin, std::array<double,
     return ShapeHandle(BRepPrimAPI_MakeHalfSpace(face, ref).Solid());
 }
 
-std::vector<SurfData> cut_surfaces_impl(const ShapeHandle &solid_sh, const std::vector<ShapeHandle> &cutters,
-                                        double deflection, double tol) {
-    TopoDS_Shape current = solid_sh.topods();
+// The outline of a face as plain data; nothing if it has less than three points.
+std::optional<SurfData> cs_face_data(const ShapeHandle &face, double deflection, double tol) {
+    const TopoDS_Face rf = TopoDS::Face(face.topods());
+    const TopoDS_Wire outer_wire = BRepTools::OuterWire(rf);
+    std::vector<EdgeData> outer_edges = cs_wire_to_edges(outer_wire, deflection, tol);
+    std::vector<Pt3> outer = cs_edges_to_polyline(outer_edges, tol);
+    if (outer.size() < 3)
+        return std::nullopt;
 
-    // Faces descending from the original solid (oriented identity, matching
-    // adapy's set semantics). Cut faces are those NOT in this set.
-    TopTools_MapOfOrientedShape descendants;
-    for (TopExp_Explorer ex(current, TopAbs_FACE); ex.More(); ex.Next())
-        descendants.Add(ex.Current());
-
-    for (const ShapeHandle &ch : cutters) {
-        BRepAlgoAPI_Cut algo(current, ch.topods());
-        algo.Build();
-        if (!algo.IsDone())
-            throw std::runtime_error("cut_surfaces: boolean cut failed");
-        TopTools_MapOfOrientedShape next;
-        for (TopTools_MapOfOrientedShape::Iterator dit(descendants); dit.More(); dit.Next()) {
-            const TopoDS_Shape &f = dit.Value();
-            const TopTools_ListOfShape &mod = algo.Modified(f);
-            if (!mod.IsEmpty()) {
-                for (TopTools_ListOfShape::Iterator mit(mod); mit.More(); mit.Next())
-                    next.Add(mit.Value());
-            } else if (!algo.IsDeleted(f)) {
-                next.Add(f);
-            }
-        }
-        descendants = next;
-        current = algo.Shape();
+    std::vector<std::vector<Pt3>> inners;
+    for (TopExp_Explorer we(rf, TopAbs_WIRE); we.More(); we.Next()) {
+        const TopoDS_Wire w = TopoDS::Wire(we.Current());
+        if (w.IsSame(outer_wire))
+            continue;
+        inners.push_back(cs_edges_to_polyline(cs_wire_to_edges(w, deflection, tol), tol));
     }
+    return SurfData(cs_surface_type_name(rf), cs_face_normal(rf), std::move(outer_edges), std::move(outer),
+                    std::move(inners));
+}
+
+std::vector<SurfData> cut_surfaces_impl(const ShapeHandle &solid, const std::vector<ShapeHandle> &cutters,
+                                        double deflection, double tol, std::optional<nb::list> report) {
+    namespace occt = adacpp::kernel::occt;
+    std::vector<adacpp::kernel::Shape> tools;
+    tools.reserve(cutters.size());
+    for (const ShapeHandle &c : cutters)
+        tools.push_back(occt::from_handle(c));
+    const auto cut = adacpp::kernel::cut_in_turn(*adacpp::kernel::exact_kernel(), occt::from_handle(solid), tools);
+    if (!cut)
+        throw std::runtime_error(cut.error().code == adacpp::kernel::Error::Code::BadInput
+                                     ? "cut_surfaces: boolean cut failed"
+                                     : cut.error().detail);
+    for (size_t i = 0; i < cut->reports.size(); ++i)
+        tell(cut->reports[i], "cut_surfaces: the cut by cutter " + std::to_string(i), report);
 
     std::vector<SurfData> out;
-    for (TopExp_Explorer ex(current, TopAbs_FACE); ex.More(); ex.Next()) {
-        const TopoDS_Face rf = TopoDS::Face(ex.Current());
-        if (descendants.Contains(rf))
-            continue;
-
-        const TopoDS_Wire outer_wire = BRepTools::OuterWire(rf);
-        std::vector<EdgeData> outer_edges = cs_wire_to_edges(outer_wire, deflection, tol);
-        std::vector<Pt3> outer = cs_edges_to_polyline(outer_edges, tol);
-        if (outer.size() < 3)
-            continue;
-
-        std::vector<std::vector<Pt3>> inners;
-        for (TopExp_Explorer we(rf, TopAbs_WIRE); we.More(); we.Next()) {
-            const TopoDS_Wire w = TopoDS::Wire(we.Current());
-            if (w.IsSame(outer_wire))
-                continue;
-            inners.push_back(cs_edges_to_polyline(cs_wire_to_edges(w, deflection, tol), tol));
-        }
-        out.emplace_back(cs_surface_type_name(rf), cs_face_normal(rf), std::move(outer_edges), std::move(outer),
-                         std::move(inners));
-    }
+    for (const adacpp::kernel::Shape &face : cut->tool_faces)
+        if (auto data = cs_face_data(occt::to_handle(face), deflection, tol))
+            out.push_back(std::move(*data));
     return out;
 }
 
@@ -8543,9 +8549,30 @@ void cad_module(nb::module_ &m) {
             },
             "text"_a, "The solids of a BREP text, in order.");
     }
-    m.def("boolean", &boolean_impl, "op"_a, "a"_a, "b"_a,
-          "CSG of two shapes. op is one of 'UNION', 'INTERSECTION', "
-          "'DIFFERENCE' (a - b).");
+    doubtful_result_warning = PyErr_NewExceptionWithDoc(
+        "adacpp.cad.DoubtfulResultWarning",
+        "A check refused the result of an operation. The result is returned all the same, and may be wrong.",
+        PyExc_RuntimeWarning, nullptr);
+    if (!doubtful_result_warning)
+        throw nb::python_error();
+    m.attr("DoubtfulResultWarning") = nb::borrow(doubtful_result_warning);
+
+    m.def(
+        "boolean", &boolean_impl, "op"_a, "a"_a, "b"_a, "compare_volumes"_a = false, "report"_a = nb::none(),
+        "CSG of two shapes. op is one of 'UNION', 'INTERSECTION', "
+        "'DIFFERENCE' (a - b).\n\n"
+        "The kernel can give a wrong result without an error. So the result of closed solids is checked, and one that "
+        "is refused is returned with a DoubtfulResultWarning that says what was found. A difference is asked for the "
+        "faces that b has to leave in it, and for a volume that a and b allow. A union or an intersection is asked "
+        "for its volume only: a union has no less than the larger solid and no more than both, an intersection no "
+        "more than the smaller one. That finds less than half of the wrong unions and intersections. "
+        "compare_volumes=True finds more, for any op: the volumes of the result and of the opposite operation have "
+        "to add up. It takes that operation too, and so about twice the time.\n\n"
+        "report: a list to which a dict is appended: 'checked' is 'usual' (a difference), 'bounds' (a union or an "
+        "intersection), 'full' (with compare_volumes) or 'none'; 'unchecked' says why it is less than was asked for; "
+        "'doubt' is what the warning says, or empty. Nothing is checked, and no warning given, when a or b is "
+        "anything but closed solids turned the right way: a face, a shell, a half space.\n\n"
+        "The tolerances of a and b may grow where they meet.");
 
     m.def("transform", &transform_impl, "shape"_a, "matrix"_a, "copy"_a = true,
           "Apply a 4x4 affine transform (top 3 rows, 12 row-major doubles) to "
@@ -8707,12 +8734,13 @@ void cad_module(nb::module_ &m) {
           "Infinite half-space solid bounded by the plane (origin, normal); "
           "`flip` selects which side is solid. Used as a CSG cutter.");
 
-    m.def("cut_surfaces", &cut_surfaces_impl, "solid"_a, "cutters"_a, "deflection"_a, "tol"_a,
-          "Cut `solid` by each cutter in turn (BRepAlgoAPI_Cut with boolean "
-          "history) and return, for every result face originating from a "
+    m.def("cut_surfaces", &cut_surfaces_impl, "solid"_a, "cutters"_a, "deflection"_a, "tol"_a, "report"_a = nb::none(),
+          "Cut `solid` by each cutter in turn and return, for every result face originating from a "
           "cutter, plain data: (surface_type, (nx,ny,nz), outer_edges, "
           "outer_polyline, inner_polylines). Curved edges are discretized to "
-          "`deflection`; points within `tol` are de-duplicated.");
+          "`deflection`; points within `tol` are de-duplicated. Each cut is "
+          "checked as `boolean` checks a difference, with the same warning; "
+          "`report` gets one dict for each cutter.");
 
     m.def("build_bspline_surface_face", &build_bspline_surface_face_impl, "u_degree"_a, "v_degree"_a,
           "control_points"_a, "u_knots"_a, "v_knots"_a, "u_mults"_a, "v_mults"_a, "weights"_a, "tol"_a = 1e-6,
