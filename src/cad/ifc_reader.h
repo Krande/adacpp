@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdio>
+#include <forward_list>
 #include <limits>
 #include <map>
 #include <memory>
@@ -623,7 +624,8 @@ public:
         if (depth > 4)
             return false;
         const Instance *in = inst(iid);
-        if (!in)
+        const adacpp::step::RecordPath::Step on(path_, iid);
+        if (!in || !on)
             return false;
         if (iequals(in->type, "IFCMAPPEDITEM")) {
             const Instance *rm = inst(ref_arg(*in, 0)); // IfcRepresentationMap
@@ -906,6 +908,7 @@ public:
         NgeomRoot root;
         loss_.clear();
         misfit_ = nullptr;
+        path_ = {};
         face_seen_ = 0;
         solid_src_ = 0;
         mixed_ = false;
@@ -1147,6 +1150,7 @@ public:
     MemberInfo product_member(long pid) {
         MemberInfo m;
         loss_.clear(); // profile_face below records into it, and nothing here reads it
+        path_ = {};
         const Instance *p = inst(pid);
         if (!p)
             return m;
@@ -1695,6 +1699,7 @@ public:
         if (!pds || pds->args.size() < 3 || !pds->args[2].is_list())
             return 1;
         size_t cost = 0;
+        path_ = {};
         for (const Value &srref : pds->args[2].items) {
             const Instance *sr = inst(srref.i);
             if (!sr || sr->args.size() < 4 || !sr->args[3].is_list())
@@ -1716,6 +1721,9 @@ private:
     // Face count of one representation item (brep -> shell face list; procedural -> small constant).
     size_t item_face_count(const Instance *it, int depth = 0) {
         std::string_view t = it->type;
+        const adacpp::step::RecordPath::Step on(path_, it->id);
+        if (!on)
+            return 0;
         if (depth < 4 && iequals(t, "IFCMAPPEDITEM")) {
             // MappingSource (IfcRepresentationMap) -> MappedRepresentation (arg 1) -> Items (arg 3): a
             // mapped brep costs what the brep costs -- repeated geometry is often written this way.
@@ -1777,6 +1785,7 @@ private:
     std::set<long> face_items_;           // the items whose faces the root has: used again, only their placement is new
     bool mixed_ = false;                  // product has >1 distinct solid / mixes brep+procedural -> skip (OCC)
     ProductLoss loss_;                    // of the product being resolved
+    adacpp::step::RecordPath path_;       // of it: the records that can lead to one of their own kind
     const char *misfit_ = nullptr;        // a size in its profile that had to be made to fit the others
     std::vector<DroppedProduct> dropped_; // the first products resolve_product() withheld (report_dropped)
     std::vector<DroppedProduct> misfits_; // ... and those of which it changed a size (misfit)
@@ -1799,6 +1808,11 @@ private:
     void lose_unreadable(long id) {
         const Instance *in = inst(id);
         lose(id, in ? "unreadable " + std::string(in->type) : std::string("a missing entity"));
+    }
+    // ... whose reason is that its record leads back to itself.
+    void lose_circular(long id) {
+        const Instance *in = inst(id);
+        lose(id, "a circular reference by an " + std::string(in ? in->type : std::string_view("entity")));
     }
     // ... unless a nested read has said why since loss_.calls was `told`.
     void lose_unless(size_t told, long id) {
@@ -2328,6 +2342,11 @@ private:
         }
         if (is("IFCDERIVEDPROFILEDEF")) {
             // (ProfileType, Name, ParentProfile, Operator=IfcCartesianTransformationOperator2D, Label)
+            const adacpp::step::RecordPath::Step on(path_, pid);
+            if (!on) {
+                lose_circular(pid);
+                return nullptr;
+            }
             const long op = ref_arg(*in, 3);
             auto base = profile_face(ref_arg(*in, 2));
             if (!base || base->bounds.empty())
@@ -2479,6 +2498,11 @@ private:
         } else if (iequals(in->type, "IFCCOMPOSITECURVE") && depth < 16) {
             // (Segments=list of IfcCompositeCurveSegment, SelfIntersect). Each segment is
             // (Transition, SameSense, ParentCurve), run through backwards if SameSense=.F.
+            const adacpp::step::RecordPath::Step on(path_, cid);
+            if (!on) {
+                lose_circular(cid);
+                return out;
+            }
             if (!in->args.empty() && in->args[0].is_list())
                 for (const Value &sref : in->args[0].items) {
                     if (!sref.is_ref())
@@ -2647,8 +2671,95 @@ private:
         return it.extrusion || it.revolve || it.boolean || it.sweep || !it.faces.empty();
     }
     // Resolve an IfcSolidModel / IfcCsgPrimitive3D / IfcBooleanResult / IfcHalfSpaceSolid into a
-    // SolidItemN (the boolean-operand form). `ref*` = a sibling-operand bbox to bound a half-space.
-    SolidItemN resolve_solid_item(long id, const Vec3 *refmin = nullptr, const Vec3 *refmax = nullptr) {
+    // SolidItemN (the boolean-operand form).
+    // A chain of cuts is read with a list of what is open instead of a call for each: a plate with a thousand openings
+    // is a thousand levels deep, which is more than the stack of some threads holds.
+    SolidItemN resolve_solid_item(long id) {
+        struct Box {
+            bool known = false, found = false;
+            Vec3 min, max;
+        };
+        struct Open {
+            Open(adacpp::step::RecordPath &path, long id) : id(id), on(path, id) {}
+            long id;
+            adacpp::step::RecordPath::Step on;
+            std::shared_ptr<BooleanN> boolean; // null for an IfcCsgSolid, which is what it names
+            long first = 0, second = 0;
+            bool has_first = false;
+            size_t told = 0;
+            Box box; // of the first operand
+        };
+        std::forward_list<Open> open;
+        Box bounds, box; // what bounds a half-space as the next record; that of `item`
+        for (;;) {
+            SolidItemN item;
+            box.known = false;
+            open.emplace_front(path_, id);
+            if (!open.front().on) {
+                open.pop_front();
+                lose_circular(id);
+            } else {
+                Open &now = open.front();
+                const Instance *in = inst(id);
+                if (in && iequals(in->type, "IFCCSGSOLID")) {
+                    id = ref_arg(*in, 0);
+                    continue;
+                }
+                if (in && in->args.size() >= 3 &&
+                    (iequals(in->type, "IFCBOOLEANRESULT") || iequals(in->type, "IFCBOOLEANCLIPPINGRESULT"))) {
+                    // (Operator, FirstOperand, SecondOperand). op: 0 difference / 1 union / 2 intersection.
+                    const std::string_view op =
+                        (in->args[0].kind == adacpp::step::Kind::Enum) ? in->args[0].s : std::string_view("DIFFERENCE");
+                    now.boolean = std::make_shared<BooleanN>();
+                    now.boolean->op = (op == "UNION") ? 1 : (op == "INTERSECTION") ? 2 : 0;
+                    now.first = ref_arg(*in, 1);
+                    now.second = ref_arg(*in, 2);
+                    now.told = loss_.calls;
+                    bounds = {};
+                    id = now.first;
+                    continue;
+                }
+                item = solid_item_of(id, bounds.found ? &bounds.min : nullptr, bounds.found ? &bounds.max : nullptr);
+                // Without the part that a circle is in, a hole or a stretch of its path, it would be another solid.
+                if (path_.circular(id))
+                    item = {};
+                open.pop_front();
+            }
+            bool next = false;
+            while (!open.empty() && !next) {
+                Open &now = open.front();
+                if (now.boolean) {
+                    SolidItemN &operand = now.has_first ? now.boolean->b : now.boolean->a;
+                    operand = std::move(item);
+                    item = {};
+                    const bool ok = solid_ok(operand);
+                    if (!ok) {
+                        lose_unless(now.told, now.has_first ? now.second : now.first);
+                    } else if (!now.has_first) { // which bounds a half-space as the second
+                        now.box = box.known ? box : Box{true};
+                        if (!box.known)
+                            now.box.found = solid_item_bbox(operand, now.box.min, now.box.max);
+                        now.has_first = true;
+                        now.told = loss_.calls;
+                        bounds = now.box;
+                        id = now.second;
+                        next = true;
+                        continue;
+                    } else {
+                        item.boolean = std::move(now.boolean);
+                        box = now.box; // the result lies in its first operand's
+                    }
+                }
+                if (path_.circular(now.id))
+                    item = {};
+                open.pop_front();
+            }
+            if (!next)
+                return item;
+        }
+    }
+    // One that is no boolean and no IfcCsgSolid. `ref*`: the box that bounds a half-space, that of the operand it cuts.
+    SolidItemN solid_item_of(long id, const Vec3 *refmin, const Vec3 *refmax) {
         SolidItemN out;
         const Instance *in = inst(id);
         if (!in)
@@ -2732,10 +2843,6 @@ private:
             rv->axis_dir = {0, 1, 0};
             rv->angle = 2.0 * PI;
             out.revolve = rv->profile ? rv : nullptr;
-        } else if (iequals(t, "IFCCSGSOLID")) {
-            return resolve_solid_item(ref_arg(*in, 0), refmin, refmax);
-        } else if (iequals(t, "IFCBOOLEANRESULT") || iequals(t, "IFCBOOLEANCLIPPINGRESULT")) {
-            out.boolean = mk_boolean(in);
         } else if (iequals(t, "IFCADVANCEDBREP") || iequals(t, "IFCFACETEDBREP")) {
             add_shell_faces(ref_arg(*in, 0), out, true); // shell (arg 0) — bounded face loop, same as shells below
         } else if (iequals(t, "IFCHALFSPACESOLID")) {
@@ -3199,6 +3306,11 @@ private:
         }
         if (iequals(t, "IFCCOMPOSITECURVE") && !in->args.empty() && in->args[0].is_list()) {
             std::vector<Vec3> pts;
+            const adacpp::step::RecordPath::Step on(path_, cid);
+            if (!on) {
+                lose_circular(cid);
+                return pts;
+            }
             for (const Value &sref : in->args[0].items)
                 if (sref.is_ref()) {
                     const Instance *seg = inst(sref.i); // IfcCompositeCurveSegment(Transition,Same,ParentCurve)
@@ -3334,38 +3446,13 @@ private:
         });
         add_shell(out, first, of_solid ? Kind::Outer : Kind::Sheet, called);
     }
-    // IfcBooleanResult(Operator, FirstOperand, SecondOperand) -> ng::BooleanN (null if an operand can't
-    // be resolved). op: 0 difference / 1 union / 2 intersection. The 1st operand bounds a half-space 2nd.
-    std::shared_ptr<BooleanN> mk_boolean(const Instance *in) {
-        if (!in || in->args.size() < 3)
-            return nullptr;
-        auto bn = std::make_shared<BooleanN>();
-        std::string_view op =
-            (in->args[0].kind == adacpp::step::Kind::Enum) ? in->args[0].s : std::string_view("DIFFERENCE");
-        bn->op = (op == "UNION") ? 1 : (op == "INTERSECTION") ? 2 : 0;
-        size_t told = loss_.calls;
-        bn->a = resolve_solid_item(ref_arg(*in, 1));
-        if (!solid_ok(bn->a)) {
-            lose_unless(told, ref_arg(*in, 1));
-            return nullptr;
-        }
-        Vec3 amin, amax;
-        bool hb = solid_item_bbox(bn->a, amin, amax);
-        told = loss_.calls;
-        bn->b = resolve_solid_item(ref_arg(*in, 2), hb ? &amin : nullptr, hb ? &amax : nullptr);
-        if (!solid_ok(bn->b)) {
-            lose_unless(told, ref_arg(*in, 2));
-            return nullptr;
-        }
-        return bn;
-    }
     // A profile's outer outline as a polygon, with points along its arcs.
     static std::vector<Vec3> corners_of(const FaceSurfaceN &profile) {
         if (profile.bounds.empty() || !profile.bounds[0].loop)
             return {};
         return profile.bounds[0].loop->discretize(0.0, PI / 32);
     }
-    // Loose world bbox of a SolidItemN (over-estimate is fine — only used to size a half-space box).
+    // Loose world bbox of a SolidItemN that is no boolean (over-estimate is fine — only used to size a half-space box).
     bool solid_item_bbox(const SolidItemN &it, Vec3 &mn, Vec3 &mx) {
         std::vector<Vec3> pts;
         if (it.extrusion && it.extrusion->profile && !it.extrusion->profile->bounds.empty() &&
@@ -3392,8 +3479,6 @@ private:
                 pts.push_back(p + e);
                 pts.push_back(p - e);
             }
-        } else if (it.boolean) {
-            return solid_item_bbox(it.boolean->a, mn, mx); // result is contained in operand a
         } else if (!it.faces.empty()) {
             for (const auto &f : it.faces)
                 for (const auto &b : f->bounds)
@@ -3460,6 +3545,11 @@ private:
             // (MappingSource=IfcRepresentationMap, MappingTarget=IfcCartesianTransformationOperator3D)
             // Read everything needed from `in` / the map first: resolving an item may drop cache_ mid-shell
             // (enable_cache_bounding), which frees them.
+            const adacpp::step::RecordPath::Step on(path_, id);
+            if (!on) {
+                lose(id, MAPS_ITSELF);
+                return;
+            }
             const std::array<float, 16> placed = item_matrix(*in);
             std::vector<long> items;
             const Instance *rm = inst(ref_arg(*in, 0));
@@ -3722,7 +3812,21 @@ private:
     // Move a solid operand into a new coordinate frame by transforming its placement frame(s). Handles
     // the frame-placed solids (extrude/revolve/sweep) + nested booleans; returns false for face-set
     // operands (no single frame to move) so the caller skips that cut rather than misplace it.
-    bool xform_solid_item(SolidItemN &it, const std::array<float, 16> &M) {
+    bool xform_solid_item(SolidItemN &item, const std::array<float, 16> &M) {
+        std::vector<SolidItemN *> open{&item};
+        while (!open.empty()) {
+            SolidItemN &it = *open.back();
+            open.pop_back();
+            if (it.boolean) {
+                open.push_back(&it.boolean->b);
+                open.push_back(&it.boolean->a);
+            } else if (!xform_one(it, M)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    bool xform_one(SolidItemN &it, const std::array<float, 16> &M) {
         if (it.extrusion) {
             Frame &f = it.extrusion->frame;
             xform_frame(f, M);
@@ -3740,8 +3844,6 @@ private:
             xform_frame(it.sweep->frame, M);
             return true;
         }
-        if (it.boolean)
-            return xform_solid_item(it.boolean->a, M) && xform_solid_item(it.boolean->b, M);
         return false; // face-set operand — no single frame; skip this cut
     }
     static constexpr std::array<float, 16> IDENTITY = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -3751,13 +3853,12 @@ private:
     // Of one opening: the time of the mesh boolean grows with the square of it.
     static constexpr size_t MAX_NESTED_CUTTERS = 20'000;
 
-    // Put a mapped item on the path, which its caller takes it off again. False, with the reason recorded, when it
-    // is on it already or the limits are reached. `full`: what they have brought so far is as much as it may be.
+    static constexpr const char *MAPS_ITSELF = "a mapped item that contains itself";
+    // Put a mapped item on the path, which its caller takes it off again. False, with the reason recorded, when the
+    // limits are reached. `full`: what they have brought so far is as much as it may be.
     bool enter_mapped(long id, bool full) {
         const char *why = nullptr;
-        if (std::find(mapped_path_.begin(), mapped_path_.end(), id) != mapped_path_.end())
-            why = "a mapped item that contains itself";
-        else if (mapped_path_.size() >= MAX_MAPPED_DEPTH)
+        if (mapped_path_.size() >= MAX_MAPPED_DEPTH)
             why = "mapped items nested too deeply";
         else if (!mapped_path_.empty() && (mapped_over_ || ++nested_mapped_ > MAX_NESTED_MAPPED || full)) {
             why = "too many mapped items inside others";
@@ -3953,6 +4054,11 @@ private:
         if (!in || !iequals(in->type, "IFCMAPPEDITEM")) {
             if (mapped_path_.empty() || !in || !(is_annotation_type(in->type) || is_curve_type(in->type)))
                 out.push_back({id, m});
+            return;
+        }
+        const adacpp::step::RecordPath::Step on(path_, id);
+        if (!on) {
+            lose(id, MAPS_ITSELF);
             return;
         }
         const Instance *rm = inst(ref_arg(*in, 0));

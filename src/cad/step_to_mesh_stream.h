@@ -31,6 +31,7 @@
 #include "scope_guards.h"
 #include "worker_pool.h"
 
+#include "../cadit/step/circular_solids.h"
 #include "../cadit/step/step_reader.h"
 #include "../geom/neutral/ngeom_profile.h"
 #include "../geom/neutral/ngeom_tessellate.h"
@@ -344,11 +345,13 @@ inline long stream_step_to_mesh(const std::string &in_path, const std::string &o
     for (int t = 0; t < nthreads; ++t)
         lanes.emplace_back(spill, t, fmt);
     std::atomic<size_t> next{n_huge};
+    adacpp::step::CircularSolids circular;
 
     // One root: resolve with the caller's resolver, tessellate (``tpp.threads`` > 1 runs the
     // face-level pool), bake into the caller's lane. Shared by the huge-prefix phase and the pool.
     auto process_root = [&](adacpp::step::Resolver &r, meshwrite::MeshLane &lane, size_t i, const TessParams &tpp) {
         NgeomRoot root = r.resolve_root(roots[i]);
+        circular.add(roots[i], r);
         if (root.id.empty())
             return;
         NgeomDoc one;
@@ -404,6 +407,7 @@ inline long stream_step_to_mesh(const std::string &in_path, const std::string &o
     };
 
     adacpp::run_workers(nthreads, next, worker);
+    circular.report("the mesh file", roots.size());
     prof.phase("stream(resolve+tess+bake)");
 
     // ── assemble the final file from the lane temp files ──

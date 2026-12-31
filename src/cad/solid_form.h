@@ -114,8 +114,8 @@ inline std::optional<Disk> swept_disk(const ngeom::SweepN &sw, double deflection
     return d;
 }
 
-// Writes a boolean's operand as the solid it is; 0, with a reason counted, for one that can't be written.
-// Every kind here is a boolean operand by the schema in both formats: IfcBooleanOperand and boolean_operand
+// Writes a boolean's operand that is no boolean itself as the solid it is; 0, with a reason counted, for one that can't
+// be written. Every kind here is a boolean operand by the schema in both formats: IfcBooleanOperand and boolean_operand
 // (AP242) take a solid model, a CSG primitive or a boolean result as it is.
 template <class Emitter> long emit_operand(Emitter &em, std::string &out, const ngeom::SolidItemN &it) {
     const long reasons = em.stats_.reasons;
@@ -126,8 +126,6 @@ template <class Emitter> long emit_operand(Emitter &em, std::string &out, const 
         id = em.emit_revolve(out, *it.revolve);
     else if (it.sweep)
         id = em.emit_sweep(out, *it.sweep);
-    else if (it.boolean)
-        id = em.emit_boolean(out, *it.boolean);
     else if (it.sphere)
         id = em.emit_sphere_primitive(out, *it.sphere);
     else if (!it.faces.empty())

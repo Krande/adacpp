@@ -31,6 +31,7 @@
 #include "scope_guards.h"
 #include "worker_pool.h"
 
+#include "../cadit/step/circular_solids.h"
 #include "../cadit/step/step_reader.h"
 #include "../geom/neutral/ada_ext_schema.h" // GENERATED from the adapy ADA_EXT_data JSON schema
 #include "../geom/neutral/ngeom_glb.h"
@@ -174,6 +175,7 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
             for (int t = 0; t < nthreads; ++t)
                 lanes.emplace_back(spill, t);
             std::atomic<size_t> next{n_huge};
+            adacpp::step::CircularSolids circular;
             const bool tprof = prof.on(); // gate ALL per-solid clock reads -> zero cost in prod
             // Bake one tessellated root (colour split, metres, spill into `lane`). `rr` carries the root's
             // colour, transforms and names; its faces are not read.
@@ -230,6 +232,7 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
             auto process_root = [&](adacpp::step::Resolver &r, adacpp::glb::GlbSpillWriter &lane, size_t i,
                                     const TessParams &tpp) {
                 NgeomRoot root = r.resolve_root(roots[i]);
+                circular.add(roots[i], r);
                 if (root.id.empty())
                     return;
                 size_t fc = root.faces.size();
@@ -294,6 +297,7 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
                         adacpp::step::Resolver &rt = *rs[(size_t) t];
                         rt.set_face_window(lo, hi);
                         NgeomRoot slice = rt.resolve_root(roots[i]);
+                        circular.add(roots[i], rt);
                         rt.clear_face_window();
                         rt.clear_geom_cache();
                         return slice;
@@ -302,7 +306,8 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
                         prof.solid_timed(
                             roots[i], i < est_of_root.size() ? est_of_root[i] : 0, nf, hm.mesh.indices.size() / 3,
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tt0).count());
-                    bake_root(hm.meta, std::move(hm.mesh), r0, lanes[0]);
+                    if (!circular.has(roots[i])) // only the slices with a part of the circle are empty
+                        bake_root(hm.meta, std::move(hm.mesh), r0, lanes[0]);
                 }
                 if (tprof)
                     busy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b0).count();
@@ -336,6 +341,7 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
                 prof.thread_done(t, busy_ms, (size_t) local);
             };
             adacpp::run_workers(nthreads, next, worker);
+            circular.report("the GLB", roots.size());
             prof.phase("stream(resolve+tess+spill)");
 
             std::vector<adacpp::glb::GlbSpillWriter *> lane_ptrs;
