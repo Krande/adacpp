@@ -65,15 +65,26 @@ public:
         tris_.push_back(t);
     }
 
-    // `hn`: unit normal of the host's triangle t at [t / 3], `area` its weight. `tested` counts the triangles tested.
-    bool lies_near(const TessMesh &a, const std::vector<V> &hn, const std::vector<double> &area, const V &n,
-                   const V &p0, double band, double exact, size_t &tested) {
+    // `hn`: unit normal of the host's triangle t at [t / 3], `area` its weight, which is filled in here when it is
+    // first needed. `tested` counts the triangles tested.
+    bool lies_near(const TessMesh &a, const std::vector<V> &hn, std::vector<double> &area, const V &n, const V &p0,
+                   double band, double exact, size_t &tested) {
         if (groups_.empty()) {
-            // a few first: where whole faces are near, one of these is, and no groups are needed
-            if (one_near(a, hn, 0, std::min(LEAF, tris_.size()), n, p0, band, exact, tested))
-                return true;
-            if (tris_.size() <= LEAF)
-                return false;
+            // Groups pay off only for many planes. A cutter with few faces is done sooner without them, so they are
+            // made once the triangles tested one by one have cost about as much: at worst that takes some two times the
+            // better way.
+            if (tris_.size() <= LEAF || spent_ < cost_of_groups()) {
+                const size_t before = tested;
+                const bool near = one_near(a, hn, 0, tris_.size(), n, p0, band, exact, tested);
+                spent_ += tested - before;
+                return near;
+            }
+            if (area.empty()) {
+                area.resize(hn.size());
+                V unused, p;
+                for (size_t t = 0; t < area.size(); ++t)
+                    area[t] = tri_plane(a, 3 * t, unused, p);
+            }
             build(a, hn, area, 0, tris_.size());
         }
         return group_near(a, hn, 0, n, p0, band, exact, tested);
@@ -81,6 +92,7 @@ public:
 
 private:
     static constexpr size_t LEAF = 16;
+    static constexpr size_t BUILD = 4;
     struct Group {
         V c, r;            // a point amid the corners, and the mean normal
         double lo, hi;     // the corners' distances from c along r
@@ -91,6 +103,16 @@ private:
     };
     std::vector<size_t> tris_;
     std::vector<Group> groups_;
+    size_t spent_ = 0; // triangles tested before there were groups
+
+    // What build() takes for all triangles, as a number of triangles tested: each time they are halved, every one of
+    // them costs about as much as BUILD tests.
+    size_t cost_of_groups() const {
+        size_t cost = 0;
+        for (size_t n = tris_.size(); n > LEAF; n /= 2)
+            cost += BUILD * tris_.size();
+        return cost;
+    }
 
     size_t build(const TessMesh &a, const std::vector<V> &hn, const std::vector<double> &area, size_t begin,
                  size_t end) {
@@ -224,11 +246,10 @@ bool cutter_near_host(const TessMesh &a, const TessMesh &b, double band, double 
     };
     std::map<std::array<int, 3>, HostFaces> cells;
     std::vector<V> hn(a.indices.size() / 3);
-    std::vector<double> area(hn.size());
+    std::vector<double> area;
     for (size_t t = 0; t + 2 < a.indices.size(); t += 3) {
         V n, p;
-        area[t / 3] = tri_plane(a, t, n, p);
-        if (area[t / 3] == 0)
+        if (tri_plane(a, t, n, p) == 0)
             continue;
         hn[t / 3] = n;
         cells[key(n)].add(t);

@@ -91,6 +91,14 @@ static bool every_pair(const TessMesh &a, const TessMesh &b, double band, double
     return false;
 }
 
+// `b` after 128 other triangles that face the same way and lie far off. A few faces are looked at one by one, and only
+// after many of them is the host put in groups: so `b` itself meets the groups.
+static TessMesh after_many(const TessMesh &b, double size = 1, const Move &move = as_is) {
+    TessMesh m = square(8, 0, 5 * size, size, true, move);
+    append(m, b);
+    return m;
+}
+
 // The limits mesh_boolean uses: 1e-5 of the host's box, and four float ulps of the largest coordinate.
 struct Limits {
     double band, exact;
@@ -141,9 +149,32 @@ static void pairs_compared() {
         size_t tested = 0;
         check(!cutter_near_host(c.a, c.b, l.band, l.exact, &tested), std::string(c.name) + ": not near");
         const size_t triangles = (c.a.indices.size() + c.b.indices.size()) / 3; // 25 million pairs, or 16
-        check(tested <= 20 * triangles, std::string(c.name) + ": " + std::to_string(tested) + " pairs compared for " +
+        // that includes those compared one by one before there are groups: a few for each time a face's triangles are
+        // halved
+        check(tested <= 40 * triangles, std::string(c.name) + ": " + std::to_string(tested) + " pairs compared for " +
                                             std::to_string(triangles) + " triangles");
     }
+}
+
+// Few faces on a large host: grouping the host's triangles would take longer than to compare them all, so all are.
+// In a row of cuts the host is a new one at each cut, and that time would be spent again and again.
+static void few_faces() {
+    for (int n : {8, 24, 64})
+        for (int faces : {1, 2, 6}) {
+            const TessMesh a = square(n, 0, 0);
+            TessMesh b;
+            for (int k = 0; k < faces; ++k) {
+                append(b, square(1, 0.25, 1 + k, 0.5));
+                append(b, square(1, 0.25, -1 - k, 0.5, false)); // faces the other way: compared with none
+            }
+            const Limits l(a, b);
+            size_t tested = 0;
+            check(!cutter_near_host(a, b, l.band, l.exact, &tested), "few faces: not near");
+            const size_t pairs = a.indices.size() / 3 * 2 * faces;
+            check(tested == pairs, std::to_string(faces) + " faces on " + std::to_string(2 * n * n) +
+                                       " triangles: " + std::to_string(tested) + " pairs compared one by one, not " +
+                                       std::to_string(pairs));
+        }
 }
 
 // Just inside and just outside both limits, above and below, for few triangles and many, at all sizes and places.
@@ -157,7 +188,10 @@ static void limits() {
                 const TessMesh a = square(n, far * size, 0, size);
                 for (double sign : {-1.0, 1.0}) {
                     auto near = [&](double z, bool up = true) {
-                        return cutter_near_host(a, square(n, far * size, sign * z, size, up), band, exact);
+                        const TessMesh b = square(n, far * size, sign * z, size, up);
+                        const bool found = cutter_near_host(a, b, band, exact);
+                        check(cutter_near_host(a, after_many(b, size), band, exact) == found, at + ": after many");
+                        return found;
                     };
                     const double in = 1 - 1e-6, out = 1 + 1e-6;
                     check(!near(0), at + ": on the face");
@@ -178,6 +212,7 @@ static void one_among_many() {
         for (int c = 0; c < 3; ++c)
             a.positions[3 * a.indices[3 * t + c] + 2] = 5e-6f;
         check(same_as_every_pair(a, b, "one raised triangle"), "one raised triangle isn't found");
+        check(same_as_every_pair(a, after_many(b), "one raised triangle, after many"), "nor after many");
     }
 }
 
@@ -190,6 +225,7 @@ static void slants() {
             const bool near = cutter_near_host(a, b, 0.1, 1e-6);
             check(near == (slant < 1.415e-3), "slant " + std::to_string(slant));
             check(near == every_pair(a, b, 0.1, 1e-6), "slant, all pairs");
+            check(near == cutter_near_host(a, after_many(b, 1, tip), 0.1, 1e-6), "slant, after many");
         }
 }
 
@@ -211,6 +247,7 @@ static void nothing_and_damaged() {
             bad_b.positions[7 * i] = x;
             const bool host = same_as_every_pair(bad_a, b, "host with a number that isn't finite");
             const bool cutter = same_as_every_pair(a, bad_b, "cutter with a number that isn't finite");
+            same_as_every_pair(bad_a, after_many(b), "host with a number that isn't finite, after many");
             check(host == std::isnan(x) && cutter == std::isnan(x), "the other triangles are still looked at");
         }
 }
@@ -237,14 +274,18 @@ static void by_chance() {
         const double gaps[] = {0, u(-2e-6, 2e-6), u(-3e-5, 3e-5), u(-1, 1)};
         TessMesh a = square(1 + pick(10), 0, 0, 1, true, move(0));
         append(a, square(1 + pick(4), 0, 0.25, 1, true, move(0)));
-        near += same_as_every_pair(a, square(1 + pick(10), u(-0.5, 0.5), gaps[pick(4)], u(0.01, 2), true, move(slant)),
-                                   "by chance, round " + std::to_string(r));
+        const int fields = 1 + pick(10);
+        const double x = u(-0.5, 0.5), z = gaps[pick(4)], wide = u(0.01, 2);
+        const TessMesh b = square(fields, x, z, wide, true, move(slant));
+        near += same_as_every_pair(a, b, "by chance, round " + std::to_string(r));
+        same_as_every_pair(a, after_many(b, 1, move(slant)), "by chance, after many, round " + std::to_string(r));
     }
     check(near > rounds / 10 && near < rounds * 9 / 10, "both answers come up: " + std::to_string(near));
 }
 
 int main() {
     pairs_compared();
+    few_faces();
     limits();
     one_among_many();
     slants();
