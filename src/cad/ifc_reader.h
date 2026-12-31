@@ -18,6 +18,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "../cadit/step/operator_axes.h"
 #include "../cadit/step/spf_text.h"
 #include "../cadit/step/step_part21.h"
 #include "../cadit/step/step_reader.h" // StreamIndex
@@ -3697,34 +3698,6 @@ private:
             r[k] = (float) m[k];
         return r;
     }
-    // IfcBaseAxis, with IfcFirstProjAxis and IfcSecondProjAxis: square unit axes from those an operator gives (null:
-    // left out). Axis3 is kept, Axis1 made square to it, and Axis2 only says to which side y points. A given axis that
-    // lies in the others leaves an axis without length, which flattens. The schema leaves a default open that does so:
-    // y completes a right-handed system then.
-    static std::array<Vec3, 3> base_axes(const Vec3 *axis1, const Vec3 *axis2, const Vec3 *axis3, bool flat) {
-        const auto unit = [](const Vec3 &v, double least = 1e-12) {
-            const double n = v.norm();
-            return n > least ? Vec3{v.x / n, v.y / n, v.z / n} : Vec3{};
-        };
-        constexpr double BESIDE = 1e-9; // the sine below which ifc_transform::split() calls two axes one
-        const auto across = [](const Vec3 &v, const Vec3 &axis) { return v - axis * axis.dot(v); };
-        const Vec3 X{1, 0, 0}, Y{0, 1, 0}, Z{0, 0, 1};
-        if (flat && !axis1 && axis2) {
-            const Vec3 y = unit(across(*axis2, Z));
-            return {y.cross(Z), y, Z};
-        }
-        const Vec3 z = axis3 && !flat ? unit(*axis3) : Z;
-        Vec3 x = axis1 ? unit(across(unit(*axis1), z), BESIDE) : unit(across(X, z), ifc_transform::TOLERANCE);
-        if (!axis1 && x.norm() == 0)
-            x = unit(across(Y, z));
-        const Vec3 right = z.cross(x);
-        if (flat)
-            return {x, axis2 && axis2->dot(right) < 0 ? right * -1.0 : right, z};
-        if (axis2)
-            return {x, unit(across(across(unit(*axis2), z), x), BESIDE), z};
-        const Vec3 y = unit(across(across(Y, z), x), ifc_transform::TOLERANCE);
-        return {x, y.norm() > 0 ? y : right, z};
-    }
     // IfcCartesianTransformationOperator3D(Axis1,Axis2,LocalOrigin,Scale,Axis3[,Scale2,Scale3]), or
     // ...2D(Axis1,Axis2,LocalOrigin,Scale[,Scale2]) -> column-major. Scale (default 1) scales all axes; the NonUniform
     // subtypes add the others, each Scale where it isn't given.
@@ -3745,7 +3718,7 @@ private:
             given[k] = dir(ref);
             return &given[k];
         };
-        auto [ax, ay, az] = base_axes(axis(0, 0), axis(1, 1), axis(2, 4), flat);
+        auto [ax, ay, az] = step::operator_axes(axis(0, 0), axis(1, 1), axis(2, 4), flat);
         const Vec3 o = ref_arg(*in, 2) ? point(ref_arg(*in, 2)) : Vec3{};
         const auto scale_at = [&](size_t i, double dflt) {
             return i < in->args.size() && numeric(in->args[i]) ? in->args[i].as_double() : dflt;

@@ -387,7 +387,7 @@ def test_one_reason_for_a_solid_with_several(tmp_path):
 
 @pytest.mark.parametrize("what", ["solid", "curve"])
 def test_mapped_items(what, tmp_path):
-    """Each is an occurrence that isn't placed: of a solid here, of a curve there."""
+    """Each places a solid, which is written once; one of a curve is counted."""
     m = Areas()
     item = m.extruded("area") if what == "solid" else m.polyline(OUTLINE)
     rep = m.add(f"SHAPE_REPRESENTATION('',(#{m.origin},#{item}),#9)")
@@ -397,7 +397,8 @@ def test_mapped_items(what, tmp_path):
     m.add(f"SHAPE_REPRESENTATION('',{refs(mapped)},#9)")
     stats = cad.stream_step_to_step(str(m.write(tmp_path / "in.stp")), str(tmp_path / "out.stp"))
     if what == "solid":
-        assert (left_out(stats), stats["not_kept"]) == ({"not-read:MAPPED_ITEM": 2}, {})
-        assert (stats["solids_in"], stats["solids_out"]) == (4, 2)
+        assert (left_out(stats), stats["not_kept"]) == ({}, {})
+        assert (stats["solids_in"], stats["solids_out"], stats["instances_out"]) == (3, 3, 3)
+        assert (tmp_path / "out.stp").read_text().count("MANIFOLD_SOLID_BREP(") == 2
     else:
         assert (left_out(stats), stats["not_kept"]) == ({}, {"MAPPED_ITEM": 2, "POLYLINE": 1})

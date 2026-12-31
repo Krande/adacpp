@@ -171,7 +171,7 @@ private:
                      adacpp::ifc_read::dropped_text(one, 1).c_str());
     }
 
-    static constexpr uint64_t kMagic = 0x3358444943464949ull; // "IIFCIDX3"
+    static constexpr uint64_t kMagic = 0x3458444943464949ull; // "IIFCIDX4"
     void open_lane(const std::string &lane_dir, int lane) {
         if (!lane_)
             lane_ = std::make_unique<adacpp::glb::GlbSpillWriter>(lane_dir, lane);

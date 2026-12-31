@@ -496,7 +496,7 @@ private:
                 refuse(id, "a place without its three coordinates");
         used_placements_.insert(from);
         used_placements_.insert(to);
-        o.placement = r_.edge_placement(inner, {outer, from, to, id});
+        o.placement = r_.link_matrix({from, to, inner, outer});
     }
 
     // How often each product is placed: once if it is a root, else as often as all it is in together. Nothing is walked

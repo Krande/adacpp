@@ -1,6 +1,8 @@
 // End-to-end test for the native STEP planar-B-rep resolver:
 //   STEP text -> Part-21 parse -> NGEOM neutral records -> libtess2 mesh.
 // Built by tests/ngeom/run.sh (links ngeom_tessellate.cpp + ngeom_boolean.cpp stub + libtess2).
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -622,10 +624,60 @@ static void test_ngeom_roundtrip() {
     }
 }
 
+// Its relation the other way round, once more by an operator that mirrors and doubles, and by a map in a map.
+static std::string placed_in_several_ways() {
+    std::string text = kAssemblySolid;
+    const std::string end = "ENDSEC;\nEND-ISO-10303-21;\n", relation = "'',#201,#220)";
+    text.erase(text.rfind(end));
+    text.replace(text.find(relation), relation.size(), "'',#220,#201)");
+    const std::string named = "(#215,$)";
+    text.replace(text.find(named), named.size(), "(#215,#242)");
+    const std::string empty = "'root',()";
+    text.replace(text.find(empty), empty.size(), "'root',(#213,#264,#265)");
+    const std::string child = "'child',()";
+    text.replace(text.find(child), child.size(), "'child',(#211)");
+    return text +
+           "#235=PRODUCT_DEFINITION('design','',#231,$);\n"
+           "#236=PRODUCT_DEFINITION_SHAPE('','',#235);\n"
+           "#237=SHAPE_DEFINITION_REPRESENTATION(#236,#220);\n"
+           "#241=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#235,#232,$);\n"
+           "#242=PRODUCT_DEFINITION_SHAPE('','',#241);\n"
+           "#243=DIRECTION('',(-1.,0.,0.));\n"
+           "#244=DIRECTION('',(0.,1.,0.));\n"
+           "#245=DIRECTION('',(0.,0.,1.));\n"
+           "#246=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','','',#243,#244,#212,2.,#245);\n"
+           "#247=(REPRESENTATION_RELATIONSHIP('','',#201,#220)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#246)"
+           "SHAPE_REPRESENTATION_RELATIONSHIP());\n"
+           "#248=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#247,#242);\n"
+           "#260=REPRESENTATION_MAP(#211,#201);\n"
+           "#261=MAPPED_ITEM('',#260,#213);\n"
+           "#262=SHAPE_REPRESENTATION('',(#261),$);\n"
+           "#263=REPRESENTATION_MAP(#211,#262);\n"
+           "#264=MAPPED_ITEM('',#263,#213);\n"
+           "#265=MAPPED_ITEM('',#263,#246);\n" +
+           end;
+}
+
+static void test_places() {
+    std::vector<Instance> store;
+    const ng::NgeomDoc doc = read_step_brep(placed_in_several_ways(), store);
+    CHECK(doc.roots.size() == 1, "one solid");
+    if (doc.roots.size() != 1)
+        return;
+    std::vector<std::array<float, 3>> found; // x of the origin and of the x axis, determinant
+    for (const auto &m : doc.roots[0].transforms)
+        found.push_back({m[12], m[0], m[0] * m[5] * m[10]});
+    std::sort(found.begin(), found.end());
+    const std::vector<std::array<float, 3>> want{{-10, -2, -8}, {10, -2, -8}, {10, 1, 1}, {20, 1, 1}};
+    CHECK(found == want, "turned relation, mirror, map in a map");
+}
+
 // The streaming reader (offset index + per-solid lazy resolve) must produce roots identical to the
 // full-parse path — same geometry + colour + transforms + paths — on every fixture.
 static void test_streaming_parity() {
-    const char *fixtures[] = {kTriSolid, kCurvedSolid, kDiskSolid, kBSplineSurf, kColouredSolid, kAssemblySolid};
+    const std::string placed = placed_in_several_ways();
+    const char *fixtures[] = {kTriSolid,      kCurvedSolid,   kDiskSolid,    kBSplineSurf,
+                              kColouredSolid, kAssemblySolid, placed.c_str()};
     for (const char *step : fixtures) {
         std::vector<Instance> store;
         ng::NgeomDoc full = read_step_brep(step, store);
@@ -641,6 +693,12 @@ static void test_streaming_parity() {
                   "stream colour matches full");
             CHECK(a.transforms.size() == b.transforms.size() && a.instance_paths.size() == b.instance_paths.size(),
                   "stream transforms/paths match full");
+            const auto sorted = [](auto list) { // the full parse has the occurrences in no order
+                std::sort(list.begin(), list.end());
+                return list;
+            };
+            CHECK(sorted(a.transforms) == sorted(b.transforms), "and are the same places");
+            CHECK(sorted(a.instance_paths) == sorted(b.instance_paths), "and the same paths");
         }
     }
 }
@@ -755,6 +813,7 @@ int main() {
     test_length_units();
     test_assembly_transform();
     test_exact_placement();
+    test_places();
     test_shells();
     test_ngeom_roundtrip();
     if (g_fail == 0)
