@@ -133,7 +133,8 @@ public:
         if (h < 0 || h >= huge_count())
             return -1;
         ngeom::TessMesh tm;
-        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm))
+        std::string left_out; // never: a range that lost something is drawn without it, and process_huge has said so
+        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm, left_out))
             return -1;
         open_lane(lane_dir, lane);
         // One face is enough to carry the colour, names and the composed object placement: the

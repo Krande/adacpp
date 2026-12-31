@@ -25,6 +25,7 @@
 #include <array>
 #include <cctype>
 #include <deque>
+#include <forward_list>
 #include <functional>
 #include <map>
 #include <memory>
@@ -44,6 +45,7 @@
 #include "ngeom_bspline.h"  // BSplineCurve / BSplineSurface / expand_knots
 #include "ngeom_sweep.h"    // make_swept_disk (shared with the IFC reader)
 #include "ngeom_topology.h" // pulls ngeom_curves.h / ngeom_surfaces.h / ngeom_math.h
+#include "record_path.h"
 #include "step_binio.h"
 #include "spf_text.h"
 #include "step_part21.h"
@@ -613,6 +615,7 @@ private:
         if (!type_overflow_ && std::none_of(type_names.begin(), type_names.end(), has_operands))
             return;
         std::unordered_set<long> operands;
+        std::vector<std::pair<long, std::array<long, 2>>> trees; // a record and its operands
         std::string sc;
         for (long id : lists.roots) {
             if (has_types() && !has_operands(type_name(id)))
@@ -622,19 +625,56 @@ private:
             if (!parse_statement(bytes, ins) || !has_operands(ins.type))
                 continue;
             if (ins.type == "CSG_SOLID") {
-                if (ins.args.size() > 1 && ins.args[1].is_ref())
+                if (ins.args.size() > 1 && ins.args[1].is_ref()) {
                     operands.insert(ins.args[1].i);
+                    trees.push_back({id, {ins.args[1].i, 0}});
+                }
                 continue;
             }
-            if (ins.args.size() > 2 && ins.args[2].is_ref()) // ('',op,first,second)
-                operands.insert(ins.args[2].i);
-            if (ins.args.size() > 3 && ins.args[3].is_ref())
-                operands.insert(ins.args[3].i);
+            std::array<long, 2> of{};
+            for (size_t k = 0; k < 2; ++k) // ('',op,first,second)
+                if (ins.args.size() > 2 + k && ins.args[2 + k].is_ref())
+                    operands.insert(of[k] = ins.args[2 + k].i);
+            trees.push_back({id, of});
         }
+        keep_circles(trees, operands);
         if (!operands.empty())
             lists.roots.erase(
                 std::remove_if(lists.roots.begin(), lists.roots.end(), [&](long id) { return operands.count(id) > 0; }),
                 lists.roots.end());
+    }
+
+    // Trees that no root leads to go round in a circle, and each of their records is an operand. One of each stays a
+    // root, so that it is counted. `trees` is in the order of the ids.
+    static void keep_circles(const std::vector<std::pair<long, std::array<long, 2>>> &trees,
+                             std::unordered_set<long> &operands) {
+        std::vector<char> reached(trees.size(), 0);
+        std::vector<size_t> open;
+        const auto reach = [&](long id) {
+            const auto at = std::lower_bound(trees.begin(), trees.end(), id,
+                                             [](const auto &tree, long wanted) { return tree.first < wanted; });
+            const size_t i = static_cast<size_t>(at - trees.begin());
+            if (at != trees.end() && at->first == id && !reached[i]) {
+                reached[i] = 1;
+                open.push_back(i);
+            }
+        };
+        const auto follow = [&](long root) {
+            for (reach(root); !open.empty();) {
+                const std::array<long, 2> of = trees[open.back()].second;
+                open.pop_back();
+                reach(of[0]);
+                reach(of[1]);
+            }
+        };
+        for (const auto &tree : trees)
+            if (!operands.count(tree.first))
+                follow(tree.first);
+        for (size_t i = 0; i < trees.size(); ++i)
+            if (!reached[i]) {
+                operands.erase(trees[i].first);
+                follow(trees[i].first);
+            }
     }
 
     // pread-based variant of scan() (NO mmap): reads the file in chunks into a sliding window and
@@ -1102,7 +1142,9 @@ public:
             return root;
         root.id = solid_name(in, sid);
         unread_.clear();
-        item_depth_ = 0;
+        path_ = {};
+        circle_ = 0;
+        circular_solid_.clear();
         // Collect the shell ids FIRST, then build — `shell_into` may clear parse_cache_ (the
         // bounded giant-shell path), which frees `in` itself. Iterating `in->args` *while* calling
         // shell_into would dereference a freed `in` on the 2nd+ shell (BREP_WITH_VOIDS voids /
@@ -1132,8 +1174,8 @@ public:
             root.sweep = build_swept_disk(in); // ('', #directrix, radius, inner, start, end)
             in = nullptr;
         } else if (in->type == "BOOLEAN_RESULT") {
-            root.boolean = build_boolean(in); // ('', operator, #first, #second)
             in = nullptr;
+            root.boolean = build_solid_item(sid).boolean;
         } else {
             std::vector<long> shell_ids;
             const bool solid = in->type == "MANIFOLD_SOLID_BREP" || in->type == "BREP_WITH_VOIDS";
@@ -1166,6 +1208,8 @@ public:
                 root.shells.push_back({kind, first, root.faces.size() - first, open ? Called::Open : Called::Closed});
             }
         } // end B-rep branch
+        if (circle_)
+            drop_circular(root, sid);
         root.unread = std::move(unread_);
         unread_.clear();
         auto cit = colour_map_.find(sid); // STYLED_ITEM colour usually targets the solid root
@@ -1200,6 +1244,12 @@ public:
         return root;
     }
 
+    // The solid that the last resolve_root left out as a record of it leads back to itself, by number, type and name,
+    // with that record; else empty. In a face window: as far as its faces tell.
+    const std::string &circular_solid() const {
+        return circular_solid_;
+    }
+
     // Cheap per-solid cost proxy for LPT scheduling: count the faces in the solid's shell(s) WITHOUT
     // building geometry. Weak (Spearman ~0.47 vs tessellation time — the real cost is B-spline
     // boundary uv()-inversion, not face count) but ~free; kept as defensive ordering for the case
@@ -1210,12 +1260,14 @@ public:
         if (!in || in->args.size() < 2)
             return 0;
         size_t n = 0;
+        RecordPath path;
         std::function<void(long)> count_shell = [&](long shell_id) {
             const Instance *sh = inst(shell_id);
             if (!sh)
                 return;
             if (is_oriented_shell(sh->type)) {
-                if (sh->args.size() > 2 && sh->args[2].is_ref())
+                const RecordPath::Step on(path, shell_id);
+                if (on && sh->args.size() > 2 && sh->args[2].is_ref())
                     count_shell(sh->args[2].i);
             } else if (sh->args.size() > 1 && sh->args[1].kind == Kind::List) {
                 n += sh->args[1].items.size();
@@ -1276,6 +1328,7 @@ public:
             return 0;
         constexpr size_t kSample = 8;
         size_t sampled = 0, weight = 0;
+        RecordPath path;
         std::function<void(long)> sample_shell = [&](long shell_id) {
             if (sampled >= kSample)
                 return;
@@ -1283,7 +1336,8 @@ public:
             if (!sh)
                 return;
             if (is_oriented_shell(sh->type)) {
-                if (sh->args.size() > 2 && sh->args[2].is_ref())
+                const RecordPath::Step on(path, shell_id);
+                if (on && sh->args.size() > 2 && sh->args[2].is_ref())
                     sample_shell(sh->args[2].i);
                 return;
             }
@@ -1555,8 +1609,10 @@ private:
     }
     const std::unordered_set<long> *watched_ = nullptr; // see watch()
     std::unordered_set<long> met_;
-    std::string unread_;        // why resolve_root made nothing of the record, see unread()
-    int item_depth_ = 0;        // of build_solid_item
+    std::string unread_; // why resolve_root made nothing of the record, see unread()
+    RecordPath path_;    // of the solid being resolved: the records that can lead to one of their own kind
+    long circle_ = 0;    // the first record of it that was found to lead back to itself
+    std::string circular_solid_;
     std::string pread_scratch_; // reusable per-statement pread buffer (file mode)
 
     // A Part-21 boolean enum is .T. / .F.; anything but explicit F is true (matches the readers).
@@ -1735,6 +1791,31 @@ private:
         return nullptr;
     }
 
+    // Note that the record leads back to itself: the solid is left out, whatever else is read of it.
+    void circular(long id) {
+        circle_ = circle_ ? circle_ : id;
+    }
+    void drop_circular(ng::NgeomRoot &root, long sid) {
+        const auto type_of = [&](long id) {
+            const Instance *in = inst(id);
+            return !in || in->complex ? std::string("COMPLEX_RECORD") : std::string(in->type);
+        };
+        unread_ = "circular-reference:" + type_of(circle_);
+        circular_solid_ = "#" + std::to_string(sid) + " " + type_of(sid) + " '" + root.id + "' (" + unread_ + " (#" +
+                          std::to_string(circle_) + "))";
+        root.extrusion = nullptr;
+        root.revolve = nullptr;
+        root.sweep = nullptr;
+        root.sphere = nullptr;
+        root.boolean = nullptr;
+        root.faces.clear();
+        root.shells.clear();
+        // The next solid that has a part of the circle must meet it too.
+        surf_cache_.clear();
+        curve_cache_.clear();
+        face_cache_.clear();
+    }
+
     struct Area {
         ng::Frame frame;                               // of its plane
         std::vector<std::shared_ptr<ng::LoopN>> loops; // in the coordinates of the representation
@@ -1817,6 +1898,11 @@ private:
         if (segments) {
             if (segments->size() <= at || (*segments)[at].kind != Kind::List)
                 return false;
+            const RecordPath::Step on(path_, in->id);
+            if (!on) {
+                circular(in->id);
+                return false;
+            }
             for (const Value &v : (*segments)[at].items) {
                 const Instance *s = v.is_ref() ? inst(v.i) : nullptr; // (transition, same_sense, #curve)
                 const std::vector<Value> *args = !s           ? nullptr
@@ -2161,22 +2247,75 @@ private:
         return sp;
     }
 
-    // A BOOLEAN_RESULT operand (#id) -> ng::SolidItemN (extrusion / revolve / sphere / nested boolean / brep).
-    ng::SolidItemN build_solid_item(long id) {
-        const Instance *in = inst(id);
-        if (!in || item_depth_ >= 200) { // no file nests them so deep but one that goes round in a circle
-            unread("solid:operand-missing");
-            return {};
-        }
-        ++item_depth_;
-        ng::SolidItemN it = solid_item_of(in);
-        --item_depth_;
-        return it;
+    static bool is_solid(const ng::SolidItemN &it) {
+        return it.extrusion || it.revolve || it.sweep || it.sphere || it.boolean || !it.faces.empty();
     }
+    // A BOOLEAN_RESULT, a CSG_SOLID or an operand (#id) -> ng::SolidItemN (extrusion / revolve / sphere / nested
+    // boolean / brep). Empty if an operand is.
+    // A chain of cuts is read with a list of what is open instead of a call for each: a plate with a thousand openings
+    // is a thousand levels deep, which is more than the stack of some threads holds.
+    ng::SolidItemN build_solid_item(long id) {
+        struct Open {
+            Open(RecordPath &path, long id) : on(path, id) {}
+            RecordPath::Step on;
+            std::shared_ptr<ng::BooleanN> boolean; // null for a CSG_SOLID, which is what it names
+            long second = 0;
+            bool has_first = false;
+        };
+        std::forward_list<Open> open;
+        for (;;) {
+            ng::SolidItemN item;
+            const Instance *in = inst(id);
+            if (!in) {
+                unread("solid:operand-missing");
+            } else {
+                open.emplace_front(path_, id);
+                Open &now = open.front();
+                if (!now.on) {
+                    circular(id);
+                } else if (in->type == "CSG_SOLID") { // ('', #tree)
+                    id = in->args.size() > 1 && in->args[1].is_ref() ? in->args[1].i : 0;
+                    continue;
+                } else if (in->type == "BOOLEAN_RESULT") { // ('', operator, #first, #second)
+                    if (in->args.size() >= 4) {
+                        const std::string_view op =
+                            (in->args[1].kind == Kind::Enum) ? in->args[1].s : std::string_view("DIFFERENCE");
+                        now.boolean = std::make_shared<ng::BooleanN>();
+                        now.boolean->op = (op == "UNION") ? 1 : (op == "INTERSECTION") ? 2 : 0;
+                        now.second = in->args[3].is_ref() ? in->args[3].i : 0;
+                        id = in->args[2].is_ref() ? in->args[2].i : 0;
+                        continue;
+                    }
+                } else {
+                    item = solid_item_of(in);
+                }
+                open.pop_front();
+            }
+            // `item` is what the last of the open ones asked for
+            bool next = false;
+            while (!open.empty() && !next) {
+                Open &now = open.front();
+                if (now.boolean && !now.has_first) {
+                    now.boolean->a = std::exchange(item, {});
+                    now.has_first = true;
+                    id = now.second;
+                    next = true;
+                    continue;
+                }
+                if (now.boolean) {
+                    now.boolean->b = std::exchange(item, {});
+                    if (is_solid(now.boolean->a) && is_solid(now.boolean->b))
+                        item.boolean = std::move(now.boolean);
+                }
+                open.pop_front();
+            }
+            if (!next)
+                return item;
+        }
+    }
+    // One that is no boolean and no CSG_SOLID.
     ng::SolidItemN solid_item_of(const Instance *in) {
         ng::SolidItemN it;
-        if (in->type == "CSG_SOLID") // ('', #tree)
-            return build_solid_item(in->args.size() > 1 && in->args[1].is_ref() ? in->args[1].i : 0);
         if (in->type == "EXTRUDED_AREA_SOLID")
             it.extrusion = build_extrusion(in);
         else if (in->type == "EXTRUDED_FACE_SOLID")
@@ -2189,8 +2328,6 @@ private:
             it.revolve = build_revolve(in);
         else if (in->type == "SWEPT_DISK_SOLID")
             it.sweep = build_swept_disk(in);
-        else if (in->type == "BOOLEAN_RESULT")
-            it.boolean = build_boolean(in);
         else if (in->type == "MANIFOLD_SOLID_BREP" || in->type == "BREP_WITH_VOIDS") {
             std::vector<long> shells; // first, as shell_into may free `in`
             if (in->args.size() > 1 && in->args[1].is_ref())
@@ -2212,25 +2349,6 @@ private:
         }
         return it;
     }
-    // BOOLEAN_RESULT('', operator, #first, #second) -> ng::BooleanN (null if an operand is unresolvable).
-    std::shared_ptr<ng::BooleanN> build_boolean(const Instance *in) {
-        if (!in || in->args.size() < 4)
-            return nullptr;
-        auto bn = std::make_shared<ng::BooleanN>();
-        std::string_view op = (in->args[1].kind == Kind::Enum) ? in->args[1].s : std::string_view("DIFFERENCE");
-        bn->op = (op == "UNION") ? 1 : (op == "INTERSECTION") ? 2 : 0;
-        const long first = in->args[2].is_ref() ? in->args[2].i : 0, second = in->args[3].is_ref() ? in->args[3].i : 0;
-        in = nullptr; // and `op` with it: shell_into may clear parse_cache_ while it reads an operand
-        bn->a = build_solid_item(first);
-        bn->b = build_solid_item(second);
-        auto ok = [](const ng::SolidItemN &it) {
-            return it.extrusion || it.revolve || it.sweep || it.sphere || it.boolean || !it.faces.empty();
-        };
-        if (!ok(bn->a) || !ok(bn->b))
-            return nullptr;
-        return bn;
-    }
-
     // --- B-spline helpers ----------------------------------------------------------------
     static std::vector<double> reals(const Value &v) {
         std::vector<double> r;
@@ -2544,7 +2662,11 @@ private:
                 // Curve-on-surface wrapper: ('',#curve_3d,(#pcurve,...),master). Unwrap to the 3D
                 // curve (arg1). Exporters like OCC wrap CIRCLE/LINE in these; without unwrapping the
                 // edge geometry is null and a closed (full-circle) edge collapses to a point.
-                cv = curve(in->args[1].i);
+                const RecordPath::Step on(path_, id);
+                if (on)
+                    cv = curve(in->args[1].i);
+                else
+                    circular(id);
                 if (unusable_.count(in->args[1].i))
                     unusable_.insert(id);
             } else if (in->args.size() >= 2 && in->args[1].is_ref()) {
@@ -2724,7 +2846,10 @@ private:
         if (!in)
             return;
         if (is_oriented_shell(in->type)) {
-            if (in->args.size() > 2 && in->args[2].is_ref())
+            const RecordPath::Step on(path_, id);
+            if (!on)
+                circular(id);
+            else if (in->args.size() > 2 && in->args[2].is_ref())
                 shell_into(in->args[2].i, out, turned != (in->args.size() > 3 && !enum_true(in->args[3])));
             return;
         }

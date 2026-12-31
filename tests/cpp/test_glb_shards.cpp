@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -99,6 +100,105 @@ template <class Shard, class Single> int run(const std::string &model, const fs:
     return failures;
 }
 
+std::string text_of(const fs::path &path) {
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+// The model with a circle under the surface of some faces of its big root, by their place in the shell. The k-th of
+// `faces` gets the curve #9000010 + 10 * k, which names itself.
+std::string with_circles(std::string text, const std::vector<long> &faces) {
+    const size_t shell = text.find("=CLOSED_SHELL('',(") + 18;
+    std::vector<std::string> ids; // "#12"
+    for (size_t at = shell, end; text[at - 1] != ')'; at = end + 1) {
+        end = text.find_first_of(",)", at);
+        ids.push_back(text.substr(at, end - at));
+    }
+    std::string more = "#9000001=DIRECTION('',(0.,0.,1.));\n#9000002=VECTOR('',#9000001,1.);\n";
+    for (size_t k = 0; k < faces.size(); ++k) {
+        const std::string curve = "#" + std::to_string(9000010 + 10 * k),
+                          surface = "#" + std::to_string(9000011 + 10 * k);
+        more += curve + "=SURFACE_CURVE(''," + curve + ",(),.CURVE_3D.);\n" + surface +
+                "=SURFACE_OF_LINEAR_EXTRUSION(''," + curve + ",#9000002);\n";
+        const size_t face = text.find("\n" + ids[(size_t) faces[k]] + "=FACE_SURFACE("),
+                     at = text.find("),#", face) + 2;
+        text.replace(at, text.find(',', at) - at, surface);
+    }
+    return text.insert(text.rfind("ENDSEC;"), more);
+}
+
+// A big STEP root that refers to itself in the ranges of some shards only. Every shard has a directory of its own, and
+// the one that joins the parts gets the files of the ranges and no other, as in the browser, where a worker sees the
+// files that it opens by name.
+void run_circles(const std::string &model, const fs::path &dir, int n, const std::vector<long> &faces) {
+    std::printf(" the big root refers to itself in %zu face(s)\n", faces.size());
+    const std::string bad = (dir / "circle.stp").string(), idx = (dir / "circle.idx").string();
+    {
+        std::ofstream out(bad, std::ios::binary);
+        out << with_circles(text_of(model), faces);
+    }
+    const fs::path lanes = dir / "circle_lanes", spill = dir / "circle_spill", joined = dir / "circle_joined";
+    for (const fs::path &d : {lanes, spill, joined})
+        fs::create_directories(d);
+    const fs::path said = dir / "stderr.txt";
+    const long want =
+        adacpp::step_to_glb_single(bad, (dir / "circle_single.glb").string(), spill.string(), 2.0, 20.0, false);
+    check("the small solids are left", want == 72, want, 72);
+    adacpp::StepGlbShard::prepare(bad, idx, n);
+    std::vector<std::unique_ptr<adacpp::StepGlbShard>> sh;
+    for (int k = 0; k < n; ++k)
+        sh.push_back(std::make_unique<adacpp::StepGlbShard>(bad, idx, 2.0, 20.0));
+    check("it takes the face split", sh[0]->huge_count() == 1, sh[0]->huge_count());
+    const long nf = sh[0]->huge_faces(0), chunk = (nf + 4L * n - 1) / (4L * n);
+    long parts = 0, files = 0;
+    for (int k = 0; k < n; ++k)
+        fs::create_directories(dir / ("circle_parts" + std::to_string(k)));
+    for (long f0 = 0; f0 < nf; f0 += chunk, ++parts) {
+        const long k = parts % n;
+        const fs::path own = dir / ("circle_parts" + std::to_string(k));
+        check("process_huge", sh[(size_t) k]->process_huge(0, f0, std::min(nf, f0 + chunk), own.string()) >= 0);
+        const std::string name = "huge0_" + std::to_string(f0) + ".part";
+        fs::copy_file(own / name, joined / name);
+    }
+    for (int k = 0; k < n; ++k)
+        files += std::distance(fs::directory_iterator(dir / ("circle_parts" + std::to_string(k))), {});
+    check("a file for each range and no other", files == parts, files, parts);
+
+    std::fflush(stderr);
+    if (!std::freopen(said.string().c_str(), "w", stderr))
+        check("stderr to a file", false);
+    long got = sh[(size_t) n - 1]->assemble_huge(0, chunk, joined.string(), lanes.string(), n - 1);
+    std::fflush(stderr);
+    const std::string named = text_of(said);
+    std::printf("  %s", named.c_str());
+    check("nothing of it is baked", got == 0, got);
+    const size_t first = named.find("[STEP-DROPPED]");
+    check("it is named once",
+          first != std::string::npos && named.find("[STEP-DROPPED]", first + 1) == std::string::npos);
+    check("with the circle of its first range",
+          named.find("(circular-reference:SURFACE_CURVE (#9000010))") != std::string::npos);
+    check("the parts are removed", fs::is_empty(joined));
+
+    long begin = 0, k = 0;
+    for (const long end : sh[0]->plan_batches(32L * n)) {
+        got += sh[(size_t) (k % n)]->process(begin, end, lanes.string(), (int) (k % n));
+        begin = end;
+        ++k;
+    }
+    for (auto &s : sh)
+        s->persist();
+    sh.clear();
+    const fs::path out = dir / "circle.glb";
+    check("merge", adacpp::merge_step_glb_lanes(lanes.string(), n, out.string(), false) > 0);
+    check("the rest is as with a single worker", got == want, got, want);
+    const long size = (long) fs::file_size(out), single = (long) fs::file_size(dir / "circle_single.glb");
+    check("and the GLB as large", size == single, size, single);
+    for (const fs::path &d : {lanes, spill, joined})
+        fs::remove_all(d);
+    for (int i = 0; i < n; ++i)
+        fs::remove_all(dir / ("circle_parts" + std::to_string(i)));
+}
+
 struct StepShard : adacpp::StepGlbShard {
     using adacpp::StepGlbShard::StepGlbShard;
     static long merge_lanes(const std::string &dir, int n, const std::string &out) {
@@ -127,13 +227,19 @@ int main(int argc, char **argv) {
     const bool ifc =
         model.size() > 4 && (model.substr(model.size() - 4) == ".ifc" || model.substr(model.size() - 4) == ".IFC");
     std::printf("GLB shards (native): %s N=%d\n", model.c_str(), n);
-    const int f = ifc ? run<IfcShard>(model, dir, n,
-                                      [&](const std::string &out, const std::string &spill) {
-                                          return adacpp::stream_ifc_to_glb(model, out, 2.0, 20.0, false, spill, 0.0, 1);
-                                      })
-                      : run<StepShard>(model, dir, n, [&](const std::string &out, const std::string &spill) {
-                            return adacpp::step_to_glb_single(model, out, spill, 2.0, 20.0, false);
-                        });
+    int f = ifc ? run<IfcShard>(model, dir, n,
+                                [&](const std::string &out, const std::string &spill) {
+                                    return adacpp::stream_ifc_to_glb(model, out, 2.0, 20.0, false, spill, 0.0, 1);
+                                })
+                : run<StepShard>(model, dir, n, [&](const std::string &out, const std::string &spill) {
+                      return adacpp::step_to_glb_single(model, out, spill, 2.0, 20.0, false);
+                  });
+    if (!ifc) {
+        run_circles(model, dir, n, {1000});
+        run_circles(model, dir, n, {700, 2500}); // in two ranges, of two shards
+        f = failures;
+    }
+    std::fclose(stderr); // it may be a file in `dir`
     fs::remove_all(dir);
     return f ? 1 : 0;
 }

@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "../cadit/step/circular_solids.h"
 #include "../cadit/step/step_reader.h"
 #include "../geom/neutral/ada_ext_schema.h"
 #include "../geom/neutral/ngeom_glb.h"
@@ -88,8 +89,12 @@ inline long step_to_glb_single(const std::string &in_path, const std::string &ou
 
     adacpp::glb::GlbSpillWriter lane(spill_dir, 0);
     long ntri = 0;
-    for (long sid : idx.lists.roots)
+    adacpp::step::CircularSolids circular;
+    for (long sid : idx.lists.roots) {
         ntri += step_bake_root_single(r, sid, tp, lane);
+        circular.add(sid, r);
+    }
+    circular.report("the GLB", idx.lists.roots.size());
     lane.flush();
 
     const std::string ada_ext = adacpp::ada_ext::AdaDesignAndAnalysisExtension{}.to_json();
