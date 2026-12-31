@@ -281,6 +281,7 @@ private:
 // take in a list of box dimensions and origins and write to step file using the AdaCPPStepWriter class
 void write_boxes_to_step(const std::string &filename, const std::vector<std::vector<float>> &box_origins,
                          const std::vector<std::vector<float>> &box_dims) {
+    check_box_arguments(box_origins, box_dims);
     AdaCPPStepWriter writer(filename);
     for (int i = 0; i < box_origins.size(); i++) {
         TopoDS_Solid box = create_box(box_origins[i], box_dims[i]);
@@ -422,7 +423,7 @@ void write_named_solids_to_step(const std::string &filename, const std::vector<T
 // take in a single box dimension and origin and write to step file using the STEPControl_Writer class
 void write_box_to_step(const std::string &filename, const std::vector<float> &box_origin,
                        const std::vector<float> &box_dims) {
-
+    check_box_arguments(box_origin, box_dims);
     const TopoDS_Solid aBox = create_box(box_origin, box_dims);
     const InterfaceStaticCValGuard cascade_guard("xstep.cascade.unit", "MM"); // the box is in millimetres
     STEPControl_Writer writer;

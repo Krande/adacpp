@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <stdexcept>
+#include <string>
 #include <vector>
 #include <random>
 #include <gp_XYZ.hxx>
@@ -11,6 +14,34 @@
 #include <XCAFDoc_ColorTool.hxx>
 #include <optional>
 #include "../geom/Color.h"
+
+namespace {
+void check_three(const std::vector<float> &values, const std::string &name) {
+    if (values.size() != 3)
+        throw std::invalid_argument(name + " has " + std::to_string(values.size()) + " numbers, needs 3");
+}
+} // namespace
+
+void check_box_arguments(const std::vector<float> &box_origin, const std::vector<float> &box_dims) {
+    check_three(box_origin, "box_origin");
+    check_three(box_dims, "box_dims");
+}
+
+void check_box_arguments(const std::vector<std::vector<float>> &box_origins,
+                         const std::vector<std::vector<float>> &box_dims) {
+    const std::size_t origins = box_origins.size(), dims = box_dims.size();
+    if (origins != dims) {
+        const bool no_size = dims < origins;
+        const std::string have = std::to_string(std::min(origins, dims));
+        throw std::invalid_argument((no_size ? "box_dims has " : "box_origins has ") + have + " entries, needs " +
+                                    std::to_string(std::max(origins, dims)) + ": box " + have + " has no " +
+                                    (no_size ? "size" : "origin"));
+    }
+    for (std::size_t i = 0; i < origins; ++i) {
+        check_three(box_origins[i], "box_origins[" + std::to_string(i) + "]");
+        check_three(box_dims[i], "box_dims[" + std::to_string(i) + "]");
+    }
+}
 
 TopoDS_Solid create_box(const std::vector<float> &box_origin, const std::vector<float> &box_dims) {
     const gp_Pnt aBoxOrigin(box_origin[0], box_origin[1], box_origin[2]);

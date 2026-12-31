@@ -139,6 +139,7 @@ int write_to_gltf(const std::string &filename, const Mesh &mesh) {
 // take in a list of box dimensions and origins and write to step file using the AdaCPPStepWriter class
 int write_boxes_to_gltf(const std::string &filename, const std::vector<std::vector<float>> &box_origins,
                         const std::vector<std::vector<float>> &box_dims) {
+    check_box_arguments(box_origins, box_dims);
     tinygltf::Model model;
     std::cout << "Exporting to " << filename << "\n";
 

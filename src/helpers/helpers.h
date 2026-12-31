@@ -10,6 +10,11 @@
 
 TopoDS_Solid create_box(const std::vector<float> &box_origin, const std::vector<float> &box_dims);
 
+// Throw std::invalid_argument, naming the argument and the box, unless every box has an origin and a size of 3 numbers.
+void check_box_arguments(const std::vector<float> &box_origin, const std::vector<float> &box_dims);
+void check_box_arguments(const std::vector<std::vector<float>> &box_origins,
+                         const std::vector<std::vector<float>> &box_dims);
+
 Color random_color();
 
 void set_name(const TDF_Label &label, const std::optional<std::string> &name);

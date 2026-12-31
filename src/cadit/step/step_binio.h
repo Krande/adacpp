@@ -4,6 +4,7 @@
 // re-scanning the source. Host byte order: the writer and reader are the same build (one browser's
 // workers, or one server's processes), so no endian or versioning ceremony beyond a magic tag.
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <fstream>
@@ -102,6 +103,22 @@ public:
         }
         s.resize(n);
         f_.read(s.data(), (std::streamsize) s.size());
+    }
+    // The same for a list of numbers, calling block(from, to) for each stretch as it is read: a check of the values
+    // costs next to nothing while they are in the processor's cache.
+    template <class T, class F> void vec(std::vector<T> &v, F &&block) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        const uint64_t n = u64();
+        v.clear();
+        if (!fits(n, sizeof(T)))
+            return;
+        v.reserve(n);
+        while (v.size() < n) {
+            const size_t from = v.size(), to = (size_t) std::min<uint64_t>(n, from + (size_t{1} << 17) / sizeof(T));
+            v.resize(to);
+            f_.read(reinterpret_cast<char *>(v.data() + from), (std::streamsize) ((to - from) * sizeof(T)));
+            block(from, to);
+        }
     }
     template <class T> void vec(std::vector<T> &v) {
         const uint64_t n = u64();

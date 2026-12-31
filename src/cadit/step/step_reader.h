@@ -31,6 +31,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -38,10 +39,7 @@
 
 #include "../../cad/posix_compat.h"
 
-#ifdef ADACPP_HAVE_ZLIB
-#include <zlib.h>
-#endif
-
+#include "gunzip.h"
 #include "ngeom_bspline.h"  // BSplineCurve / BSplineSurface / expand_knots
 #include "ngeom_sweep.h"    // make_swept_disk (shared with the IFC reader)
 #include "ngeom_topology.h" // pulls ngeom_curves.h / ngeom_surfaces.h / ngeom_math.h
@@ -270,7 +268,7 @@ public:
     // inflated into owned_ first (buf_ then views the inflated text).
     explicit StreamIndex(std::string_view b) {
         if (is_gzip(b.data(), b.size())) {
-            owned_ = gunzip(b.data(), b.size());
+            owned_ = gunzip(parts_of(b), "the input");
             buf_ = owned_;
         } else {
             buf_ = b;
@@ -295,17 +293,12 @@ public:
         si.fsize_ = (size_t) st.st_size;
         char magic[2] = {0, 0};
         if (::pread(si.fd_, magic, 2, 0) == 2 && is_gzip(magic, 2)) {
-            // gzip: read the whole compressed file, inflate, index in memory (no seekable fast path).
-            std::string comp;
-            comp.resize(si.fsize_);
-            ssize_t r = ::pread(si.fd_, comp.data(), si.fsize_, 0);
+            // gzip: inflate while reading, index in memory (no seekable fast path).
+            si.owned_ = gunzip_file(si.fd_, "the input file '" + path + "'");
             ::close(si.fd_);
             si.fd_ = -1;
-            if (r == (ssize_t) si.fsize_) {
-                si.owned_ = gunzip(comp.data(), comp.size());
-                si.buf_ = si.owned_;
-                si.scan(si.buf_, nullptr);
-            }
+            si.buf_ = si.owned_;
+            si.scan(si.buf_, nullptr);
             return si;
         }
         si.scan_pread();
@@ -333,7 +326,12 @@ public:
         }
         if (is_gzip((const char *) m, si.fsize_)) {
             // gzip isn't seekable -> inflate fully, drop the fd/mmap, index the inflated text in memory.
-            si.owned_ = gunzip((const char *) m, si.fsize_);
+            try {
+                si.owned_ = gunzip(parts_of({(const char *) m, si.fsize_}), "the input file '" + path + "'");
+            } catch (...) {
+                ::munmap(m, si.fsize_);
+                throw;
+            }
             ::munmap(m, si.fsize_);
             ::close(si.fd_);
             si.fd_ = -1;
@@ -435,18 +433,24 @@ public:
         return (bool) o;
     }
     // Open `path` for per-statement pread with the index save() wrote, not a scan. Not ok() when the
-    // file is missing or no longer the size the index was built for.
+    // file is missing or no longer the size the index was built for, or when what the index holds can't be right.
     static StreamIndex from_saved(const std::string &path, binio::In &in) {
         StreamIndex si;
         const size_t fsize = (size_t) in.u64();
-        in.vec(si.ids);
-        in.vec(si.offs);
+        const bool records_fit = si.read_records(in, fsize);
         for (std::vector<long> *v : {&si.lists.roots, &si.lists.styled, &si.lists.absr, &si.lists.srr, &si.lists.cdsr,
                                      &si.lists.sdr, &si.lists.nauo, &si.lists.units, &si.lists.complexes})
             in.vec(*v);
-        in.vec(si.types);
+        uint16_t top_type = 0;
+        in.vec(si.types, [&](size_t from, size_t to) {
+            uint16_t top = 0;
+            for (size_t i = from; i < to; ++i)
+                top = std::max(top, si.types[i]);
+            top_type = std::max(top_type, top);
+        });
         in.vec(si.type_names);
-        if (!in || si.offs.size() != si.ids.size() || (!si.types.empty() && si.types.size() != si.ids.size()))
+        if (!in || !records_fit ||
+            (!si.types.empty() && (si.types.size() != si.ids.size() || top_type >= si.type_names.size())))
             return StreamIndex();
         si.fd_ = ::open(path.c_str(), O_RDONLY);
         struct stat st;
@@ -460,6 +464,34 @@ public:
 
 private:
     StreamIndex() = default;
+
+    // Reads ids and offs as save() wrote them. False if they can't be right: every statement has to start inside the
+    // file, and the records to be in the order that finish_index() gives them, by number, and by offset where a number
+    // is there twice. A sign bit in `odd` says only that the exact test has to decide.
+    bool read_records(binio::In &in, size_t fsize) {
+        using S = std::make_signed_t<size_t>;
+        size_t odd = 0;
+        in.vec(ids, [&](size_t from, size_t to) {
+            size_t bits = from == 0 && to > 0 ? (size_t) ids[0] : 0;
+            for (size_t i = std::max<size_t>(from, 1); i < to; ++i)
+                bits |= (size_t) ids[i] | ((size_t) ids[i] - (size_t) ids[i - 1] - 1);
+            odd |= bits;
+        });
+        const size_t last = fsize - 1;
+        in.vec(offs, [&](size_t from, size_t to) {
+            size_t bits = 0;
+            for (size_t i = from; i < to; ++i)
+                bits |= offs[i] | (last - offs[i]);
+            odd |= bits;
+        });
+        if (offs.size() != ids.size() || ((S) odd >= 0 && (S) last >= 0))
+            return offs.size() == ids.size();
+        for (size_t i = 0; i < ids.size(); ++i)
+            if (offs[i] >= fsize ||
+                (i > 0 && (ids[i] < ids[i - 1] || (ids[i] == ids[i - 1] && offs[i] <= offs[i - 1]))))
+                return false;
+        return true;
+    }
 
     // pread the statement at `off` into `scratch`, growing the read until the terminating ';' is
     // contained (so the string/comment scan runs over one contiguous buffer — no cross-read state).
@@ -893,42 +925,6 @@ private:
     std::string owned_;    // owns inflated bytes when the input was gzip (buf_ then views this)
     int fd_ = -1;          // file mode (>=0)
     size_t fsize_ = 0;
-
-    // gzip magic (RFC 1952): 0x1f 0x8b. A .ifc/.stp may be gzip-compressed on disk.
-    static bool is_gzip(const char *d, size_t n) {
-        return n >= 2 && (unsigned char) d[0] == 0x1f && (unsigned char) d[1] == 0x8b;
-    }
-    // Inflate a whole gzip buffer to text. Empty on failure or when zlib isn't linked (the caller then
-    // sees 0 statements -> products_skipped, never a crash). gzip is not seekable, so it must be fully
-    // inflated up front and indexed in-memory (no mmap/pread fast path).
-    static std::string gunzip(const char *data, size_t n) {
-#ifdef ADACPP_HAVE_ZLIB
-        z_stream zs{};
-        if (inflateInit2(&zs, 15 + 16) != Z_OK) // 15 window bits + 16 => gzip header
-            return {};
-        zs.next_in = (Bytef *) data;
-        zs.avail_in = (uInt) n;
-        std::string out;
-        char tmp[1u << 16];
-        int ret;
-        do {
-            zs.next_out = (Bytef *) tmp;
-            zs.avail_out = sizeof(tmp);
-            ret = inflate(&zs, Z_NO_FLUSH);
-            if (ret != Z_OK && ret != Z_STREAM_END) {
-                inflateEnd(&zs);
-                return {};
-            }
-            out.append(tmp, sizeof(tmp) - zs.avail_out);
-        } while (ret != Z_STREAM_END);
-        inflateEnd(&zs);
-        return out;
-#else
-        (void) data;
-        (void) n;
-        return {};
-#endif
-    }
 };
 
 class Resolver {
