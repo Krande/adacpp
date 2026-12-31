@@ -94,25 +94,31 @@ inline std::string part_path(const std::string &dir, long h, long f0) {
 }
 
 // One face range of a huge root, tessellated unwelded, to its part file. Returns the triangles, or -1
-// when the file could not be written.
-inline long write_part(const std::string &path, const ngeom::TessMesh &tm) {
+// when the file could not be written. `left_out`: why the root must not be in the GLB, if this range tells; the other
+// ranges may be sound, so the worker that joins them has to know.
+inline long write_part(const std::string &path, const ngeom::TessMesh &tm, const std::string &left_out = "") {
     adacpp::step::binio::Out o(path);
     o.vec(tm.positions);
     o.vec(tm.indices);
     o.vec(tm.normals);
+    o.str(left_out);
     return o ? (long) (tm.indices.size() / 3) : -1;
 }
 
 // Join a huge root's parts -- ranges of `chunk` faces from 0 to `nfaces` -- in face order, then weld once
-// when `weld`. The part files are removed. False when a part is missing or truncated.
-inline bool join_parts(const std::string &dir, long h, long nfaces, long chunk, bool weld, ngeom::TessMesh &tm) {
+// when `weld`. The part files are removed. False when a part is missing or truncated. `left_out` gets the reason of the
+// first range that has one (write_part): the mesh isn't the whole root then.
+inline bool join_parts(const std::string &dir, long h, long nfaces, long chunk, bool weld, ngeom::TessMesh &tm,
+                       std::string &left_out) {
     if (chunk < 1)
         return false;
     tm = ngeom::TessMesh{};
+    left_out.clear();
     for (long f0 = 0; f0 < nfaces; f0 += chunk) {
         const std::string path = part_path(dir, h, f0);
         std::vector<float> pos, nrm;
         std::vector<uint32_t> idx;
+        std::string reason;
         {
             adacpp::step::binio::In in(path);
             if (!in)
@@ -120,10 +126,13 @@ inline bool join_parts(const std::string &dir, long h, long nfaces, long chunk, 
             in.vec(pos);
             in.vec(idx);
             in.vec(nrm);
+            in.str(reason);
             if (!in)
                 return false;
         }
         std::remove(path.c_str());
+        if (left_out.empty())
+            left_out = std::move(reason);
         const uint32_t base = (uint32_t) (tm.positions.size() / 3);
         tm.positions.insert(tm.positions.end(), pos.begin(), pos.end());
         tm.normals.insert(tm.normals.end(), nrm.begin(), nrm.end());
