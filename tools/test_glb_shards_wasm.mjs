@@ -5,7 +5,8 @@
 // between their file systems. The whole protocol runs -- prepare on one, every shard opens the index,
 // huge roots face-split across all of them, batches from planBatches, persist, merge on one -- and
 //   1. the merged GLB carries the single-worker GLB's meshes (triangles + vertices per mesh),
-//   2. a truncated or foreign index opens as rootCount() == -1 instead of trapping,
+//   2. a truncated or foreign index, or one whose numbers can't be right, opens as rootCount() == -1 instead of
+//      trapping,
 //   3. repeating the conversion on the same instances does not grow their memory (no leak per run;
 //      a wasm memory never shrinks, so growth after the first runs is retained allocations),
 //   4. the browser protocol itself -- Module.glbShards over N modules mounting ONE OPFS root (an
@@ -150,6 +151,46 @@ W[0].FS.writeFile("/bad.idx", junk);
 s1 = new (Shard(W[0]))("/in", "/bad.idx", DEFL, ANG);
 check("a garbage index opens as rootCount() == -1", s1.rootCount() === -1);
 s1.delete();
+
+// indexes of the right length whose numbers can't be right: a type without a name, a statement behind the end of the
+// file, records out of order. The layout is StreamIndex::save()'s, after the magic; a long and a size_t have 4 bytes.
+{
+    const dv = new DataView(good.buffer, good.byteOffset, good.byteLength);
+    const len = (at) => Number(dv.getBigUint64(at, true)); // of a list, which begins 8 bytes later
+    const fileSize = len(8), ids = 16, n = len(ids), offs = ids + 8 + 4 * n;
+    let types = offs + 8 + 4 * n;
+    for (let k = 0; k < 9; ++k) // the lists by type
+        types += 8 + 4 * len(types);
+    const names = types + 8 + 2 * n;
+    check("the index has the layout this test takes it for", fileSize === input.length && n > 2 && len(offs) === n &&
+                                                                 len(types) === n && len(names) > 1 &&
+                                                                 len(names) < 100);
+    const at = (list, size, i) => list + 8 + size * i;
+    const open = (damage) => {
+        const bytes = good.slice();
+        damage(new DataView(bytes.buffer));
+        W[0].FS.writeFile("/bad.idx", bytes);
+        const s = new (Shard(W[0]))("/in", "/bad.idx", DEFL, ANG);
+        const count = s.rootCount();
+        s.delete();
+        return count;
+    };
+    check("an unchanged copy of the index opens", open(() => {}) >= 0);
+    const last = n - 1;
+    for (const [what, damage] of [
+             ["a type beyond the names", (d) => d.setUint16(at(types, 2, 1), len(names), true)],
+             ["the largest type", (d) => d.setUint16(at(types, 2, last), 0xFFFF, true)],
+             ["an offset at the end of the file", (d) => d.setUint32(at(offs, 4, last), fileSize, true)],
+             ["an offset far beyond the file", (d) => d.setUint32(at(offs, 4, 0), 0xFFFFFFFF, true)],
+             ["a record number that falls", (d) => d.setInt32(at(ids, 4, last), 0, true)],
+             ["a record that is there twice at one place",
+              (d) => {
+                  d.setInt32(at(ids, 4, 1), d.getInt32(at(ids, 4, 0), true), true);
+                  d.setUint32(at(offs, 4, 1), d.getUint32(at(offs, 4, 0), true), true);
+              }],
+    ])
+        check(`an index with ${what} opens as rootCount() == -1`, open(damage) === -1);
+}
 for (const f of ["/good.idx", "/bad.idx"])
     W[0].FS.unlink(f);
 

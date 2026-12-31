@@ -100,7 +100,7 @@ std::vector<std::shared_ptr<Mesh>> meshes_by_color(const std::vector<std::shared
 }
 
 Mesh get_box_mesh(const std::vector<float> &box_origin, const std::vector<float> &box_dims) {
-
+    check_box_arguments(box_origin, box_dims);
     TopoDS_Solid box = create_box(box_origin, box_dims);
     Mesh mesh = tessellate_shape(0, box, true, 1.0, false);
     return mesh;

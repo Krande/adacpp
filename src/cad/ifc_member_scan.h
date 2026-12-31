@@ -273,11 +273,12 @@ inline std::string member_to_json(const MemberInfo &mi) {
 // Bounded on both ends: one member is held at a time and the stream is flushed by the ofstream's own
 // buffer, so a plant-scale IFC costs the index plus one record rather than a model in memory.
 inline long write_members_jsonl(const std::string &in_path, const std::string &out_path) {
+    // First: a file that can't be read leaves no output behind.
+    adacpp::step::StreamIndex idx = adacpp::step::StreamIndex::from_file(in_path);
     std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
     if (!out)
         return -1;
 
-    adacpp::step::StreamIndex idx = adacpp::step::StreamIndex::from_file(in_path);
     IfcResolver r(idx);
     const std::vector<long> roots = r.proxy_roots();
 

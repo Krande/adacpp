@@ -583,7 +583,7 @@ std::pair<nb::bytes, std::vector<StepRootMeta>> stream_step_to_ngeom_impl(const 
         return {nb::bytes("", 0), {}};
     std::stringstream ss;
     ss << f.rdbuf();
-    std::string src = ss.str();
+    const std::string src = adacpp::step::inflated(ss.str(), "the input file '" + path + "'");
 
     std::vector<adacpp::step::Instance> store;
     NgeomDoc doc = adacpp::step::read_step_brep(src, store);
@@ -1074,7 +1074,7 @@ Mesh stream_step_to_meshes_impl(const std::string &path, const std::string &pipe
         return Mesh(0, {}, {});
     std::stringstream ss;
     ss << f.rdbuf();
-    std::string buf = ss.str();
+    const std::string buf = adacpp::step::inflated(ss.str(), "the input file '" + path + "'");
     prof.phase("read_file");
 
     TessParams tp;
@@ -1253,7 +1253,13 @@ long stream_step_to_glb_st_impl(const std::string &in_path, const std::string &o
     char *dir = ::mkdtemp(tmpl.data());
     if (!dir)
         throw std::runtime_error("stream_step_to_glb_st failed: cannot create a temporary spill directory");
-    long n = adacpp::step_to_glb_single(in_path, out_path, dir, deflection, angular_deg, meshopt);
+    long n = -1;
+    try {
+        n = adacpp::step_to_glb_single(in_path, out_path, dir, deflection, angular_deg, meshopt);
+    } catch (...) {
+        ::rmdir(dir);
+        throw;
+    }
     ::rmdir(dir);
     if (n < 0)
         throw_convert_failure("stream_step_to_glb_st", in_path, out_path);
