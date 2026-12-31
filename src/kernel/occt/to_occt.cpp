@@ -1,9 +1,13 @@
 // A Solid as an OCCT solid. Faces that meet share their edge, found by where it runs: two uses are one edge when
 // they join the same two vertices and pass through the same middle.
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <map>
 #include <optional>
+#include <vector>
 
 #include <BRepAlgoAPI_Splitter.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
@@ -270,9 +274,110 @@ std::vector<Stretch> stretches(const OrientedEdgeN &e, double tolerance) {
     return {s};
 }
 
+// Vertices by where they were made. A few are looked through one by one; more are in cells eight tolerances wide: what
+// is within one tolerance of a point is in its own cell, or in the next one on a side the point is near to.
+class Places {
+public:
+    explicit Places(double tolerance) : tol_(tolerance) {
+        made_.reserve(FEW);
+    }
+
+    // Of the vertices within the tolerance the one with the smallest x, and the first made of those with the same x:
+    // which one a point joins doesn't depend on the cells. Null if there is none.
+    TopoDS_Vertex find(const gp_Pnt &p) const {
+        int best = NONE;
+        if (first_.empty()) {
+            for (int i = 0; i < static_cast<int>(made_.size()); ++i)
+                compare(i, p, best);
+        } else {
+            const Cell low = cell(p, -REACH * tol_), high = cell(p, REACH * tol_);
+            for (const double x : {low[0], high[0]}) {
+                for (const double y : {low[1], high[1]}) {
+                    for (const double z : {low[2], high[2]}) {
+                        look(bucket({x, y, z}), p, best);
+                        if (low[2] == high[2])
+                            break;
+                    }
+                    if (low[1] == high[1])
+                        break;
+                }
+                if (low[0] == high[0])
+                    break;
+            }
+        }
+        return best == NONE ? TopoDS_Vertex() : made_[best].vertex;
+    }
+
+    void add(const gp_Pnt &p, const TopoDS_Vertex &v) {
+        made_.push_back({p, v, NONE});
+        if (made_.size() <= std::max(first_.size(), FEW)) {
+            if (!first_.empty())
+                enter(static_cast<int>(made_.size()) - 1);
+            return;
+        }
+        first_.assign(4 * std::max(first_.size(), FEW), NONE);
+        for (size_t i = 0; i < made_.size(); ++i)
+            enter(static_cast<int>(i));
+    }
+
+private:
+    using Cell = std::array<double, 3>; // whole numbers, which may be too large for an integer
+    struct Made {
+        gp_Pnt at;
+        TopoDS_Vertex vertex;
+        int next; // in the same bucket
+    };
+    static constexpr int NONE = -1;
+    static constexpr size_t FEW = 16;
+    static constexpr double REACH = 1.01; // tolerances: a distance that is rounded down to the tolerance counts as well
+
+    double tol_;
+    std::vector<Made> made_;
+    std::vector<int> first_; // of each bucket, a power of 2, or none yet; several cells may share one
+
+    Cell cell(const gp_Pnt &p, double beside) const {
+        const auto at = [&](double c) { return std::floor((c + beside) / (8 * tol_)) + 0.0; }; // + 0.0: no -0.0
+        return {at(p.X()), at(p.Y()), at(p.Z())};
+    }
+
+    size_t bucket(const Cell &c) const {
+        std::uint64_t h = 0;
+        for (const double d : c) {
+            // Whole numbers differ in their high bits, a product hands them on upwards only, and the low bits choose.
+            h ^= std::bit_cast<std::uint64_t>(d);
+            h = (h ^ h >> 32) * 0x9E3779B97F4A7C15ULL;
+            h ^= h >> 32;
+        }
+        return h & (first_.size() - 1);
+    }
+
+    void enter(int i) {
+        int &first = first_[bucket(cell(made_[i].at, 0))];
+        made_[i].next = first;
+        first = i;
+    }
+
+    void look(size_t in, const gp_Pnt &p, int &best) const {
+        for (int i = first_[in]; i != NONE; i = made_[i].next)
+            compare(i, p, best);
+    }
+
+    void compare(int i, const gp_Pnt &p, int &best) const {
+        const gp_Pnt &at = made_[i].at;
+        const double x = at.X();
+        if (!(x >= p.X() - tol_ && x <= p.X() + tol_) || std::abs(at.Y() - p.Y()) > REACH * tol_ ||
+            std::abs(at.Z() - p.Z()) > REACH * tol_)
+            return;
+        if (best != NONE && (x > made_[best].at.X() || (x == made_[best].at.X() && i > best)))
+            return;
+        if (BRep_Tool::Pnt(made_[i].vertex).Distance(p) <= tol_)
+            best = i;
+    }
+};
+
 class Builder {
 public:
-    explicit Builder(double tolerance) : tol_(std::max(tolerance, Precision::Confusion())) {}
+    explicit Builder(double tolerance) : tol_(std::max(tolerance, Precision::Confusion())), vertices_(tol_) {}
 
     TopoDS_Shell shell(const Shell &faces) {
         TopoDS_Shell s;
@@ -298,7 +403,7 @@ private:
 
     double tol_;
     BRep_Builder b_;
-    std::multimap<double, TopoDS_Vertex> vertices_; // by x
+    Places vertices_;
     std::multimap<std::pair<int, int>, Edge> edges_;
     std::map<const TopoDS_TShape *, int> vertex_ids_;
     Handle(ShapeBuild_ReShape) context_ = new ShapeBuild_ReShape;
@@ -312,16 +417,13 @@ private:
     }
 
     TopoDS_Vertex vertex(const gp_Pnt &p) {
-        for (auto it = vertices_.lower_bound(p.X() - tol_); it != vertices_.end() && it->first <= p.X() + tol_; ++it) {
-            const double d = BRep_Tool::Pnt(it->second).Distance(p);
-            if (d <= tol_) {
-                b_.UpdateVertex(it->second, d);
-                return it->second;
-            }
+        if (const TopoDS_Vertex known = vertices_.find(p); !known.IsNull()) {
+            b_.UpdateVertex(known, BRep_Tool::Pnt(known).Distance(p));
+            return known;
         }
         TopoDS_Vertex v;
         b_.MakeVertex(v, p, Precision::Confusion());
-        vertices_.emplace(p.X(), v);
+        vertices_.add(p, v);
         vertex_ids_.emplace(v.TShape().get(), static_cast<int>(vertex_ids_.size()));
         return v;
     }
