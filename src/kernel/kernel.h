@@ -55,10 +55,17 @@ private:
 
 enum class Op { Difference, Union, Intersection };
 
+// Whether the solids of one shape lie beside each other, touching at most.
+enum class Apart {
+    Yes,
+    No,      // two of them overlap
+    Unknown, // it would take too long to find out
+};
+
 class Kernel;
 
-// A solid held by a kernel. Closed: only the kernel that made it can open it. It may be kept and copied freely, but
-// not used after its kernel is gone.
+// A shape held by a kernel, mostly a solid. Closed: only the kernel that made it can open it. It may be kept and copied
+// freely, but not used after its kernel is gone.
 class Shape {
     friend class Kernel;
     Shape(const Kernel *owner, std::shared_ptr<const void> data) : owner_(owner), data_(std::move(data)) {}
@@ -71,6 +78,26 @@ struct Checked {
     Shape shape;
     std::string doubt;
     bool kept_split = false; // by finish: joining the faces would have changed the solid
+};
+
+struct CombineOptions {
+    // The operands stay exactly as they are, at the cost of copying them. Without it the kernel may write down in them
+    // how closely they fit where they meet, and what is done with them later goes by that.
+    bool keep_operands = false;
+    // Done a second time on the operands as the first left them, which know then how closely they fit. That is right in
+    // a few cases where once is not, and costs twice the time.
+    bool twice = false;
+    // Look for what is wrong with the result. Both operands have to come from `as_solids`.
+    bool check = false;
+    // Keep in mind which faces of the result `a` had, for `tool_faces`. If `a` is a traced result itself, which it had
+    // from the solid that the first of those cuts began with. For differences.
+    bool trace = false;
+};
+struct Combined {
+    Shape shape;           // with its volume known, if it was checked
+    bool gave_up = false;  // the kernel can't do it with these operands, and the shape is nothing
+    std::string doubt;     // as Checked::doubt
+    std::string unchecked; // why the check that was asked for could not be done
 };
 
 // The public functions are the contract, the same for every adapter: a foreign shape is an error and no exception
@@ -102,6 +129,25 @@ public:
     // `s` stays as it is.
     Outcome<Checked> finish(const Shape &s) const;
 
+    // a op b in the way the kernel does it when nothing is asked of it, for shapes of any kind, solid or not: faces,
+    // shells and half spaces too, and no shape at all. What the kernel makes of them is the result, which is no error
+    // even if it is nothing. Faces that were split stay split. Only a difference is held against what the tool should
+    // have left in it: a kernel has nothing like that to go by for the others.
+    Outcome<Combined> combine(Op op, const Shape &a, const Shape &b, const CombineOptions &options) const;
+    // The faces of a traced result, in its order, that it doesn't have from the solid the first of its cuts began with.
+    Outcome<std::vector<Shape>> tool_faces(const Shape &s) const;
+    // The same shape with its volume known, as a check needs it. BadInput, and why, for anything but one or more closed
+    // solids with their faces turned out of the material.
+    Outcome<Shape> as_solids(const Shape &s) const;
+    // As `volume`, but close to what it is where faces are free-form: there `volume` can be off by a percent. Slow, and
+    // to be asked before a result is refused, not each time. It has to end in a bounded time; an Error where that isn't
+    // enough to know the volume closely.
+    Outcome<double> close_volume(const Shape &s) const;
+    // If the solids of one shape overlap, its volume counts some parts twice, and says nothing about a result. Takes
+    // operations of its own when their boxes meet: to be asked before a result is refused, not each time. Unknown where
+    // there are too many of these; a doubt then has to stay.
+    Outcome<Apart> apart(const Shape &s) const;
+
 protected:
     template <class T> Shape wrap(T data) const {
         return Shape(this, std::make_shared<const T>(std::move(data)));
@@ -120,6 +166,11 @@ private:
     virtual Outcome<Checked> do_subtract(const Shape &a, const std::vector<Shape> &tools, double tolerance,
                                          bool check) const;
     virtual Outcome<Checked> do_finish(const Shape &s) const;
+    virtual Outcome<Combined> do_combine(Op op, const Shape &a, const Shape &b, const CombineOptions &options) const;
+    virtual Outcome<std::vector<Shape>> do_tool_faces(const Shape &s) const;
+    virtual Outcome<Shape> do_as_solids(const Shape &s) const;
+    virtual Outcome<double> do_close_volume(const Shape &s) const;
+    virtual Outcome<Apart> do_apart(const Shape &s) const;
 
     Error lacks(const char *what) const;
     template <class T, class F> Outcome<T> guarded(const std::vector<const Shape *> &shapes, F &&f) const;

@@ -8,8 +8,9 @@ behind it (`kernel.h`).
 | --- | --- | --- |
 | `cut` (`cut.h`) | one difference, union or intersection of two solids | volumes that add up, and the solids' meshes |
 | `cut_all` (`series.h`) | many tools cut out of one solid | a level the caller chooses |
+| `combine`, `cut_in_turn` (`combine.h`) | the same on shapes that the kernel holds already | see "Shapes that stay with the kernel" |
 
-Both give an exact solid where a kernel can make one that passes the check, else a closed mesh and the reason, else
+The first two give an exact solid where a kernel can make one that passes the check, else a closed mesh and the reason, else
 two reasons.
 
 ## A series of cuts
@@ -93,6 +94,43 @@ the kernel cuts them one after another:
 | 24 | 0.029 | 0.076 | 0.15 | +92 % |
 | 100 | 0.12 | 0.83 | 1.9 | +126 % |
 | 500 | 0.71 | 22 | 48 | +121 % |
+
+## Shapes that stay with the kernel
+
+`combine` takes two shapes of the kernel and gives one, without a conversion in between. `cut_in_turn` cuts tools out of
+a shape one after another and tells which faces they left. `boolean` and `cut_surfaces` of the Python module are made of
+these two. They differ from the calls above:
+
+- **The result is what the kernel gives.** Split faces stay split, there is no other way by mesh, and a result that a
+  check refuses comes back all the same. `Report::doubt` says what was found, and Python gives a
+  `DoubtfulResultWarning`.
+- **Any shape will do:** faces, shells, half spaces. Only closed solids that are turned the right way are checked, one or
+  more in a shape. For all others `Report::checked` is `None`, and `unchecked` says why. Python tells that in the list
+  given as `report`.
+- **The operands may change:** the kernel can widen their tolerances where they meet.
+
+| `Report::checked` | For | What is asked of the result |
+| --- | --- | --- |
+| `Usual` | a difference | what `Usual` asks at each cut |
+| `Bounds` | a union, an intersection | the volume only: a union has no less than the larger solid and no more than both together, an intersection no more than the smaller one |
+| `Full` | all three, with `compare_volumes` | the same, and the volumes of the result and of the opposite operation add up. That operation is done too, on copies, so the call takes about twice as long |
+
+**`Bounds` misses many wrong results**: a union that leaves out the smaller solid has a volume it could have. `Full` finds
+such a one. What neither finds is an operation that overlooks that the solids meet, if the opposite one does so too.
+`Full` can also refuse a right result, when it is the opposite operation that went wrong.
+
+Solids that overlap within one operand have their common part counted twice, so a doubt says nothing then. Before a
+result is refused, the solids of each operand whose boxes meet are intersected, up to 50 pairs:
+
+- an overlap is found: nothing counts as checked, `unchecked` says so, and there is no doubt and no warning;
+- there are more than 50 pairs, and no overlap among the first 50: the doubt stays, and its text says that the solids may
+  overlap and that this wasn't looked at;
+- they can't be intersected: the doubt stays as it is.
+
+A volume with free-form faces is measured roughly at first, and can be off by a percent. So before a volume refuses a
+result it is measured again, closely. That takes a bounded time. Where it isn't enough the doubt stays, and its text says
+that the volumes are known only roughly.
+
 ## The tolerance
 
 Gaps up to the tolerance are closed, and what is thinner may vanish. Without one, both calls take a millionth of the
@@ -127,4 +165,5 @@ origin they have ten digits left within it, and some cuts that work near the ori
 
 A new kernel is a class that implements `Kernel` in a directory of its own under `src/kernel`, and a registration file
 that makes it the one of the build. `subtract` has to say in `Checked::doubt` what it finds wrong with its own result;
-what is checked with volumes and meshes is the same for every kernel. The tests in `tests/cad` run with each.
+what is checked with volumes and meshes is the same for every kernel. `combine` has to do an operation in the kernel's
+own usual way; without `as_solids` its results are not checked, and say so. The tests in `tests/cad` run with each.

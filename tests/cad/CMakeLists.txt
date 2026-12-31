@@ -1,5 +1,5 @@
 # The tests of the mesh cut (test_mesh_cut), and those of src/kernel, with the same sources as the native module
-# (test_kernel, test_series) and as targets without a CAD kernel (test_*_none, which link no OCCT). Driven by tests/cad/run.sh.
+# (test_kernel, test_series, test_combine) and as targets without a CAD kernel (test_*_none, which link no OCCT). Driven by tests/cad/run.sh.
 cmake_minimum_required(VERSION 3.20)
 project(adacpp_kernel_tests LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
@@ -53,7 +53,7 @@ target_link_libraries(with_occt PUBLIC layer TKBO TKShHealing)
 add_library(with_none STATIC ${KERNEL_NONE_SOURCES})
 target_link_libraries(with_none PUBLIC layer)
 
-foreach(test test_kernel test_series)
+foreach(test test_kernel test_series test_combine)
     add_executable(${test} ${test}.cpp)
     target_link_libraries(${test} PRIVATE with_occt)
     add_executable(${test}_none ${test}.cpp)
