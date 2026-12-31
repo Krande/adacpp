@@ -683,8 +683,10 @@ public:
         };
         const auto &roots = idx_->lists.roots;
         while (cursor_ < roots.size()) {
-            NgeomRoot root = r_->resolve_root(roots[cursor_++]);
-            if (root.id.empty()) {
+            const long id = roots[cursor_++];
+            NgeomRoot root = r_->resolve_root(id);
+            const bool left_out = circular_.add(id, *r_);
+            if (left_out || root.id.empty()) {
                 r_->clear_geom_cache();
                 continue;
             }
@@ -703,6 +705,7 @@ public:
             charge();
             return out;
         }
+        circular_.report("the NGEOM stream", roots.size());
         charge();
         PyErr_SetNone(PyExc_StopIteration);
         throw nb::python_error();
@@ -713,6 +716,7 @@ private:
     double work_ms_ = 0;
     std::unique_ptr<adacpp::step::StreamIndex> idx_;
     std::unique_ptr<adacpp::step::Resolver> r_;
+    adacpp::step::CircularSolids circular_;
     size_t cursor_ = 0;
 };
 
@@ -1640,6 +1644,20 @@ nb::tuple step_shapes_native_impl(nb::bytes data) {
     return nb::make_tuple(why, out);
 }
 
+// A solid of the file that refers to itself; empty if there is none. OCCT's reader follows it without an end, or
+// crashes.
+std::string circular_solid_in(std::string_view data) {
+    const adacpp::step::StreamIndex idx(data);
+    adacpp::step::Resolver r(idx);
+    for (const long id : idx.lists.roots) {
+        r.resolve_root(id);
+        if (!r.circular_solid().empty())
+            return r.circular_solid();
+        r.clear_geom_cache();
+    }
+    return {};
+}
+
 // Read a STEP file (from bytes) via OCAF, returning each shape with its name +
 // color. Port of StepStore + read_step_file_with_names_colors for the adacpp
 // doc backend (STEP import with no pythonocc).
@@ -1682,6 +1700,15 @@ std::vector<StepShapeData> read_step_shapes_impl(nb::bytes data, const std::stri
             reason = no.what();
             out.clear();
         }
+        std::string circular;
+        try {
+            circular = circular_solid_in(std::string_view(data.c_str(), data.size()));
+        } catch (const std::bad_alloc &) {
+            throw;
+        } catch (const std::exception &) { // of the parser: left to OCCT's reader
+        }
+        if (!circular.empty())
+            throw std::runtime_error("read_step_shapes: a solid refers to itself: " + circular);
     }
 
     // Convert the STEP file's native length unit to `unit` on read — mirrors
