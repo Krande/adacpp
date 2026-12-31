@@ -158,21 +158,23 @@ private:
         return add(tag::FIXED_REF_SWEPT_SOLID, std::move(b));
     }
     int boolean_rec(const std::shared_ptr<BooleanN> &bn) {
-        std::vector<uint8_t> b;
-        put_i32(b, bn->op);
-        put_i32(b, solid_item_rec(bn->a));
-        put_i32(b, solid_item_rec(bn->b));
-        return add(tag::BOOLEAN_RESULT, std::move(b));
+        return fold_boolean(
+            *bn, [&](const SolidItemN &it) { return solid_item_rec(it); },
+            [&](const BooleanN &of, int first, int second) {
+                std::vector<uint8_t> b;
+                put_i32(b, of.op);
+                put_i32(b, first);
+                put_i32(b, second);
+                return add(tag::BOOLEAN_RESULT, std::move(b));
+            });
     }
-    // One boolean operand: nested solid, or a shell (CONNECTED_FACE_SET — solid_item_at reads it back
-    // as .faces). Sweep operands aren't emittable here (their baked-frame form is out of scope) -> -1.
+    // One boolean operand that is no boolean itself: a solid, or a shell (CONNECTED_FACE_SET — solid_item_at reads it
+    // back as .faces). Sweep operands aren't emittable here (their baked-frame form is out of scope) -> -1.
     int solid_item_rec(const SolidItemN &it) {
         if (it.extrusion)
             return extrusion_rec(it.extrusion);
         if (it.revolve)
             return revolve_rec(it.revolve);
-        if (it.boolean)
-            return boolean_rec(it.boolean);
         if (it.sweep)
             return sweep_rec(it.sweep);
         if (it.sphere)

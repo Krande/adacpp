@@ -102,8 +102,12 @@ public:
             return -1;
         open_lane(lane_dir, lane);
         long ntri = 0;
-        for (long i = std::max(0L, begin); i < end && i < (long) order_.size(); ++i)
+        adacpp::step::CircularSolids circular;
+        for (long i = std::max(0L, begin); i < end && i < (long) order_.size(); ++i) {
             ntri += step_bake_root_single(*r_, order_[(size_t) i], tp_, *lane_);
+            circular.add(order_[(size_t) i], *r_);
+        }
+        circular.report("the GLB", order_.size() + huge_.size());
         return ntri;
     }
 
@@ -121,6 +125,7 @@ public:
         r_->set_face_window((size_t) f0, (size_t) f1);
         ngeom::NgeomDoc one;
         one.roots.push_back(r_->resolve_root(huge_[(size_t) h].first));
+        const std::string circular = r_->circular_solid();
         r_->clear_face_window();
         ngeom::TessParams tpu = tp_;
         tpu.weld = false;         // welded once over the whole root by assemble_huge
@@ -128,7 +133,7 @@ public:
         ngeom::TessMesh tm = ngeom::tessellate_doc(one, tpu);
         one.roots.clear();
         r_->clear_geom_cache();
-        return shard::write_part(shard::part_path(parts_dir, h, f0), tm);
+        return shard::write_part(shard::part_path(parts_dir, h, f0), tm, circular);
     }
     // Join huge root `h`'s parts (ranges of `chunk` faces), weld once and bake it into this shard's lane
     // (same `lane_dir` / `lane` as process()). Returns the triangles added, or -1 when a part is missing.
@@ -136,8 +141,14 @@ public:
         if (h < 0 || h >= huge_count())
             return -1;
         ngeom::TessMesh tm;
-        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm))
+        std::string circular;
+        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm, circular))
             return -1;
+        if (!circular.empty()) {
+            std::fprintf(stderr, "[STEP-DROPPED] a solid refers to itself and is NOT in the GLB: %s\n",
+                         circular.c_str());
+            return 0;
+        }
         open_lane(lane_dir, lane);
         r_->set_face_window(0, 0); // colour, transforms and names only
         ngeom::NgeomRoot rr = r_->resolve_root(huge_[(size_t) h].first);

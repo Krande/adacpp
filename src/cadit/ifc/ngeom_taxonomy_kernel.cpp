@@ -300,17 +300,28 @@ TopoDS_Shape extrusion_to_occ(ifc::occ_kernel &occ, const ExtrusionN &ex) {
     return BRepBuilderAPI_Transform(shape, trsf_from_frame(ex.frame), Standard_True).Shape();
 }
 
-TopoDS_Shape build_solid_occ(ifc::occ_kernel &occ, const SolidItemN &it);
+// A boolean's operand that is no boolean itself.
+TopoDS_Shape build_solid_occ(ifc::occ_kernel &occ, const SolidItemN &it) {
+    if (it.revolve)
+        return revolve_to_occ(occ, *it.revolve);
+    if (it.extrusion)
+        return extrusion_to_occ(occ, *it.extrusion);
+    if (!it.faces.empty()) {
+        auto sh = to_taxonomy_shell(it.faces);
+        TopoDS_Shape s;
+        if (sh && occ.convert(sh, s))
+            return s;
+    }
+    return {};
+}
 
-TopoDS_Shape boolean_to_occ(ifc::occ_kernel &occ, const BooleanN &bn) {
-    TopoDS_Shape a = build_solid_occ(occ, bn.a);
+TopoDS_Shape combine_occ(int op, const TopoDS_Shape &a, const TopoDS_Shape &b) {
     if (a.IsNull())
         return {};
-    TopoDS_Shape b = build_solid_occ(occ, bn.b);
     if (b.IsNull())
         return a; // nothing to combine with -> first operand
     try {
-        switch (bn.op) {
+        switch (op) {
         case 1:
             return BRepAlgoAPI_Fuse(a, b).Shape();
         case 2:
@@ -323,20 +334,10 @@ TopoDS_Shape boolean_to_occ(ifc::occ_kernel &occ, const BooleanN &bn) {
     }
 }
 
-TopoDS_Shape build_solid_occ(ifc::occ_kernel &occ, const SolidItemN &it) {
-    if (it.boolean)
-        return boolean_to_occ(occ, *it.boolean);
-    if (it.revolve)
-        return revolve_to_occ(occ, *it.revolve);
-    if (it.extrusion)
-        return extrusion_to_occ(occ, *it.extrusion);
-    if (!it.faces.empty()) {
-        auto sh = to_taxonomy_shell(it.faces);
-        TopoDS_Shape s;
-        if (sh && occ.convert(sh, s))
-            return s;
-    }
-    return {};
+TopoDS_Shape boolean_to_occ(ifc::occ_kernel &occ, const BooleanN &bn) {
+    return fold_boolean(
+        bn, [&](const SolidItemN &it) { return build_solid_occ(occ, it); },
+        [](const BooleanN &of, const TopoDS_Shape &a, const TopoDS_Shape &b) { return combine_occ(of.op, a, b); });
 }
 } // namespace
 

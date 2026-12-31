@@ -1,0 +1,4 @@
+# The files under src, outside src/kernel, that include a file of a kernel's adapter (src/kernel/<name>/), with the
+# number of such includes. Checked by test_kernel_use.py. Numbers go down and entries go away, never the other way:
+# new code uses the interface in src/kernel/kernel.h.
+1 src/cad/cad_py_wrap.cpp

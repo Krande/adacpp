@@ -749,9 +749,11 @@ def test_products_that_are_in_each_other(made, capfd):
 
 
 CONVERT = """
-import json, resource, sys
+import json, sys
 from adacpp import cad
-resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))
+if sys.platform == "linux":  # a guard for the machine: Windows has no such limit, and macOS refuses it
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))
 src, out = sys.argv[1:]
 cad.stream_step_to_glb(src, out + ".glb", meshopt=False)
 stats = cad.stream_step_to_step(src, out + ".step")

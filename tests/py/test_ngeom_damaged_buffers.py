@@ -189,8 +189,7 @@ DAMAGED = {
     "face set names a plane": (face_set_names_a_plane(), "record 2 (tag 66): refers to record 1 (tag 40)"),
     "boolean of itself": (boolean_of_itself(), "record 7 (tag 52): refers to record 7, not one"),
     "curve on a later record": (curve_on_a_later_record(), "record 0 (tag 24): refers to record 1, not one"),
-    "booleans, one level too deep": (boolean_chain(MAX_NESTING + 1), TOO_DEEP),
-    "booleans, 100000 deep": (boolean_chain(100_000), TOO_DEEP),
+    "trimmed curves, one level too deep": (curve_chain(MAX_NESTING + 1, TRIMMED_CURVE), TOO_DEEP),
     "trimmed curves, 100000 deep": (curve_chain(100_000, TRIMMED_CURVE), TOO_DEEP),
     "composite curves, 100000 deep": (curve_chain(100_000, COMPOSITE_CURVE), TOO_DEEP),
     "booleans doubling 60 times": (doubling_booleans(), "records, more than the buffer has bytes"),
@@ -230,7 +229,7 @@ def test_the_writers_raise_the_reason(tmp_path, verb, name):
     "blob, triangles",
     [
         pytest.param(GOOD, 12, id="one solid"),
-        pytest.param(boolean_chain(MAX_NESTING), 12, id="booleans at the limit"),
+        pytest.param(boolean_chain(20_000), 12, id="booleans, 20000 deep"),
         pytest.param(header(0) + ints(0), 0, id="no records"),
     ],
 )
@@ -241,7 +240,6 @@ def test_a_sound_buffer_is_read_in_silence(tmp_path, blob, triangles):
     assert int(proc.stdout.split()[1]) == triangles
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="the limit is lower where the stack is smaller")
 def test_a_solid_cut_1500_times_reaches_step(tmp_path):
     proc = run("stream_ngeom_to_step", boolean_chain(1500), tmp_path)
     assert proc.stdout.split() == ["WRITTEN"], proc.stdout[-500:] + proc.stderr[-500:]
