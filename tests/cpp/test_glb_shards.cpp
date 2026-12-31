@@ -7,6 +7,7 @@
 //
 // usage: test_glb_shards <model.stp|model.ifc> <work_dir> [N]
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -26,6 +27,18 @@ void check(const char *name, bool ok, long a = 0, long b = 0) {
     std::printf("  %s %s (%ld, %ld)\n", ok ? "ok  " : "FAIL", name, a, b);
     if (!ok)
         ++failures;
+}
+
+// The materials' colours, in order.
+std::vector<std::string> colours(const fs::path &glb) {
+    std::ifstream in(glb, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(in)), {});
+    const std::string key = "\"baseColorFactor\":";
+    std::vector<std::string> found;
+    for (size_t at = bytes.find(key); at != bytes.npos; at = bytes.find(key, at + 1))
+        found.push_back(bytes.substr(at, bytes.find(']', at) - at));
+    std::sort(found.begin(), found.end());
+    return found;
 }
 
 template <class Shard, class Single> int run(const std::string &model, const fs::path &dir, int n, Single single) {
@@ -66,6 +79,10 @@ template <class Shard, class Single> int run(const std::string &model, const fs:
     const long merged = Shard::merge_lanes(lanes.string(), n, out.string());
     check("merge", merged > 0 && fs::file_size(out) > 100, merged);
     check("sharded == single-worker", got == want, got, want);
+    const auto one = colours(dir / "single.glb"), many = colours(out);
+    check("the same colours, each once", one == many, (long) one.size(), (long) many.size());
+    if (model.find("coloured") != model.npos)
+        check("red, blue and that of the rest", many.size() == 3, (long) many.size());
 
     // corrupt indexes open as -1 (never trap, never allocate from a garbage length)
     Shard missing(model, (dir / "missing.idx").string(), 2.0, 20.0);
@@ -91,7 +108,7 @@ template <class Shard, class Single> int run(const std::string &model, const fs:
     {
         std::ifstream in(idx, std::ios::binary);
         std::string bytes((std::istreambuf_iterator<char>(in)), {});
-        bytes[7] = '2'; // the mark of the layout before this one, which has a list less
+        --bytes[7]; // the mark of the layout before this one, which has a list less
         std::ofstream(bad, std::ios::binary).write(bytes.data(), (std::streamsize) bytes.size());
     }
     Shard older(model, bad, 2.0, 20.0);

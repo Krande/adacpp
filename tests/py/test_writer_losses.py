@@ -12,8 +12,8 @@ import shutil
 import subprocess
 
 import pytest
+from test_ifc_face_colours import Coloured
 from test_ifc_to_step_forms import BLUE, RED
-from test_ifc_to_step_forms import Model as IfcModel
 from test_step_to_step_structure import Model as StepModel
 
 from adacpp import cad
@@ -24,10 +24,11 @@ KINDS = {"drop_reasons": "[BREP-DROPPED]", "not_kept": "[BREP-NOT-KEPT]"}
 
 
 def losses(folder):
-    """losses.ifc: a sweep along no way, and a product with two colours. losses.step: a face without an outline."""
-    m = IfcModel()
+    """losses.ifc: a sweep along no way, a product with two colours, and a map with too few. losses.step: a face without an outline."""
+    m = Coloured()
     m.part("two colours", *[m.paint(m.brep((3 * i, 0, 0), (3 * i + 1, 1, 1)), c) for i, c in enumerate((RED, BLUE))])
     m.part("no way", m.disk([(0, 0, 0), (0, 0, 0)], 0.1))
+    m.part("colours of two faces", m.colour(m.face_set("triangles", (0, 5, 0)), [1, 2]))
     m.write(folder / "losses.ifc")
     m = StepModel()
     sides = m.box((0, 0, 0), (1, 2, 3), False)

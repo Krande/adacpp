@@ -7,6 +7,7 @@
 // product discovery (proxy_roots) and the unit scan, each a walk over every statement -- is a large
 // share of an IFC conversion, and the index lets every worker skip it.
 
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -50,6 +51,7 @@ public:
             return -1;
         adacpp::ifc_read::IfcResolver r(idx);
         r.build_metadata();
+        adacpp::ifc_read::report_colour_faults(r.colour_maps().faults(), "the GLB"); // the rest is said by the workers
         const std::vector<long> roots = r.proxy_roots();
         const double usc = r.unit_scale();
         std::vector<std::pair<size_t, long>> lpt;
@@ -102,6 +104,7 @@ public:
             n += ifc_bake_product(*r_, order_[(size_t) i], tp_, usc_, *lane_) ? 1 : 0;
             report_loss(order_[(size_t) i]);
         }
+        report_colours();
         return n;
     }
 
@@ -120,10 +123,12 @@ public:
         one.roots.push_back(r_->resolve_product_partial(huge_[(size_t) h].first));
         r_->clear_face_window();
         report_loss(huge_[(size_t) h].first);
+        report_colours();
         r_->clear_cache();
         ngeom::TessParams tpu = tp_;
-        tpu.weld = false;         // welded once over the whole product by assemble_huge
-        tpu.whole_solids = false; // see SLICED_FACES
+        tpu.weld = false;                                     // welded once over the whole product by assemble_huge
+        tpu.whole_solids = false;                             // see SLICED_FACES
+        tpu.capture_face_ranges = !r_->colour_maps().empty(); // alike in every slice
         ngeom::TessMesh tm = ngeom::tessellate_doc(one, tpu);
         return shard::write_part(shard::part_path(parts_dir, h, f0), tm);
     }
@@ -170,7 +175,16 @@ private:
                      adacpp::ifc_read::dropped_text(one, 1).c_str());
     }
 
-    static constexpr uint64_t kMagic = 0x3358444943464949ull; // "IIFCIDX3"
+    // The same for the colours of face sets.
+    void report_colours() {
+        std::map<long, const char *> unsaid;
+        for (const auto &[map, why] : r_->colour_maps().faults())
+            if (said_.insert("colours " + std::to_string(map)).second)
+                unsaid.emplace(map, why);
+        adacpp::ifc_read::report_colour_faults(unsaid, "the GLB");
+    }
+
+    static constexpr uint64_t kMagic = 0x3458444943464949ull; // "IIFCIDX4"
     void open_lane(const std::string &lane_dir, int lane) {
         if (!lane_)
             lane_ = std::make_unique<adacpp::glb::GlbSpillWriter>(lane_dir, lane);

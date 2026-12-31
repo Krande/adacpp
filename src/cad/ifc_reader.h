@@ -25,6 +25,7 @@
 #include "../geom/neutral/ngeom_outline.h"
 #include "../geom/neutral/ngeom_surfaces.h"
 #include "../geom/neutral/ngeom_topology.h"
+#include "ifc_colour_map.h"
 #include "solid_transform.h"
 
 namespace adacpp::ifc_read {
@@ -556,7 +557,10 @@ public:
         colour_map_built_ = true;
         std::string scratch;
         for (long id : idx_.ids) {
-            if (!iequals(type_of(id, scratch), "IFCSTYLEDITEM"))
+            const std::string_view t = type_of(id, scratch);
+            if (iequals(t, "IFCINDEXEDCOLOURMAP"))
+                colour_maps_.note(idx_, id);
+            if (!iequals(t, "IFCSTYLEDITEM"))
                 continue;
             const Instance *si = inst(id);
             if (!si || si->args.empty() || !si->args[0].is_ref())
@@ -900,6 +904,14 @@ public:
         return misfit_;
     }
 
+    // Whether the faces of the last resolved product have colours of their own, from the maps of its face sets.
+    FaceColours face_colours() const {
+        return face_colours_;
+    }
+    ColourMaps &colour_maps() {
+        return colour_maps_;
+    }
+
     // resolve_product, but keeping what could be read of an incomplete product, for a caller with no
     // other way to convert it. That caller must report loss().
     NgeomRoot resolve_product_partial(long pid) {
@@ -914,6 +926,9 @@ public:
         mapped_path_.clear();
         nested_mapped_ = 0;
         mapped_over_ = false;
+        build_colour_map();
+        colour_maps_.start_product();
+        face_colours_ = FaceColours::None;
         const Instance *p = inst(pid);
         if (!p)
             return root;
@@ -1112,6 +1127,8 @@ public:
         // solid's definition or its surfaces under it. One that flattens leaves no solid.
         if (root.polylines.empty() && std::any_of(root.transforms.begin(), root.transforms.end(), may_flatten))
             drop_flattened(root);
+        if (colour_maps_.any_painted()) // a range of the faces can't tell for all of them
+            face_colours_ = face_colours_of(root, !face_windowed());
         if (!loss_.empty())
             root.recognized_empty = false; // nothing left, but not on purpose
         return root;
@@ -1651,6 +1668,7 @@ public:
     void copy_metadata_from(const IfcResolver &m) {
         colour_map_ = m.colour_map_;
         colour_map_built_ = m.colour_map_built_;
+        colour_maps_.copy_from(m.colour_maps_);
         contained_of_ = m.contained_of_;
         parent_of_ = m.parent_of_;
         voids_ = m.voids_;
@@ -1663,6 +1681,7 @@ public:
     void save_metadata(adacpp::step::binio::Out &o) const {
         o.map(colour_map_);
         o.pod(colour_map_built_);
+        colour_maps_.save(o);
         o.map(contained_of_);
         o.map(parent_of_);
         o.map(voids_);
@@ -1673,6 +1692,7 @@ public:
     bool load_metadata(adacpp::step::binio::In &in) {
         in.map(colour_map_);
         in.pod(colour_map_built_);
+        colour_maps_.load(in);
         in.map(contained_of_);
         in.map(parent_of_);
         in.map(voids_);
@@ -1785,6 +1805,8 @@ private:
     double angle_scale_ = 0.0; // radians per model plane-angle unit (0 => not yet computed)
     std::unordered_map<long, std::array<float, 4>> colour_map_; // rep-item id -> rgba (IfcStyledItem)
     bool colour_map_built_ = false;
+    ColourMaps colour_maps_; // the colours of single faces
+    FaceColours face_colours_ = FaceColours::None;
     std::unordered_map<long, long> contained_of_;       // product -> containing spatial element (IfcRelContained…)
     std::unordered_map<long, long> parent_of_;          // child -> aggregating parent (IfcRelAggregates)
     std::unordered_map<long, std::vector<long>> voids_; // host element -> opening elements (IfcRelVoidsElement)
@@ -2750,6 +2772,8 @@ private:
                 for (const Value &fref : in->args[2].items) // copy first — the loop below may clear cache_
                     if (fref.is_ref())
                         face_ids.push_back(fref.i);
+            const IndexedColours *colours = colour_maps_.of(idx_, id, face_ids.size());
+            const size_t before = face_seen_;
             iter_faces_bounded(face_ids, [&](long fid) {
                 const Instance *pf = inst(fid); // IfcIndexedPolygonalFace(CoordIndex[, Inner])
                 if (!pf || pf->args.empty() || !pf->args[0].is_list()) {
@@ -2766,6 +2790,8 @@ private:
                     lose(fid, "a corner of a polygonal face");
                 if (auto f = make_profile(poly)) {
                     set_plane_from_loop(*f);
+                    if (colours)
+                        colours->paint(*f, face_seen_ - 1 - before);
                     out.faces.push_back(f);
                 }
             });
@@ -2773,8 +2799,10 @@ private:
         } else if (iequals(t, "IFCTRIANGULATEDFACESET")) {
             // (Coordinates, Normals, Closed, CoordIndex=list of (i,j,k) triples, PnIndex)
             std::vector<Vec3> pts = point_list_3d(ref_arg(*in, 0));
-            if (in->args.size() > 3 && in->args[3].is_list())
-                for (const Value &tri : in->args[3].items)
+            if (in->args.size() > 3 && in->args[3].is_list()) {
+                const std::vector<Value> &tris = in->args[3].items;
+                const IndexedColours *colours = colour_maps_.of(idx_, id, tris.size());
+                for (const Value &tri : tris)
                     if (tri.is_list() && tri.items.size() >= 3) {
                         std::vector<Vec3> poly;
                         bool whole = true;
@@ -2785,9 +2813,12 @@ private:
                         if (poly.size() >= 3)
                             if (auto f = make_profile(poly)) {
                                 set_plane_from_loop(*f);
+                                if (colours)
+                                    colours->paint(*f, (size_t) (&tri - tris.data()));
                                 out.faces.push_back(f);
                             }
                     }
+            }
             add_shell(out, 0, Kind::Sheet, is_true(*in, 2) ? Called::Closed : Called::Neither);
         } else if (iequals(t, "IFCSHELLBASEDSURFACEMODEL")) { // (SbsmBoundary = shells)
             if (!in->args.empty() && in->args[0].is_list())

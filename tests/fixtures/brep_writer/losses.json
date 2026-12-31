@@ -4,6 +4,7 @@
             "sweep:zero-length-path": 1
         },
         "not_kept": {
+            "IFCINDEXEDCOLOURMAP:face-count": 1,
             "IFCSTYLEDITEM": 1
         }
     },

@@ -18,6 +18,7 @@
 #include "../geom/neutral/ada_ext_schema.h"
 #include "../geom/neutral/ngeom_glb.h"
 #include "../geom/neutral/ngeom_tessellate.h"
+#include "face_colours.h"
 
 namespace adacpp {
 
@@ -31,6 +32,7 @@ inline long step_bake_mesh(adacpp::step::Resolver &r, const ngeom::NgeomRoot &rr
     adacpp::glb::GlbSolid gs;
     gs.positions = std::move(tm.positions);
     gs.indices = std::move(tm.indices);
+    take_face_ranges(gs, tm);
     gs.color = {rr.cr, rr.cg, rr.cb, rr.ca};
     gs.transforms = rr.transforms;
     gs.id = rr.id;
@@ -49,7 +51,7 @@ inline long step_bake_mesh(adacpp::step::Resolver &r, const ngeom::NgeomRoot &rr
             M[14] *= s;
         }
     }
-    lane.add(gs); // spilled to disk immediately
+    add_by_face_colour(lane, gs, false); // spilled to disk immediately
     return ntri;
 }
 
@@ -64,7 +66,9 @@ inline long step_bake_root_single(adacpp::step::Resolver &r, long sid, const nge
     if (!root.id.empty()) {
         NgeomDoc one;
         one.roots.push_back(std::move(root));
-        ntri = step_bake_mesh(r, one.roots[0], tessellate_doc(one, tp), lane);
+        TessParams with_ranges = tp;
+        with_ranges.capture_face_ranges = any_face_coloured(one.roots[0]);
+        ntri = step_bake_mesh(r, one.roots[0], tessellate_doc(one, with_ranges), lane);
     }
     r.clear_geom_cache();
     return ntri;

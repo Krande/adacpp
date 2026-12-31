@@ -951,9 +951,12 @@ inline IfcToStepStats write_ifc_to_step_impl(const std::string &in_path, const s
             bool brep = true;
             long pd = emit_solid_step(em, buf, root, pid, &rep_id, &items, forms, &brep);
             if (pd) {
-                if (root.has_color)
+                // that of the whole shows nowhere if every face has its own
+                if (root.has_color && r.face_colours() != adacpp::ifc_read::FaceColours::All)
                     for (const long item : items)
                         colours.add(em, buf, rgba, item);
+                for (const auto &[id, f] : em.styled_faces())
+                    colours.add(em, buf, {f->cr, f->cg, f->cb, f->ca}, id);
                 nid = em.current_id();
                 any = true;
                 any_solid |= forms.solid;
@@ -973,6 +976,8 @@ inline IfcToStepStats write_ifc_to_step_impl(const std::string &in_path, const s
                 fs.not_kept["IFCSTYLEDITEM"] += n;
         flush(false);
     }
+    for (const auto &[kind, n] : adacpp::ifc_read::count_colour_faults(r.colour_maps().faults()))
+        fs.not_kept[kind] += n;
     fs.solids_in -= fs.surfaces_only;
     r.report_dropped("the STEP file", fs.products_total);
     prof.phase("resolve+emit");

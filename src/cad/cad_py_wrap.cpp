@@ -1027,6 +1027,8 @@ public:
                     ++skipped_;
                 continue;
             }
+            if (r_->face_colours() != adacpp::ifc_read::FaceColours::None)
+                r_->colour_maps().lose("no-face-colours-in-ngeom");
             prof_.solid(root.faces.size());
             StepRootMeta m;
             m.id = root.id;
@@ -1043,6 +1045,7 @@ public:
             return out;
         }
         r_->report_dropped("the NGEOM stream", products_total());
+        adacpp::ifc_read::report_colour_faults(r_->colour_maps().faults(), "the NGEOM stream");
         charge();
         PyErr_SetNone(PyExc_StopIteration);
         throw nb::python_error();
@@ -7868,7 +7871,8 @@ void cad_module(nb::module_ &m) {
         "'extrusion:radius-too-large' is one with a radius, and 'extrusion:slope-too-steep' one with a slope, that the "
         "other sizes of its profile leave no room for, written with one that fits. not_kept "
         "counts what isn't geometry and is missing, by type, e.g. "
-        "{'IFCSTYLEDITEM': 1} for a second colour in one product.\n\n"
+        "{'IFCSTYLEDITEM': 1} for a second colour in one product, or {'IFCINDEXEDCOLOURMAP:face-count': 1} for the "
+        "colours of single faces that can't be used, with the reason.\n\n"
         "An IfcOpenShell is written as an OPEN_SHELL in a SHELL_BASED_SURFACE_MODEL. So are faces that the file calls "
         "neither open nor closed, where they don't close: those of an IfcFaceBasedSurfaceModel, and of a tessellated "
         "face set unless Closed is .T.; where they close, they are a solid. surfaces_out counts the products with "
@@ -7939,13 +7943,18 @@ void cad_module(nb::module_ &m) {
             }
             d["dropped"] = dropped;
             d["incomplete"] = r.incomplete_rows(); // written, but short of a part: (id, guid, name, type, reason)
+            nb::dict not_kept;
+            for (const auto &[kind, n] : r.not_kept)
+                not_kept[kind.c_str()] = n;
+            d["not_kept"] = not_kept;
             return d;
         },
         "Accounting of the last stream_ifc_to_glb in this process: total products attempted, written, "
         "curve_only (left out by design) and dropped ([{id, guid, name, type}] -- bodies that "
         "tessellated to nothing, e.g. a failed boolean). total == written + curve_only + len(dropped). "
         "incomplete lists the written products that lost a part of their body the reader has no form for, as "
-        "(id, guid, name, type, reason).");
+        "(id, guid, name, type, reason). not_kept counts what isn't geometry and is missing, by type and reason, e.g. "
+        "{'IFCINDEXEDCOLOURMAP:face-count': 1}.");
 
     m.def("stream_step_to_mesh", &stream_step_to_mesh_impl, "in_path"_a, "out_path"_a, "fmt"_a, "deflection"_a = 2.0,
           "angular_deg"_a = 20.0, "num_threads"_a = 0, "model_scale"_a = 0.0,

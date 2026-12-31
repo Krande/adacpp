@@ -100,6 +100,7 @@ inline long write_part(const std::string &path, const ngeom::TessMesh &tm) {
     o.vec(tm.positions);
     o.vec(tm.indices);
     o.vec(tm.normals);
+    o.vec(tm.face_ranges);
     return o ? (long) (tm.indices.size() / 3) : -1;
 }
 
@@ -113,6 +114,7 @@ inline bool join_parts(const std::string &dir, long h, long nfaces, long chunk, 
         const std::string path = part_path(dir, h, f0);
         std::vector<float> pos, nrm;
         std::vector<uint32_t> idx;
+        std::vector<ngeom::TessMesh::FaceRange> ranges;
         {
             adacpp::step::binio::In in(path);
             if (!in)
@@ -120,6 +122,7 @@ inline bool join_parts(const std::string &dir, long h, long nfaces, long chunk, 
             in.vec(pos);
             in.vec(idx);
             in.vec(nrm);
+            in.vec(ranges);
             if (!in)
                 return false;
         }
@@ -128,6 +131,10 @@ inline bool join_parts(const std::string &dir, long h, long nfaces, long chunk, 
         tm.positions.insert(tm.positions.end(), pos.begin(), pos.end());
         tm.normals.insert(tm.normals.end(), nrm.begin(), nrm.end());
         tm.indices.reserve(tm.indices.size() + idx.size());
+        for (ngeom::TessMesh::FaceRange &fr : ranges) {
+            fr.first_index += (uint32_t) tm.indices.size();
+            tm.face_ranges.push_back(fr);
+        }
         for (uint32_t i : idx)
             tm.indices.push_back(base + i);
     }

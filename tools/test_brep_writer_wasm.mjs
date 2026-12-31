@@ -99,7 +99,8 @@ for (const [name, want] of Object.entries(JSON.parse(fixture("losses.json").toSt
     M.FS.writeFile("/in", fixture(name));
     const written = name.endsWith(".ifc") ? M.ifcToStep("/in", "/out", 2.0, 20.0, 0)
                                           : M.stepToIfc("/in", "/out", "IFC4X3_ADD2", 2.0, 20.0, 0);
-    check(`${name}: 1 solid`, written === 1, `returned ${written}`);
+    const solids = name.endsWith(".ifc") ? 2 : 1;
+    check(`${name}: ${solids} solid(s)`, written === solids, `returned ${written}`);
     check(`${name}: what is missing is told`, sorted(missing()) === sorted(want), told.join("\n"));
 }
 

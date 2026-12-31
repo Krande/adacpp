@@ -91,6 +91,8 @@ private:
                           int depth = 0) {
         constexpr int ITSELF = DEEPEST; // so deep that the reader doesn't look in what the item consists of
         std::array<float, 4> own{};
+        if (r.colour_maps().painted(item))
+            return 0; // its faces have colours of their own, and the item's shows nowhere
         const Instance *in = record(item);
         if (is(in, "IFCMAPPEDITEM") && !r.find_item_colour(item, own, ITSELF)) {
             long n = 0;

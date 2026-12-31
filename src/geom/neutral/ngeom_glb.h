@@ -518,19 +518,29 @@ inline std::vector<GlbSolid> split_solid_by_face_colour(const GlbSolid &s) {
     }
     std::vector<GlbSolid> out(group_col.size());
     const size_t nv = s.positions.size() / 3;
-    std::vector<std::vector<uint32_t>> remap(group_col.size()); // per group: old vertex -> new (compacted)
     for (size_t g = 0; g < group_col.size(); ++g) {
         out[g].color = group_col[g];
         out[g].transforms = s.transforms;
         out[g].id = s.id;
         out[g].product_name = s.product_name;
         out[g].instance_paths = s.instance_paths;
-        remap[g].assign(nv, 0xFFFFFFFFu);
     }
-    for (const FaceSub &f : s.face_ranges) {
-        size_t g = group_of[glb_detail::colour_key(eff(f))];
+    std::vector<std::vector<uint32_t>> faces_of(group_col.size());
+    for (size_t i = 0; i < s.face_ranges.size(); ++i)
+        faces_of[group_of[glb_detail::colour_key(eff(s.face_ranges[i]))]].push_back((uint32_t) i);
+    // Old vertex -> new (compacted), one colour after the other: a map for each would take vertices x colours.
+    std::vector<uint32_t> rm(nv, 0xFFFFFFFFu), used;
+    size_t g = 0, at = 0;
+    for (size_t n = 0; n < s.face_ranges.size(); ++n) {
+        while (at == faces_of[g].size()) {
+            for (const uint32_t ov : used)
+                rm[ov] = 0xFFFFFFFFu;
+            used.clear();
+            ++g;
+            at = 0;
+        }
+        const FaceSub &f = s.face_ranges[faces_of[g][at++]];
         GlbSolid &o = out[g];
-        std::vector<uint32_t> &rm = remap[g];
         uint32_t new_start = (uint32_t) o.indices.size();
         uint32_t end = f.start + f.length;
         for (uint32_t k = f.start; k < end && k < s.indices.size(); ++k) {
@@ -538,8 +548,10 @@ inline std::vector<GlbSolid> split_solid_by_face_colour(const GlbSolid &s) {
             uint32_t nvid = (ov < rm.size()) ? rm[ov] : 0xFFFFFFFFu;
             if (nvid == 0xFFFFFFFFu) {
                 nvid = (uint32_t) (o.positions.size() / 3);
-                if (ov < rm.size())
+                if (ov < rm.size()) {
                     rm[ov] = nvid;
+                    used.push_back(ov);
+                }
                 o.positions.push_back(s.positions[3 * ov]);
                 o.positions.push_back(s.positions[3 * ov + 1]);
                 o.positions.push_back(s.positions[3 * ov + 2]);

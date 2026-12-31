@@ -62,7 +62,8 @@ def _f(x: float) -> str:
     return f"{x:.6f}"
 
 
-def write_step(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6) -> None:
+def write_step(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6, coloured: bool = False) -> None:
+    """`coloured`: the big solid's faces are red and blue in turn, each with its own STYLED_ITEM."""
     lines: list[str] = []
     nid = [0]
 
@@ -71,6 +72,13 @@ def write_step(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6) -> None:
         lines.append(f"#{nid[0]}={text};")
         return nid[0]
 
+    styles = []
+    if coloured:
+        for rgb in ("1.,0.,0.", "0.,0.,1."):
+            fill = ent(f"FILL_AREA_STYLE_COLOUR('',#{ent(f'COLOUR_RGB({chr(39)}{chr(39)},{rgb})')})")
+            area = ent(f"SURFACE_STYLE_FILL_AREA(#{ent(f'FILL_AREA_STYLE({chr(39)}{chr(39)},(#{fill}))')})")
+            usage = ent(f"SURFACE_STYLE_USAGE(.BOTH.,#{ent(f'SURFACE_SIDE_STYLE({chr(39)}{chr(39)},(#{area}))')})")
+            styles.append(ent(f"PRESENTATION_STYLE_ASSIGNMENT((#{usage}))"))
     for solid in _solids(nu, nv, nboxes):
         faces = []
         for poly in solid:
@@ -90,6 +98,9 @@ def write_step(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6) -> None:
             faces.append(ent(f"FACE_SURFACE('',(#{bound}),#{pl},.T.)"))
         shell = ent(f"CLOSED_SHELL('',({','.join(f'#{f}' for f in faces)}))")
         ent(f"MANIFOLD_SOLID_BREP('',#{shell})")
+        for k, face in enumerate(faces if styles else []):
+            ent(f"STYLED_ITEM('',(#{styles[k % 2]}),#{face})")
+        styles = []  # the big solid is the first
     text = (
         "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('faceted','',(''),(''),'','','');\n"
         "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n" + "\n".join(lines) + "\nENDSEC;\nEND-ISO-10303-21;\n"
@@ -97,7 +108,8 @@ def write_step(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6) -> None:
     path.write_text(text)
 
 
-def write_ifc(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6) -> None:
+def write_ifc(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6, coloured: bool = False) -> None:
+    """`coloured`: beside its big shell the first product has a box whose faces are red and blue in turn."""
     lines: list[str] = []
     nid = [0]
 
@@ -121,7 +133,17 @@ def write_ifc(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6) -> None:
             faces.append(ent(f"IFCFACE((#{bound}))"))
         shell = ent(f"IFCCLOSEDSHELL(({','.join(f'#{f}' for f in faces)}))")
         brep = ent(f"IFCFACETEDBREP(#{shell})")
-        rep = ent(f"IFCSHAPEREPRESENTATION(#{ctx},'Body','Brep',(#{brep}))")
+        items = f"#{brep}"
+        if coloured and k == 0:
+            box = _box(-2500.0)
+            pts = ",".join(f"({_f(x)},{_f(y)},{_f(z)})" for poly in box for x, y, z in poly)
+            quads = [ent(f"IFCINDEXEDPOLYGONALFACE(({4*q+1},{4*q+2},{4*q+3},{4*q+4}))") for q in range(len(box))]
+            faces = ",".join(f"#{q}" for q in quads)
+            cube = ent(f"IFCPOLYGONALFACESET(#{ent(f'IFCCARTESIANPOINTLIST3D(({pts}))')},$,({faces}),$)")
+            rgb = ent("IFCCOLOURRGBLIST(((1.,0.,0.),(0.,0.,1.)))")
+            ent(f"IFCINDEXEDCOLOURMAP(#{cube},$,#{rgb},(1,2,1,2,1,2))")
+            items += f",#{cube}"
+        rep = ent(f"IFCSHAPEREPRESENTATION(#{ctx},'Body','Brep',({items}))")
         pds = ent(f"IFCPRODUCTDEFINITIONSHAPE($,$,(#{rep}))")
         place = ent(f"IFCLOCALPLACEMENT($,#{wcs})")
         guid = f"0faceted{k:014d}"
@@ -139,4 +161,6 @@ if __name__ == "__main__":
     args = [int(a) for a in sys.argv[2:5]]
     write_step(out / "faceted_huge.stp", *args)
     write_ifc(out / "faceted_huge.ifc", *args)
+    write_step(out / "coloured_huge.stp", *args, coloured=True)
+    write_ifc(out / "coloured_huge.ifc", *args, coloured=True)
     print(out / "faceted_huge.stp", out / "faceted_huge.ifc")

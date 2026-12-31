@@ -18,6 +18,7 @@
 #include <chrono>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -34,6 +35,7 @@
 #include "../geom/neutral/ngeom_glb.h"
 #include "../geom/neutral/ngeom_profile.h"
 #include "../geom/neutral/ngeom_tessellate.h"
+#include "face_colours.h"
 #include "glb_shard_common.h"
 #include "huge_root_tess.h"
 #include "ifc_reader.h"
@@ -60,6 +62,8 @@ struct IfcGlbReport {
     // Products counted in `written` that lost a part of their body. There is no other way to convert one
     // product here (the browser module has none at all), so what could be read is in the GLB.
     std::vector<IfcDroppedProduct> incomplete;
+    // What else the source has and the GLB hasn't, by entity type and reason.
+    std::map<std::string, long> not_kept;
 
     // (id, guid, name, type, reason) of each incomplete product.
     std::vector<std::tuple<long, std::string, std::string, std::string, std::string>> incomplete_rows() const {
@@ -93,13 +97,13 @@ inline void set_last_ifc_glb_report(IfcGlbReport rep) {
 // Bake one tessellated product to metres and add it to `lane`. Returns true when it added triangles.
 // `rr` carries the product's colour, transforms and names (its faces are not read).
 inline IfcBake ifc_bake_mesh_status(const ngeom::NgeomRoot &rr, ngeom::TessMesh &&tm, double usc,
-                                    adacpp::glb::GlbSpillWriter &lane);
+                                    adacpp::glb::GlbSpillWriter &lane, bool face_regions = false);
 inline bool ifc_bake_mesh(const ngeom::NgeomRoot &rr, ngeom::TessMesh &&tm, double usc,
                           adacpp::glb::GlbSpillWriter &lane) {
     return ifc_bake_mesh_status(rr, std::move(tm), usc, lane) == IfcBake::Written;
 }
 inline IfcBake ifc_bake_mesh_status(const ngeom::NgeomRoot &rr, ngeom::TessMesh &&tm, double usc,
-                                    adacpp::glb::GlbSpillWriter &lane) {
+                                    adacpp::glb::GlbSpillWriter &lane, bool face_regions) {
     using namespace adacpp::ngeom;
     if (tm.mesh_type == MeshType::LINES)
         return IfcBake::CurveOnly; // curve-only body (alignment axis); GlbSolid is triangles-only
@@ -111,9 +115,7 @@ inline IfcBake ifc_bake_mesh_status(const ngeom::NgeomRoot &rr, ngeom::TessMesh 
     // Carry per-face clickable regions (relative to this product's index buffer) when captured --
     // mirrors stream_step_to_glb. Capturing them in TessParams is not enough: the writer reads them
     // off GlbSolid, so without this the flag would cost the serial face path and emit nothing.
-    gs.face_ranges.reserve(tm.face_ranges.size());
-    for (const auto &fr : tm.face_ranges)
-        gs.face_ranges.push_back({fr.first_index, fr.index_count, fr.face_id, fr.face_seq});
+    take_face_ranges(gs, tm);
     gs.color = {rr.cr, rr.cg, rr.cb, rr.ca}; // grey default when !has_color
     gs.transforms = rr.transforms;
     gs.id = rr.id;
@@ -130,7 +132,7 @@ inline IfcBake ifc_bake_mesh_status(const ngeom::NgeomRoot &rr, ngeom::TessMesh 
             M[14] *= s;
         }
     }
-    lane.add(gs);
+    add_by_face_colour(lane, gs, face_regions);
     return IfcBake::Written;
 }
 
@@ -142,7 +144,10 @@ inline IfcBake ifc_bake_product_status(adacpp::ifc_read::IfcResolver &r, long pi
                                        adacpp::prof::StepProfiler *prof = nullptr) {
     using namespace adacpp::ngeom;
     NgeomRoot root = r.resolve_product_partial(pid);
-    r.clear_cache(); // bounded memory: statement/surface caches don't grow across products
+    const bool coloured = r.face_colours() != adacpp::ifc_read::FaceColours::None;
+    if (coloured && root.boolean)
+        r.colour_maps().lose("cut-solid"); // the mesh of a cut doesn't tell which face a triangle is of
+    r.clear_cache();                       // bounded memory: statement/surface caches don't grow across products
     const size_t nfaces = root.faces.size();
     NgeomDoc one;
     one.roots.push_back(std::move(root));
@@ -150,13 +155,15 @@ inline IfcBake ifc_bake_product_status(adacpp::ifc_read::IfcResolver &r, long pi
     std::chrono::steady_clock::time_point t0;
     if (timed)
         t0 = std::chrono::steady_clock::now();
-    TessMesh tm = tessellate_doc(one, tpp);
+    TessParams with_ranges = tpp;
+    with_ranges.capture_face_ranges |= coloured;
+    TessMesh tm = tessellate_doc(one, with_ranges);
     if (timed)
         prof->solid_timed(pid, 0, nfaces, tm.indices.size() / 3,
                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     if (prof)
         prof->solid(tm.indices.size() / 3);
-    return ifc_bake_mesh_status(one.roots[0], std::move(tm), usc, lane);
+    return ifc_bake_mesh_status(one.roots[0], std::move(tm), usc, lane, tpp.capture_face_ranges);
 }
 inline bool ifc_bake_product(adacpp::ifc_read::IfcResolver &r, long pid, const ngeom::TessParams &tpp, double usc,
                              adacpp::glb::GlbSpillWriter &lane, adacpp::prof::StepProfiler *prof = nullptr) {
@@ -318,6 +325,11 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
             (st == IfcBake::Written ? incomplete : dropped).emplace_back(pid, loss.text());
         }
     };
+    std::map<long, const char *> colour_faults = master.colour_maps().faults();
+    auto lose_colours = [&](adacpp::ifc_read::IfcResolver &r) {
+        std::lock_guard<std::mutex> lk(drop_mu);
+        colour_faults.insert(r.colour_maps().faults().begin(), r.colour_maps().faults().end());
+    };
     const TempDirGuard spill_guard(spill, remove_after); // when a worker's error leaves here
     bool ok = false;
     { // lanes scoped so their temp files are gone before the (maybe) rmdir
@@ -364,7 +376,9 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
                         rs.back()->copy_metadata_from(master);
                     }
                 adacpp::ifc_read::ProductLoss loss; // of all the slices
-                HugeRootMesh hm = tessellate_root_by_faces(nthreads, nf, tp, [&](int t, size_t lo, size_t hi) {
+                TessParams tps = tp;
+                tps.capture_face_ranges |= !master.colour_maps().empty(); // alike in every slice
+                HugeRootMesh hm = tessellate_root_by_faces(nthreads, nf, tps, [&](int t, size_t lo, size_t hi) {
                     adacpp::ifc_read::IfcResolver &rt = *rs[(size_t) t];
                     rt.set_face_window(lo, hi);
                     NgeomRoot slice = rt.resolve_product_partial(roots[i]);
@@ -377,8 +391,11 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
                     return slice;
                 });
                 prof.solid(hm.mesh.indices.size() / 3);
-                account(ifc_bake_mesh_status(hm.meta, std::move(hm.mesh), usc, lanes[0]), roots[i], loss);
+                account(ifc_bake_mesh_status(hm.meta, std::move(hm.mesh), usc, lanes[0], face_regions), roots[i], loss);
             }
+            lose_colours(r0);
+            for (const auto &rt : rs)
+                lose_colours(*rt);
             adacpp::mem_trim();
         }
         // Phase B — each worker pulls remaining products off the shared counter, resolving with its OWN
@@ -396,6 +413,7 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
                 if (++local % 128 == 0)
                     adacpp::mem_trim();
             }
+            lose_colours(r);
         };
         adacpp::run_workers(nthreads, next, worker);
         prof.phase("stream(resolve+tess+spill)");
@@ -438,6 +456,8 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
         adacpp::ifc_read::report_misfits(named, named.size(), rep.total);
     }
     name_products(incomplete, rep.incomplete, "are in the GLB WITHOUT a part of their body");
+    rep.not_kept = adacpp::ifc_read::count_colour_faults(colour_faults);
+    adacpp::ifc_read::report_colour_faults(colour_faults, "the GLB");
     set_last_ifc_glb_report(std::move(rep));
     return ok ? nwritten.load() : -1;
 }
