@@ -5,6 +5,7 @@
 // keep the homogeneous division to the very end (correct for rational tensor products).
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -345,6 +346,8 @@ inline bool newton_uv(const Surface &s, const Vec3 &p, double umin, double umax,
         double dv = (a * rv - b * ru) / det;
         u = clampd(u + du, umin, umax);
         v = clampd(v + dv, vmin, vmax);
+        if (std::isnan(u) || std::isnan(v)) // the products have overflowed
+            return false;
         if (std::abs(du) < 1e-12 && std::abs(dv) < 1e-12)
             break;
     }
@@ -672,31 +675,6 @@ struct LinearExtrusionSurface : Surface {
         // (e.g. knots ~[45.9,71.3]) and seeds Newton onto the wrong fold -> garbled UV loop -> tess2
         // finds no triangles. A dense profile-parameter seed at the curve's own sampling density,
         // then a 1D Newton on the perpendicular distance, converges to the correct u.
-        // squared distance from p to the profile PERPENDICULAR to dir, as a function of profile param
-        auto perp2 = [&](double uu) {
-            Vec3 d = profile->point(uu) - p;
-            double along = dir.dot(d);
-            Vec3 perp = d - dir * along;
-            return perp.dot(perp);
-        };
-        double span = umax - umin;
-        double h = span * 1e-6 + 1e-12;
-        // damped 1D Newton on perp2(u) from a seed, clamped to the profile domain
-        auto refine = [&](double useed) {
-            double uu = clampd(useed, umin, umax);
-            for (int it = 0; it < 40; ++it) {
-                double gm = perp2(uu - h), gp = perp2(uu + h), g0 = perp2(uu);
-                double g1 = (gp - gm) * (0.5 / h);          // g'(u)
-                double g2 = (gp - 2.0 * g0 + gm) / (h * h); // g''(u)
-                if (!(std::abs(g2) > 1e-300))
-                    break;
-                double un = clampd(uu - g1 / g2, umin, umax);
-                if (std::abs(un - uu) < span * 1e-12)
-                    break;
-                uu = un;
-            }
-            return uu;
-        };
         // v is NOT clamped to [0, depth]: a STEP SURFACE_OF_LINEAR_EXTRUSION is semi-infinite along
         // its axis — the VECTOR magnitude (-> depth) is only a parameter scale, the real extent is set
         // by the trimming face bounds. Clamping to depth pins every boundary point past v=depth onto
@@ -704,28 +682,30 @@ struct LinearExtrusionSurface : Surface {
         (void) vmin;
         (void) vmax;
         const double tol = 1e-4 * std::max(1.0, approx_size());
+        // Coordinates whose squares overflow: no distance can be compared, so there is no place to find.
+        u = v = std::numeric_limits<double>::quiet_NaN();
+        if (!std::isfinite(tol))
+            return false;
         auto accept = [&](double uu) {
             u = uu;
             v = dir.dot(p - profile->point(uu));
             return (point(u, v) - p).norm();
         };
+        const double span = umax - umin;
         // Hint first: follow the previous boundary point's branch so consecutive points stay on the
         // same fold of a self-approaching profile. A global rescan per point would let adjacent points
         // snap to different folds, producing a self-intersecting UV loop that tess2 fills BEYOND the
         // true face (triangles extending past its limits). Only rescan when there is no usable hint or
         // the hint doesn't converge (residual > tol), then take the globally-nearest fold.
         if (std::isfinite(uhint) && uhint >= umin && uhint <= umax) {
-            if (accept(refine(uhint)) < tol)
+            if (accept(refine(p, uhint, umin, umax)) < tol)
                 return true;
         }
-        int nseed = profile->uniform_edge_segments();
-        if (nseed <= 0)
-            nseed = std::max(32, profile->discretize_spans(umin, umax) * 4);
-        nseed = nseed < 32 ? 32 : (nseed > 2048 ? 2048 : nseed);
-        double useed = umin, best = perp2(umin);
+        const int nseed = seed_places(umin, umax);
+        double useed = umin, best = perp2(profile->point(umin), p);
         for (int i = 1; i <= nseed; ++i) {
             double uu = umin + span * i / nseed;
-            double g = perp2(uu);
+            double g = perp2(profile->point(uu), p);
             if (g < best) {
                 best = g;
                 useed = uu;
@@ -734,8 +714,9 @@ struct LinearExtrusionSurface : Surface {
         // relative tolerance: the 3D boundary point is chord-discretized off the analytic surface by
         // up to ~deflection, so a strict abs check would spuriously reject good inversions on a curved
         // profile. A truly-off point (wrong fold) misses by O(profile self-approach gap), well above.
-        return accept(refine(useed)) < tol;
+        return accept(refine(p, useed, umin, umax)) < tol;
     }
+    std::unique_ptr<CloserSearch> closer_search() const override; // for a chain of many curves
     // density floor along the profile (Rust geom.rs Surface::u_step Extrusion arm); v (along dir)
     // is ruled -> INFINITY (base default), matching Rust's `_ => INFINITY` for extrusion v_step.
     double u_step(double, double) const override {
@@ -757,7 +738,171 @@ struct LinearExtrusionSurface : Surface {
         profile->range(lo, hi, per, period);
         return per ? std::optional<double>(period) : std::nullopt;
     }
+
+private:
+    friend class CloserOnProfile;
+    // squared distance from p to a point of the profile, PERPENDICULAR to dir
+    double perp2(const Vec3 &on_profile, const Vec3 &p) const {
+        Vec3 d = on_profile - p;
+        double along = dir.dot(d);
+        Vec3 perp = d - dir * along;
+        return perp.dot(perp);
+    }
+    // at how many places of the profile uv() looks for the one to start from
+    int seed_places(double umin, double umax) const {
+        int n = profile->uniform_edge_segments();
+        if (n <= 0)
+            n = std::max(32, profile->discretize_spans(umin, umax) * 4);
+        return n < 32 ? 32 : (n > 2048 ? 2048 : n);
+    }
+    // damped 1D Newton on perp2 from a seed, clamped to the profile domain
+    double refine(const Vec3 &p, double useed, double umin, double umax) const {
+        const double span = umax - umin;
+        const double h = span * 1e-6 + 1e-12;
+        double uu = clampd(useed, umin, umax);
+        for (int it = 0; it < 40; ++it) {
+            double gm = perp2(profile->point(uu - h), p), gp = perp2(profile->point(uu + h), p),
+                   g0 = perp2(profile->point(uu), p);
+            double g1 = (gp - gm) * (0.5 / h);          // g'(u)
+            double g2 = (gp - 2.0 * g0 + gm) / (h * h); // g''(u)
+            if (!(std::abs(g2) > 1e-300))
+                break;
+            double un = clampd(uu - g1 / g2, umin, umax);
+            if (std::isnan(un) || std::abs(un - uu) < span * 1e-12)
+                break;
+            uu = un;
+        }
+        return uu;
+    }
 };
+
+// The place of a point on a pushed chain of many curves, which can have several folds between two of the places where
+// LinearExtrusionSurface::uv() looks. This one looks at Curve::search_places() of them. To go through all for each
+// point would take a time that grows with the square of the chain's length, so they are in a tree: seen along the
+// direction, every node parts the places around it at its own, along the wider side.
+class CloserOnProfile : public CloserSearch {
+public:
+    // How many places a search may look at, on average over the searches so far. Near the profile some ten to forty
+    // are enough, but a point as far from all places, such as the middle of a circle, would need every one. Beyond the
+    // limit a search finds nothing, and the point is left as uv() left it.
+    static constexpr long MOST_LOOKS = 256;
+
+    explicit CloserOnProfile(const LinearExtrusionSurface &surface)
+        : s_(surface), tol_(1e-4 * std::max(1.0, surface.approx_size())) {
+        double vmin, vmax;
+        s_.domain(umin_, umax_, vmin, vmax);
+        const Frame f = Frame::from_axis_ref({0, 0, 0}, s_.dir, {1, 0, 0});
+        across_[0] = f.x;
+        across_[1] = f.y;
+        const int n = s_.profile->search_places();
+        places_.reserve((size_t) n + 1);
+        double step = 0; // the longest from a place to the next
+        for (int i = 0; i <= n; ++i) {
+            Place at;
+            at.u = umin_ + (umax_ - umin_) * i / n;
+            at.point = s_.profile->point(at.u);
+            at.seen[0] = at.point.dot(across_[0]);
+            at.seen[1] = at.point.dot(across_[1]);
+            if (!std::isfinite(at.seen[0]) || !std::isfinite(at.seen[1])) // can't be sorted
+                continue;
+            if (!places_.empty())
+                step = std::max(step,
+                                std::hypot(at.seen[0] - places_.back().seen[0], at.seen[1] - places_.back().seen[1]));
+            places_.push_back(at);
+        }
+        reach2_ = (2 * step + tol_) * (2 * step + tol_);
+        part(0, places_.size());
+    }
+    bool uv(const Vec3 &p, double &u, double &v) override {
+        allowed_ += MOST_LOOKS;
+        Nearest found{nullptr, reach2_};
+        if (!std::isfinite(p.dot(p)) || !look(0, places_.size(), p, found) || !found.at)
+            return false;
+        const double uu = s_.refine(p, found.at->u, umin_, umax_);
+        const double vv = s_.dir.dot(p - s_.profile->point(uu));
+        if (!((s_.point(uu, vv) - p).norm() < tol_))
+            return false;
+        u = uu;
+        v = vv;
+        return true;
+    }
+    long looks() const { // at places, in all searches together
+        return looks_;
+    }
+
+private:
+    struct Place {
+        double u = 0;
+        Vec3 point;
+        double seen[2] = {0, 0};
+        int axis = 0; // that its node parts
+    };
+    struct Nearest {
+        const Place *at = nullptr;
+        double d2 = 0;
+    };
+    // The node of [from, to) is its middle, with the smaller places before it and the larger ones after it.
+    void part(size_t from, size_t to) {
+        if (to - from < 2)
+            return;
+        double lo[2], hi[2];
+        for (int k = 0; k < 2; ++k) {
+            lo[k] = hi[k] = places_[from].seen[k];
+            for (size_t i = from + 1; i < to; ++i) {
+                lo[k] = std::min(lo[k], places_[i].seen[k]);
+                hi[k] = std::max(hi[k], places_[i].seen[k]);
+            }
+        }
+        const int axis = hi[1] - lo[1] > hi[0] - lo[0] ? 1 : 0;
+        const size_t mid = from + (to - from) / 2;
+        const auto at = places_.begin();
+        std::nth_element(at + (std::ptrdiff_t) from, at + (std::ptrdiff_t) mid, at + (std::ptrdiff_t) to,
+                         [axis](const Place &a, const Place &b) { return a.seen[axis] < b.seen[axis]; });
+        places_[mid].axis = axis;
+        part(from, mid);
+        part(mid + 1, to);
+    }
+    // The nearest place, and of several the first on the profile. False at the limit.
+    bool look(size_t from, size_t to, const Vec3 &p, Nearest &best) {
+        if (from >= to)
+            return true;
+        if (looks_ >= allowed_)
+            return false;
+        ++looks_;
+        const size_t mid = from + (to - from) / 2;
+        const Place &at = places_[mid];
+        const double d2 = s_.perp2(at.point, p);
+        if (d2 < best.d2 || (best.at && d2 == best.d2 && at.u < best.at->u)) {
+            best.at = &at;
+            best.d2 = d2;
+        }
+        const double past = p.dot(across_[at.axis]) - at.seen[at.axis];
+        const bool before = past < 0;
+        if (!(before ? look(from, mid, p, best) : look(mid + 1, to, p, best)))
+            return false;
+        const double least = std::max(0.0, std::abs(past) - 1e-9 * tol_); // to the other side, less the rounding
+        if (least * least > best.d2)
+            return true;
+        return before ? look(mid + 1, to, p, best) : look(from, mid, p, best);
+    }
+
+    const LinearExtrusionSurface &s_;
+    double tol_, umin_ = 0, umax_ = 1;
+    // A point further than this (squared) from every place is not on the profile: between two places it would have to
+    // go four times as far as the longest step. Most points beside the surface end here.
+    double reach2_ = 0;
+    Vec3 across_[2];
+    std::vector<Place> places_;
+    long looks_ = 0, allowed_ = 0;
+};
+
+inline std::unique_ptr<CloserSearch> LinearExtrusionSurface::closer_search() const {
+    double umin, umax, vmin, vmax;
+    domain(umin, umax, vmin, vmax);
+    if (profile->search_places() <= seed_places(umin, umax) || !std::isfinite(approx_size()))
+        return nullptr;
+    return std::make_unique<CloserOnProfile>(*this);
+}
 
 // Surface swept by revolving a profile curve about an axis (spec §5 SURF_REVOLUTION).
 // u = revolution angle [0,2pi) (periodic); v = the profile curve's own parameter.

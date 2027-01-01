@@ -4467,6 +4467,56 @@ void test_particles(NativeDevice &dev) {
     CHECK(lit_pixels() == 0);
 }
 
+// Switching between targets that were drawn to before makes no pipeline for the particles, and draws the same picture.
+void test_particle_pipelines_are_kept(NativeDevice &dev) {
+    Stage s(dev, -2, 2, -2, 2);
+    EmitterDesc sparks;
+    sparks.direction = {1, 0, 0};
+    sparks.gravity = {0, 0, 0};
+    sparks.rate = 200.0f;
+    sparks.lifetime = 0.8f;
+    sparks.size_start = sparks.size_end = 0.05f;
+    sparks.start = 0.0;
+    sparks.end = 10.0;
+    s.r.set_emitter(s.r.add_emitter(), sparks);
+    EmitterDesc smoke = smoke_emitter({0, 0, 0});
+    smoke.start = 0.0;
+    s.r.set_emitter(s.r.add_emitter(), smoke);
+    s.r.set_time(3.0);
+
+    struct Target {
+        bool hdr;
+        uint32_t samples;
+        std::vector<uint8_t> image;
+    };
+    Target targets[] = {
+        {false, Renderer::kSampleCount, {}}, {false, 1, {}}, {true, Renderer::kSampleCount, {}}, {true, 1, {}}};
+    auto draw = [&](const Target &t) {
+        PostSettings p;
+        p.hdr = t.hdr;
+        s.r.set_post(p);
+        s.r.set_sample_count(t.samples);
+        s.draw();
+    };
+    for (Target &t : targets) {
+        draw(t);
+        draw(t); // the first frame of a target leaves some work to the second
+        t.image = s.image;
+    }
+    CHECK(targets[0].image != targets[1].image);        // the sample count does change the picture
+    for (const size_t first : {size_t(0), size_t(2)}) { // without HDR, then with it
+        draw(targets[first + 1]);
+        const uint32_t before = made.pipelines;
+        for (size_t i = 0; i < 6; ++i) {
+            const Target &t = targets[first + i % 2];
+            draw(t);
+            CHECK(s.image == t.image);
+        }
+        if (kCountsMade)
+            CHECK(made.pipelines == before);
+    }
+}
+
 // Shared device pipeline cache, lazy pipelines, fast pick (snap=false), cached bounds invalidation,
 // dirty sub-range instance/segment uploads, and zero-copy GLB span loading.
 void test_shared_device_and_opt(NativeDevice &dev) {
@@ -4725,6 +4775,7 @@ int main() {
     run("test_lighting_presets", [&] { test_lighting_presets(*dev); });
     run("test_bloom", [&] { test_bloom(*dev); });
     run("test_particles", [&] { test_particles(*dev); });
+    run("test_particle_pipelines_are_kept", [&] { test_particle_pipelines_are_kept(*dev); });
     run("test_glb_effects", [&] { test_glb_effects(*dev); });
     run("test_shared_device_and_opt", [&] { test_shared_device_and_opt(*dev); });
     {

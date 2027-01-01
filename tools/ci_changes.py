@@ -100,7 +100,6 @@ IRRELEVANT = {
         "tests/ngeom/",
         "tests/py/",
         "tests/step/",
-        "tests/visit/",
         "third_party/detria/",
         "third_party/libtess2/",
         "tools/",

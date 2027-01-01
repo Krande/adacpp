@@ -151,7 +151,7 @@ int write_boxes_to_gltf(const std::string &filename, const std::vector<std::vect
         const auto &origin = box_origins[i];
         const auto &dim = box_dims[i];
         TopoDS_Solid box = create_box(origin, dim);
-        Mesh mesh = tessellate_shape(0, box, true, 1.0, false);
+        Mesh mesh = tessellate_shape(0, box);
         mesh.color = random_color();
 
         std::cout << "Adding mesh" << i << "\n";
