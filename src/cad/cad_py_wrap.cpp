@@ -1,3 +1,4 @@
+#include "turned_loops_report.h"
 #include "cad_py_wrap.h"
 #include "ShapeHandle.h"
 #include "../geom/Color.h"
@@ -486,6 +487,10 @@ std::pair<nb::bytes, std::vector<StepRootMeta>> stream_step_to_ngeom_impl(const 
 
     std::vector<adacpp::step::Instance> store;
     NgeomDoc doc = adacpp::step::read_step_brep(src, store);
+    adacpp::ngeom::TurnedLoops loops;
+    for (const NgeomRoot &root : doc.roots)
+        loops.add(root.loops);
+    adacpp::report_turned_loops(loops);
     std::vector<uint8_t> buf = encode(doc);
 
     std::vector<StepRootMeta> metas;
@@ -542,6 +547,13 @@ nb::tuple step_shape_list_impl(nb::bytes data) {
     return nb::make_tuple(list.metres, list.not_taken, out);
 }
 
+// Turned and unclear loops of what a stream has given so far, as in the dicts of the writers.
+static nb::dict turned_loops_dict(const adacpp::ngeom::TurnedLoops &loops) {
+    nb::dict notes;
+    adacpp::note_turned_loops(loops, [&](const char *what, long n) { notes[what] = n; });
+    return notes;
+}
+
 // Streaming NGEOM emitter for the from_step hydrate path: resolve + encode ONE solid per __next__,
 // freeing each solid's working set after — so memory stays at the offset index (~12 B/instance) plus
 // a single solid, NOT the whole parsed model (stream_step_to_ngeom full-parses + OOMs on large files).
@@ -571,6 +583,9 @@ public:
     size_t cache_buckets() const {
         return r_->geom_cache_buckets();
     }
+    nb::dict shell_notes() const {
+        return turned_loops_dict(loops_);
+    }
     nb::tuple next() {
         using namespace adacpp::ngeom;
         // Zero cost when profiling is off: one bool test, no clock reads.
@@ -590,6 +605,7 @@ public:
                 continue;
             }
             prof_.solid(root.faces.size());
+            loops_.add(root.loops);
             StepRootMeta m;
             m.id = root.id;
             m.has_color = root.has_color;
@@ -605,6 +621,7 @@ public:
             return out;
         }
         circular_.report("the NGEOM stream", roots.size());
+        adacpp::report_turned_loops(loops_);
         charge();
         PyErr_SetNone(PyExc_StopIteration);
         throw nb::python_error();
@@ -613,6 +630,7 @@ public:
 private:
     adacpp::prof::StepProfiler prof_; // declared first → destroyed last (summary sees the notes)
     double work_ms_ = 0;
+    adacpp::ngeom::TurnedLoops loops_;
     std::unique_ptr<adacpp::step::StreamIndex> idx_;
     std::unique_ptr<adacpp::step::Resolver> r_;
     adacpp::step::CircularSolids circular_;
@@ -903,6 +921,9 @@ public:
     size_t cache_buckets() const {
         return r_->cache_buckets();
     }
+    nb::dict shell_notes() const {
+        return turned_loops_dict(loops_);
+    }
     nb::tuple next() {
         using namespace adacpp::ngeom;
         // Zero cost when profiling is off: one bool test, no clock reads.
@@ -931,6 +952,7 @@ public:
                 continue;
             }
             prof_.solid(root.faces.size());
+            loops_.add(root.loops);
             StepRootMeta m;
             m.id = root.id;
             m.guid = std::move(guid);
@@ -946,6 +968,7 @@ public:
             return out;
         }
         r_->report_dropped("the NGEOM stream", products_total());
+        adacpp::report_turned_loops(loops_);
         charge();
         PyErr_SetNone(PyExc_StopIteration);
         throw nb::python_error();
@@ -954,6 +977,7 @@ public:
 private:
     adacpp::prof::StepProfiler prof_; // declared first → destroyed last (summary sees the notes)
     double work_ms_ = 0;
+    adacpp::ngeom::TurnedLoops loops_;
     std::unique_ptr<adacpp::step::StreamIndex> idx_;
     std::unique_ptr<adacpp::ifc_read::IfcResolver> r_;
     std::vector<long> roots_;
@@ -986,7 +1010,9 @@ Mesh stream_step_to_meshes_impl(const std::string &path, const std::string &pipe
 
     Mesh out(0, {}, {});
     std::vector<GroupReference> groups;
+    TurnedLoops loops;
     adacpp::step::stream_step(buf, [&](const NgeomRoot &root, double) {
+        loops.add(root.loops);
         NgeomDoc one;
         one.roots.push_back(root); // shares geometry shared_ptrs
         TessMesh tm = tessellate_doc(one, tp);
@@ -1003,6 +1029,7 @@ Mesh stream_step_to_meshes_impl(const std::string &path, const std::string &pipe
                             (int) (tm.positions.size() / 3));
     });
     prof.phase("stream(resolve+tess)");
+    adacpp::report_turned_loops(loops);
     out.group_reference = std::move(groups);
     return out;
 }
@@ -4670,6 +4697,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
             if (i >= roots.size())
                 break;
             NgeomRoot root = r.resolve_root(roots[i]);
+            L.stats.note_loops(root.loops);
             solids_in.fetch_add(1, std::memory_order_relaxed);
             prof.solid(root.faces.size());
             ++w_solids;
@@ -4812,6 +4840,8 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
             if (i >= roots.size())
                 break;
             NgeomRoot root = r.resolve_root(roots[i]); // the shared parse — resolved ONCE, both formats
+            LI.geom.note_loops(root.loops);
+            LS.geom.note_loops(root.loops);
             solids_in.fetch_add(1, std::memory_order_relaxed);
             total_instances.fetch_add((long) (root.transforms.empty() ? 1 : root.transforms.size()),
                                       std::memory_order_relaxed);
@@ -6386,6 +6416,7 @@ static nb::dict stream_ngeom_to_glb_impl(nb::iterable records, const std::string
     prof.note("threads", nthreads);
     if (adacpp::ngeom::tess_dropped_faces() || adacpp::ngeom::tess_suspect_faces())
         std::fprintf(stderr, "[GEOMHEALTH-JSON] %s\n", adacpp::ngeom::tess_geomhealth_json().c_str());
+    adacpp::report_turned_loops(adacpp::ngeom::tess_turned_loops());
     if (!ok)
         throw std::runtime_error("stream_ngeom_to_glb: GLB write failed");
     return ngeom_tess_stats_dict(st, unit_scale);
@@ -6448,6 +6479,7 @@ static nb::dict stream_ngeom_to_mesh_impl(nb::iterable records, const std::strin
     prof.note("threads", nthreads);
     if (adacpp::ngeom::tess_dropped_faces() || adacpp::ngeom::tess_suspect_faces())
         std::fprintf(stderr, "[GEOMHEALTH-JSON] %s\n", adacpp::ngeom::tess_geomhealth_json().c_str());
+    adacpp::report_turned_loops(adacpp::ngeom::tess_turned_loops());
     if (total < 0)
         throw std::runtime_error("stream_ngeom_to_mesh: file write failed");
     return ngeom_tess_stats_dict(st, unit_scale);
@@ -6490,7 +6522,7 @@ static nb::tuple ngeom_to_ifc_body_spf_impl(nb::bytes blob, long first_id, doubl
                           nb::str(rep_type.c_str(), rep_type.size()));
 }
 
-// EmitStats::shell_notes, for the stats dict of every STEP writer: always there, empty if all shells close.
+// EmitStats::shell_notes, for the stats dict of every writer: always there, empty if there is nothing to say.
 static nb::dict shell_notes_dict(const adacpp::ifc_emit::EmitStats &geom) {
     nb::dict notes;
     for (const auto &[what, n] : geom.shell_notes)
@@ -6528,6 +6560,7 @@ static nb::dict ngeom_emit_stats_dict(const adacpp::ifc_emit::FileStats &fs) {
     for (const auto &[k, v] : fs.geom.drop_reasons)
         reasons[k.c_str()] = v;
     d["drop_reasons"] = reasons;
+    d["shell_notes"] = shell_notes_dict(fs.geom);
     return d;
 }
 
@@ -7382,13 +7415,17 @@ void cad_module(nb::module_ &m) {
             for (const auto &[k, v] : fs.geom.drop_reasons)
                 reasons[k.c_str()] = v;
             d["drop_reasons"] = reasons;
+            d["shell_notes"] = shell_notes_dict(fs.geom);
             return d;
         },
         "in_path"_a, "out_path"_a, "schema"_a = "IFC4X3_ADD2", "deflection"_a = 2.0, "angular_deg"_a = 20.0,
         "max_solids"_a = 0, "num_threads"_a = 0,
         "Native STEP->IFC: write a full IFC file (header + spatial block + "
         "one IfcAdvancedBrep+proxy per solid). Returns the losslessness audit dict (solids_in/out, "
-        "surfaces_out, faces_in/out/dropped, drop_reasons). schema: 'IFC4X3_ADD2' | 'IFC4'.\n\n"
+        "surfaces_out, faces_in/out/dropped, drop_reasons, shell_notes). schema: 'IFC4X3_ADD2' | 'IFC4'. shell_notes "
+        "counts the loops on tori that run the wrong way round or contradict the faces beside them: "
+        "'shell:loop-turned' were repaired, "
+        "'shell:loop-unclear' are as they were.\n\n"
         "The OPEN_SHELLs of a surface model are written as IfcOpenShells in an IfcShellBasedSurfaceModel, and "
         "surfaces_out counts the bodies that have any. One without a closed shell is no solid and counts in neither "
         "solids_in nor solids_out.");
@@ -7452,7 +7489,11 @@ void cad_module(nb::module_ &m) {
         "counts what is missing from the file; shell_notes, face sets that are written but whose shells do not "
         "close, as {'shell:open' | 'shell:edge-of-more-than-two-faces' | 'shell:faces-turned-against-each-other': "
         "count}, and as 'shell:nesting-unknown' solids of which a shell may be a cavity, but its faces don't tell, so "
-        "that it is written as a solid of its own. Both are empty for a clean run. A record doesn't say whether its "
+        "that it is written as a solid of its own. From STEP and IFC files, for the other writers too, it has "
+        "'shell:loop-turned', loops on tori that ran the wrong way round and were repaired, and "
+        "'shell:loop-unclear', those left as they are: nothing tells which face is wrong, or it is the other one. Both "
+        "are empty for a clean "
+        "run. A record doesn't say whether its "
         "faces are a closed shell: they are written as a solid, and one that doesn't close is in shell_notes.\n\n"
         "An extrusion is written as its faces, a closed B-rep: planes, cylinders for arcs, surfaces of linear "
         "extrusion "
@@ -7757,7 +7798,9 @@ void cad_module(nb::module_ &m) {
             d["solids_in"] = solids_in;
             d["total_instances"] = total_instances; // source placed-instance count == the parity baseline
             d["unit_scale"] = unit_scale;
-            d["ifc"] = fmt_dict(ifc_fmt);
+            nb::dict ifc = fmt_dict(ifc_fmt);
+            ifc["shell_notes"] = shell_notes_dict(ifc_fmt.geom);
+            d["ifc"] = ifc;
             nb::dict step = fmt_dict(step_fmt);
             step["shell_notes"] = shell_notes_dict(step_fmt.geom);
             d["step"] = step;
@@ -7767,8 +7810,7 @@ void cad_module(nb::module_ &m) {
         "Cross-format STEP parity in a single native parse: resolve every root once and run both the "
         "STEP->IFC and STEP->STEP emitters over it, returning {solids_in, unit_scale, ifc:{...}, step:{...}} "
         "where each format dict is {solids_out, surfaces_out, instances, faces_in, faces_out, faces_dropped, "
-        "drop_reasons}, "
-        "and shell_notes for step (see stream_ngeom_to_step). "
+        "drop_reasons, shell_notes} (see stream_ngeom_to_step). "
         "No output file is written — the fan-out of stream_step_to_ifc + stream_step_to_step for the parity "
         "check, so the expensive per-solid resolve is shared and nothing is serialised to disk.");
 
@@ -7875,6 +7917,7 @@ void cad_module(nb::module_ &m) {
             d["total"] = r.total;
             d["written"] = r.written;
             d["curve_only"] = r.curve_only;
+            d["shell_notes"] = turned_loops_dict(r.loops);
             nb::list dropped;
             for (const auto &p : r.dropped) {
                 nb::dict e;
@@ -7892,7 +7935,9 @@ void cad_module(nb::module_ &m) {
         "curve_only (left out by design) and dropped ([{id, guid, name, type}] -- bodies that "
         "tessellated to nothing, e.g. a failed boolean). total == written + curve_only + len(dropped). "
         "incomplete lists the written products that lost a part of their body the reader has no form for, as "
-        "(id, guid, name, type, reason).");
+        "(id, guid, name, type, reason). shell_notes counts the loops on tori that run the wrong way round or "
+        "contradict the faces beside "
+        "them: 'shell:loop-turned' (repaired) and 'shell:loop-unclear' (left as they are).");
 
     m.def("stream_step_to_mesh", &stream_step_to_mesh_impl, "in_path"_a, "out_path"_a, "fmt"_a, "deflection"_a = 2.0,
           "angular_deg"_a = 20.0, "num_threads"_a = 0, "model_scale"_a = 0.0,
@@ -7942,6 +7987,10 @@ void cad_module(nb::module_ &m) {
              "counterpart to stream_step_to_ngeom (which full-parses).")
         .def("__iter__", [](nb::object self) { return self; })
         .def("__next__", &StepNgeomStream::next)
+        .def_prop_ro("shell_notes", &StepNgeomStream::shell_notes,
+                     "Loops on tori that run the wrong way round or contradict the faces beside them, in the solids "
+                     "given so far: "
+                     "'shell:loop-turned' (repaired) and 'shell:loop-unclear' (left as they are). Empty without any.")
         .def_prop_ro("_cache_buckets", &StepNgeomStream::cache_buckets,
                      "Buckets the reader's per-solid caches have now: what emptying them after the next solid costs.");
 
@@ -7954,6 +8003,10 @@ void cad_module(nb::module_ &m) {
              ".products_skipped. v1 carries no colour and no spatial hierarchy.")
         .def("__iter__", [](nb::object self) { return self; })
         .def("__next__", &IfcNgeomStream::next)
+        .def_prop_ro("shell_notes", &IfcNgeomStream::shell_notes,
+                     "Loops on tori that run the wrong way round or contradict the faces beside them, in the solids "
+                     "given so far: "
+                     "'shell:loop-turned' (repaired) and 'shell:loop-unclear' (left as they are). Empty without any.")
         .def_prop_ro("_cache_buckets", &IfcNgeomStream::cache_buckets,
                      "Buckets the reader's per-product caches have now: what emptying them after the next one costs.")
         .def_prop_ro("unit_scale", &IfcNgeomStream::unit_scale)

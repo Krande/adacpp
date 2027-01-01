@@ -130,10 +130,11 @@ public:
         ngeom::TessParams tpu = tp_;
         tpu.weld = false;         // welded once over the whole root by assemble_huge
         tpu.whole_solids = false; // see SLICED_FACES
-        ngeom::TessMesh tm = ngeom::tessellate_doc(one, tpu);
+        SlicedLoops loops;
+        ngeom::TessMesh tm = loops.mesh_slice(one, tpu);
         one.roots.clear();
         r_->clear_geom_cache();
-        return shard::write_part(shard::part_path(parts_dir, h, f0), tm, circular);
+        return shard::write_part(shard::part_path(parts_dir, h, f0), tm, loops, circular);
     }
     // Join huge root `h`'s parts (ranges of `chunk` faces), weld once and bake it into this shard's lane
     // (same `lane_dir` / `lane` as process()). Returns the triangles added, or -1 when a part is missing.
@@ -142,7 +143,17 @@ public:
             return -1;
         ngeom::TessMesh tm;
         std::string circular;
-        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm, circular))
+        const auto pick = [&](int, const std::unordered_set<int64_t> &records) {
+            r_->set_face_window(0, (size_t) huge_faces(h), records);
+            ngeom::NgeomRoot picked = r_->resolve_root(huge_[(size_t) h].first);
+            r_->clear_face_window();
+            r_->clear_geom_cache();
+            return picked;
+        };
+        const auto finish = [&](ngeom::TessMesh &m, SlicedLoops &loops) {
+            ngeom::count_turned_loops(loops.finish(m, tp_, 1, pick));
+        };
+        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm, circular, finish))
             return -1;
         if (!circular.empty()) {
             std::fprintf(stderr, "[STEP-DROPPED] a solid refers to itself and is NOT in the GLB: %s\n",
@@ -159,6 +170,8 @@ public:
 
     // Spill everything and write the lane manifest for the merge. False if this shard got no work.
     bool persist() {
+        report_turned_loops(ngeom::tess_turned_loops());
+        ngeom::reset_tess_face_stats(); // told once
         return lane_ && lane_->persist();
     }
 

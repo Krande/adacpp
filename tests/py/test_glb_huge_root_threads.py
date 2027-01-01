@@ -13,7 +13,9 @@ import pathlib
 import struct
 from collections import Counter
 
+import numpy as np
 import pytest
+from test_round_faces import mesh_volume, read_triangles
 
 import adacpp.cad
 
@@ -55,3 +57,28 @@ def test_huge_root_threads_match_serial(models, tmp_path, ext, convert):
     one, four = glb_meshes(serial), glb_meshes(threaded)
     assert sum(k[1] * v for k, v in one.items()) >= 5000  # the sphere is there
     assert one == four
+
+
+@pytest.mark.parametrize("rings", [0, 3], ids=["faceted", "with turned loops on tori"])
+@pytest.mark.parametrize("mapped", [False, True], ids=["item", "mapped item"])
+def test_a_cut_of_a_huge_solid_is_not_sliced(mapped, rings, tmp_path):
+    """A slice has a part of the operand only. The whole product was missing with more than one thread."""
+    volume, notes = {}, {}
+    for cut in (False, True):
+        gen.write_ifc(tmp_path / "model.ifc", rings=rings, cut=cut, mapped=mapped)
+        for threads in (1, 2, 3):
+            out = tmp_path / "model.glb"
+            n = adacpp.cad.stream_ifc_to_glb(
+                str(tmp_path / "model.ifc"), str(out), num_threads=threads, meshopt=False, deflection=0.0
+            )
+            assert n == 7
+            report = adacpp.cad.last_stream_ifc_to_glb_report()
+            assert report["dropped"] == report["incomplete"] == []
+            volume[cut, threads], notes[cut, threads] = mesh_volume(*read_triangles(out)), report["shell_notes"]
+    x, y = np.meshgrid(np.linspace(0.2, 0.4, 101), np.linspace(-0.1, 0.1, 101))
+    bar = 0.04 * 2 * np.sqrt(1 - x**2 - y**2).mean()
+    for threads in (1, 2, 3):
+        # the faces of the sphere look inwards
+        assert volume[True, threads] - volume[False, threads] == pytest.approx(bar, rel=0.02)
+        assert volume[True, threads] == pytest.approx(volume[True, 1], rel=1e-5)
+        assert notes[True, threads] == notes[False, threads] == ({"shell:loop-turned": 2 * rings} if rings else {})

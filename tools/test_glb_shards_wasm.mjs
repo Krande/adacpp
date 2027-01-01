@@ -128,7 +128,9 @@ check("single-worker conversion", ref > 0, `returned ${ref}`);
 const want = meshes(R.FS.readFile("/out.glb"));
 
 const got = meshes(convert());
-check("the model's big root takes the face split", hugeSeen > 0, `${hugeSeen} huge root(s)`);
+const cut = ifc && new TextDecoder().decode(input).includes("IFCBOOLEANRESULT"); // a slice would cut a part of a solid
+check(cut ? "a cut isn't split by faces" : "the model's big root takes the face split", cut ? !hugeSeen : hugeSeen > 0,
+      `${hugeSeen} huge root(s)`);
 check("sharded GLB has the single-worker meshes", JSON.stringify(got) === JSON.stringify(want),
       `${got.length} vs ${want.length} primitives`);
 const s0 = new (Shard(W[0]))("/in", "/missing.idx", DEFL, ANG);
@@ -183,7 +185,8 @@ async function browser(input, want, label, said) {
         infos.push(await P[k].glbShards.open(job, `in.${ext}`, k));
     check(label + "every worker opens the index", infos.every((i) => i.roots === infos[0].roots && i.roots >= 0),
           `${infos.map((i) => i.roots)}`);
-    check(label + "huge roots listed", infos[0].huge.length > 0, `${infos[0].huge}`);
+    check(label + (cut ? "no huge root listed" : "huge roots listed"),
+          cut ? !infos[0].huge.length : infos[0].huge.length > 0, `${infos[0].huge}`);
     for (let h = 0; h < infos[0].huge.length; ++h) {
         const nf = infos[0].huge[h], chunk = Math.max(64, Math.ceil(nf / (N * 4)));
         for (let f0 = 0, k = 0; f0 < nf; f0 += chunk, ++k)
@@ -211,6 +214,20 @@ async function browser(input, want, label, said) {
 }
 const said = [];
 await browser(input, want, "", said);
+// faceted_rings: six loops of tori contradict the planes beside them, which are in other face ranges.
+const rings = new TextDecoder().decode(input).includes("TOROIDAL");
+const loops = said.filter((line) => line.startsWith("[SHELL-LOOPS]"))
+                  .map((line) => [...line.matchAll(/(\d+) shell:/g)].map((m) => Number(m[1])));
+check("turned loops are told once", JSON.stringify(loops) === (rings ? "[[6,0]]" : "[]"), JSON.stringify(loops));
+if (rings) {
+    const alone = [];
+    const A = await create({printErr : (line) => alone.push(line)});
+    A.FS.writeFile("/in", input);
+    A.FS.mkdir("/spill");
+    (ifc ? A.ifcToGlb : A.stepToGlb)("/in", "/out.glb", "/spill", DEFL, ANG, false);
+    const told = alone.filter((line) => line.startsWith("[SHELL-LOOPS]"));
+    check("and by a single worker as well", told.length === 1 && told[0].includes(" 6 shell:loop-turned"), told.join());
+}
 check("a good file says nothing on stderr", !said.some((line) => line.includes("DROPPED")));
 
 // A big STEP root of which one face leads back to itself: one worker meets that, and another one joins the parts.
