@@ -31,7 +31,7 @@ jobs:
       - name: The lists of what each job may ignore fit the sources
         run: python3 tools/ci_changes.py --check
 
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           pixi-version: latest
           cache: false  # as fast to download as to restore, and no other pull request could read the copy
@@ -75,7 +75,7 @@ jobs:
         if: steps.cpp.outputs.run == 'true'
         run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev
 
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         if: steps.cpp.outputs.run == 'true'
         with:
           pixi-version: latest
@@ -115,7 +115,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: python tools/ci_changes.py render --base "$BASE"
 
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         if: steps.changes.outputs.run != 'false'
         with:
           pixi-version: latest
@@ -170,7 +170,7 @@ jobs:
       # The merge with main, as this workflow is: the two must fit together.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           pixi-version: latest
           environments: conda ccache
