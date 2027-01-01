@@ -3089,6 +3089,10 @@ const char *face_to_mesh(const Surface &surf, const std::vector<Loop3> &loops3d,
         return false;
     };
 
+    // Made for the first point that has no place, and only for this face: faces that share a surface don't share it, so
+    // that what it finds depends on neither their order nor their threads.
+    std::unique_ptr<CloserSearch> closer;
+    bool closer_made = false;
     std::vector<LoopUv> loops_uv;
     std::optional<double> u_ref;
     for (const Loop3 &l : loops3d) {
@@ -3115,6 +3119,12 @@ const char *face_to_mesh(const Surface &surf, const std::vector<Loop3> &loops3d,
             double u = std::numeric_limits<double>::quiet_NaN();
             double v = u;
             bool uv_ok = surf.uv(pts[i], have_hint ? hu : Surface::NAN_HINT, have_hint ? hv : Surface::NAN_HINT, u, v);
+            if (!uv_ok && std::isfinite(u) && std::isfinite(v)) {
+                if (!closer_made)
+                    closer = surf.closer_search();
+                closer_made = true;
+                uv_ok = closer && closer->uv(pts[i], u, v);
+            }
             if (DIAG) {
                 // Record the residual of the COMPUTED (u,v) — before the failure handler below
                 // overwrites it — so the number reflects the inversion, not the recovery.
@@ -3127,6 +3137,9 @@ const char *face_to_mesh(const Surface &surf, const std::vector<Loop3> &loops3d,
                         ++fd.n_collapsed;
                 }
             }
+            // The point can be computed with, so the surface can't, and no other point will find its place either.
+            if (!uv_ok && !(std::isfinite(u) && std::isfinite(v)) && std::isfinite(pts[i].dot(pts[i])))
+                return "no place on the surface for a boundary point (the surface's coordinates are too large)";
             if (!uv_ok) {
                 u = i > 0 ? uv[i - 1][0] : 0.0;
                 v = i > 0 ? uv[i - 1][1] : 0.0;

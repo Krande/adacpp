@@ -3,12 +3,20 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <vector>
 
 #include "ngeom_math.h"
 
 namespace adacpp::ngeom {
+
+// What a curve that looks its place up in a list answers for a place that is NaN: the others compute the same. As an
+// index it would be outside the list, and clampd() lets it through. An infinite place is clamped to an end.
+inline Vec3 no_point() {
+    const double n = std::numeric_limits<double>::quiet_NaN();
+    return {n, n, n};
+}
 
 struct Curve {
     virtual ~Curve() = default;
@@ -26,6 +34,11 @@ struct Curve {
     // >0 => an edge of this curve is sampled UNIFORMLY at this many segments instead of the adaptive
     // midpoint refine (samples B-spline edges uniformly at clamp(cps*4,8,512), NOT adaptively).
     virtual int uniform_edge_segments() const {
+        return 0;
+    }
+    // >0 => the spans of this curve tell too little of its folds: a search for the place nearest to a point that
+    // found none has to start again from the best of this many places (see CloserOnProfile).
+    virtual int search_places() const {
         return 0;
     }
 
@@ -105,6 +118,8 @@ struct PolylineCurve : Curve {
     Vec3 point(double t) const override { // t in [0,1] across the whole polyline
         if (pts.size() < 2)
             return pts.empty() ? Vec3{0, 0, 0} : pts[0];
+        if (std::isnan(t))
+            return no_point();
         double s = clampd(t, 0.0, 1.0) * (pts.size() - 1);
         int i = std::min((int) s, (int) pts.size() - 2);
         return pts[i] + (pts[i + 1] - pts[i]) * (s - i);
@@ -112,6 +127,8 @@ struct PolylineCurve : Curve {
     Vec3 tangent(double t) const override {
         if (pts.size() < 2)
             return {1, 0, 0};
+        if (std::isnan(t))
+            return no_point();
         double s = clampd(t, 0.0, 1.0) * (pts.size() - 1);
         int i = std::min((int) s, (int) pts.size() - 2);
         return (pts[i + 1] - pts[i]).normalized();
@@ -177,28 +194,53 @@ struct CompositeCurveN : Curve {
         std::shared_ptr<Curve> parent;
         bool same_sense;
     };
-    std::vector<Seg> segs;
-    explicit CompositeCurveN(std::vector<Seg> s) : segs(std::move(s)) {}
+    std::vector<Seg> segs; // to put another curve into one, it has to have the same range: see `ways`
+    explicit CompositeCurveN(std::vector<Seg> s) : segs(std::move(s)) {
+        ways.reserve(segs.size());
+        for (const Seg &sg : segs) {
+            double lo, hi, period;
+            bool periodic;
+            sg.parent->range(lo, hi, periodic, period);
+            ways.push_back({sg.same_sense ? lo : hi, sg.same_sense ? hi - lo : lo - hi});
+        }
+    }
     Vec3 point(double t) const override {
         if (segs.empty())
             return {0, 0, 0};
-        double s = clampd(t, 0.0, 1.0) * segs.size();
-        int i = std::min((int) s, (int) segs.size() - 1);
-        double local = s - i;
-        const Seg &sg = segs[i];
-        return sg.parent->point(sg.same_sense ? local : 1.0 - local);
+        if (std::isnan(t))
+            return no_point();
+        const Place at = place(t);
+        return at.seg.parent->point(at.t);
     }
     Vec3 tangent(double t) const override {
-        double s = clampd(t, 0.0, 1.0) * std::max((size_t) 1, segs.size());
-        int i = std::min((int) s, (int) segs.size() - 1);
-        Vec3 tg = segs[i].parent->tangent(s - i);
-        return segs[i].same_sense ? tg : tg * -1.0;
+        if (segs.empty())
+            return {1, 0, 0};
+        if (std::isnan(t))
+            return no_point();
+        const Place at = place(t);
+        const Vec3 tg = at.seg.parent->tangent(at.t);
+        return at.seg.same_sense ? tg : tg * -1.0;
     }
     void range(double &lo, double &hi, bool &per, double &period) const override {
         lo = 0;
         hi = 1;
         per = false;
         period = 0;
+    }
+    // Every segment as densely as the one that needs most, as each has an equal part of the range. The limit
+    // keeps the time in proportion for a chain of many B-splines; it never leaves a segment less than eight places.
+    int search_places() const override {
+        double most = 1;
+        for (const Seg &sg : segs) {
+            double lo, hi, period;
+            bool periodic;
+            sg.parent->range(lo, hi, periodic, period);
+            const int nested = sg.parent->search_places(), uniform = sg.parent->uniform_edge_segments();
+            most = std::max(most,
+                            nested > 0 ? nested : (uniform > 0 ? uniform : 4.0 * sg.parent->discretize_spans(lo, hi)));
+        }
+        const double n = (double) segs.size();
+        return (int) std::min(std::max(std::min(n * most, 2048.0), 8.0 * n), 1e6);
     }
     // discretize the whole chain (each parent over its own range, oriented, stitched)
     std::vector<Vec3> chain(double deflection, double max_angle) const {
@@ -216,6 +258,23 @@ struct CompositeCurveN : Curve {
                     out.push_back(p);
         }
         return out;
+    }
+
+private:
+    struct Way {
+        double start, length; // below 0 where the curve is gone through backwards
+    };
+    std::vector<Way> ways; // one a segment, kept as point() is called for each place a search looks at
+    struct Place {
+        const Seg &seg;
+        double t; // in the range of its curve
+    };
+    // Every segment has an equal part of [0,1], in which the place runs through the range of its curve. Not for an
+    // empty chain, nor for NaN.
+    Place place(double t) const {
+        const double s = clampd(t, 0.0, 1.0) * segs.size();
+        const int i = std::min((int) s, (int) segs.size() - 1);
+        return {segs[i], ways[i].start + ways[i].length * (s - i)};
     }
 };
 
