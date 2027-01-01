@@ -116,15 +116,15 @@ inline bool contours_of(const FaceSurfaceN &f, std::vector<Contour> &out, std::v
 inline bool into_uv(const Surface &s, Contour &c) {
     constexpr double TURN = 2 * PI;
     const bool round_u = s.u_period().has_value(), round_v = s.v_period().has_value();
-    const auto near = [](double x, double to) { return x - TURN * std::round((x - to) / TURN); };
+    const auto unwrap = [](double x, double to) { return x - TURN * std::round((x - to) / TURN); };
     const auto at = [&](const Vec3 &p, std::array<double, 2> &q) {
         if (!s.uv(p, Surface::NAN_HINT, Surface::NAN_HINT, q[0], q[1]))
             return false;
         if (!c.uv.empty()) {
             if (round_u)
-                q[0] = near(q[0], c.uv.back()[0]);
+                q[0] = unwrap(q[0], c.uv.back()[0]);
             if (round_v)
-                q[1] = near(q[1], c.uv.back()[1]);
+                q[1] = unwrap(q[1], c.uv.back()[1]);
         }
         return std::isfinite(q[0]) && std::isfinite(q[1]);
     };
@@ -154,8 +154,8 @@ inline int round_by_seams(const FaceSurfaceN &f, size_t b) {
     if (!torus || torus->R <= torus->r || !bound.loop || bound.loop->is_poly || bound.loop->edges.size() < 4)
         return 0;
     const std::vector<OrientedEdgeN> &edges = bound.loop->edges;
-    const double near = 1e-6 * torus->R;
-    const auto meet = [&](const Vec3 &p, const Vec3 &q) { return (p - q).norm() <= near; };
+    const double tol = 1e-6 * torus->R;
+    const auto meet = [&](const Vec3 &p, const Vec3 &q) { return (p - q).norm() <= tol; };
     const auto twice = [&](const OrientedEdgeN &e) { // by its ends, as not every file has one record for both uses
         return std::any_of(edges.begin(), edges.end(), [&](const OrientedEdgeN &o) {
             return &o != &e && ((meet(o.e_start, e.e_start) && meet(o.e_end, e.e_end)) ||
