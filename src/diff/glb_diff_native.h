@@ -19,6 +19,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -55,8 +56,69 @@ inline uint64_t meta_signature(const njson &m) {
     return std::hash<std::string>{}(s);
 }
 
-// Summarise a parsed GLB: one ElementSummary per draw range; if ``keep`` is set, also gathers
-// world-tris for those node_ids. ``data``/``size`` is the whole input, for dropping its pages.
+// What is added up over the points of an element, as its parts are read: its centre and its box.
+struct PointSum {
+    std::array<double, 3> sum{0, 0, 0};
+    std::array<double, 3> lo{1e300, 1e300, 1e300}, hi{-1e300, -1e300, -1e300};
+    uint64_t count = 0;
+
+    template <typename Real> void add(const Real v[3]) {
+        for (int d = 0; d < 3; ++d) {
+            sum[d] += v[d];
+            lo[d] = std::min(lo[d], (double) v[d]);
+            hi[d] = std::max(hi[d], (double) v[d]);
+        }
+        ++count;
+    }
+};
+
+// Add one draw range of ``prim`` to its element: ``total`` (its points), its area and its triangles, and the
+// triangles themselves to ``tris`` unless it is null. ``point(i, v)`` gives the i-th point where its node
+// places it: floats where the points are taken as they are stored, doubles where they are moved. ``turn``
+// swaps two corners of each kept triangle, which a mirrored node has turned over.
+template <typename Real, typename Point>
+inline void add_part(const PrimitiveView &prim, size_t start, size_t count, const Point &point, bool turn,
+                     ElementSummary &s, PointSum &total, std::vector<float> *tris) {
+    PointSum sum = total; // a local one: the compiler can keep it in registers
+    if (!prim.triangles) {
+        // Points or lines: the part is its vertices (centre and box), with no triangles and no area.
+        // Reading its indices as triangle triples would invent geometry.
+        for (size_t i = start; i < start + count; ++i) {
+            Real v[3];
+            point(i, v);
+            sum.add(v);
+        }
+        total = sum;
+        return;
+    }
+    const size_t ntri = count / 3;
+    double area = 0;
+    for (size_t t = 0; t < ntri; ++t) {
+        Real v[3][3];
+        for (int k = 0; k < 3; ++k) {
+            point(start + 3 * t + k, v[k]);
+            sum.add(v[k]);
+        }
+        if (tris)
+            for (int k : {0, turn ? 2 : 1, turn ? 1 : 2})
+                for (int d = 0; d < 3; ++d)
+                    tris->push_back((float) v[k][d]);
+        double ux = v[1][0] - v[0][0], uy = v[1][1] - v[0][1], uz = v[1][2] - v[0][2];
+        double wx = v[2][0] - v[0][0], wy = v[2][1] - v[0][1], wz = v[2][2] - v[0][2];
+        double nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+        area += 0.5 * std::sqrt(nx * nx + ny * ny + nz * nz);
+    }
+    total = sum;
+    s.tri_count += (uint32_t) ntri;
+    s.area += area;
+}
+
+// Summarise a parsed GLB: one ElementSummary per element id, in the order of first appearance. An element
+// drawn in several materials is in the draw ranges of several nodes under the same id; its parts are added
+// up. Points are taken where the placement of their node puts them (see world_matrices, also for nodes
+// that the scene doesn't reach). If ``keep`` is set, also gathers the placed triangles of those node_ids.
+// ``data``/``size`` is the whole input; ``disk`` says that it is a mapped file, whose pages can be dropped
+// and read again.
 inline std::vector<ElementSummary> summarize_glb_doc(const GlbDoc &doc, const std::unordered_set<std::string> *keep,
                                                      std::vector<float> *keep_tris, bool disk,
                                                      const unsigned char *data, size_t size) {
@@ -67,7 +129,6 @@ inline std::vector<ElementSummary> summarize_glb_doc(const GlbDoc &doc, const st
         return out; // valid, but nothing to summarise
     const njson &nodes = *tables.nodes;
     const njson &extras = *tables.extras;
-    const std::unordered_map<std::string, std::string> name_of = element_names(extras);
 
     // guid / etype / meta from extensions.ADA_EXT_data.{design,simulation}_objects
     std::unordered_map<std::string, std::string> guid_of, etype_of;
@@ -93,6 +154,19 @@ inline std::vector<ElementSummary> summarize_glb_doc(const GlbDoc &doc, const st
     }
 
     const std::unordered_map<std::string, int> node_idx = node_indices(nodes);
+    const std::vector<Mat4> world = world_matrices(*tables.scene, nodes);
+
+    // Element id -> its name and its entry in ``out`` (none until a part of it is read). One table for both, as
+    // there is one look-up for each draw range; the strings are the JSON's own.
+    struct Element {
+        const std::string *name = nullptr;
+        size_t entry = SIZE_MAX;
+    };
+    std::unordered_map<std::string_view, Element> elements;
+    if (const auto h = extras.find("id_hierarchy"); h != extras.end())
+        elements.reserve(h->size());
+    each_element_name(extras, [&](const std::string &id, const std::string &name) { elements[id].name = &name; });
+    std::vector<PointSum> totals; // one for each of ``out``
 
     // One node (= one material chunk) decoded at a time, folded, then freed.
     for (auto kit = extras.begin(); kit != extras.end(); ++kit) {
@@ -105,94 +179,72 @@ inline std::vector<ElementSummary> summarize_glb_doc(const GlbDoc &doc, const st
         PrimitiveView prim;
         if (!node_primitive(nodes[nit->second], tables, doc.bin, doc.bin_size, disk, prim))
             continue;
+        const Mat4 &m = world[nit->second];
+        const bool placed = !is_identity(m), turn = placed && is_mirrored(m);
 
         for (auto rit = kit.value().begin(); rit != kit.value().end(); ++rit) {
             size_t start, count;
             if (!draw_range(rit.value(), rit.key(), prim.index_count, start, count))
                 continue;
 
-            ElementSummary s;
-            s.node_id = rit.key();
-            auto nameit = name_of.find(s.node_id);
-            s.name = (nameit != name_of.end()) ? nameit->second : s.node_id;
-            auto g = guid_of.find(s.name);
-            if (g != guid_of.end())
-                s.guid = g->second;
-            auto e = etype_of.find(s.name);
-            if (e != etype_of.end())
-                s.etype = e->second;
-            auto mt = meta_of.find(s.name);
-            if (mt != meta_of.end())
-                s.meta_sig = mt->second;
-
-            double cx = 0, cy = 0, cz = 0, area = 0;
-            std::array<double, 3> mn{1e300, 1e300, 1e300}, mx{-1e300, -1e300, -1e300};
-            if (!prim.triangles) {
-                // Points or lines: the element is its vertices (centroid and box), with no triangles
-                // and no area. Reading its indices as triangle triples would invent geometry.
-                for (size_t i = start; i < start + count; ++i) {
-                    float v[3];
-                    prim.position(prim.index(i), v);
-                    cx += v[0];
-                    cy += v[1];
-                    cz += v[2];
-                    for (int d = 0; d < 3; ++d) {
-                        mn[d] = std::min(mn[d], (double) v[d]);
-                        mx[d] = std::max(mx[d], (double) v[d]);
-                    }
-                }
-                s.centroid = {cx / (double) count, cy / (double) count, cz / (double) count};
-                s.bbox_min = mn;
-                s.bbox_max = mx;
+            Element &element = elements[rit.key()];
+            if (element.entry == SIZE_MAX) {
+                element.entry = out.size();
+                ElementSummary s;
+                s.node_id = rit.key();
+                s.name = element.name ? *element.name : s.node_id;
+                auto g = guid_of.find(s.name);
+                if (g != guid_of.end())
+                    s.guid = g->second;
+                auto e = etype_of.find(s.name);
+                if (e != etype_of.end())
+                    s.etype = e->second;
+                auto mt = meta_of.find(s.name);
+                if (mt != meta_of.end())
+                    s.meta_sig = mt->second;
                 out.push_back(std::move(s));
-                continue;
+                totals.emplace_back();
             }
-            const size_t ntri = count / 3;
-            s.tri_count = (uint32_t) ntri;
-            const bool want = keep && keep_tris && keep->count(s.node_id);
-            for (size_t t = 0; t < ntri; ++t) {
-                float v[3][3];
-                for (int k = 0; k < 3; ++k)
-                    prim.position(prim.index(start + 3 * t + k), v[k]);
-                for (int k = 0; k < 3; ++k) {
-                    cx += v[k][0];
-                    cy += v[k][1];
-                    cz += v[k][2];
-                    for (int d = 0; d < 3; ++d) {
-                        mn[d] = std::min(mn[d], (double) v[k][d]);
-                        mx[d] = std::max(mx[d], (double) v[k][d]);
-                    }
-                    if (want) {
-                        keep_tris->push_back(v[k][0]);
-                        keep_tris->push_back(v[k][1]);
-                        keep_tris->push_back(v[k][2]);
-                    }
-                }
-                double ux = v[1][0] - v[0][0], uy = v[1][1] - v[0][1], uz = v[1][2] - v[0][2];
-                double wx = v[2][0] - v[0][0], wy = v[2][1] - v[0][1], wz = v[2][2] - v[0][2];
-                double nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
-                area += 0.5 * std::sqrt(nx * nx + ny * ny + nz * nz);
-            }
-            if (ntri) {
-                const double nv = (double) (ntri * 3);
-                s.centroid = {cx / nv, cy / nv, cz / nv};
-                s.bbox_min = mn;
-                s.bbox_max = mx;
-                s.area = area;
-            }
-            out.push_back(std::move(s));
+            ElementSummary &s = out[element.entry];
+            PointSum &total = totals[element.entry];
+            std::vector<float> *tris = keep && keep_tris && keep->count(s.node_id) ? keep_tris : nullptr;
+            if (placed)
+                add_part<double>(
+                    prim, start, count,
+                    [&](size_t i, double v[3]) {
+                        float f[3];
+                        prim.position(prim.index(i), f);
+                        place(m, f, v);
+                    },
+                    turn, s, total, tris);
+            else
+                add_part<float>(
+                    prim, start, count, [&](size_t i, float v[3]) { prim.position(prim.index(i), v); }, false, s, total,
+                    tris);
         }
         // Drop the BIN pages touched for this node from RSS before the next one, so resident memory
-        // stays bounded by the LARGEST single node — not the (multi-GB) file. Decoded temps free as
-        // pos_owned/idx_owned leave scope. (no-op on wasm, where ``data`` is a JS buffer not an mmap)
+        // stays bounded by the LARGEST single node, not the (multi-GB) file. Decoded temps free as
+        // pos_owned/idx_owned leave scope. Only for a mapped file: its pages are read again when they are
+        // needed, where those of ordinary memory would come back as zeros, in the caller's own buffer.
 #ifndef __EMSCRIPTEN__
-        ::madvise(const_cast<unsigned char *>(data), size, MADV_DONTNEED);
+        if (disk)
+            ::madvise(const_cast<unsigned char *>(data), size, MADV_DONTNEED);
 #endif
+    }
+    for (size_t i = 0; i < out.size(); ++i) {
+        const PointSum &t = totals[i];
+        if (t.count == 0)
+            continue;
+        const double n = (double) t.count;
+        out[i].centroid = {t.sum[0] / n, t.sum[1] / n, t.sum[2] / n};
+        out[i].bbox_min = t.lo;
+        out[i].bbox_max = t.hi;
     }
     return out;
 }
 
-// Summarise a GLB from an in-memory buffer (portable: native mmap or wasm fetched bytes).
+// Summarise a GLB from an in-memory buffer (portable: native mmap or wasm fetched bytes), which is only
+// read. ``disk``: ``data`` is a read-only mapping of a file, never ordinary memory (its pages are dropped).
 inline std::vector<ElementSummary> summarize_glb_buf(const unsigned char *data, size_t size,
                                                      const std::unordered_set<std::string> *keep = nullptr,
                                                      std::vector<float> *keep_tris = nullptr, bool disk = false) {

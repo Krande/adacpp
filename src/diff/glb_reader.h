@@ -7,6 +7,7 @@
 // Portable (nlohmann json + meshoptimizer only), so the wasm targets use it on a fetched buffer and
 // the native ones on an mmap. EXT_/KHR_meshopt_compression bufferViews are decoded per view.
 
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -189,6 +190,7 @@ inline ByteView resolve_accessor(const njson &acc, const njson &bvs, const unsig
                  : mode == 1 ? ::meshopt_decodeIndexBuffer(vec->data(), cnt, stride, enc, bl)
                              : ::meshopt_decodeIndexSequence(vec->data(), cnt, stride, enc, bl);
         if (rc != 0 && dsize > 0)
+            // NOLINTNEXTLINE(clang-analyzer-security.ArrayBound): meshopt_view found the mode in this very table
             throw std::runtime_error(std::string("corrupt GLB: meshopt ") + kMeshoptModes[mode] +
                                      " bufferView failed to decode");
         return {vec->data() + acc_off, (size_t) stride, vec};
@@ -277,14 +279,20 @@ inline bool viewer_tables(const njson &j, ViewerGlb &t) {
     return true;
 }
 
-// element id -> name, from id_hierarchy[id] = [name, parent].
-inline std::unordered_map<std::string, std::string> element_names(const njson &extras) {
-    std::unordered_map<std::string, std::string> name_of;
+// Calls ``fn(id, name)`` for each element that id_hierarchy[id] = [name, parent] names; both strings are the
+// JSON's own, and live as long as it does.
+template <typename Fn> inline void each_element_name(const njson &extras, Fn &&fn) {
     auto h = extras.find("id_hierarchy");
     if (h != extras.end() && h->is_object())
         for (auto it = h->begin(); it != h->end(); ++it)
             if (it.value().is_array() && !it.value().empty() && it.value()[0].is_string())
-                name_of[it.key()] = it.value()[0].get<std::string>();
+                fn(it.key(), it.value()[0].template get_ref<const std::string &>());
+}
+
+// element id -> name.
+inline std::unordered_map<std::string, std::string> element_names(const njson &extras) {
+    std::unordered_map<std::string, std::string> name_of;
+    each_element_name(extras, [&](const std::string &id, const std::string &name) { name_of[id] = name; });
     return name_of;
 }
 
@@ -295,6 +303,115 @@ inline std::unordered_map<std::string, int> node_indices(const njson &nodes) {
         if (nodes[i].is_object() && nodes[i].contains("name") && nodes[i]["name"].is_string())
             node_idx[nodes[i]["name"].get<std::string>()] = (int) i;
     return node_idx;
+}
+
+// ---- the placement of nodes ----------------------------------------------------------------------
+
+using Mat4 = std::array<double, 16>; // column-major, as glTF writes it
+
+inline Mat4 identity() {
+    return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+}
+
+inline Mat4 mul(const Mat4 &a, const Mat4 &b) {
+    Mat4 r{};
+    for (int c = 0; c < 4; ++c)
+        for (int row = 0; row < 4; ++row) {
+            double s = 0;
+            for (int k = 0; k < 4; ++k)
+                s += a[k * 4 + row] * b[c * 4 + k];
+            r[c * 4 + row] = s;
+        }
+    return r;
+}
+
+inline Mat4 local_matrix(const njson &node) {
+    // .at(): a matrix / TRS array shorter than its type throws instead of reading past its end.
+    if (node.contains("matrix")) {
+        Mat4 m{};
+        for (int k = 0; k < 16; ++k)
+            m[k] = node["matrix"].at(k).get<double>();
+        return m;
+    }
+    // T * R * S
+    double t[3] = {0, 0, 0}, q[4] = {0, 0, 0, 1}, s[3] = {1, 1, 1};
+    if (node.contains("translation"))
+        for (int k = 0; k < 3; ++k)
+            t[k] = node["translation"].at(k).get<double>();
+    if (node.contains("rotation"))
+        for (int k = 0; k < 4; ++k)
+            q[k] = node["rotation"].at(k).get<double>();
+    if (node.contains("scale"))
+        for (int k = 0; k < 3; ++k)
+            s[k] = node["scale"].at(k).get<double>();
+    const double x = q[0], y = q[1], z = q[2], w = q[3];
+    const double r[9] = {1 - 2 * (y * y + z * z), 2 * (x * y + z * w),     2 * (x * z - y * w),
+                         2 * (x * y - z * w),     1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+                         2 * (x * z + y * w),     2 * (y * z - x * w),     1 - 2 * (x * x + y * y)};
+    Mat4 m{};
+    for (int c = 0; c < 3; ++c)
+        for (int row = 0; row < 3; ++row)
+            m[c * 4 + row] = r[c * 3 + row] * s[c];
+    m[12] = t[0];
+    m[13] = t[1];
+    m[14] = t[2];
+    m[15] = 1;
+    return m;
+}
+
+inline bool is_identity(const Mat4 &m) {
+    const Mat4 i = identity();
+    for (int k = 0; k < 16; ++k)
+        if (m[k] != i[k])
+            return false;
+    return true;
+}
+
+// A stored point where its node's matrix places it.
+inline void place(const Mat4 &m, const float f[3], double p[3]) {
+    for (int k = 0; k < 3; ++k)
+        p[k] = m[k] * f[0] + m[4 + k] * f[1] + m[8 + k] * f[2] + m[12 + k];
+}
+
+// Whether the matrix turns triangles over, so that they are seen from behind (its determinant is negative).
+inline bool is_mirrored(const Mat4 &m) {
+    return m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) +
+               m[8] * (m[1] * m[6] - m[2] * m[5]) <
+           0;
+}
+
+// The world matrix of every node, down from the scene's roots. A node that the scene doesn't reach has no
+// place in it: it keeps the identity, so its points stay as they are stored, and the walk never gets to it.
+// glTF's node graph is a strict tree: a node reached twice (it is its own descendant, has two parents or is
+// twice in the scene) is malformed, and is refused, as a walk over a loop would not end.
+inline std::vector<Mat4> world_matrices(const njson &scene, const njson &nodes) {
+    std::vector<Mat4> world(nodes.size(), identity());
+    std::vector<char> seen(nodes.size(), 0);
+    std::vector<size_t> stack; // reached, children not yet looked at
+    auto push = [&](const njson &ref, const Mat4 &parent) {
+        if (!ref.is_number_integer() || ref.get<int64_t>() < 0 || uint64_t(ref.get<int64_t>()) >= nodes.size())
+            throw std::runtime_error("malformed GLB: a scene or node refers to a node that is out of range");
+        const size_t n = size_t(ref.get<int64_t>());
+        if (seen[n])
+            throw std::runtime_error("malformed GLB: node " + std::to_string(n) +
+                                     " is reached twice (the node graph is not a tree)");
+        seen[n] = 1;
+        if (!nodes[n].is_object())
+            throw std::runtime_error("malformed GLB: node " + std::to_string(n) + " is not an object");
+        world[n] = mul(parent, local_matrix(nodes[n]));
+        stack.push_back(n);
+    };
+    if (scene.contains("nodes"))
+        for (const njson &r : scene["nodes"])
+            push(r, identity());
+    while (!stack.empty()) {
+        const size_t n = stack.back();
+        stack.pop_back();
+        if (nodes[n].contains("children"))
+            for (const njson &c : nodes[n]["children"])
+                push(c, world[n]);
+    }
+    return world;
 }
 
 // A node's primitive, ready to read: every index it hands out has been checked against the index

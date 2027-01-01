@@ -1,11 +1,11 @@
-// Regression test for the curved-face -> solid pipeline that the viewer uses for PlateCurved:
-// decode an NGEOM face -> libtess2 tessellate (open shell) -> thicken into a closed solid ->
-// assert the result is a clean 2-manifold (no edge shared by 3+ triangles, welded by position).
+// Regression test for the tessellation of curved faces: decode an NGEOM face -> libtess2 tessellate
+// (open shell) -> assert the result is a clean 2-manifold with a boundary (no edge shared by 3+
+// triangles, welded by position). A closed shell of such faces has to come out closed.
 //
 // Motivation: curved plates on a production model rendered with no black outline edges. The frontend
 // edges per draw-range with EdgesGeometry semantics (boundary edges always + dihedral feature
 // edges), and a NON-manifold mesh (edges shared by 3+ triangles) defeats that classification ->
-// the outline vanishes. This test pins the invariant that our tessellate+solidify pipeline emits
+// the outline vanishes. This test pins the invariant that our tessellation emits
 // manifold geometry, on the actual problem faces captured as fixtures.
 //
 // Fixtures (tests/ngeom/fixtures/*.ngeom) are real AdvancedFace buffers serialized from the
@@ -19,7 +19,6 @@
 #include <vector>
 
 #include "ngeom_decode.h"
-#include "ngeom_solidify.h"
 #include "ngeom_tessellate.h"
 
 using namespace adacpp::ngeom;
@@ -108,7 +107,7 @@ static void test_face(const char *label, const std::string &path) {
     if (doc.roots.empty())
         return;
 
-    // 1) Tessellate the bare curved face (open shell), exactly like the viewer stream path —
+    // Tessellate the bare curved face (open shell), exactly like the viewer stream path —
     // same deflection/angular the worker passes (CadConfig default: 2.0 m chord, ~20 deg).
     TessParams tp;
     tp.deflection = 2.0;
@@ -123,16 +122,6 @@ static void test_face(const char *label, const std::string &path) {
     // boundary loop used once, nothing used 3+.
     CHECK(es.three_plus == 0, "tessellated shell is manifold (no edge shared by 3+ triangles)");
     CHECK(es.once > 0, "open shell has a boundary loop");
-
-    // 2) Solidify (thicken) into a closed solid — the "make it solid" step under test.
-    thicken_mesh(shell, 0.025); // 25 mm, the plate thickness of the captured model
-    EdgeStats es2 = edge_stats(shell);
-    std::printf("  %-14s SOLID: tris=%d weldV=%d once=%d twice=%d 3+=%d\n", label, es2.tris, es2.weld_verts, es2.once,
-                es2.twice, es2.three_plus);
-    // A closed thin solid is a closed 2-manifold: every edge shared by exactly two triangles,
-    // no boundary, no non-manifold edge. This is the property the frontend edge builder needs.
-    CHECK(es2.three_plus == 0, "thickened solid is manifold (no edge shared by 3+ triangles)");
-    CHECK(es2.once == 0, "thickened solid is closed (no boundary edges)");
 }
 
 // A thickened curved plate arrives as an analytic ClosedShell: a B-spline top+bottom cap plus a

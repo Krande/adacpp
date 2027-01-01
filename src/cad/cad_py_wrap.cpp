@@ -327,112 +327,11 @@ ShapeHandle make_sphere_impl(float radius) {
 // tessellate
 // ----------------------------------------------------------------------------
 
-// Mesh a single shape and APPEND its triangles into the shared buffers,
-// offsetting triangle indices by the current vertex base. Shared by the single
-// tessellate (one shape) and the batch path (many shapes into one mesh).
-static void append_shape_triangles(const TopoDS_Shape &shape_in, double linear_deflection,
-                                   std::vector<float> &positions, std::vector<uint32_t> &indices) {
-    TopoDS_Shape shape = shape_in;
-    // Auto deflection: a fraction of the bbox diagonal keeps tessellation tight
-    // on small shapes without exploding triangle counts on large ones.
-    if (linear_deflection <= 0.0) {
-        Bnd_Box bb;
-        BRepBndLib::Add(shape, bb);
-        Standard_Real xmin, ymin, zmin, xmax, ymax, zmax;
-        bb.Get(xmin, ymin, zmin, xmax, ymax, zmax);
-        const double dx = xmax - xmin;
-        const double dy = ymax - ymin;
-        const double dz = zmax - zmin;
-        linear_deflection = std::sqrt(dx * dx + dy * dy + dz * dz) * 0.05;
-    }
-    // Angular deflection 0.2 rad (~11.5deg), not OCC's loose 0.5 default: a large-radius
-    // arc (e.g. a curved beam swept on a 7 m radius) otherwise facets into a handful of
-    // segments — the linear deflection alone can't keep it smooth because the sag tolerance
-    // scales with radius. Caps the segment span so revolves/pipes/quadrics read as curved.
-    BRepMesh_IncrementalMesh(shape, linear_deflection, /*relative=*/Standard_False,
-                             /*angular=*/0.2, /*parallel=*/Standard_True);
-
-    // BRepMesh grids nothing when a face is missing its 2D p-curves (the parametric
-    // representation it triangulates against) — common for imported B-reps: a bspline/NURBS
-    // face trimmed by 3D-only boundary curves (IfcPolyline pcurves, IfcIntersectionCurve).
-    // The face is valid (exports to STEP) but renders empty. ShapeFix builds the missing
-    // p-curves; retry the mesh once. Only fires when the first pass produced no triangles,
-    // so there is no happy-path cost. Mirrors OccBackend's tessellate ShapeFix retry.
-    {
-        bool any_tris = false;
-        for (TopExp_Explorer e(shape, TopAbs_FACE); e.More() && !any_tris; e.Next()) {
-            TopLoc_Location l;
-            const Handle(Poly_Triangulation) t = BRep_Tool::Triangulation(TopoDS::Face(e.Current()), l);
-            if (!t.IsNull() && t->NbTriangles() > 0)
-                any_tris = true;
-        }
-        if (!any_tris) {
-            ShapeFix_Shape sf(shape);
-            sf.Perform();
-            const TopoDS_Shape fixed = sf.Shape();
-            if (!fixed.IsNull()) {
-                shape = fixed;
-                BRepMesh_IncrementalMesh(shape, linear_deflection, /*relative=*/Standard_False,
-                                         /*angular=*/0.2, /*parallel=*/Standard_True);
-            }
-        }
-    }
-
-    // Pre-count this shape's nodes/triangles and grow the shared buffers once.
-    // Appending without reserve reallocates repeatedly as the mesh grows — the
-    // dominant allocation cost. The triangulation was already computed above, so
-    // this extra face pass is cheap.
-    size_t n_nodes = 0, n_tris = 0;
-    for (TopExp_Explorer exp(shape, TopAbs_FACE); exp.More(); exp.Next()) {
-        TopLoc_Location loc;
-        const Handle(Poly_Triangulation) tri = BRep_Tool::Triangulation(TopoDS::Face(exp.Current()), loc);
-        if (tri.IsNull())
-            continue;
-        n_nodes += static_cast<size_t>(tri->NbNodes());
-        n_tris += static_cast<size_t>(tri->NbTriangles());
-    }
-    positions.reserve(positions.size() + n_nodes * 3);
-    indices.reserve(indices.size() + n_tris * 3);
-
-    for (TopExp_Explorer exp(shape, TopAbs_FACE); exp.More(); exp.Next()) {
-        const TopoDS_Face face = TopoDS::Face(exp.Current());
-        TopLoc_Location loc;
-        const Handle(Poly_Triangulation) tri = BRep_Tool::Triangulation(face, loc);
-        if (tri.IsNull())
-            continue;
-
-        const uint32_t base = static_cast<uint32_t>(positions.size() / 3);
-        const gp_Trsf trsf = loc.Transformation();
-        for (Standard_Integer i = 1; i <= tri->NbNodes(); ++i) {
-            const gp_Pnt p = tri->Node(i).Transformed(trsf);
-            positions.push_back(static_cast<float>(p.X()));
-            positions.push_back(static_cast<float>(p.Y()));
-            positions.push_back(static_cast<float>(p.Z()));
-        }
-        // Honor face orientation: OCCT stores each face's triangle nodes wound
-        // for the FORWARD surface. A TopAbs_REVERSED face (common in solids,
-        // where the surface normal opposes the outward solid normal) needs its
-        // winding flipped so the emitted triangles face outward. Without this,
-        // reversed faces tessellate with inward normals — e.g. swept/pipe
-        // solids come out with a net-negative mesh volume.
-        const bool reversed = (face.Orientation() == TopAbs_REVERSED);
-        for (Standard_Integer i = 1; i <= tri->NbTriangles(); ++i) {
-            Standard_Integer n1, n2, n3;
-            tri->Triangle(i).Get(n1, n2, n3);
-            if (reversed)
-                std::swap(n2, n3);
-            indices.push_back(base + static_cast<uint32_t>(n1 - 1));
-            indices.push_back(base + static_cast<uint32_t>(n2 - 1));
-            indices.push_back(base + static_cast<uint32_t>(n3 - 1));
-        }
-    }
-}
-
 Mesh tessellate_impl(const ShapeHandle &sh, double linear_deflection) {
     const TopoDS_Shape &shape = require_shape(sh.topods(), "tessellate");
     std::vector<float> positions;
     std::vector<uint32_t> indices;
-    append_shape_triangles(shape, linear_deflection, positions, indices);
+    adacpp::append_shape_triangles(shape, linear_deflection, positions, indices);
     return Mesh(0, std::move(positions), std::move(indices));
 }
 
@@ -453,7 +352,7 @@ Mesh tessellate_batch_impl(const std::vector<ShapeHandle> &shapes, double linear
         const uint32_t vstart = static_cast<uint32_t>(positions.size() / 3);
         const TopoDS_Shape &shape = shapes[i].topods();
         if (!shape.IsNull()) {
-            append_shape_triangles(shape, linear_deflection, positions, indices);
+            adacpp::append_shape_triangles(shape, linear_deflection, positions, indices);
         }
         const uint32_t length = static_cast<uint32_t>(indices.size()) - start;
         const uint32_t vlength = static_cast<uint32_t>(positions.size() / 3) - vstart;
@@ -8033,6 +7932,8 @@ void cad_module(nb::module_ &m) {
           "('byName'|'byGuid'|'byCentroid'|'byProperty'|'nameThenCentroid'), and return "
           "{ops:[(node_id,status)], removed:[node_id], added:[node_id], counts:{...}, overlay:bytes}. "
           "status 0=unchanged 1=added 2=removed 3=modified; overlay is a red GLB of the ref-only geometry. "
+          "An element drawn in several materials is one element; points are taken where their nodes place them, "
+          "and as they are stored in a node that the scene doesn't reach. "
           "Handles EXT_meshopt_compression (the viewer GLB format).");
 #endif // __EMSCRIPTEN__
 
