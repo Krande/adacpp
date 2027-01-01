@@ -131,6 +131,56 @@ def test_unknown_mode_raises(tmp_path, mode):
         _diff(tmp_path, BASE, BASE, mode)
 
 
+@pytest.mark.parametrize("mode", ["byCentroid", "nameThenCentroid"])
+def test_centres_match_by_their_distance(tmp_path, mode):
+    """Two centres 2e-6 apart are the same place wherever they lie, and the nearest element is taken.
+
+    The centre of an element here is its x plus a third."""
+    third = 1 / 3
+    near = glb_diff(
+        _glb([("1", "a", 0.005001 - third)], tmp_path / "scene.glb"),
+        _glb([("1", "b", 0.004999 - third)], tmp_path / "ref.glb"),
+        mode,
+        0.01,
+    )
+    assert near["counts"] == {"added": 0, "removed": 0, "modified": 0, "unchanged": 1}
+    nearest = glb_diff(
+        _glb([("1", "a", 0.0)], tmp_path / "scene.glb"),
+        _glb([("1", "b", 0.3), ("2", "c", 0.1)], tmp_path / "ref.glb"),
+        mode,
+        1.0,
+    )
+    assert nearest["removed"] == ["1"]
+
+
+@pytest.mark.parametrize("mode", ["byName", "byCentroid", "nameThenCentroid"])
+@pytest.mark.parametrize("tol", [float("nan"), float("inf"), float("-inf")])
+def test_a_tolerance_that_is_not_finite_raises(tmp_path, mode, tol):
+    scene, ref = _glb([("1", "a", 0.0)], tmp_path / "scene.glb"), _glb([("1", "b", 70.0)], tmp_path / "ref.glb")
+    with pytest.raises(ValueError, match="tolerance"):
+        glb_diff(scene, ref, mode, tol)
+
+
+def test_centres_that_are_not_finite_match_nothing(tmp_path):
+    scene = _glb([("1", "a", float("nan")), ("2", "b", 0.0)], tmp_path / "scene.glb")
+    ref = _glb([("1", "c", float("nan")), ("2", "d", 0.0)], tmp_path / "ref.glb")
+    r = glb_diff(scene, ref, "byCentroid")
+    assert r["counts"] == {"added": 1, "removed": 1, "modified": 0, "unchanged": 1}
+    assert r["added"] == ["1"] and r["removed"] == ["1"]
+
+
+def test_elements_that_draw_nothing_match_nothing_by_centre(tmp_path):
+    """Two indices are no triangle: such an element has no centre, and isn't taken to be at the origin."""
+    glb = _glb(BASE[:1], tmp_path / "nothing.glb")
+    data = _set_json(
+        (tmp_path / "nothing.glb").read_bytes(),
+        lambda j: j["scenes"][0]["extras"]["draw_ranges_n0"].update({"1": [0, 2]}) or j,
+    )
+    (tmp_path / "nothing.glb").write_bytes(data)
+    assert glb_diff(glb, glb, "byCentroid")["counts"] == {"added": 1, "removed": 1, "modified": 0, "unchanged": 0}
+    assert glb_diff(glb, glb, "byName")["counts"]["unchanged"] == 1
+
+
 def _bad(tmp_path, data):
     (tmp_path / "bad.glb").write_bytes(data)
     return str(tmp_path / "bad.glb")

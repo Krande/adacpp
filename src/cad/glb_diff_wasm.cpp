@@ -49,13 +49,15 @@ emscripten::val id_array(const std::vector<std::string> &ids) {
 }
 
 // Diff two GLBs (Uint8Array each). Returns {ops, removed, added, counts, overlay} — the same fields as the
-// Python glb_diff — or {error} for an unknown mode or a malformed GLB. The scene GLB is summarised once,
+// Python glb_diff — or {error} for an unknown mode, a tolerance that isn't a finite number or a malformed
+// GLB. The scene GLB is summarised once,
 // the ref twice (summary + the removed-overlay re-scan) — geometry is never fully held: one node's
 // decode at a time, exactly like the native path (sans mmap; the input buffer is already in heap).
 emscripten::val diff_glb(emscripten::val scene_arr, emscripten::val ref_arr, const std::string &mode_s, double tol,
                          unsigned int overlay_rgba) {
     try {
         const Mode mode = parse_mode(mode_s);
+        match_distance(tol); // refuses one that isn't a finite number, before the GLBs are read
         const std::vector<unsigned char> scene = glb_bytes(scene_arr);
         const std::vector<unsigned char> ref = glb_bytes(ref_arr);
 

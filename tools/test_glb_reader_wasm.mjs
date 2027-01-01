@@ -2,7 +2,7 @@
 // reader in src/diff/glb_reader.h, so each bad file must come back from both as {error: reason} --
 // never a trap, never an empty result -- and the same instance must then still read a valid GLB.
 // The C++ test (tests/diff) and the Python tests check the same cases against the native build, as they do
-// for elements of several materials and for nodes with a placement.
+// for elements of several materials, for nodes with a placement and for matching by centre.
 //
 // Usage: node tools/test_glb_reader_wasm.mjs [adacpp_glb_diff.js adacpp_clash.js]
 // (defaults: the build-wasm-{glbdiff,clash} outputs; a module whose file is missing is reported as
@@ -62,15 +62,15 @@ const edit = (glb, fn) => {
     return assemble(doc, bin);
 };
 
-// Three elements, one triangle each, in one node; `Index` is the index array type.
-const makeGlb = (Index = Uint32Array) => {
-    const n = 3;
+// One triangle for each of `xs`, in one node; `Index` is the index array type, `name` starts the elements' names.
+const makeGlb = (Index = Uint32Array, xs = [ 0, 10, 20 ], name = "el") => {
+    const n = xs.length;
     const pos = new Float32Array(9 * n), idx = new Index(3 * n);
     const hierarchy = {}, ranges = {};
     for (let e = 0; e < n; e++) {
-        pos.set([ 10 * e, 0, 0, 10 * e + 1, 0, 0, 10 * e, 1, 0 ], 9 * e);
+        pos.set([ xs[e], 0, 0, xs[e] + 1, 0, 0, xs[e], 1, 0 ], 9 * e);
         idx.set([ 3 * e, 3 * e + 1, 3 * e + 2 ], 3 * e);
-        hierarchy[String(e + 1)] = [ `el${e + 1}`, null ];
+        hierarchy[String(e + 1)] = [ `${name}${e + 1}`, null ];
         ranges[String(e + 1)] = [ 3 * e, 3 ];
     }
     const idxBytes = idx.byteLength, idxPadded = idxBytes + (4 - idxBytes % 4) % 4;
@@ -268,6 +268,19 @@ if (!diffMod) {
 
     const badMode = diffMod.diffGlb(good, good, "nope", 1e-3, 0);
     check("an unknown mode is an error", typeof badMode.error === "string", badMode.error);
+
+    // Matching by centre: the distance decides, and it has to be compared with a number.
+    const at = (x, name) => makeGlb(Uint32Array, [ x - 1 / 3 ], name); // its centre is at x
+    for (const mode of ["byCentroid", "nameThenCentroid"]) {
+        const near = diffMod.diffGlb(at(0.005001, "a"), at(0.004999, "b"), mode, 0.01, 0);
+        check(`${mode}: centres 2e-6 apart are the same place`, !near.error && near.counts.unchanged === 1,
+              near.error ?? JSON.stringify(near.counts));
+        for (const tol of [NaN, Infinity, -Infinity]) {
+            const r = diffMod.diffGlb(at(0, "a"), at(70, "b"), mode, tol, 0);
+            check(`${mode}: a tolerance of ${tol} is an error`,
+                  typeof r.error === "string" && r.error.includes("tolerance"), r.error ?? JSON.stringify(r.counts));
+        }
+    }
 }
 
 // ── the clash module ─────────────────────────────────────────────────────────────────────────
