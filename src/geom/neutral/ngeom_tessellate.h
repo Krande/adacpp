@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -97,13 +98,17 @@ std::uint64_t tess_total_faces();
 // present-but-incomplete geometry the zero-triangle dropped count can't catch.
 std::uint64_t tess_suspect_faces();
 // Dropped-face count split by kernel surface-kind token ("plane","cyl","cone","sphere","torus",
-// "bspline","extrusion","revolution","?"); only nonzero buckets are returned, and their sum equals
-// tess_dropped_faces(). Lets the audit bucket dropped geometry by surface type automatically.
+// "bspline","extrusion","revolution","?"), or by why the reader gave the face no surface
+// ("surface:<type>", see LeftOutReasons). Only nonzero buckets are returned. Lets the audit bucket dropped geometry by
+// surface type automatically.
 std::vector<std::pair<std::string, std::uint64_t>> tess_dropped_by_surface();
 // The full "[GEOMHEALTH-JSON]" payload body (no marker prefix / newline): the dropped/suspect/total
 // counts plus the per-surface-type drop breakdown, as one JSON object. Shared by the STEP/IFC stream
-// entry points so the shape stays identical across every conversion path.
-std::string tess_geomhealth_json();
+// entry points so the shape stays identical across every conversion path. `edges_straightened`: what the reader
+// counted (StraightEdges::counts()), in there only if there are any.
+std::string tess_geomhealth_json(const std::map<std::string, long> &edges_straightened = {});
+// That line on stderr, unless it has nothing to tell.
+void report_geomhealth(const std::map<std::string, long> &edges_straightened = {});
 void reset_tess_face_stats();
 
 // Tessellate a whole decoded document (all roots), one TessMesh with a Group per root.

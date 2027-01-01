@@ -1598,6 +1598,13 @@ public:
         adacpp::step::clear_working_map(surf_cache_);
         recent_.clear();
     }
+    // The edges of all faces read so far that are straight because their curves can't be read.
+    const adacpp::step::StraightEdges &straight_edges() const {
+        return straight_edges_;
+    }
+    void forget_straight_edges() {
+        straight_edges_.clear();
+    }
     // The buckets of those caches: what the next clear_cache() has to visit at most.
     size_t cache_buckets() const {
         return cache_.bucket_count() + surf_cache_.bucket_count();
@@ -1791,7 +1798,8 @@ private:
     std::vector<DroppedProduct> dropped_; // the first products resolve_product() withheld (report_dropped)
     std::vector<DroppedProduct> misfits_; // ... and those of which it changed a size (misfit)
     size_t n_misfits_ = 0;
-    size_t n_dropped_ = 0;     // how many there were
+    size_t n_dropped_ = 0; // how many there were
+    adacpp::step::StraightEdges straight_edges_;
     double angle_scale_ = 0.0; // radians per model plane-angle unit (0 => not yet computed)
     std::unordered_map<long, std::array<float, 4>> colour_map_; // rep-item id -> rgba (IfcStyledItem)
     bool colour_map_built_ = false;
@@ -2084,6 +2092,18 @@ private:
         return make_bspline_surface(ud, vd, grid, uk, um, vk, vm, rational ? &w : nullptr, u_closed, v_closed);
     }
 
+    // An edge whose curve is given, but can't be read.
+    void note_straight_edge(long edge, long curve) {
+        if (!curve)
+            return;
+        const Instance *in = inst(curve);
+        if (!in)
+            straight_edges_.add(edge, "curve:missing-record");
+        else if (iequals(in->type, "IFCBSPLINECURVEWITHKNOTS") || iequals(in->type, "IFCRATIONALBSPLINECURVEWITHKNOTS"))
+            straight_edges_.add(edge, adacpp::step::StraightEdges::DAMAGED);
+        else
+            straight_edges_.add(edge, "curve:" + adacpp::step::reported_type(in->type));
+    }
     OrientedEdgeN oriented_edge(long id) {
         OrientedEdgeN oe;
         const Instance *in = inst(id); // IfcOrientedEdge(*,*,EdgeElement,Orientation)
@@ -2098,6 +2118,8 @@ private:
         Vec3 p1 = v1 ? point(ref_arg(*v1, 0)) : Vec3{0, 0, 0};
         bool same = !(ec->args.size() > 3 && ec->args[3].kind == adacpp::step::Kind::Enum && ec->args[3].s == "F");
         oe.geometry = curve(ref_arg(*ec, 2));
+        if (!oe.geometry)
+            note_straight_edge(ref_arg(*in, 2), ref_arg(*ec, 2));
         oe.e_start = p0;
         oe.e_end = p1;
         oe.same_sense = same;

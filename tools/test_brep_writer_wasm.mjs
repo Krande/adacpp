@@ -83,7 +83,8 @@ check("native solids are asked for",
 // what is missing in the written file is told on stderr, by the names and numbers of the native module's dict
 const MARKS = {
     drop_reasons : "[BREP-DROPPED]",
-    not_kept : "[BREP-NOT-KEPT]"
+    not_kept : "[BREP-NOT-KEPT]",
+    edges_straightened : "[EDGES-STRAIGHTENED]"
 };
 const missing = () => Object.fromEntries(Object.entries(MARKS).map(([ field, mark ]) => {
     const line = told.find((l) => l.startsWith(mark));
@@ -92,8 +93,8 @@ const missing = () => Object.fromEntries(Object.entries(MARKS).map(([ field, mar
 }));
 const sorted = (o) =>
     JSON.stringify(o, (_, v) => v?.constructor === Object ? Object.fromEntries(Object.entries(v).sort()) : v);
-check("complete files have nothing missing", sorted(missing()) === sorted({drop_reasons : {}, not_kept : {}}),
-      told.join("\n"));
+check("complete files have nothing missing",
+      sorted(missing()) === sorted({drop_reasons : {}, not_kept : {}, edges_straightened : {}}), told.join("\n"));
 for (const [name, want] of Object.entries(JSON.parse(fixture("losses.json").toString()))) {
     told.length = 0;
     M.FS.writeFile("/in", fixture(name));

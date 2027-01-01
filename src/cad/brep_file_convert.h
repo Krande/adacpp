@@ -307,6 +307,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
     fp = nullptr;
     prof.phase("spatial_tree+write");
     fs.solids_in -= fs.surfaces_only;
+    fs.edges_straightened = r.straight_edges();
     fs.geom = em.stats();
     for (const auto &[why, n] : lost)
         fs.geom.count(why, n);
@@ -842,14 +843,16 @@ template <class Counts> std::string counted_kinds(const Counts &counts, long &to
     return kinds;
 }
 
-// Name on stderr what the written file lacks, for a caller that returns no dict: a line for drop_reasons and one for
-// not_kept, each only if there is something in it. The numbers and names are those of the dicts.
+// Name on stderr what the written file lacks, for a caller that returns no dict: a line for drop_reasons, one for
+// not_kept and one for edges_straightened, each only if there is something in it. The numbers and names are those of
+// the dicts.
 inline void report_left_out(const adacpp::ifc_emit::FileStats &fs, const std::map<std::string, long> &not_kept = {}) {
     long n = 0;
     if (const std::string kinds = counted_kinds(fs.geom.drop_reasons, n); n)
         std::fprintf(stderr, "[BREP-DROPPED] geometry of the solids is missing in %ld places: %s\n", n, kinds.c_str());
     if (const std::string kinds = counted_kinds(not_kept, n); n)
         std::fprintf(stderr, "[BREP-NOT-KEPT] %ld records of the source have no counterpart: %s\n", n, kinds.c_str());
+    fs.edges_straightened.report();
 }
 
 // Say on stderr how many bodies are written as open surfaces, for a caller that returns no dict.
@@ -979,6 +982,7 @@ inline IfcToStepStats write_ifc_to_step_impl(const std::string &in_path, const s
         flush(false);
     }
     fs.solids_in -= fs.surfaces_only;
+    fs.edges_straightened = r.straight_edges();
     r.report_dropped("the STEP file", fs.products_total);
     prof.phase("resolve+emit");
     // NAUO assembly tree over all emitted leaves (STEP counterpart of the IFC spatial tree).

@@ -54,6 +54,7 @@
 #include "operator_axes.h"
 #include "spf_text.h"
 #include "step_part21.h"
+#include "straight_edges.h"
 
 namespace adacpp::step {
 
@@ -1575,8 +1576,18 @@ public:
         clear_working_map(parse_cache_);
         clear_working_map(surf_cache_);
         clear_working_map(unusable_);
+        unread_surfaces_.clear();
+        unread_curves_.clear();
+        turned_surfaces_.clear();
         clear_working_map(curve_cache_);
         clear_working_map(face_cache_);
+    }
+    // The edges of all faces read so far that are straight because their curves can't be read.
+    const StraightEdges &straight_edges() const {
+        return straight_edges_;
+    }
+    void forget_straight_edges() {
+        straight_edges_.clear();
     }
     // The buckets of the per-solid working set: what the next clear_geom_cache() has to visit at most.
     size_t geom_cache_buckets() const {
@@ -1656,6 +1667,12 @@ private:
     // Surfaces that are given but can't be used: a B-spline whose numbers don't fit together, a surface swept
     // along no readable direction or from such a B-spline. And those B-spline curves.
     std::unordered_set<long> unusable_;
+    // Why the others that are null in the caches couldn't be read, a line excepted. Empty for nearly every file.
+    std::map<long, std::string> unread_surfaces_, unread_curves_;
+    std::set<long> turned_surfaces_; // trimmed ones whose normal is the other way than that of the surface read
+    std::vector<std::pair<long, std::string>> straight_now_; // the edges of the face being read that stay straight
+    StraightEdges straight_edges_;                           // of all faces read so far
+    static constexpr int MAX_ORIENTED_FACES = 8;             // one in another
     std::unordered_map<long, std::shared_ptr<ng::Curve>> curve_cache_;
     std::unordered_map<long, std::shared_ptr<ng::FaceSurfaceN>> face_cache_;
 
@@ -2102,6 +2119,12 @@ private:
         return true;
     }
 
+    // Whether profile_of() takes the curve, and trim_end() its parameter as the file has it.
+    static bool has_outline_parameter(const ng::Curve &c) {
+        return dynamic_cast<const ng::CircleCurve *>(&c) || dynamic_cast<const ng::EllipseCurve *>(&c) ||
+               dynamic_cast<const ng::BSplineCurve *>(&c);
+    }
+
     // Append the edges of a curve with two ends, or of a closed one, in its own direction. False for another curve.
     bool edges_of_curve(long id, std::vector<ng::OrientedEdgeN> &out, int depth = 0) {
         const Instance *in = curve_in_space(id);
@@ -2139,16 +2162,17 @@ private:
         if (!in->complex && in->type == "POLYLINE") {
             if (in->args.size() < 2 || in->args[1].kind != Kind::List)
                 return false;
-            const std::vector<Value> &points = in->args[1].items;
+            const std::vector<ng::Vec3> points = polyline_points(*in);
             for (size_t i = 0; i + 1 < points.size(); ++i)
-                out.push_back(edge_between(point(points[i].i), point(points[i + 1].i)));
+                out.push_back(edge_between(points[i], points[i + 1]));
             return points.size() > 1;
         }
         if (!in->complex && in->type == "TRIMMED_CURVE") { // (name, #basis, (end), (end), sense, master)
             const std::vector<Value> &a = in->args;
             const Instance *basis = a.size() > 4 && a[1].is_ref() ? curve_in_space(a[1].i) : nullptr;
             const std::shared_ptr<ng::Curve> g = basis ? curve(basis->id) : nullptr;
-            if (!basis || (!g && (basis->complex || basis->type != "LINE")))
+            if (!basis || basis->type == "TRIMMED_CURVE" ||
+                (g ? !has_outline_parameter(*g) : basis->complex || basis->type != "LINE"))
                 return false;
             const bool by_parameter = a.size() > 5 && a[5].kind == Kind::Enum && a[5].s == "PARAMETER";
             ng::Vec3 from, to;
@@ -2159,7 +2183,7 @@ private:
             return true;
         }
         const std::shared_ptr<ng::Curve> g = curve(in->id);
-        if (!g)
+        if (!g || !has_outline_parameter(*g))
             return false;
         double lo = 0, hi = 0, period = 0;
         bool periodic = false;
@@ -2198,6 +2222,7 @@ private:
                 if (!bound || bound->args.size() < 2 || !bound->args[1].is_ref())
                     return no(":area-incomplete");
                 lp = loop(bound->args[1].i);
+                straight_now_.clear(); // such an outline is refused
                 const Instance *own = inst(bound->args[1].i);
                 for (size_t k = 0; k < lp->edges.size(); ++k)
                     if (!lp->edges[k].geometry && !is_straight(own->args[1].items[k].i))
@@ -2767,15 +2792,24 @@ private:
     // reuse curve().
     std::shared_ptr<ng::Curve> swept_profile(long id) {
         const Instance *in = inst(id);
+        bool against = false; // the line under records around it
+        for (int k = 0; k < 8 && in && is_curve_around(*in) && in->args.size() >= 2 && in->args[1].is_ref(); ++k) {
+            against = against != (in->type == "TRIMMED_CURVE" && in->args.size() > 4 && !enum_true(in->args[4]));
+            in = inst(in->args[1].i);
+        }
         if (in && in->type == "LINE" && in->args.size() >= 3 && in->args[1].is_ref() && in->args[2].is_ref()) {
             ng::Vec3 pnt = point(in->args[1].i);
             const Instance *vec = inst(in->args[2].i); // VECTOR('',#dir,mag)
             ng::Vec3 dir{0, 0, 1};
             if (vec && vec->args.size() >= 2 && vec->args[1].is_ref())
                 dir = point(vec->args[1].i);
-            return std::make_shared<ng::LineCurve>(pnt, dir);
+            return std::make_shared<ng::LineCurve>(pnt, against ? dir * -1.0 : dir);
         }
-        return curve(id);
+        std::shared_ptr<ng::Curve> c = curve(id);
+        // These two go on without an end, and nothing here says how far the surface is needed.
+        if (dynamic_cast<const ng::HyperbolaCurve *>(c.get()) || dynamic_cast<const ng::ParabolaCurve *>(c.get()))
+            return nullptr;
+        return c;
     }
 
     // #position an AXIS2_PLACEMENT_3D; B_SPLINE_SURFACE_WITH_KNOTS, the types with implied knots and
@@ -2823,6 +2857,8 @@ private:
                     s = std::make_shared<ng::LinearExtrusionSurface>(prof, dir, depth);
                 else if (!directed || unusable_.count(in->args[1].i))
                     unusable_.insert(id); // no surface, and no guess at one (see face())
+                else
+                    unread_surfaces_[id] = swept_reason(*in);
             } else if (t == "SURFACE_OF_REVOLUTION" && in->args.size() >= 3 && in->args[1].is_ref() &&
                        in->args[2].is_ref()) {
                 // SURFACE_OF_REVOLUTION('',#swept_curve,#AXIS1_PLACEMENT('',#loc,#axis))
@@ -2837,6 +2873,28 @@ private:
                     s = std::make_shared<ng::RevolutionSurface>(prof, loc, adir);
                 else if (unusable_.count(in->args[1].i))
                     unusable_.insert(id);
+                else
+                    unread_surfaces_[id] = swept_reason(*in);
+            } else if (const bool trimmed = t == "RECTANGULAR_TRIMMED_SURFACE" && in->args.size() >= 8;
+                       (trimmed || (t == "CURVE_BOUNDED_SURFACE" && in->args.size() >= 2)) && in->args[1].is_ref()) {
+                // ('',#basis,u1,u2,v1,v2,usense,vsense) and ('',#basis,(#curve,...),implicit): the face's own bounds
+                // are on the edge of it or within. With one of its two directions against the basis its normal is, too.
+                const long basis = in->args[1].i;
+                const RecordPath::Step on(path_, id);
+                if (on)
+                    s = surface(basis);
+                else
+                    circular(id);
+                if (!s)
+                    if (const auto why = unread_surfaces_.find(basis); why != unread_surfaces_.end())
+                        unread_surfaces_[id] = std::string(why->second);
+                if (unusable_.count(basis))
+                    unusable_.insert(id);
+                if ((turned_surfaces_.count(basis) > 0) !=
+                    (trimmed && enum_true(in->args[6]) != enum_true(in->args[7])))
+                    turned_surfaces_.insert(id);
+            } else if (t == "OFFSET_SURFACE" && in->args.size() >= 3 && in->args[1].is_ref()) {
+                s = offset_surface(id, *in);
             } else if (in->args.size() >= 2 && in->args[1].is_ref()) {
                 ng::Frame fr = placement(in->args[1].i);
                 if (t == "PLANE")
@@ -2853,13 +2911,82 @@ private:
                     s = std::make_shared<ng::TorusSurface>(fr, in->args[2].as_double(), in->args[3].as_double());
             }
         }
+        if (!s && !unusable_.count(id) && !unread_surfaces_.count(id))
+            unread_surfaces_[id] = !in           ? std::string("surface:missing-record")
+                                   : in->complex ? "surface:" + type_of_complex(*in)
+                                                 : "surface:" + reported_type(in->type);
         surf_cache_[id] = s;
         return s;
     }
+    // OFFSET_SURFACE('',#basis,distance,self_intersect): one of the five simple kinds moved along its normal is one of
+    // the same kind. Any other, and one that is moved to nothing, is left out.
+    std::shared_ptr<ng::Surface> offset_surface(long id, const Instance &in) {
+        const long basis = in.args[1].i;
+        const RecordPath::Step on(path_, id);
+        std::shared_ptr<ng::Surface> of;
+        if (on)
+            of = surface(basis);
+        else
+            circular(id);
+        if (!of) {
+            if (const auto why = unread_surfaces_.find(basis); why != unread_surfaces_.end())
+                unread_surfaces_[id] = std::string(why->second);
+            if (unusable_.count(basis))
+                unusable_.insert(id);
+            return nullptr;
+        }
+        const bool turned = turned_surfaces_.count(basis) > 0; // its normal is the other way than that of `of`
+        if (turned)
+            turned_surfaces_.insert(id);
+        const double d = in.args[2].as_double() * (turned ? -1.0 : 1.0);
+        const auto moved = [](ng::Frame f, double by) {
+            f.o = f.o + f.z * by;
+            return f;
+        };
+        if (const auto *p = dynamic_cast<const ng::PlaneSurface *>(of.get()); p && std::isfinite(d))
+            return std::make_shared<ng::PlaneSurface>(moved(p->f, d));
+        if (const auto *c = dynamic_cast<const ng::CylinderSurface *>(of.get()); c && c->r + d > 0)
+            return std::make_shared<ng::CylinderSurface>(c->f, c->r + d);
+        if (const auto *c = dynamic_cast<const ng::SphereSurface *>(of.get()); c && c->r + d > 0)
+            return std::make_shared<ng::SphereSurface>(c->f, c->r + d);
+        if (const auto *c = dynamic_cast<const ng::TorusSurface *>(of.get()); c && c->r + d > 0)
+            return std::make_shared<ng::TorusSurface>(c->f, c->R, c->r + d);
+        if (const auto *c = dynamic_cast<const ng::ConeSurface *>(of.get()); c && std::isfinite(d)) {
+            const double r = c->r0 + d / std::cos(c->semi_angle), slope = std::tan(c->semi_angle);
+            if (r >= 0)
+                return std::make_shared<ng::ConeSurface>(c->f, r, c->semi_angle);
+            if (slope != 0) // its tip has passed the placement, and a radius is never negative
+                return std::make_shared<ng::ConeSurface>(moved(c->f, (c->r0 - r) / slope), c->r0, c->semi_angle);
+        }
+        if (!dynamic_cast<const ng::BSplineSurface *>(of.get()) &&
+            !dynamic_cast<const ng::LinearExtrusionSurface *>(of.get()) &&
+            !dynamic_cast<const ng::RevolutionSurface *>(of.get())) {
+            unread_surfaces_[id] = "surface:OFFSET_SURFACE-without-a-radius";
+            return nullptr;
+        }
+        const Instance *b = inst(basis);
+        for (int k = 0; k < 8 && !b->complex && b->args.size() > 1 && b->args[1].is_ref() &&
+                        (b->type == "RECTANGULAR_TRIMMED_SURFACE" || b->type == "CURVE_BOUNDED_SURFACE");
+             ++k)
+            b = inst(b->args[1].i);
+        unread_surfaces_[id] =
+            "surface:OFFSET_SURFACE-of-" + (b->complex ? type_of_complex(*b) : reported_type(b->type));
+        return nullptr;
+    }
+    // What to call a swept surface whose profile gave no surface: by the type of the profile, if that is why.
+    std::string swept_reason(const Instance &in) {
+        const std::string why = "surface:" + reported_type(in.type);
+        const Instance *c = inst(in.args[1].i);
+        for (int k = 0; k < 8 && c && is_curve_around(*c) && c->args.size() >= 2 && c->args[1].is_ref(); ++k)
+            c = inst(c->args[1].i);
+        return !c ? why + "-over-missing-record"
+                  : why + "-over-" + (c->complex ? type_of_complex(*c) : reported_type(c->type));
+    }
 
-    // Edge geometry. CIRCLE/ELLIPSE -> conic curves; B_SPLINE_CURVE_WITH_KNOTS, the types with implied
-    // knots and rational complex records -> B-spline curves; LINE (and anything unsupported) -> null, so the edge
-    // discretizes straight through its endpoints (matches the Python serializer's geom=-1 for Line).
+    // Edge geometry. CIRCLE, ELLIPSE, HYPERBOLA and PARABOLA -> conic curves; B_SPLINE_CURVE_WITH_KNOTS, the types with
+    // implied knots and rational complex records -> B-spline curves; LINE (and anything unsupported, which is then in
+    // unread_curves_) -> null, so the edge discretizes straight through its endpoints (matches the Python serializer's
+    // geom=-1 for Line).
     std::shared_ptr<ng::Curve> curve(long id) {
         auto c = curve_cache_.find(id);
         if (c != curve_cache_.end())
@@ -2876,11 +3003,14 @@ private:
                 cv = build_bspline_curve(id, in->args[1].i, in->args[2], implied(*kind, in->args[1].i), nullptr);
             else if (kind || t == "B_SPLINE_CURVE_WITH_KNOTS" || knotless_curve(t))
                 unusable_.insert(id); // cut short, or without knots
-            else if ((t == "SURFACE_CURVE" || t == "SEAM_CURVE" || t == "INTERSECTION_CURVE") && in->args.size() >= 2 &&
-                     in->args[1].is_ref()) {
+            else if (t == "POLYLINE") {
+                if (std::vector<ng::Vec3> points = polyline_points(*in); points.size() > 1)
+                    cv = std::make_shared<ng::PolylineCurve>(std::move(points));
+            } else if (is_curve_around(*in) && in->args.size() >= 2 && in->args[1].is_ref()) {
                 // Curve-on-surface wrapper: ('',#curve_3d,(#pcurve,...),master). Unwrap to the 3D
                 // curve (arg1). Exporters like OCC wrap CIRCLE/LINE in these; without unwrapping the
                 // edge geometry is null and a closed (full-circle) edge collapses to a point.
+                // TRIMMED_CURVE('',#basis,(end),(end),sense,master) the same: its ends are the edge's.
                 const RecordPath::Step on(path_, id);
                 if (on)
                     cv = curve(in->args[1].i);
@@ -2888,16 +3018,98 @@ private:
                     circular(id);
                 if (unusable_.count(in->args[1].i))
                     unusable_.insert(id);
+                if (cv && t == "TRIMMED_CURVE" && in->args.size() > 4 && !enum_true(in->args[4]))
+                    cv = against(*cv);
             } else if (in->args.size() >= 2 && in->args[1].is_ref()) {
                 ng::Frame fr = placement(in->args[1].i);
                 if (t == "CIRCLE" && in->args.size() >= 3)
                     cv = std::make_shared<ng::CircleCurve>(fr, in->args[2].as_double());
                 else if (t == "ELLIPSE" && in->args.size() >= 4)
                     cv = std::make_shared<ng::EllipseCurve>(fr, in->args[2].as_double(), in->args[3].as_double());
+                else if (t == "HYPERBOLA" && in->args.size() >= 4 && in->args[2].as_double() > 0 &&
+                         in->args[3].as_double() > 0)
+                    cv = std::make_shared<ng::HyperbolaCurve>(fr, in->args[2].as_double(), in->args[3].as_double());
+                else if (t == "PARABOLA" && in->args.size() >= 3 && in->args[2].as_double() > 0)
+                    cv = std::make_shared<ng::ParabolaCurve>(fr, in->args[2].as_double());
             }
         }
+        if (!cv)
+            note_unread_curve(id, in);
         curve_cache_[id] = cv;
         return cv;
+    }
+    // Why curve() gave none, unless it is a line.
+    void note_unread_curve(long id, const Instance *in) {
+        if (!in) {
+            unread_curves_[id] = "curve:missing-record";
+            return;
+        }
+        if (!in->complex && in->type == "LINE")
+            return;
+        if (is_curve_around(*in) && in->args.size() >= 2 && in->args[1].is_ref()) { // what it is around says it
+            if (const auto under = unread_curves_.find(in->args[1].i); under != unread_curves_.end())
+                unread_curves_[id] = std::string(under->second);
+            return;
+        }
+        static constexpr std::string_view READ[] = {"CIRCLE", "ELLIPSE", "HYPERBOLA", "PARABOLA", "POLYLINE"};
+        const bool damaged = unusable_.count(id) || is_curve_around(*in) ||
+                             std::find(std::begin(READ), std::end(READ), in->type) != std::end(READ);
+        unread_curves_[id] = damaged       ? std::string(StraightEdges::DAMAGED)
+                             : in->complex ? "curve:" + type_of_complex(*in)
+                                           : "curve:" + reported_type(in->type);
+    }
+    // A record whose curve is that of its second argument: the three that say on which surface it lies, and the
+    // stretch of a curve, which an edge bounds by its own ends.
+    static bool is_curve_around(const Instance &in) {
+        return !in.complex && (in.type == "SURFACE_CURVE" || in.type == "SEAM_CURVE" ||
+                               in.type == "INTERSECTION_CURVE" || in.type == "TRIMMED_CURVE");
+    }
+    // The last type of a complex record that says more than those which many kinds have.
+    static std::string type_of_complex(const Instance &in) {
+        static const std::unordered_set<std::string_view> COMMON = {
+            "BOUNDED_CURVE",      "BOUNDED_SURFACE", "CURVE", "SURFACE", "GEOMETRIC_REPRESENTATION_ITEM",
+            "REPRESENTATION_ITEM"};
+        std::string_view type = "COMPLEX_RECORD";
+        for (const auto &[name, args] : in.subs)
+            if (!COMMON.count(name))
+                type = name;
+        return reported_type(type);
+    }
+    std::vector<ng::Vec3> polyline_points(const Instance &in) { // POLYLINE('',(#point,...))
+        std::vector<ng::Vec3> out;
+        if (in.args.size() > 1 && in.args[1].kind == Kind::List)
+            for (const Value &p : in.args[1].items)
+                if (p.is_ref())
+                    out.push_back(point(p.i));
+        return out;
+    }
+    // The same points the other way round.
+    static std::shared_ptr<ng::Curve> against(const ng::Curve &c) {
+        const auto turned = [](ng::Frame f) { // about its x axis
+            f.y = f.y * -1.0;
+            f.z = f.z * -1.0;
+            return f;
+        };
+        if (const auto *k = dynamic_cast<const ng::CircleCurve *>(&c))
+            return std::make_shared<ng::CircleCurve>(turned(k->f), k->r);
+        if (const auto *e = dynamic_cast<const ng::EllipseCurve *>(&c))
+            return std::make_shared<ng::EllipseCurve>(turned(e->f), e->a1, e->a2);
+        if (const auto *h = dynamic_cast<const ng::HyperbolaCurve *>(&c))
+            return std::make_shared<ng::HyperbolaCurve>(turned(h->f), h->sa, h->si);
+        if (const auto *p = dynamic_cast<const ng::ParabolaCurve *>(&c))
+            return std::make_shared<ng::ParabolaCurve>(turned(p->f), p->fd);
+        if (const auto *p = dynamic_cast<const ng::PolylineCurve *>(&c))
+            return std::make_shared<ng::PolylineCurve>(std::vector<ng::Vec3>(p->pts.rbegin(), p->pts.rend()));
+        if (const auto *b = dynamic_cast<const ng::BSplineCurve *>(&c)) {
+            auto out = std::make_shared<ng::BSplineCurve>(*b);
+            std::reverse(out->ctrl.begin(), out->ctrl.end());
+            std::reverse(out->weights.begin(), out->weights.end());
+            std::reverse(out->U.begin(), out->U.end());
+            for (double &u : out->U)
+                u = (b->U.front() + b->U.back()) - u;
+            return out;
+        }
+        return nullptr;
     }
 
     // ORIENTED_EDGE('',*,*,#edge,orient) wrapping EDGE_CURVE('',#v1,#v2,#geom,sense).
@@ -2918,8 +3130,12 @@ private:
                 oe.e_start = point(ec->args[1].i);
             if (ec->args[2].is_ref())
                 oe.e_end = point(ec->args[2].i);
-            if (ec->args[3].is_ref())
+            if (ec->args[3].is_ref()) {
                 oe.geometry = curve(ec->args[3].i);
+                if (!oe.geometry && !unread_curves_.empty())
+                    if (const auto why = unread_curves_.find(ec->args[3].i); why != unread_curves_.end())
+                        straight_now_.emplace_back(in->args[3].i, why->second);
+            }
             oe.same_sense = enum_true(ec->args[4]);
         }
         oe.orientation = orientation;
@@ -2991,7 +3207,7 @@ private:
         return std::make_shared<ng::PlaneSurface>(ng::Frame::from_axis_ref(c, n, ng::Vec3{0, 0, 0}));
     }
 
-    // ADVANCED_FACE / FACE_SURFACE('',(#bound,...),#surface,same_sense).
+    // ADVANCED_FACE / FACE_SURFACE('',(#bound,...),#surface,same_sense), or an ORIENTED_FACE of one.
     // A face whose surface is `$` (unset) gets a plane fitted through its outer
     // loop when the loop has area; a zero-area loop means the face carries no
     // geometry at all -> returns null and the shell skips it (what OCC's
@@ -3018,38 +3234,93 @@ private:
                 for (const Value &b : in->args[1].items)
                     if (b.is_ref())
                         f->bounds.push_back(face_bound(b.i));
-            if (in->args[2].is_ref())
-                f->surface = surface(in->args[2].i);
             f->same_sense = enum_true(in->args[3]);
-            // A surface that can't be used stays null, which the consumers count as a dropped face: neither
-            // +Z for a direction nor the plane through its outline is that surface.
-            const bool unusable = in->args[2].is_ref() && unusable_.count(in->args[2].i) > 0;
-            if (!f->surface && !unusable && !f->bounds.empty() && f->bounds[0].loop) {
+            const bool stated = in->args[2].is_ref();
+            if (stated) {
+                const long on = in->args[2].i;
+                f->surface = surface(on);
+                if (!turned_surfaces_.empty() && turned_surfaces_.count(on))
+                    f->same_sense = !f->same_sense;
+                // A surface that can't be read or used stays null, which the consumers count as a dropped face:
+                // neither +Z for a direction nor the plane through its outline, flat or not, is that surface.
+                if (!f->surface)
+                    if (const auto why = unread_surfaces_.find(on); why != unread_surfaces_.end())
+                        f->left_out = ng::LeftOutReasons::of(why->second);
+            }
+            if (!stated && !f->bounds.empty() && f->bounds[0].loop) {
                 f->surface = plane_from_loop(*f->bounds[0].loop);
                 if (!f->surface) {
                     ++degenerate_faces_skipped_;
+                    straight_now_.clear();
                     face_cache_[id] = nullptr;
                     return nullptr;
                 }
             }
+            if (f->surface)
+                for (const auto &[edge, why] : straight_now_)
+                    straight_edges_.add(edge, why);
+            straight_now_.clear();
+        } else if (in && in->type == "ORIENTED_FACE") {
+            f = oriented_face(id);
         }
         face_cache_[id] = f;
         return f;
     }
 
+    // ORIENTED_FACE('',*,#face,orientation): that face with its number, looking the other way if .F. Its own colour, if
+    // it has one, is the face's here. The schema has none within another, a few are followed all the same.
+    std::shared_ptr<ng::FaceSurfaceN> oriented_face(long id) {
+        const auto left_out = [&](const char *why) {
+            auto f = std::make_shared<ng::FaceSurfaceN>();
+            f->src_id = id;
+            f->left_out = ng::LeftOutReasons::of(why);
+            return f;
+        };
+        bool turned = false;
+        const RGBA *colour = nullptr;
+        for (int level = 0; level < MAX_ORIENTED_FACES; ++level) {
+            const Instance *in = inst(id);
+            if (!in || in->type != "ORIENTED_FACE") {
+                std::shared_ptr<ng::FaceSurfaceN> of = in ? face(id) : left_out("face:missing-record");
+                if (!of || (!turned && !colour))
+                    return of;
+                auto f = turned ? turned_face(*of) : std::make_shared<ng::FaceSurfaceN>(*of);
+                if (colour) {
+                    f->has_color = true;
+                    f->cr = colour->r;
+                    f->cg = colour->g;
+                    f->cb = colour->b;
+                    f->ca = colour->a;
+                }
+                return f;
+            }
+            if (in->args.size() < 4 || !in->args[2].is_ref())
+                return left_out("face:ORIENTED_FACE-incomplete");
+            if (const auto c = colour_map_.find(id); c != colour_map_.end() && !colour)
+                colour = &c->second;
+            turned = turned != !enum_true(in->args[3]);
+            id = in->args[2].i;
+        }
+        return left_out("face:ORIENTED_FACE-in-too-many-others");
+    }
+    // It is a copy: face_cache_ and other uses of the shell share the face itself.
+    static std::shared_ptr<ng::FaceSurfaceN> turned_face(const ng::FaceSurfaceN &of) {
+        auto f = std::make_shared<ng::FaceSurfaceN>(of);
+        f->same_sense = !f->same_sense;
+        for (ng::FaceBoundN &b : f->bounds)
+            b.orientation = !b.orientation;
+        return f;
+    }
+
     // Append face `id`, looking the other way if `turned`. A loop runs counter-clockwise about the normal of
     // its FACE (the surface's, flipped by same_sense), so a turned face has its sense and every bound the other
-    // way. It is a copy: face_cache_ and other uses of the shell share the face itself.
+    // way.
     void face_into(long id, bool turned, std::vector<std::shared_ptr<ng::FaceSurfaceN>> &out) {
         std::shared_ptr<ng::FaceSurfaceN> f = face(id);
         if (!f)
             return;
-        if (turned) {
-            f = std::make_shared<ng::FaceSurfaceN>(*f);
-            f->same_sense = !f->same_sense;
-            for (ng::FaceBoundN &b : f->bounds)
-                b.orientation = !b.orientation;
-        }
+        if (turned)
+            f = turned_face(*f);
         out.push_back(std::move(f));
     }
 

@@ -139,8 +139,8 @@ private:
                   "COMPOSITE_CURVE_SEGMENT", "CONICAL_SURFACE", "CYLINDRICAL_SURFACE", "DEFINITIONAL_REPRESENTATION",
                   "DEGENERATE_TOROIDAL_SURFACE", "DIRECTION", "EDGE_CURVE", "EDGE_LOOP", "ELLIPSE", "FACE_BOUND",
                   "FACE_OUTER_BOUND", "FACE_SURFACE", "HYPERBOLA", "INTERSECTION_CURVE", "LINE", "OFFSET_CURVE_3D",
-                  "OFFSET_SURFACE", "OPEN_SHELL", "ORIENTED_CLOSED_SHELL", "ORIENTED_EDGE", "PARABOLA", "PCURVE",
-                  "PLANE", "POLYLINE", "POLY_LOOP", "QUASI_UNIFORM_CURVE", "QUASI_UNIFORM_SURFACE",
+                  "OFFSET_SURFACE", "OPEN_SHELL", "ORIENTED_CLOSED_SHELL", "ORIENTED_EDGE", "ORIENTED_FACE", "PARABOLA",
+                  "PCURVE", "PLANE", "POLYLINE", "POLY_LOOP", "QUASI_UNIFORM_CURVE", "QUASI_UNIFORM_SURFACE",
                   "RECTANGULAR_TRIMMED_SURFACE", "SEAM_CURVE", "SPHERICAL_SURFACE", "SURFACE_CURVE",
                   "SURFACE_OF_LINEAR_EXTRUSION", "SURFACE_OF_REVOLUTION", "TOROIDAL_SURFACE", "TRIMMED_CURVE",
                   "UNIFORM_CURVE", "UNIFORM_SURFACE", "VECTOR", "VERTEX_LOOP", "VERTEX_POINT",
@@ -739,7 +739,12 @@ private:
             return;
         add(shell);
         for (const long face : refs(shell, args(shell, 2)[1]))
-            add(face);
+            for (long f = face, level = 0; level < 8; ++level) { // with the face in an ORIENTED_FACE
+                add(f);
+                if (type(f) != "ORIENTED_FACE")
+                    break;
+                f = ref(args(f, 4)[2]);
+            }
     }
 
     Colours colours(long style) {

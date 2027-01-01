@@ -98,10 +98,12 @@ public:
             return -1;
         open_lane(lane_dir, lane);
         long n = 0;
+        ngeom::reset_tess_face_stats();
         for (long i = std::max(0L, begin); i < end && i < (long) order_.size(); ++i) {
             n += ifc_bake_product(*r_, order_[(size_t) i], tp_, usc_, *lane_) ? 1 : 0;
             report_loss(order_[(size_t) i]);
         }
+        report_health();
         return n;
     }
 
@@ -124,7 +126,9 @@ public:
         ngeom::TessParams tpu = tp_;
         tpu.weld = false;         // welded once over the whole product by assemble_huge
         tpu.whole_solids = false; // see SLICED_FACES
+        ngeom::reset_tess_face_stats();
         ngeom::TessMesh tm = ngeom::tessellate_doc(one, tpu);
+        report_health();
         return shard::write_part(shard::part_path(parts_dir, h, f0), tm);
     }
     // Join huge product `h`'s parts, weld once and bake it into this shard's lane. Returns 1 when it
@@ -156,6 +160,11 @@ public:
     }
 
 private:
+    // The faces that couldn't be drawn and the edges that are straight, of this batch.
+    void report_health() {
+        ngeom::report_geomhealth(r_->straight_edges().counts());
+        r_->forget_straight_edges();
+    }
     // Name a product that lost a part of its body, on stderr. The workers share no memory, so each names
     // what it met itself: a huge product is named by every worker that lost some of its faces.
     void report_loss(long pid) {

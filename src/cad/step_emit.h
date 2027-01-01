@@ -693,6 +693,37 @@ private:
         return emit(out,
                     "ELLIPSE('',#" + std::to_string(at) + "," + ifc_real(a.norm()) + "," + ifc_real(b.norm()) + ")");
     }
+    // The same of a hyperbola. Its point at u is the centre + p cosh u + q sinh u; the image has its vertex where that
+    // is square to the curve.
+    long hyperbola(std::string &out, const HyperbolaCurve &h) {
+        Vec3 p = linear(h.f.x) * h.sa, q = linear(h.f.y) * h.si;
+        if (!placement_.similar) {
+            const double u = 0.5 * std::atanh(-2.0 * p.dot(q) / (p.dot(p) + q.dot(q)));
+            const Vec3 a = p * std::cosh(u) + q * std::sinh(u), b = p * std::sinh(u) + q * std::cosh(u);
+            p = a;
+            q = b;
+        }
+        return emit(out, "HYPERBOLA('',#" + std::to_string(axis2_along(out, tp(h.f.o), p, q)) + "," +
+                             ifc_real(p.norm()) + "," + ifc_real(q.norm()) + ")");
+    }
+    // And of a parabola, whose point at u is the vertex + p u^2 + q u.
+    long parabola(std::string &out, const ParabolaCurve &c) {
+        const Vec3 p = linear(c.f.x) * c.fd;
+        Vec3 q = linear(c.f.y) * (2.0 * c.fd), vertex = tp(c.f.o);
+        if (!placement_.similar) {
+            const double u = -0.5 * p.dot(q) / p.dot(p);
+            vertex = vertex + p * (u * u) + q * u;
+            q = q + p * (2.0 * u);
+        }
+        return emit(out, "PARABOLA('',#" + std::to_string(axis2_along(out, vertex, p, q)) + "," +
+                             ifc_real(0.25 * q.dot(q) / p.norm()) + ")");
+    }
+    // A placement with its x along p and its y along q, which is square to it. All of them are in the file's space.
+    long axis2_along(std::string &out, const Vec3 &at, const Vec3 &p, const Vec3 &q) {
+        const long o = pt_raw(out, at), z = dir_raw(out, p.cross(q).normalized()), x = dir_raw(out, p.normalized());
+        return emit(out, "AXIS2_PLACEMENT_3D('',#" + std::to_string(o) + ",#" + std::to_string(z) + ",#" +
+                             std::to_string(x) + ")");
+    }
     // The placement is already in the points of `s`, so nothing here goes through tf_.
     long emit_sweep_brep(std::string &out, const brep_emit::SweepBrep &s, const std::string &name) {
         using brep_emit::SweepBrep;
@@ -903,6 +934,10 @@ private:
             return bspline_curve(out, *b);
         if (const auto *p = dynamic_cast<const PolylineCurve *>(g))
             return polyline(out, p->pts);
+        if (const auto *h = dynamic_cast<const HyperbolaCurve *>(g))
+            return hyperbola(out, *h);
+        if (const auto *p = dynamic_cast<const ParabolaCurve *>(g))
+            return parabola(out, *p);
         return 0;
     }
     long polyline(std::string &out, const std::vector<Vec3> &pts) {
@@ -915,7 +950,8 @@ private:
     static bool analytic_curve(const Curve *g) {
         return !g || dynamic_cast<const LineCurve *>(g) || dynamic_cast<const CircleCurve *>(g) ||
                dynamic_cast<const EllipseCurve *>(g) || dynamic_cast<const BSplineCurve *>(g) ||
-               dynamic_cast<const PolylineCurve *>(g);
+               dynamic_cast<const PolylineCurve *>(g) || dynamic_cast<const HyperbolaCurve *>(g) ||
+               dynamic_cast<const ParabolaCurve *>(g);
     }
     long curve_or_polyline(std::string &out, const Curve *g) {
         if (analytic_curve(g)) {
@@ -1067,7 +1103,7 @@ private:
         ++stats_.faces_in;
         const long surf = fc.surface ? surface(out, fc.surface.get()) : 0;
         if (!surf) {
-            stats_.drop(fc.surface ? "surface:unrepresentable" : "surface:null");
+            stats_.drop(fc.surface ? "surface:unrepresentable" : ngeom::LeftOutReasons::text(fc.left_out));
             return 0;
         }
         const bool closed = brep_emit::closed_surface(fc.surface.get());

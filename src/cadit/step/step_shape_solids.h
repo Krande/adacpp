@@ -88,7 +88,14 @@ private:
         const auto *a = record(by, v, {"CLOSED_SHELL"}, 2);
         return a && each(v.i, (*a)[1], [&](const Value &f) { return face(v.i, f); });
     }
-    bool face(long by, const Value &v) {
+    bool face(long by, const Value &v, int level = 0) {
+        if (const Instance *in = v.is_ref() ? r_.inst(v.i) : nullptr;
+            in && !in->complex && in->type == "ORIENTED_FACE") {
+            const auto *a = record(by, v, {"ORIENTED_FACE"}, 4);
+            if (level == 7)
+                return no(v.i, "a face in too many others");
+            return a && flag(v.i, (*a)[3]) && face(v.i, Value((*a)[2]), level + 1);
+        }
         const auto *a = record(by, v, {"ADVANCED_FACE", "FACE_SURFACE"}, 4);
         return a && flag(v.i, (*a)[3]) && ((*a)[2].is_ref() || no(v.i, "a face without a surface")) &&
                surface((*a)[2]) && each(v.i, (*a)[1], [&](const Value &b) { return bound(v.i, b); });

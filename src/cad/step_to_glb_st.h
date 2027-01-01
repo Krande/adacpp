@@ -86,6 +86,7 @@ inline long step_to_glb_single(const std::string &in_path, const std::string &ou
 
     adacpp::step::Resolver r(idx);
     r.build_metadata(idx.lists);
+    reset_tess_face_stats();
 
     adacpp::glb::GlbSpillWriter lane(spill_dir, 0);
     long ntri = 0;
@@ -95,6 +96,7 @@ inline long step_to_glb_single(const std::string &in_path, const std::string &ou
         circular.add(sid, r);
     }
     circular.report("the GLB", idx.lists.roots.size());
+    report_geomhealth(r.straight_edges().counts());
     lane.flush();
 
     const std::string ada_ext = adacpp::ada_ext::AdaDesignAndAnalysisExtension{}.to_json();

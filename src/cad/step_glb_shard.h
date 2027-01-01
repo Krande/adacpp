@@ -102,12 +102,14 @@ public:
             return -1;
         open_lane(lane_dir, lane);
         long ntri = 0;
+        ngeom::reset_tess_face_stats();
         adacpp::step::CircularSolids circular;
         for (long i = std::max(0L, begin); i < end && i < (long) order_.size(); ++i) {
             ntri += step_bake_root_single(*r_, order_[(size_t) i], tp_, *lane_);
             circular.add(order_[(size_t) i], *r_);
         }
         circular.report("the GLB", order_.size() + huge_.size());
+        report_health();
         return ntri;
     }
 
@@ -130,9 +132,11 @@ public:
         ngeom::TessParams tpu = tp_;
         tpu.weld = false;         // welded once over the whole root by assemble_huge
         tpu.whole_solids = false; // see SLICED_FACES
+        ngeom::reset_tess_face_stats();
         ngeom::TessMesh tm = ngeom::tessellate_doc(one, tpu);
         one.roots.clear();
         r_->clear_geom_cache();
+        report_health();
         return shard::write_part(shard::part_path(parts_dir, h, f0), tm, circular);
     }
     // Join huge root `h`'s parts (ranges of `chunk` faces), weld once and bake it into this shard's lane
@@ -163,6 +167,12 @@ public:
     }
 
 private:
+    // What this batch lost. The workers share no memory, so each tells what it met itself: an edge between two
+    // batches of faces may be named twice.
+    void report_health() {
+        ngeom::report_geomhealth(r_->straight_edges().counts());
+        r_->forget_straight_edges();
+    }
     static constexpr uint64_t kMagic = 0x3458444950455453ull; // "STEPIDX4"
     void open_lane(const std::string &lane_dir, int lane) {
         if (!lane_)

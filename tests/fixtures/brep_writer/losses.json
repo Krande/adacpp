@@ -3,6 +3,7 @@
         "drop_reasons": {
             "sweep:zero-length-path": 1
         },
+        "edges_straightened": {},
         "not_kept": {
             "IFCSTYLEDITEM": 1
         }
@@ -10,6 +11,23 @@
     "losses.step": {
         "drop_reasons": {
             "face:no-bounds": 1
+        },
+        "edges_straightened": {},
+        "not_kept": {}
+    },
+    "straight.ifc": {
+        "drop_reasons": {},
+        "edges_straightened": {
+            "curve:IFCOFFSETCURVE3D": 1,
+            "curve:damaged": 1
+        },
+        "not_kept": {}
+    },
+    "straight.step": {
+        "drop_reasons": {},
+        "edges_straightened": {
+            "curve:OFFSET_CURVE_3D": 1,
+            "curve:damaged": 1
         },
         "not_kept": {}
     }

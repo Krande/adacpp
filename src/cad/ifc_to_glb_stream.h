@@ -303,6 +303,11 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
     std::atomic<long> nwritten{0};
     std::atomic<long> ncurve{0};
     std::mutex drop_mu;
+    adacpp::step::StraightEdges straight; // of all the resolvers below
+    const auto add_straight = [&](const adacpp::ifc_read::IfcResolver &r) {
+        const std::lock_guard<std::mutex> lk(drop_mu);
+        straight.add(r.straight_edges());
+    };
     // Products that tessellated to nothing, and those short of a part, each with the reason (reported
     // below, never silent). Curves are left out of a GLB by design, so a lost one is no loss here; a solid
     // lost beside a curve is.
@@ -379,6 +384,9 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
                 prof.solid(hm.mesh.indices.size() / 3);
                 account(ifc_bake_mesh_status(hm.meta, std::move(hm.mesh), usc, lanes[0]), roots[i], loss);
             }
+            add_straight(r0);
+            for (const auto &rt : rs)
+                add_straight(*rt);
             adacpp::mem_trim();
         }
         // Phase B — each worker pulls remaining products off the shared counter, resolving with its OWN
@@ -396,6 +404,7 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
                 if (++local % 128 == 0)
                     adacpp::mem_trim();
             }
+            add_straight(r);
         };
         adacpp::run_workers(nthreads, next, worker);
         prof.phase("stream(resolve+tess+spill)");
@@ -409,8 +418,7 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
     }
     if (remove_after)
         ::rmdir(spill.c_str());
-    if (adacpp::ngeom::tess_dropped_faces() || adacpp::ngeom::tess_suspect_faces())
-        std::fprintf(stderr, "[GEOMHEALTH-JSON] %s\n", adacpp::ngeom::tess_geomhealth_json().c_str());
+    adacpp::ngeom::report_geomhealth(straight.counts());
     // A product with a body that drew nothing is a converter failure, not a filter: name every one
     // (stderr for logs, last_ifc_glb_report() for callers that must not infer drops from a count).
     IfcGlbReport rep;
