@@ -64,6 +64,14 @@ inline double angle_step(double r, double defl, double max_angle) {
     return clampd(a, lo, hi);
 }
 
+// A search for the places of many points on one surface, slower to set up than Surface::uv() and surer. It belongs to
+// whoever asked for it, as it remembers what it did, and must not outlive its surface.
+struct CloserSearch {
+    virtual ~CloserSearch() = default;
+    // False when it finds no place: u and v are then as before.
+    virtual bool uv(const Vec3 &p, double &u, double &v) = 0;
+};
+
 struct Surface {
     virtual ~Surface() = default;
     virtual Vec3 point(double u, double v) const = 0;
@@ -71,6 +79,10 @@ struct Surface {
     // Invert a world point to (u,v); hints seed iterative inverters. Returns false if it
     // can't converge. Closed-form for quadrics (hints ignored).
     virtual bool uv(const Vec3 &p, double uhint, double vhint, double &u, double &v) const = 0;
+    // What to ask for the points uv() finds no place for; null where uv() leaves nothing to find.
+    virtual std::unique_ptr<CloserSearch> closer_search() const {
+        return nullptr;
+    }
     // Curvature-driven parametric sampling step (radians/units) per direction; INFINITY means
     // "flat — no density floor, refinement decides". Mirrors u_step/v_step.
     virtual double u_step(double defl, double max_angle) const {

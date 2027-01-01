@@ -694,7 +694,82 @@ static void test_sweep_is_turned_outward() {
         }
 }
 
+// The mesher takes its normals from the profile's direction, so a curve that runs backwards in a chain has to give the
+// direction at its own place, not at the one as far from the other end. (Welding would work them out again.)
+static void test_normals_of_a_chained_profile() {
+    const auto circle = std::make_shared<CircleCurve>(Frame{}, 1.0);
+    const auto arc = std::make_shared<TrimmedCurve>(circle, 0.0, PI / 2, true);
+    std::vector<Vec3> low, wall;
+    for (int i = 0; i <= 12; ++i)
+        low.push_back(circle->point(PI / 2 * i / 12));
+    wall = low;
+    for (int i = 12; i >= 0; --i)
+        wall.push_back(low[i] + Vec3{0, 0, 2});
+    for (const auto &seg : {CompositeCurveN::Seg{circle, true}, {arc, true}, {arc, false}}) {
+        FaceSurfaceN f;
+        const auto chain = std::make_shared<CompositeCurveN>(std::vector<CompositeCurveN::Seg>{seg});
+        f.surface = std::make_shared<LinearExtrusionSurface>(chain, Vec3{0, 0, 1}, 2.0);
+        f.same_sense = seg.same_sense;
+        f.bounds.push_back({poly(wall), true});
+        TessMesh m;
+        CHECK(tessellate_face(f, TessParams{}, m), "a chained profile tessellates");
+        CHECK(close(total_area(m), PI, 0.02), "the area of a quarter of a cylinder wall");
+        double least = 1;
+        for (size_t i = 0; i + 2 < m.positions.size(); i += 3)
+            least = std::min<double>(least, m.positions[i] * m.normals[i] + m.positions[i + 1] * m.normals[i + 1]);
+        CHECK(least > 0.99, "its normals point away from the axis");
+    }
+}
+
+// A straight piece of a profile that counts how often it is worked out.
+struct CountedLine : LineCurve {
+    long &count;
+    CountedLine(const Vec3 &p, const Vec3 &d, long &c) : LineCurve(p, d), count(c) {}
+    Vec3 point(double t) const override {
+        ++count;
+        return LineCurve::point(t);
+    }
+};
+
+// How often the curves of a pushed zigzag of `n` lines are worked out for one face, for each of them. Of its outline
+// the points from `first` on (as a part of all) lie beside the surface.
+static double work_per_curve(int n, double first) {
+    long count = 0;
+    std::vector<CompositeCurveN::Seg> segs;
+    std::vector<Vec3> wall;
+    for (int i = 0; i <= n; ++i)
+        wall.push_back({(double) i, 0.5 * (i % 2), 0});
+    for (int i = 0; i < n; ++i)
+        segs.push_back({std::make_shared<CountedLine>(wall[i], wall[i + 1] - wall[i], count), true});
+    for (int i = n; i >= 0; --i)
+        wall.push_back(wall[i] + Vec3{0, 0, 2});
+    for (size_t i = (size_t) (first * (double) wall.size()); i < wall.size(); ++i)
+        wall[i].y += 7;
+    FaceSurfaceN f;
+    f.surface = std::make_shared<LinearExtrusionSurface>(std::make_shared<CompositeCurveN>(std::move(segs)),
+                                                         Vec3{0, 0, 1}, 2.0);
+    f.bounds.push_back({poly(wall), true});
+    TessMesh m;
+    TessParams tp;
+    tp.deflection = 0.01;
+    tessellate_face(f, tp, m);
+    CHECK(m.indices.empty(), "an outline off the surface gives no triangles");
+    return (double) count / n;
+}
+
+// Points that have no place on a long chain must not cost a look at all of it each.
+static void test_an_outline_off_a_long_chain_takes_time_by_its_length() {
+    for (const double first : {0.0, 0.5}) {
+        const double some = work_per_curve(200, first), many = work_per_curve(1600, first);
+        if (many > 1.5 * some)
+            std::printf("  a curve is worked out %.0f times in 200, %.0f times in 1600\n", some, many);
+        CHECK(many <= 1.5 * some, "the work for a curve doesn't grow with their number");
+    }
+}
+
 int main() {
+    test_an_outline_off_a_long_chain_takes_time_by_its_length();
+    test_normals_of_a_chained_profile();
     test_polygon_cdt();
     test_closed_bspline_edge_reversal_and_tube();
     test_plane_square_with_hole();
