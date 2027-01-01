@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 
 #include "effects_shaders.h"
 #include "renderer.h"
@@ -501,9 +502,12 @@ struct Particles::Impl {
     BindGroupLayoutRef layout;
     PipelineLayoutRef pipeline_layout;
     ShaderModuleRef shader;
-    RenderPipelineRef additive, alpha;
-    WGPUTextureFormat color = WGPUTextureFormat_Undefined, depth = WGPUTextureFormat_Undefined;
-    uint32_t samples = 0;
+    // By the formats and samples of the target, see get_pipes(): a renderer that goes back to a sample count finds its
+    // pipelines again. No more than the few targets a renderer can have, so none is ever dropped.
+    struct Pipes {
+        RenderPipelineRef additive, alpha;
+    };
+    std::unordered_map<uint64_t, Pipes> pipes;
     BufferRef frame, emitters;
     size_t cap = 0;
     BindGroupRef bind;
@@ -539,7 +543,8 @@ struct Particles::Impl {
                             "adacpp.particle_frame");
     }
 
-    RenderPipelineRef pipeline(const char *fragment, bool add) {
+    RenderPipelineRef pipeline(const char *fragment, bool add, WGPUTextureFormat color, WGPUTextureFormat depth,
+                               uint32_t samples) const {
         WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
         if (add) {
             bs.color.srcFactor = WGPUBlendFactor_One;
@@ -654,26 +659,35 @@ struct Particles::Impl {
         return true;
     }
 
-    uint32_t draw(WGPURenderPassEncoder pass, WGPUTextureFormat c, WGPUTextureFormat d, uint32_t s) {
+    // Made when first drawn with. One that could not be made stays empty, and is tried again at the next draw.
+    const Pipes &get_pipes(WGPUTextureFormat color, WGPUTextureFormat depth, uint32_t samples) {
+        const uint64_t key = (uint64_t(samples) << 32) | (uint64_t(uint32_t(color) & 0xFFFFu) << 16) |
+                             uint64_t(uint32_t(depth) & 0xFFFFu);
+        Pipes &p = pipes[key];
+        if (!p.additive)
+            p.additive = pipeline("fs_additive", true, color, depth, samples);
+        if (!p.alpha)
+            p.alpha = pipeline("fs_alpha", false, color, depth, samples);
+        return p;
+    }
+
+    uint32_t draw(WGPURenderPassEncoder pass, WGPUTextureFormat color, WGPUTextureFormat depth, uint32_t samples) {
         if (draws.empty())
             return 0;
-        if (c != color || d != depth || s != samples || !additive) {
-            color = c;
-            depth = d;
-            samples = s;
-            additive = pipeline("fs_additive", true);
-            alpha = pipeline("fs_alpha", false);
-        }
+        const Pipes &p = get_pipes(color, depth, samples);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, bind.get(), 0, nullptr);
         uint32_t calls = 0;
         // Smoke first, so the sparks glow through it.
         for (int pass_blend = 1; pass_blend >= 0; --pass_blend) {
+            WGPURenderPipeline pipe = pass_blend ? p.alpha.get() : p.additive.get();
+            if (!pipe)
+                continue;
             bool bound = false;
             for (const Draw &dr : draws) {
                 if (uint32_t(dr.blend) != uint32_t(pass_blend))
                     continue;
                 if (!bound) {
-                    wgpuRenderPassEncoderSetPipeline(pass, pass_blend ? alpha.get() : additive.get());
+                    wgpuRenderPassEncoderSetPipeline(pass, pipe);
                     bound = true;
                 }
                 wgpuRenderPassEncoderDraw(pass, 6, dr.count, 0, dr.index * Renderer::kMaxParticlesPerEmitter);
