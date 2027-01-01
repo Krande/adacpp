@@ -2,6 +2,7 @@
 // Build: g++ -std=c++20 -I src/geom/neutral tests/ngeom/test_bspline.cpp -o /tmp/ngeom_bs
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 
 #include "ngeom_bspline.h"
@@ -133,7 +134,98 @@ static void test_revolution_makes_cylinder() {
           "revolution uv roundtrip");
 }
 
+static void test_chain_runs_through_each_curve() {
+    const auto circle = std::make_shared<CircleCurve>(Frame{}, 1.0);
+    // a straight line over knots that are far from 0 and 1
+    const auto line = make_bspline_curve(1, {{1, 0, 0}, {5, 0, 0}}, {30, 70}, std::vector<long>{2, 2}, nullptr, false);
+    const CompositeCurveN chain({{circle, true}, {line, true}, {line, false}, {circle, false}});
+    CHECK(vclose(chain.point(0.0625), {0, 1, 0}) && vclose(chain.tangent(0.0625), {-1, 0, 0}), "circle, a quarter in");
+    CHECK(vclose(chain.point(0.3125), {2, 0, 0}) && vclose(chain.tangent(0.3125), {1, 0, 0}), "B-spline");
+    CHECK(vclose(chain.point(0.5625), {4, 0, 0}) && vclose(chain.tangent(0.5625), {-1, 0, 0}), "B-spline backwards");
+    CHECK(vclose(chain.point(0.8125), {0, -1, 0}) && vclose(chain.tangent(0.8125), {-1, 0, 0}), "circle backwards");
+}
+
+static void test_places_that_are_no_index() {
+    const double nan = std::numeric_limits<double>::quiet_NaN(), inf = std::numeric_limits<double>::infinity();
+    const auto line = std::make_shared<PolylineCurve>(std::vector<Vec3>{{0, 0, 0}, {1, 0, 0}, {1, 2, 0}});
+    const CompositeCurveN chain({{line, true}}), empty({});
+    for (const Curve *c : {(const Curve *) line.get(), (const Curve *) &chain}) {
+        CHECK(std::isnan(c->point(nan).x) && std::isnan(c->tangent(nan).x), "no point at NaN");
+        CHECK(vclose(c->point(-inf), {0, 0, 0}) && vclose(c->point(inf), {1, 2, 0}), "the ends at infinity");
+        CHECK(vclose(c->tangent(-inf), {1, 0, 0}) && vclose(c->tangent(inf), {0, 1, 0}), "their directions");
+    }
+    for (const double t : {0.0, 0.5, 1.0, nan})
+        CHECK(vclose(empty.point(t), {0, 0, 0}) && vclose(empty.tangent(t), {1, 0, 0}), "an empty chain");
+}
+
+static void test_no_place_on_a_profile_too_large() {
+    for (const double bad : {1e200, 1e300}) {
+        const auto line = std::make_shared<PolylineCurve>(std::vector<Vec3>{{1, 0, 0}, {bad, 1, 0}, {0, 2, 0}});
+        const LinearExtrusionSurface pushed(line, {0, 0, 1}, 2.0);
+        const RevolutionSurface turned(line, {0, 0, 0}, {0, 0, 1});
+        for (const Surface *s : {(const Surface *) &pushed, (const Surface *) &turned}) {
+            double u = 0, v = 0;
+            CHECK(!s->uv({1, 1, 0}, std::nan(""), std::nan(""), u, v), "no place on it");
+        }
+    }
+}
+
+// `n` curves side by side: half circles, up and down in turn.
+static std::shared_ptr<CompositeCurveN> half_circles(int n) {
+    std::vector<CompositeCurveN::Seg> segs;
+    for (int i = 0; i < n; ++i) {
+        const auto circle =
+            std::make_shared<CircleCurve>(Frame::from_axis_ref({2.0 * i + 1, 0, 0}, {0, 0, 1}, {1, 0, 0}), 1.0);
+        const bool up = i % 2 == 0;
+        segs.push_back({std::make_shared<TrimmedCurve>(circle, up ? 0 : PI, up ? PI : TWO_PI, true), !up});
+    }
+    return std::make_shared<CompositeCurveN>(std::move(segs));
+}
+
+static void test_closer_search_finds_every_place() {
+    for (const Vec3 dir : {Vec3{0, 0, 1}, Vec3{0.3, -0.2, 1}}) {
+        const auto chain = half_circles(300);
+        const LinearExtrusionSurface s(chain, dir, 2.0);
+        const auto search = s.closer_search();
+        CHECK(search != nullptr, "a long chain has a closer search");
+        int wrong = 0;
+        for (int i = 0; i <= 3000; ++i) {
+            const double at = i / 3000.0;
+            double u = 0, v = 0;
+            if (!search || !search->uv(s.point(at, 1.5), u, v) || !close(u, at, 1e-6) || !close(v, 1.5, 1e-5))
+                ++wrong;
+        }
+        CHECK(wrong == 0, "each point is found at its own place");
+        double u = 7, v = 8;
+        CHECK(search && !search->uv({300, 9, 0}, u, v) && u == 7 && v == 8, "a point off the surface has none");
+    }
+    const auto line = std::make_shared<PolylineCurve>(std::vector<Vec3>{{0, 0, 0}, {1, 1, 0}, {2, 0, 0}});
+    CHECK(!LinearExtrusionSurface(line, {0, 0, 1}, 1.0).closer_search(), "a plain profile needs none");
+}
+
+// From the middle of a circle every place is as far, so none can be left out, and with a long line in the chain the
+// distance says little: only the limit ends the search.
+static void test_closer_search_keeps_to_its_limit() {
+    const auto circle = std::make_shared<CircleCurve>(Frame{}, 1.0);
+    std::vector<CompositeCurveN::Seg> segs;
+    for (int i = 0; i < 2000; ++i)
+        segs.push_back(
+            {std::make_shared<TrimmedCurve>(circle, TWO_PI * i / 2000, TWO_PI * (i + 1) / 2000, true), true});
+    segs.push_back({std::make_shared<LineCurve>(Vec3{1, 0, 0}, Vec3{100, 0, 0}), true});
+    const LinearExtrusionSurface s(std::make_shared<CompositeCurveN>(std::move(segs)), {0, 0, 1}, 2.0);
+    CloserOnProfile search(s);
+    double u = 0, v = 0;
+    for (int i = 0; i < 100; ++i)
+        CHECK(!search.uv({0, 0, 1}, u, v), "the middle is not on the wall");
+    CHECK(search.looks() == 100 * CloserOnProfile::MOST_LOOKS, "as many places as the limit allows");
+}
+
 int main() {
+    test_closer_search_finds_every_place();
+    test_closer_search_keeps_to_its_limit();
+    test_chain_runs_through_each_curve();
+    test_places_that_are_no_index();
+    test_no_place_on_a_profile_too_large();
     test_linear_bspline_curve_is_polyline();
     test_rational_quarter_circle();
     test_bilinear_surface();
