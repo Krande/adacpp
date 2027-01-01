@@ -58,8 +58,8 @@ public:
     // column-major, proj in the renderer's clip space (WebGPU, reversed depth).
     bool prepare(const std::vector<const EmitterDesc *> &emitters, const std::array<float, 16> &view,
                  const std::array<float, 16> &proj, double time, bool linear);
-    // Draws what prepare() set up; the pipelines are made for these formats the first time (and again when
-    // they change). Leaves its own bind group 0 set. Returns the draw calls.
+    // Draws what prepare() set up; the pipelines are made the first time these formats and samples are drawn
+    // with, and kept. Leaves its own bind group 0 set. Returns the draw calls.
     uint32_t draw(WGPURenderPassEncoder pass, WGPUTextureFormat color, WGPUTextureFormat depth, uint32_t samples);
     // The particles an emitter draws at once (its instanced draw's count).
     static uint32_t capacity(const EmitterDesc &e);
