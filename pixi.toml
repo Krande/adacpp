@@ -57,6 +57,7 @@ nlohmann_json = "*"
 python = "3.14.*"
 nanobind = "==3.0.1"
 numpy = "*"
+pytest = "==8.3.2"  # for the module's test in ctest
 draco = ">=1.5.7,<2"
 
 [feature.render.tasks]
