@@ -300,16 +300,16 @@ private:
             }
             return;
         }
-        size_t near = n.left, far = n.right;
-        double near2 = box_distance2(nodes_[near], c), far2 = box_distance2(nodes_[far], c);
-        if (far2 < near2) {
-            std::swap(near, far);
-            std::swap(near2, far2);
+        size_t nearer = n.left, farther = n.right;
+        double nearer2 = box_distance2(nodes_[nearer], c), farther2 = box_distance2(nodes_[farther], c);
+        if (farther2 < nearer2) {
+            std::swap(nearer, farther);
+            std::swap(nearer2, farther2);
         }
-        if (near2 <= best.distance2)
-            search(near, c, best);
-        if (far2 <= best.distance2)
-            search(far, c, best);
+        if (nearer2 <= best.distance2)
+            search(nearer, c, best);
+        if (farther2 <= best.distance2)
+            search(farther, c, best);
     }
 
     std::vector<size_t> order_; // per slot its place; a leaf is some slots in a row
