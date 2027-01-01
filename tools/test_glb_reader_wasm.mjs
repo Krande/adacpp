@@ -1,7 +1,8 @@
 // Malformed GLBs through the GLB diff and clash wasm modules under node. Both read with the one
 // reader in src/diff/glb_reader.h, so each bad file must come back from both as {error: reason} --
 // never a trap, never an empty result -- and the same instance must then still read a valid GLB.
-// The C++ test (tests/diff) and the Python tests check the same cases against the native build.
+// The C++ test (tests/diff) and the Python tests check the same cases against the native build, as they do
+// for elements of several materials and for nodes with a placement.
 //
 // Usage: node tools/test_glb_reader_wasm.mjs [adacpp_glb_diff.js adacpp_clash.js]
 // (defaults: the build-wasm-{glbdiff,clash} outputs; a module whose file is missing is reported as
@@ -96,6 +97,36 @@ const makeGlb = (Index = Uint32Array) => {
                     bin);
 };
 
+// The 12 triangles (9 floats each) of the unit box at (x, y, z), seen from outside.
+const box = (x, y = 0, z = 0) => {
+    const quads = [ [ 0, 2, 3, 1 ], [ 4, 5, 7, 6 ], [ 0, 1, 5, 4 ], [ 2, 6, 7, 3 ], [ 0, 4, 6, 2 ], [ 1, 3, 7, 5 ] ];
+    const corner = (c) => [x + (c & 1), y + (c >> 1 & 1), z + (c >> 2)];
+    return quads.flatMap(([ a, b, c, d ]) => [[ a, b, c ], [ a, c, d ]].map((t) => t.flatMap(corner)));
+};
+// A node for each [{id: triangles}, placement], then the nodes `more` without a mesh.
+const nodesGlb = (nodes, roots = nodes.map((_, n) => n), more = []) => {
+    const extras = {id_hierarchy : {}}, floats = [];
+    const doc = {asset : {version : "2.0"}, scene : 0, nodes : [], meshes : [], accessors : [], bufferViews : []};
+    nodes.forEach(([ elements, placement ], n) => {
+        const ranges = {}, begin = floats.length;
+        for (const [id, tris] of Object.entries(elements)) {
+            ranges[id] = [ (floats.length - begin) / 3, 3 * tris.length ];
+            extras.id_hierarchy[id] = [ `name ${id}`, null ];
+            floats.push(...tris.flat());
+        }
+        extras[`draw_ranges_n${n}`] = ranges;
+        const count = (floats.length - begin) / 3;
+        doc.nodes.push({name : `n${n}`, mesh : n, ...placement});
+        doc.meshes.push({primitives : [ {attributes : {POSITION : n}} ]});
+        doc.accessors.push({bufferView : n, componentType : 5126, count, type : "VEC3"});
+        doc.bufferViews.push({buffer : 0, byteOffset : 4 * begin, byteLength : 12 * count});
+    });
+    doc.nodes.push(...more);
+    doc.scenes = [ {nodes : roots, extras} ];
+    doc.buffers = [ {byteLength : 4 * floats.length} ];
+    return assemble(doc, new Uint8Array(new Float32Array(floats).buffer));
+};
+
 const good = makeGlb();
 const prim = (j) => j.meshes[0].primitives[0];
 // A real viewer GLB with EXT_meshopt_compression bufferViews, and the same with one compressed view
@@ -149,6 +180,8 @@ const bad = [
         "draw range past the indices", edit(good, (j) => { j.scenes[0].extras.draw_ranges_n0["3"] = [ 6, 300 ]; }),
         "draw range of element 3"
     ],
+    [ "a node that is its own descendant", edit(good, (j) => { j.nodes[0].children = [ 0 ]; }), "reached twice" ],
+    [ "a node twice in the scene", edit(good, (j) => { j.scenes[0].nodes = [ 0, 0 ]; }), "reached twice" ],
     [ "no element table", edit(good, (j) => { delete j.scenes[0].extras; }), "not a viewer GLB" ],
 ];
 const empty = assemble({asset : {version : "2.0"}}, null);
@@ -182,6 +215,57 @@ if (!diffMod) {
           mo.error ?? JSON.stringify(mo.counts));
     const e = diff(good, empty);
     check("a GLB that draws nothing is not an error", !e.error && e.counts.added === 3, e.error);
+
+    // An element of several materials is in several nodes under one id, and is one element.
+    const counts = (r) => r.error ?? `${r.counts.unchanged} ${r.counts.added} ${r.counts.removed}`;
+    // The points of an overlay: [how many, the volume inside (negative: seen from inside), the lowest corner].
+    const overlay = (r) => {
+        const {doc, bin} = split(r.overlay);
+        const n = doc.accessors[0].count, p = new Float32Array(bin.slice(0, 12 * n).buffer);
+        let volume = 0;
+        const low = [ 1e9, 1e9, 1e9 ];
+        for (let i = 0; i < p.length; i += 9) {
+            const [ax, ay, az, bx, by, bz, cx, cy, cz] = p.subarray(i, i + 9);
+            volume += (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6;
+        }
+        p.forEach((v, i) => { low[i % 3] = Math.min(low[i % 3], v); });
+        return [ n, volume.toFixed(2), ...low.map((v) => v.toFixed(3)) ].join(" ");
+    };
+    const b = box(0), other = {2 : box(5)};
+    const one = nodesGlb([ [ {1 : b, ...other}, {} ] ]);
+    const two = nodesGlb([ [ {1 : b.slice(0, 5), ...other}, {} ], [ {1 : b.slice(5)}, {} ] ]);
+    for (const mode of ["byName", "byCentroid", "nameThenCentroid"])
+        for (const [scene, ref] of [[ one, two ], [ two, one ], [ two, two ]]) {
+            const r = diffMod.diffGlb(scene, ref, mode, 1e-3, 0xd50000ff);
+            check(`several materials are one element (${mode})`, counts(r) === "2 0 0", counts(r));
+        }
+    const gone = diff(nodesGlb([ [ other, {} ] ]), two);
+    check("a removed element of several materials is removed once",
+          counts(gone) === "1 0 1" && gone.removed.join() === "1", counts(gone));
+    check("the overlay has all its parts", overlay(gone) === "36 1.00 0.000 0.000 0.000", overlay(gone));
+
+    // Points go through the placement of their node, down from the scene.
+    const h = Math.SQRT1_2;
+    const stored = nodesGlb([ [ {1 : box(50, 6, 7)}, {} ] ]), origin = nodesGlb([ [ {1 : b}, {} ] ]);
+    for (const [name, glb] of [
+             [ "translation", nodesGlb([ [ {1 : b}, {translation : [ 50, 6, 7 ]} ] ]) ],
+             [ "matrix", nodesGlb([ [ {1 : b}, {matrix : [ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 50, 6, 7, 1 ]} ] ]) ],
+             [
+                 "turned parent", nodesGlb([ [ {1 : b}, {translation : [ 6, -51, 0 ]} ] ], [ 1 ],
+                                           [ {children : [ 0 ], rotation : [ 0, 0, h, h ], translation : [ 0, 0, 7 ]} ])
+             ],
+             [ "mirrored", nodesGlb([ [ {1 : b}, {translation : [ 51, 6, 7 ], scale : [ -1, 1, 1 ]} ] ]) ],
+    ]) {
+        check(`${name}: an element is where its node places it`, counts(diff(glb, stored)) === "1 0 0",
+              counts(diff(glb, stored)));
+        const r = diff(origin, glb);
+        check(`${name}: a moved element is added and removed`, counts(r) === "0 1 1", counts(r));
+        check(`${name}: the overlay is on the old model`, overlay(r) === "36 1.00 50.000 6.000 7.000", overlay(r));
+    }
+    const outside = nodesGlb([ [ {1 : b}, {} ], [ other, {translation : [ 50, 0, 0 ], children : [ 1 ]} ] ], [ 0 ]);
+    check("a node outside the scene is compared as it is stored", counts(diff(outside, one)) === "2 0 0",
+          counts(diff(outside, one)));
+
     const badMode = diffMod.diffGlb(good, good, "nope", 1e-3, 0);
     check("an unknown mode is an error", typeof badMode.error === "string", badMode.error);
 }

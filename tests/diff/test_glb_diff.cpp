@@ -2,11 +2,17 @@
 // through summarize_glb_buf + diff_summaries, and the match-mode parser. The malformed GLBs go through
 // the clash check's glb_members too: both read with the one reader in glb_reader.h, so both must
 // refuse the same files for the same reason. See tests/diff/run.sh.
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <meshoptimizer.h>
@@ -152,6 +158,196 @@ template <typename F> static std::vector<unsigned char> edit(const std::vector<u
     njson j = njson::parse(glb.begin() + 20, glb.begin() + 20 + jlen);
     fn(j);
     return assemble(j.dump(), {glb.begin() + 20 + jlen + 8, glb.end()});
+}
+
+// ---- GLBs of several nodes: elements of more than one material, and nodes with a placement ----------
+
+using Tris = std::vector<float>; // 9 floats a triangle, no shared vertices
+
+// The 12 triangles of the box from (x, y, z) to (x + dx, y + dy, z + dz), seen from outside.
+static Tris box(float x, float y, float z, float dx = 1, float dy = 1, float dz = 1) {
+    static const int quads[6][4] = {{0, 2, 3, 1}, {4, 5, 7, 6}, {0, 1, 5, 4}, {2, 6, 7, 3}, {0, 4, 6, 2}, {1, 3, 7, 5}};
+    Tris t;
+    for (const auto &q : quads)
+        for (int c : {q[0], q[1], q[2], q[0], q[2], q[3]}) {
+            t.push_back(x + ((c & 1) ? dx : 0));
+            t.push_back(y + ((c & 2) ? dy : 0));
+            t.push_back(z + ((c & 4) ? dz : 0));
+        }
+    return t;
+}
+static Tris part(const Tris &t, size_t first, size_t count) {
+    return {t.begin() + 9 * first, t.begin() + 9 * (first + count)};
+}
+
+// One node with a mesh of its own: its elements, and what else the node says (a placement, children).
+struct Node {
+    std::vector<std::pair<std::string, Tris>> elems;
+    njson extra = njson::object();
+    bool lines = false;
+};
+
+// Nodes "n0", "n1", ... with a draw range table each; an element is called "name <id>". ``roots`` are the
+// scene's nodes, all of them by default. ``more`` are nodes without a mesh, which come after the others.
+static std::vector<unsigned char> nodes_glb(const std::vector<Node> &nodes, const njson &roots = nullptr,
+                                            const std::vector<njson> &more = {}) {
+    njson j = {{"asset", {{"version", "2.0"}}}, {"scene", 0}};
+    njson extras = {{"id_hierarchy", njson::object()}}, all = njson::array();
+    std::vector<unsigned char> bin;
+    for (size_t n = 0; n < nodes.size(); ++n) {
+        const std::string name = "n" + std::to_string(n);
+        njson ranges = njson::object();
+        size_t verts = 0;
+        const size_t begin = bin.size();
+        for (const auto &[id, t] : nodes[n].elems) {
+            ranges[id] = {verts, t.size() / 3};
+            extras["id_hierarchy"][id] = {"name " + id, nullptr};
+            put(bin, t.data(), t.size() * 4);
+            verts += t.size() / 3;
+        }
+        extras["draw_ranges_" + name] = ranges;
+        njson node = nodes[n].extra;
+        node["name"] = name;
+        node["mesh"] = n;
+        j["nodes"].push_back(node);
+        all.push_back(n);
+        j["meshes"].push_back(
+            {{"primitives", {{{"attributes", {{"POSITION", n}}}, {"mode", nodes[n].lines ? 1 : 4}}}}});
+        j["accessors"].push_back({{"bufferView", n}, {"componentType", 5126}, {"count", verts}, {"type", "VEC3"}});
+        j["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", begin}, {"byteLength", bin.size() - begin}});
+    }
+    for (const njson &m : more)
+        j["nodes"].push_back(m);
+    j["scenes"] = {{{"nodes", roots.is_null() ? all : roots}, {"extras", extras}}};
+    j["buffers"] = {{{"byteLength", bin.size()}}};
+    return assemble(j.dump(), bin);
+}
+
+static std::vector<ElementSummary> summary(const std::vector<unsigned char> &g) {
+    return summarize_glb_buf(g.data(), g.size());
+}
+static DiffResult diff_glbs(const std::vector<unsigned char> &scene, const std::vector<unsigned char> &ref, Mode mode) {
+    return diff_summaries(summary(scene), summary(ref), mode, 1e-3);
+}
+static std::vector<float> overlay_tris(const std::vector<unsigned char> &g, const std::string &id) {
+    const std::unordered_set<std::string> keep = {id};
+    std::vector<float> tris;
+    summarize_glb_buf(g.data(), g.size(), &keep, &tris);
+    return tris;
+}
+static bool near(const std::array<double, 3> &a, double x, double y, double z) {
+    return std::abs(a[0] - x) < 1e-5 && std::abs(a[1] - y) < 1e-5 && std::abs(a[2] - z) < 1e-5;
+}
+// The volume inside closed triangles: negative when they are seen from inside.
+static double signed_volume(const std::vector<float> &t) {
+    double v = 0;
+    for (size_t i = 0; i + 9 <= t.size(); i += 9) {
+        const float *a = &t[i], *b = a + 3, *c = a + 6;
+        v += a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) +
+             a[2] * (b[0] * c[1] - b[1] * c[0]);
+    }
+    return v / 6;
+}
+
+// An element drawn in several materials is in several nodes under one id: it is one element.
+static void test_several_materials() {
+    const Tris b = box(0, 0, 0), other = box(5, 0, 0);
+    const auto one = nodes_glb({{{{"1", b}, {"2", other}}}});
+    const auto two = nodes_glb({{{{"1", part(b, 0, 5)}, {"2", other}}}, {{{"1", part(b, 5, 7)}}}});
+    const auto s1 = summary(one), s2 = summary(two);
+    CHECK(s1.size() == 2 && s2.size() == 2, "one entry for each element id");
+    CHECK(s2[0].node_id == "1" && s2[0].name == "name 1" && s2[1].node_id == "2", "in the order of first appearance");
+    CHECK(s2[0].tri_count == 12 && std::abs(s2[0].area - 6) < 1e-9, "triangles and area of all parts");
+    CHECK(near(s2[0].centroid, 0.5, 0.5, 0.5) && near(s1[0].centroid, 0.5, 0.5, 0.5), "centre of all parts");
+    CHECK(near(s2[0].bbox_min, 0, 0, 0) && near(s2[0].bbox_max, 1, 1, 1), "box of all parts");
+    for (Mode mode : {Mode::ByName, Mode::ByGuid, Mode::ByCentroid, Mode::ByProperty, Mode::NameThenCentroid})
+        for (const auto &[scene, ref] : {std::pair{&one, &two}, {&two, &one}, {&two, &two}}) {
+            const DiffResult d = diff_glbs(*scene, *ref, mode);
+            CHECK(d.n_unchanged == 2 && d.n_added == 0 && d.n_removed == 0 && d.ops.size() == 2,
+                  "the materials of an element don't change the count of elements");
+        }
+    const auto without = nodes_glb({{{{"2", other}}}});
+    const DiffResult gone = diff_glbs(without, two, Mode::ByName);
+    CHECK(gone.n_removed == 1 && gone.removed_node_ids == std::vector<std::string>{"1"}, "removed once");
+    const auto tris = overlay_tris(two, "1");
+    CHECK(tris.size() == 12 * 9 && std::abs(signed_volume(tris) - 1) < 1e-6, "the overlay has all parts");
+    CHECK(diff_glbs(two, without, Mode::ByName).added_node_ids == std::vector<std::string>{"1"}, "added once");
+
+    // A part drawn as lines counts with its vertices, and has no triangles or area.
+    const auto mixed = summary(nodes_glb({{{{"1", b}}}, {{{"1", {0, 0, 0, 0, 0, 9}}}, njson::object(), true}}));
+    CHECK(mixed.size() == 1 && mixed[0].tri_count == 12 && std::abs(mixed[0].area - 6) < 1e-9 &&
+              near(mixed[0].bbox_max, 1, 1, 9) && near(mixed[0].centroid, 18.0 / 38, 18.0 / 38, (18.0 + 9) / 38),
+          "triangles and lines under one id are one element");
+}
+
+// Points go through the placement of their node, down from the scene.
+static void test_placements() {
+    const Tris b = box(0, 0, 0, 1, 2, 3);
+    const auto at_origin = nodes_glb({{{{"1", b}}}});
+    const auto baked = nodes_glb({{{{"1", box(50, 6, 7, 1, 2, 3)}}}});
+    auto same_as_baked = [&](const std::vector<unsigned char> &g, const char *what) {
+        const auto s = summary(g), w = summary(baked);
+        CHECK(s.size() == 1 && near(s[0].centroid, w[0].centroid[0], w[0].centroid[1], w[0].centroid[2]) &&
+                  near(s[0].bbox_min, 50, 6, 7) && near(s[0].bbox_max, 51, 8, 10) && std::abs(s[0].area - 22) < 1e-5,
+              what);
+        CHECK(diff_glbs(g, baked, Mode::ByCentroid).n_unchanged == 1, what);
+        const DiffResult d = diff_glbs(g, at_origin, Mode::ByCentroid);
+        CHECK(d.n_added == 1 && d.n_removed == 1, what);
+        const auto o = overlay_tris(g, "1");
+        CHECK(o.size() == 12 * 9 && std::abs(signed_volume(o) - 6) < 1e-3, what);
+        std::array<double, 3> mn{1e9, 1e9, 1e9};
+        for (size_t i = 0; i < o.size(); ++i)
+            mn[i % 3] = std::min(mn[i % 3], (double) o[i]);
+        CHECK(near(mn, 50, 6, 7), what);
+    };
+    same_as_baked(nodes_glb({{{{"1", b}}, {{"translation", {50, 6, 7}}}}}), "translation");
+    same_as_baked(nodes_glb({{{{"1", b}}, {{"matrix", {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 50, 6, 7, 1}}}}}), "matrix");
+    // A quarter turn about z above a translation: (x, y) -> (-y, x). The stored box is turned back.
+    const double h = std::sqrt(0.5);
+    same_as_baked(nodes_glb({{{{"1", box(0, 0, 0, 2, 1, 3)}}, {{"translation", {6, -51, 0}}}}}, {1},
+                            {{{"children", {0}}, {"rotation", {0, 0, h, h}}, {"translation", {0, 0, 7}}}}),
+                  "a node under a turned parent");
+    same_as_baked(nodes_glb({{{{"1", box(0, 0, 0)}}, {{"translation", {50, 6, 7}}, {"scale", {1, 2, 3}}}}}),
+                  "an uneven scale: the area is that of the placed points");
+    same_as_baked(nodes_glb({{{{"1", b}}, {{"translation", {51, 6, 7}}, {"scale", {-1, 1, 1}}}}}),
+                  "a mirrored node: the overlay is still seen from outside");
+    // Two parts of one element, each under a placement of its own.
+    same_as_baked(nodes_glb({{{{"1", part(b, 0, 5)}}, {{"translation", {50, 6, 7}}}},
+                             {{{"1", part(box(50, 6, 7, 1, 2, 3), 5, 7)}}}}),
+                  "parts with placements of their own");
+}
+
+// A node that the scene doesn't reach has no placement in it: its elements are compared as they are stored.
+static void test_nodes_outside_the_scene() {
+    const Tris b = box(0, 0, 0);
+    const njson moved = {{"translation", {50, 0, 0}}};
+    const auto s = summary(nodes_glb({{{{"1", b}}}, {{{"2", b}}, moved}}, {0}));
+    CHECK(s.size() == 2 && near(s[1].bbox_min, 0, 0, 0), "a node outside the scene is compared as it is stored");
+    // A loop that the scene doesn't reach is never walked.
+    const auto loop = summary(nodes_glb({{{{"1", b}}}, {{{"2", b}}, {{"children", {1}}}}}, {0}));
+    CHECK(loop.size() == 2, "a loop of nodes outside the scene");
+}
+
+// The input belongs to the caller: comparing it must leave it as it was, also where whole memory pages
+// could be given back. Aligned to 64 KiB, a multiple of every page size in use.
+static void test_input_is_not_changed() {
+    constexpr size_t page = 65536;
+    Tris many;
+    for (int i = 0; i < 1000; ++i) {
+        const Tris b = box(float(i), 0, 0);
+        many.insert(many.end(), b.begin(), b.end());
+    }
+    const auto glb = nodes_glb({{{{"1", many}}}, {{{"2", many}}}});
+    const size_t room = (glb.size() / page + 1) * page;
+    unsigned char *data = static_cast<unsigned char *>(::operator new(room, std::align_val_t{page}));
+    std::fill(data, data + room, (unsigned char) 0xA5); // what follows the GLB on its last page is the caller's too
+    std::copy(glb.begin(), glb.end(), data);
+    const auto s = summarize_glb_buf(data, glb.size());
+    CHECK(s.size() == 2 && s[1].tri_count == 12000 && s[0].area == s[1].area, "both nodes are read");
+    CHECK(std::equal(glb.begin(), glb.end(), data), "the GLB in memory is as it was");
+    CHECK(std::all_of(data + glb.size(), data + room, [](unsigned char c) { return c == 0xA5; }),
+          "the memory after the GLB is as it was");
+    ::operator delete(data, std::align_val_t{page});
 }
 
 static DiffResult diff(const std::vector<Elem> &scene, const std::vector<Elem> &ref, Mode mode) {
@@ -367,28 +563,30 @@ int main() {
         }
         CHECK(threw, "missing file is an error");
 
-        // The node graph, which only the clash check walks (for the world transforms).
-        auto clash_error = [](const std::vector<unsigned char> &glb, const char *needle, const char *what) {
-            try {
-                adacpp::clash::glb_members(glb.data(), glb.size());
-            } catch (const std::invalid_argument &e) {
-                const bool ok = std::string(e.what()).find(needle) != std::string::npos;
-                if (!ok)
-                    std::printf("  %s: got '%s'\n", what, e.what());
-                CHECK(ok, what);
-                return;
-            }
-            std::printf("  %s: no error\n", what);
-            CHECK(false, what);
-        };
-        clash_error(edit(good, [](njson &j) { j["nodes"][0]["children"] = {0}; }), "reached twice", "node cycle");
-        clash_error(edit(good, [](njson &j) { j["scenes"][0]["nodes"] = {5}; }), "out of range",
-                    "scene root out of range");
-        clash_error(edit(good, [](njson &j) { j["nodes"][0]["translation"] = {1.0}; }), "expected structure",
-                    "translation with one component");
-        clash_error(edit(good, [](njson &j) { j["nodes"][0]["matrix"] = {1.0, 0.0}; }), "expected structure",
-                    "matrix with two components");
+        // The node graph, walked for the placements.
+        expect_error(edit(good, [](njson &j) { j["nodes"][0]["children"] = {0}; }), "reached twice",
+                     "a node that is its own descendant");
+        expect_error(edit(good, [](njson &j) { j["scenes"][0]["nodes"] = {0, 0}; }), "reached twice",
+                     "a node twice in the scene");
+        expect_error(edit(good,
+                          [](njson &j) {
+                              j["nodes"].push_back({{"children", {0}}});
+                              j["nodes"].push_back({{"children", {0}}});
+                              j["scenes"][0]["nodes"] = {1, 2};
+                          }),
+                     "reached twice", "a node with two parents");
+        expect_error(edit(good, [](njson &j) { j["scenes"][0]["nodes"] = {5}; }), "out of range",
+                     "scene root out of range");
+        expect_error(edit(good, [](njson &j) { j["nodes"][0]["translation"] = {1.0}; }), "structure",
+                     "translation with one component");
+        expect_error(edit(good, [](njson &j) { j["nodes"][0]["matrix"] = {1.0, 0.0}; }), "structure",
+                     "matrix with two components");
     }
+
+    test_several_materials();
+    test_placements();
+    test_nodes_outside_the_scene();
+    test_input_is_not_changed();
 
     CHECK(parse_mode("byName") == Mode::ByName, "parse byName");
     CHECK(parse_mode("byGuid") == Mode::ByGuid, "parse byGuid");

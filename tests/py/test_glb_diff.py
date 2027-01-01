@@ -1,4 +1,5 @@
-"""glb_diff: identical inputs, one element added, one removed, and an unknown match mode."""
+"""glb_diff: identical inputs, one element added, one removed, elements of several materials, nodes with a
+placement, and an unknown match mode."""
 
 from __future__ import annotations
 
@@ -320,3 +321,137 @@ def test_empty_valid_glb_is_not_an_error(tmp_path):
     empty.write_bytes(struct.pack("<4sII", b"glTF", 2, 20 + len(js)) + struct.pack("<I4s", len(js), b"JSON") + js)
     r = glb_diff(good, str(empty), "byName")
     assert r["counts"]["added"] == 3
+
+
+# ── elements of several materials, and nodes with a placement ────────────────────────────────
+# tools/test_glb_reader_wasm.mjs checks the same cases, with the same answers, in the browser module.
+
+
+def _box(x, y=0.0, z=0.0):
+    """The 12 triangles (9 floats each) of the unit box at (x, y, z), seen from outside."""
+    quads = ((0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5))
+    corner = [(x + (c & 1), y + (c >> 1 & 1), z + (c >> 2)) for c in range(8)]
+    return [[v for c in t for v in corner[c]] for a, b, c_, d in quads for t in ((a, b, c_), (a, c_, d))]
+
+
+def _nodes_glb(path, *nodes, roots=None, more=()):
+    """A node for each ``(elements {id: triangles}, placement)``, then the nodes ``more`` without a mesh."""
+    extras, blob = {"id_hierarchy": {}}, b""
+    doc = {"asset": {"version": "2.0"}, "scene": 0, "nodes": [], "meshes": [], "accessors": [], "bufferViews": []}
+    for n, (elements, placement) in enumerate(nodes):
+        ranges, floats = {}, []
+        for i, tris in elements.items():
+            ranges[i] = [len(floats) // 3, 3 * len(tris)]
+            extras["id_hierarchy"][i] = [f"name {i}", None]
+            floats += [v for t in tris for v in t]
+        extras[f"draw_ranges_n{n}"] = ranges
+        data = struct.pack(f"<{len(floats)}f", *floats)
+        doc["nodes"].append({"name": f"n{n}", "mesh": n, **placement})
+        doc["meshes"].append({"primitives": [{"attributes": {"POSITION": n}}]})
+        doc["accessors"].append({"bufferView": n, "componentType": 5126, "count": len(floats) // 3, "type": "VEC3"})
+        doc["bufferViews"].append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(data)})
+        blob += data
+    doc["nodes"] += more
+    doc["scenes"] = [{"nodes": list(range(len(nodes))) if roots is None else roots, "extras": extras}]
+    doc["buffers"] = [{"byteLength": len(blob)}]
+    js = json.dumps(doc).encode()
+    js += b" " * (-len(js) % 4)
+    path.write_bytes(
+        struct.pack("<4sII", b"glTF", 2, 28 + len(js) + len(blob))
+        + struct.pack("<I4s", len(js), b"JSON")
+        + js
+        + struct.pack("<I4s", len(blob), b"BIN\0")
+        + blob
+    )
+    return str(path)
+
+
+def _overlay_points(overlay):
+    """The points of an overlay, three to a triangle."""
+    (jlen,) = struct.unpack_from("<I", overlay, 12)
+    count = json.loads(overlay[20 : 20 + jlen])["accessors"][0]["count"]
+    flat = struct.unpack_from(f"<{3 * count}f", overlay, 28 + jlen)
+    return [flat[i : i + 3] for i in range(0, len(flat), 3)]
+
+
+def _volume(points):
+    """The volume inside closed triangles: negative when they are seen from inside."""
+    total = 0.0
+    for a, b, c in zip(points[::3], points[1::3], points[2::3]):
+        total += a[0] * (b[1] * c[2] - b[2] * c[1])
+        total += a[1] * (b[2] * c[0] - b[0] * c[2])
+        total += a[2] * (b[0] * c[1] - b[1] * c[0])
+    return total / 6
+
+
+@pytest.mark.parametrize("mode", ["byName", "byGuid", "byCentroid", "byProperty", "nameThenCentroid"])
+def test_an_element_of_several_materials_is_one_element(tmp_path, mode):
+    box, other = _box(0), {"2": _box(5)}
+    one = _nodes_glb(tmp_path / "one.glb", ({"1": box, **other}, {}))
+    two = _nodes_glb(tmp_path / "two.glb", ({"1": box[:5], **other}, {}), ({"1": box[5:]}, {}))
+    for scene, ref in ((one, two), (two, one), (two, two)):
+        r = glb_diff(scene, ref, mode)
+        assert r["counts"] == {"added": 0, "removed": 0, "modified": 0, "unchanged": 2}
+        assert [i for i, _ in r["ops"]] == ["1", "2"]
+    without = _nodes_glb(tmp_path / "without.glb", (other, {}))
+    r = glb_diff(without, two, mode)
+    assert r["removed"] == ["1"] and r["counts"]["removed"] == 1
+    points = _overlay_points(r["overlay"])
+    assert len(points) == 36 and _volume(points) == pytest.approx(1)  # all parts
+    assert glb_diff(two, without, mode)["added"] == ["1"]
+
+
+_H = 0.5**0.5
+_PLACED = {
+    "translation": {"nodes": [({"1": _box(0)}, {"translation": [50, 6, 7]})]},
+    "matrix": {"nodes": [({"1": _box(0)}, {"matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 50, 6, 7, 1]})]},
+    "turned parent": {
+        "nodes": [({"1": _box(0)}, {"translation": [6, -51, 0]})],
+        "roots": [1],
+        "more": [{"children": [0], "rotation": [0, 0, _H, _H], "translation": [0, 0, 7]}],
+    },
+    "mirrored": {"nodes": [({"1": _box(0)}, {"translation": [51, 6, 7], "scale": [-1, 1, 1]})]},
+    "two parts": {
+        "nodes": [({"1": _box(0)[:5]}, {"translation": [50, 6, 7]}), ({"1": _box(50, 6, 7)[5:]}, {})],
+    },
+}
+
+
+@pytest.mark.parametrize("case", _PLACED)
+def test_elements_are_compared_where_their_nodes_place_them(tmp_path, case):
+    kw = dict(_PLACED[case])
+    placed = _nodes_glb(tmp_path / "placed.glb", *kw.pop("nodes"), **kw)
+    stored = _nodes_glb(tmp_path / "stored.glb", ({"1": _box(50, 6, 7)}, {}))
+    origin = _nodes_glb(tmp_path / "origin.glb", ({"1": _box(0)}, {}))
+    same = {"added": 0, "removed": 0, "modified": 0, "unchanged": 1}
+    assert glb_diff(placed, stored, "byCentroid")["counts"] == same
+    assert glb_diff(stored, placed, "byCentroid")["counts"] == same
+    r = glb_diff(origin, placed, "byCentroid")
+    assert r["added"] == ["1"] and r["removed"] == ["1"]
+    points = _overlay_points(r["overlay"])
+    assert len(points) == 36 and _volume(points) == pytest.approx(1, abs=1e-3)  # seen from outside
+    for k, (lo, hi) in enumerate(((50, 51), (6, 7), (7, 8))):
+        assert min(p[k] for p in points) == pytest.approx(lo, abs=1e-4)
+        assert max(p[k] for p in points) == pytest.approx(hi, abs=1e-4)
+
+
+def test_nodes_outside_the_scene_are_compared_as_stored(tmp_path):
+    moved = ({"2": _box(5)}, {"translation": [50, 0, 0], "children": [1]})  # a loop, which is never walked
+    outside = _nodes_glb(tmp_path / "outside.glb", ({"1": _box(0)}, {}), moved, roots=[0])
+    plain = _nodes_glb(tmp_path / "plain.glb", ({"1": _box(0), "2": _box(5)}, {}))
+    assert glb_diff(outside, plain, "byCentroid")["counts"]["unchanged"] == 2
+
+
+@pytest.mark.parametrize(
+    "extra, roots, more",
+    [
+        ({"children": [0]}, [0], ()),
+        ({}, [0, 0], ()),
+        ({}, [1, 2], ({"children": [0]}, {"children": [0]})),
+    ],
+    ids=["its own descendant", "twice in the scene", "two parents"],
+)
+def test_a_node_reached_twice_is_an_error(tmp_path, extra, roots, more):
+    bad = _nodes_glb(tmp_path / "bad.glb", ({"1": _box(0)}, extra), roots=roots, more=more)
+    with pytest.raises(RuntimeError, match="reached twice"):
+        glb_diff(bad, bad, "byName")
