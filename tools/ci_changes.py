@@ -36,6 +36,7 @@ RENDER_ONLY = (
     "tests/cpp/render_frame.cmake",
     "tests/cpp/render_frame.cpp",
     "tests/cpp/render_frame_scenes.h",
+    "tests/cpp/render_python.cmake",
     "tests/cpp/test_camera_controller.cpp",
     "tests/cpp/test_glb_damaged.cpp",
     "tests/cpp/test_ocean.cpp",

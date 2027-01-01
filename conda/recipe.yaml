@@ -91,8 +91,18 @@ tests:
         # also arrives as a runtime dependency of this package, but that dependency is spurious (its
         # code is statically linked in); the day it goes, the collision test must not quietly skip.
         - ifcopenshell
+        # A graphics adapter for the tests of adacpp._render, in software: a CI machine has none. wgpu loads Vulkan at run
+        # time, and nothing depends on its loader.
+        - if: linux
+          then:
+            - mesa-lavapipe
+            - libvulkan-loader
     script:
-      - pytest tests/py
+      # Without the driver or the loader the renderer's tests fail then, and don't skip.
+      - if: linux
+        then:
+          - export ADACPP_TEST_REQUIRE_GPU=1 VK_DRIVER_FILES="$PREFIX/share/vulkan/icd.d/lvp_icd.x86_64.json"
+      - pytest tests/py --durations=10
       # The renderer module must import without a GPU (the adapter is only requested on construction).
       - python -c "from adacpp import _render; print(_render.OffscreenRenderer)"
 

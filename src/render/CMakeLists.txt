@@ -555,5 +555,11 @@ else()
             TARGETS _render
             LIBRARY DESTINATION ${ADACPP_RENDER_PY_INSTALL_DIR}
         )
+        if(
+            ADACPP_RENDER_TESTS
+            AND EXISTS ${ADACPP_ROOT}/tests/cpp/render_python.cmake
+        )
+            include(${ADACPP_ROOT}/tests/cpp/render_python.cmake)
+        endif()
     endif()
 endif()

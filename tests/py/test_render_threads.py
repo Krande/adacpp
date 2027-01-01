@@ -1,8 +1,8 @@
-"""One OffscreenRenderer used by several threads: its calls have to run one after another.
+"""One OffscreenRenderer used by several threads: its calls have to run one after another. And one picture, looked at.
 
 What goes wrong otherwise ends the process or blocks it for ever, so every case runs in a process of its own (this file
 as a script, with the name of the case) with a time limit. Skipped without a graphics adapter; a software one will do.
-ADACPP_TEST_BACKEND asks for a backend, and ADACPP_TEST_REQUIRE_GPU=1 fails instead of skipping.
+ADACPP_TEST_BACKEND asks for a backend, and ADACPP_TEST_REQUIRE_GPU=1 fails instead of skipping, without the module too.
 """
 
 import gc
@@ -22,6 +22,7 @@ import pytest
 SECONDS = 1.0  # how long two threads work beside each other
 TIME_LIMIT = 60  # of a process: only one that hangs gets there
 NO_ADAPTER = 77
+REQUIRED = os.environ.get("ADACPP_TEST_REQUIRE_GPU") == "1"
 
 TRIANGLE = np.array([[-1, -1, 0], [1, -1, 0], [0, 1, 0]], np.float32)
 POSES = ([0, 0, 4], [1, 0, 3])
@@ -80,6 +81,21 @@ def beside_render(r, steps):
     print(f"{frames} frames, {wrong} wrong, {rounds} rounds, errors: {errors}")
     assert not errors and not wrong and rounds
     assert frame() == wanted[-1]
+
+
+def case_picture():
+    r = make_renderer()
+    print("adapter:", r.adapter)
+    r.set_background(0, 0, 1)
+    rgba = r.render()
+    assert rgba.shape == (64, 96, 4) and rgba.dtype == np.uint8
+    # The triangle covers the middle and no corner. It is lit, with a faint white highlight.
+    red, green, blue, _ = rgba[32, 48].tolist()
+    assert red > 200 and green == blue < 50, rgba[32, 48]
+    for row, column in ((0, 0), (0, 95), (63, 0), (63, 95)):
+        assert rgba[row, column, :3].tolist() == [0, 0, 255], (row, column, rgba[row, column])
+    png = r.render_png()
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", png[16:24]) == (96, 64)
 
 
 def case_resize():
@@ -277,11 +293,12 @@ def run_case(name):
 
 @pytest.fixture(scope="module")
 def results():
-    pytest.importorskip("adacpp._render")
+    if not REQUIRED:
+        pytest.importorskip("adacpp._render")
     # The first alone: without an adapter there is no need to start the others. Then two at a time, of two threads each.
     names = list(CASES)
     done = {names[0]: run_case(names[0])}
-    if done[names[0]][0] == NO_ADAPTER and os.environ.get("ADACPP_TEST_REQUIRE_GPU") != "1":
+    if done[names[0]][0] == NO_ADAPTER and not REQUIRED:
         pytest.skip(done[names[0]][1].strip())
     with ThreadPoolExecutor(2) as pool:
         done.update(zip(names[1:], pool.map(run_case, names[1:])))
@@ -291,12 +308,16 @@ def results():
 @pytest.mark.parametrize("name", CASES)
 def test_threads(results, name):
     code, output = results[name]
+    print(output)  # pytest -rA shows it for a test that passed: the adapter, and how much was done
     assert code == 0, f"exit code {code}\n{output}"
 
 
 def test_camera_of_its_own():
     """A CameraController that no renderer owns works as the one of a renderer does, without a renderer."""
-    _render = pytest.importorskip("adacpp._render")
+    if not REQUIRED:
+        pytest.importorskip("adacpp._render")
+    from adacpp import _render
+
     camera = _render.CameraController()
     camera.set_viewport(200, 100)
     camera.set_pose([0, 0, 4], [0, 0, 0], [0, 1, 0])
