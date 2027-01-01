@@ -14,6 +14,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -38,6 +39,7 @@ public:
     // Why the solid isn't whole; empty if it is.
     std::string why_not(long id) {
         why_.clear();
+        right_.clear();
         solid(id);
         return why_;
     }
@@ -45,6 +47,7 @@ public:
 private:
     Resolver &r_;
     std::string why_;
+    std::unordered_set<long> right_; // the faces, loops and edges found to be: a file may name one any number of times
 
     bool no(long id, const std::string &why) {
         if (why_.empty())
@@ -85,10 +88,19 @@ private:
                }));
     }
     bool shell(long by, const Value &v) {
-        const auto *a = record(by, v, {"CLOSED_SHELL"}, 2);
-        return a && each(v.i, (*a)[1], [&](const Value &f) { return face(v.i, f); });
+        return once(v, [&] {
+            const auto *a = record(by, v, {"CLOSED_SHELL"}, 2);
+            return a && each(v.i, (*a)[1], [&](const Value &f) { return face(v.i, f); });
+        });
+    }
+    // Whether the record is right, by `check` if it is met for the first time. The first that isn't ends it all.
+    template <class F> bool once(const Value &v, F &&check) {
+        return (v.is_ref() && right_.count(v.i) > 0) || (check() && right_.insert(v.i).second);
     }
     bool face(long by, const Value &v) {
+        return once(v, [&] { return read_face(by, v); });
+    }
+    bool read_face(long by, const Value &v) {
         const auto *a = record(by, v, {"ADVANCED_FACE", "FACE_SURFACE"}, 4);
         return a && flag(v.i, (*a)[3]) && ((*a)[2].is_ref() || no(v.i, "a face without a surface")) &&
                surface((*a)[2]) && each(v.i, (*a)[1], [&](const Value &b) { return bound(v.i, b); });
@@ -110,13 +122,21 @@ private:
                no(id, std::string(in.type) + " without its numbers");
     }
     bool bound(long by, const Value &v) {
+        return once(v, [&] { return read_bound(by, v); });
+    }
+    bool read_bound(long by, const Value &v) {
         const auto *a = record(by, v, {"FACE_OUTER_BOUND", "FACE_BOUND"}, 3);
         if (!a || !flag(v.i, (*a)[2]))
             return false;
-        const auto *l = record(v.i, (*a)[1], {"EDGE_LOOP"}, 2);
-        return l && each((*a)[1].i, (*l)[1], [&](const Value &e) { return edge((*a)[1].i, e); });
+        return once((*a)[1], [&] {
+            const auto *l = record(v.i, (*a)[1], {"EDGE_LOOP"}, 2);
+            return l && each((*a)[1].i, (*l)[1], [&](const Value &e) { return edge((*a)[1].i, e); });
+        });
     }
     bool edge(long by, const Value &v) {
+        return once(v, [&] { return read_edge(by, v); });
+    }
+    bool read_edge(long by, const Value &v) {
         const auto *a = record(by, v, {"ORIENTED_EDGE"}, 5);
         if (!a || !flag(v.i, (*a)[4]))
             return false;

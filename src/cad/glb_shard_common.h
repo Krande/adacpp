@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "../cadit/step/step_binio.h"
+#include "../geom/neutral/amount_limits.h"
 #include "../geom/neutral/ngeom_tessellate.h"
 #include "../geom/neutral/ngeom_weld.h"
 
@@ -95,30 +96,35 @@ inline std::string part_path(const std::string &dir, long h, long f0) {
 
 // One face range of a huge root, tessellated unwelded, to its part file. Returns the triangles, or -1
 // when the file could not be written. `left_out`: why the root must not be in the GLB, if this range tells; the other
-// ranges may be sound, so the worker that joins them has to know.
-inline long write_part(const std::string &path, const ngeom::TessMesh &tm, const std::string &left_out = "") {
+// ranges may be sound, so the worker that joins them has to know. `corners`: what the reader counted of its faces.
+inline long write_part(const std::string &path, const ngeom::TessMesh &tm, const std::string &left_out,
+                       const limits::Corners::Log &corners) {
     adacpp::step::binio::Out o(path);
     o.vec(tm.positions);
     o.vec(tm.indices);
     o.vec(tm.normals);
     o.str(left_out);
+    o.vec(corners);
     return o ? (long) (tm.indices.size() / 3) : -1;
 }
 
 // Join a huge root's parts -- ranges of `chunk` faces from 0 to `nfaces` -- in face order, then weld once
 // when `weld`. The part files are removed. False when a part is missing or truncated. `left_out` gets the reason of the
-// first range that has one (write_part): the mesh isn't the whole root then.
+// first range that has one (write_part): the mesh isn't the whole root then. `too_much`: the record with which the
+// faces of all ranges had too many corners, or 0; there is no mesh then either.
 inline bool join_parts(const std::string &dir, long h, long nfaces, long chunk, bool weld, ngeom::TessMesh &tm,
-                       std::string &left_out) {
+                       std::string &left_out, long &too_much) {
     if (chunk < 1)
         return false;
     tm = ngeom::TessMesh{};
     left_out.clear();
+    limits::Corners corners;
     for (long f0 = 0; f0 < nfaces; f0 += chunk) {
         const std::string path = part_path(dir, h, f0);
         std::vector<float> pos, nrm;
         std::vector<uint32_t> idx;
         std::string reason;
+        limits::Corners::Log log;
         {
             adacpp::step::binio::In in(path);
             if (!in)
@@ -127,12 +133,17 @@ inline bool join_parts(const std::string &dir, long h, long nfaces, long chunk, 
             in.vec(idx);
             in.vec(nrm);
             in.str(reason);
+            in.vec(log);
             if (!in)
                 return false;
         }
         std::remove(path.c_str());
         if (left_out.empty())
             left_out = std::move(reason);
+        if (corners.too_many(log) || !left_out.empty()) {
+            tm = {};
+            continue; // the other parts are removed
+        }
         const uint32_t base = (uint32_t) (tm.positions.size() / 3);
         tm.positions.insert(tm.positions.end(), pos.begin(), pos.end());
         tm.normals.insert(tm.normals.end(), nrm.begin(), nrm.end());
@@ -140,6 +151,7 @@ inline bool join_parts(const std::string &dir, long h, long nfaces, long chunk, 
         for (uint32_t i : idx)
             tm.indices.push_back(base + i);
     }
+    too_much = corners.too_much();
     if (weld)
         ngeom::weld_mesh(tm.positions, tm.indices, tm.normals);
     return true;

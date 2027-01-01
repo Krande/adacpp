@@ -1,3 +1,4 @@
+#include "../step/file_places.h"
 #include "static_param_guard.h"
 
 #include <STEPCAFControl_Reader.hxx>
@@ -6,6 +7,8 @@
 #include <TDocStd_Document.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <XCAFDoc_ShapeTool.hxx>
 // OCCT 8.0 pruned a lot of transitive includes; these three used to arrive via the
 // headers above. All exist unchanged in 7.9.3, so they need no version guard.
@@ -15,6 +18,12 @@
 
 void stp_to_glb(const std::string &stp_file, const std::string &glb_file, const double linearDeflection = 0.1,
                 const double angularDeflection = 0.5, const bool relativeDeflection = false) {
+    {
+        std::ifstream file(stp_file, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(file)), {});
+        if (const std::string why = adacpp::step::too_many_places(text); !why.empty())
+            throw std::runtime_error("stp_to_glb: " + why);
+    }
     // linearDeflection is in millimetres, so the shapes have to be too, whatever unit the process is left at.
     const InterfaceStaticCValGuard cascade_unit_guard("xstep.cascade.unit", "MM");
 

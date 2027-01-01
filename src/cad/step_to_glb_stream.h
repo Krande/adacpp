@@ -296,12 +296,14 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
                     HugeRootMesh hm = tessellate_root_by_faces(nthreads, nf, tp, [&](int t, size_t lo, size_t hi) {
                         adacpp::step::Resolver &rt = *rs[(size_t) t];
                         rt.set_face_window(lo, hi);
-                        NgeomRoot slice = rt.resolve_root(roots[i]);
+                        FaceSlice slice{rt.resolve_root(roots[i]), rt.take_corner_log()};
                         circular.add(roots[i], rt);
                         rt.clear_face_window();
                         rt.clear_geom_cache();
                         return slice;
                     });
+                    if (hm.too_much)
+                        circular.add_over_limit(roots[i], r0.too_many_corners(roots[i], hm.too_much));
                     if (tprof && prof.timing())
                         prof.solid_timed(
                             roots[i], i < est_of_root.size() ? est_of_root[i] : 0, nf, hm.mesh.indices.size() / 3,

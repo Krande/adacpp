@@ -6,6 +6,8 @@
 // reader's limit must come back as the error value, not as a stack overflow the caller has to catch.
 // Records that lead back to themselves cost the solid they belong to, and the rest of the file is converted. A chain
 // of as many cuts as the STEP reader follows, and a longer one, must fit in the module's stack.
+// Where each record names the next one twice, a boolean is worked out once at each level, and a solid with too many
+// pieces or places is left out.
 //
 // Usage: node tools/test_malformed_wasm.mjs [step_glb.js ifc_glb.js brep_writer.js]
 // (defaults: the build-wasm-{stepglb,ifcglb,brepwriter} outputs; a module whose file is missing is
@@ -93,6 +95,7 @@ const badProducts = {
 };
 
 let failures = 0;
+const said = []; // what the modules print on stderr
 const fail = (msg) => {
     console.error("FAIL:", msg);
     failures++;
@@ -113,7 +116,12 @@ async function check(name, jsPath, bad, run, valid, isError) {
         console.log(`SKIP ${name}: ${jsPath} is not built`);
         return;
     }
-    const M = await (await import(jsPath)).default();
+    const M = await (await import(jsPath)).default({
+        printErr : (line) => {
+            said.push(line);
+            console.error(line);
+        }
+    });
     try {
         M.FS.mkdir("/spill");
     } catch {
@@ -147,7 +155,7 @@ async function check(name, jsPath, bad, run, valid, isError) {
 }
 
 // `run` gives as much for each file as for one with the right solid alone.
-function checkCircles(name, M, good, bad, run) {
+function checkCircles(name, M, good, bad, run, what = "circular") {
     if (!M)
         return;
     const converted = (bytes) => {
@@ -160,9 +168,9 @@ function checkCircles(name, M, good, bad, run) {
     for (const [label, bytes] of Object.entries(bad)) {
         const r = converted(bytes);
         if (r.threw || r.value !== expected)
-            fail(`${name}/circular ${label}: ${r.threw ? r.error : r.value}, expected ${expected}`);
+            fail(`${name}/${what} ${label}: ${r.threw ? r.error : r.value}, expected ${expected}`);
         else
-            console.log(`ok   ${name}/circular ${label}: the rest is converted`);
+            console.log(`ok   ${name}/${what} ${label}: the rest is converted`);
     }
 }
 // A long chain of cuts is converted: it takes no stack, of which there is 1 MiB here.
@@ -187,6 +195,93 @@ function checkCuts(name, M, file, run, sizes, expected) {
     }
 }
 
+// Each level names the one below twice: 2^30 or 2^200 pieces.
+const chained = (n, record) => Array.from({length : n}, (_, k) => record(100 + k, k + 1 < n ? 101 + k : 0)).join("\n");
+const LEVELS = [ 30, 200 ];
+const stepDoubled = (n) =>
+    part21("#1=CARTESIAN_POINT('',(0.,0.,0.));\n#3=SPHERE('',2.,#1);\n" +
+           chained(n, (me, next) => `#${me}=BOOLEAN_RESULT('',.UNION.,#${next || 3},#${next || 3});`));
+const ifcDoubled = (n) => ifc(`#20=IFCCSGSOLID(#100);\n${
+    chained(n, (me, next) => `#${me}=IFCBOOLEANRESULT(.UNION.,#${next || 8},#${next || 8});`)}`);
+function checkDoubled(name, M, file, run) {
+    if (!M)
+        return;
+    M.FS.writeFile("/once.in", file(1));
+    const expected = run(M, "/once.in", "/once.out");
+    if (!(expected > 0))
+        fail(`${name}/a boolean of one solid twice: ${expected}`);
+    checkCuts(`${name}/each used twice`, M, file, run, LEVELS, expected);
+}
+const byLevels = (make) => Object.fromEntries(
+    Object.entries(make).flatMap(([ label, of ]) => LEVELS.map((n) => [`${label}, ${n} levels`, of(n)])));
+const PARTS = 1000; // records a level
+const sweptOutline = (curves) =>
+    step("#3=EXTRUDED_AREA_SOLID('',#4,#6,1.);\n#4=CURVE_BOUNDED_SURFACE('',#5,(#100),.F.);\n" +
+         "#5=PLANE('',#10);\n#6=DIRECTION('',(0.,0.,1.));\n#10=AXIS2_PLACEMENT_3D('',#1,$,$);\n" +
+         "#7=CARTESIAN_POINT('',(1.,0.,0.));\n#8=CARTESIAN_POINT('',(1.,1.,0.));\n" +
+         "#9=POLYLINE('',(#1,#7,#8,#1));\n" + curves);
+const curveOf = (me, next, times) =>
+    `#${me}=COMPOSITE_CURVE('',(${Array(times).fill(`#${me + PARTS}`).join(",")}),.F.);\n#${
+        me + PARTS}=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#${next || 9});`;
+const manySolids = byLevels({outline : (n) => sweptOutline(chained(n, (me, next) => curveOf(me, next, 2)))});
+for (const n of LEVELS) // few levels, and many segments in each
+    manySolids[`outline, ${n} segments at 4 levels`] = sweptOutline(chained(4, (me, next) => curveOf(me, next, n)));
+const manyProducts = byLevels({
+    path : (n) => ifc("#20=IFCSWEPTDISKSOLID(#100,0.1,$,$,$);\n#21=IFCPOLYLINE((#1,#22,#23));\n" +
+                      "#22=IFCCARTESIANPOINT((0.,0.,5.));\n#23=IFCCARTESIANPOINT((0.,5.,5.));\n" +
+                      chained(n, (me, next) => `#${me}=IFCCOMPOSITECURVE((#${me + PARTS},#${me + PARTS}),.F.);\n#${
+                                     me + PARTS}=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#${next || 21});`)),
+});
+// A part in an assembly in an assembly ..., `times` times in each; beside it the right solid.
+const assembly = (n, times) => {
+    const lines = [], node = (at, items) => `#${at}=PRODUCT('p','p','',());
+#${at + 1}=PRODUCT_DEFINITION_FORMATION('','',#${at});\n#${at + 2}=PRODUCT_DEFINITION('','',#${at + 1},$);
+#${at + 3}=PRODUCT_DEFINITION_SHAPE('','',#${at + 2});\n#${at + 4}=SHAPE_REPRESENTATION('',(#3${items}),$);
+#${at + 5}=SHAPE_DEFINITION_REPRESENTATION(#${at + 3},#${at + 4});`;
+    lines.push(
+        "#3=AXIS2_PLACEMENT_3D('',#1,$,$);\n#4=SPHERE('part',2.,#1);\n#5=ITEM_DEFINED_TRANSFORMATION('','',#3,#3);",
+        node(100, ",#4"));
+    for (let k = 1; k <= n; ++k) {
+        const at = 100 + 100 * k;
+        lines.push(node(at, ""));
+        for (let t = 0; t < times; ++t) {
+            const use = at + 10 + 10 * t;
+            lines.push(`#${use}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('u','','',#${at + 2},#${at - 98},$);
+#${use + 1}=PRODUCT_DEFINITION_SHAPE('','',#${use});
+#${use + 2}=(REPRESENTATION_RELATIONSHIP('','',#${at - 96},#${
+                at + 4})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#5)SHAPE_REPRESENTATION_RELATIONSHIP());
+#${use + 3}=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#${use + 2},#${use + 1});`);
+        }
+    }
+    return step(lines.join("\n"));
+};
+const rightOutline = sweptOutline(curveOf(100, 0, 1));
+for (const n of LEVELS)
+    manySolids[`assembly, ${n} levels`] = assembly(n, 2);
+manySolids["assembly, 14000 levels of one part"] = assembly(14000, 1);
+
+// The one large body of a file through the shards, which share its faces.
+let sharedRuns = 0;
+function sharedFaces(M, Shard, text, faces) {
+    const at = `/shared${++sharedRuns}`, step = Math.ceil(faces / 4);
+    said.length = 0;
+    return attempt(() => {
+        M.FS.mkdir(at);
+        M.FS.writeFile(`${at}/in`, text);
+        Shard.prepare(`${at}/in`, `${at}/index`, 2);
+        const s = new Shard(`${at}/in`, `${at}/index`, 2.0, 20.0);
+        if (s.hugeCount() !== 1)
+            throw new Error(`${s.hugeCount()} large bodies`);
+        for (let f = 0; f < faces; f += step)
+            s.processHuge(0, f, Math.min(f + step, faces), at);
+        const written = s.assembleHuge(0, step, at, at, 0);
+        s.delete();
+        if (M.FS.readdir(at).some((f) => f.endsWith(".part")))
+            throw new Error("a part file is left");
+        return written;
+    });
+}
+
 const neg = (v) => v <= 0; // nothing converted (-1 on an I/O error, 0 when the file holds no model)
 const zero = (v) => v <= 0;
 
@@ -203,6 +298,8 @@ const stepM = await check(
 );
 const stepToGlb = (M, i, o) => M.stepToGlb(i, o, "/spill", 2.0, 20.0, false);
 checkCircles("step-glb", stepM, step(""), badSolids, stepToGlb);
+checkCircles("step-glb", stepM, step(""), manySolids, stepToGlb, "too much:");
+checkDoubled("step-glb", stepM, stepDoubled, stepToGlb);
 checkCuts("step-glb", stepM, stepCuts, (M, i, o) => M.stepToGlb(i, o, "/spill", 2.0, 20.0, false), [ 300, 1001 ], 576);
 if (stepM) {
     // A solid so large that the shards share its faces, of which one leads back to itself: none of it is written.
@@ -231,6 +328,25 @@ ${new TextDecoder().decode(badSolids.edge).match(/#5=[^]*\$\);/)[0]}`);
         else
             console.log(`ok   step-glb/large solid with face ${face}: ${r.value} triangles`);
     }
+    // A face that is there so often that only all shards together tell: at 250,000 times there is none of the solid.
+    for (const [times, writes] of [[ 100000, true ], [ 250000, false ]]) {
+        const of =
+            new TextDecoder().decode(large).replace(/\(#24,[^]*EDGE\)/, `(${Array(times).fill("#24").join(",")})`);
+        const r = sharedFaces(stepM, stepM.StepGlbShard, of, times);
+        const named = said.some((line) => /over a limit and is NOT in the GLB.*too-many-pieces:faces/.test(line));
+        if (r.threw || r.value > 0 !== writes || named === writes)
+            fail(`step-glb/one face ${times} times in shards: ${r.threw ? r.error : r.value}`);
+        else
+            console.log(`ok   step-glb/one face ${times} times in shards: ${r.value} triangles`);
+    }
+    // The solid of the outlines above is one that is read: they are refused for what they consist of.
+    stepM.FS.writeFile("/alone.in", step(""));
+    stepM.FS.writeFile("/outline.in", rightOutline);
+    const [alone, both] = [ "/alone.in", "/outline.in" ].map((i) => stepToGlb(stepM, i, "/outline.out"));
+    if (both > alone)
+        console.log(`ok   step-glb/a right outline: ${both - alone} triangles`);
+    else
+        fail(`step-glb/a right outline isn't converted: ${both}`);
     // the shard verbs have no number convention for a bad index: they must throw something catchable
     const r = attempt(() => stepM.StepGlbShard.prepare("/bad_garbage.in", "/idx.bin", 2));
     if (r.threw && isTrap(r.error))
@@ -250,7 +366,48 @@ const ifcGlbM = await check(
     },
     neg,
 );
-checkCircles("ifc-glb", ifcGlbM, ifc(""), badProducts, (M, i, o) => M.ifcToGlb(i, o, "/spill", 2.0, 20.0, false));
+const ifcToGlb = (M, i, o) => M.ifcToGlb(i, o, "/spill", 2.0, 20.0, false);
+checkCircles("ifc-glb", ifcGlbM, ifc(""), badProducts, ifcToGlb);
+checkCircles("ifc-glb", ifcGlbM, ifc(""), manyProducts, ifcToGlb, "too much:");
+checkDoubled("ifc-glb", ifcGlbM, ifcDoubled, ifcToGlb);
+if (ifcGlbM) {
+    // A curve is in no GLB, by design and without a word. One that has too many pieces to be read is named.
+    const alignment = (n) => ifc(`#20=IFCGRADIENTCURVE((${Array(n).fill("#22").join(",")}),.F.,#21,$);
+#21=IFCCOMPOSITECURVE((${Array(n).fill("#22").join(",")}),.F.);
+#22=IFCCURVESEGMENT(.CONTINUOUS.,#23,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(1.),#25);
+#23=IFCAXIS2PLACEMENT2D(#24,$);\n#24=IFCCARTESIANPOINT((0.,0.));\n#25=IFCLINE(#24,#26);
+#26=IFCVECTOR(#27,1.);\n#27=IFCDIRECTION((1.,0.));`);
+    const sharded = (M, i) => {
+        M.FS.mkdirTree("/lanes");
+        M.IfcGlbShard.prepare(i, "/ifc.bin", 1);
+        const s = new M.IfcGlbShard(i, "/ifc.bin", 2.0, 20.0);
+        s.process(0, s.rootCount(), "/lanes", 0);
+        s.delete();
+    };
+    for (const [n, named] of [[ 500, false ], [ 1000, true ]])
+        for (const [way, run] of [[ "whole", ifcToGlb ], [ "in shards", sharded ]]) {
+            ifcGlbM.FS.writeFile("/alignment.in", alignment(n));
+            said.length = 0;
+            const r = attempt(() => run(ifcGlbM, "/alignment.in", "/alignment.out"));
+            const names = said.some((line) => /'bad' \(too many repeated pieces in a path/.test(line));
+            if (r.threw || names !== named)
+                fail(`ifc-glb/alignment of ${n} segments, ${way}: ${r.threw ? r.error : said.join("; ")}`);
+            else
+                console.log(`ok   ifc-glb/alignment of ${n} segments, ${way}: ${named ? "named" : "no loss"}`);
+        }
+}
+for (const [times, writes] of ifcGlbM ? [ [ 100000, true ], [ 250000, false ] ] : []) {
+    const of = new TextDecoder().decode(ifc(`#20=IFCFACETEDBREP(#21);
+#21=IFCCLOSEDSHELL((${Array(times).fill("#22").join(",")}));\n#22=IFCFACE((#23));\n#23=IFCFACEOUTERBOUND(#24,.T.);
+#24=IFCPOLYLOOP((#25,#26,#27));\n#25=IFCCARTESIANPOINT((0.,0.,0.));\n#26=IFCCARTESIANPOINT((1.,0.,0.));
+#27=IFCCARTESIANPOINT((1.,1.,0.));`));
+    const r = sharedFaces(ifcGlbM, ifcGlbM.IfcGlbShard, of, times);
+    const named = said.some((line) => /is NOT in the GLB: .*'bad' \(too many repeated pieces in a body/.test(line));
+    if (r.threw || r.value > 0 !== writes || named === writes)
+        fail(`ifc-glb/one face ${times} times in shards: ${r.threw ? r.error : r.value}`);
+    else
+        console.log(`ok   ifc-glb/one face ${times} times in shards: ${r.value}`);
+}
 checkCuts("ifc-glb", ifcGlbM, ifcCuts, (M, i, o) => M.ifcToGlb(i, o, "/spill", 2.0, 20.0, false), [ 300, 1001, 5000 ],
           2);
 const ifcM = await check(
@@ -285,6 +442,8 @@ const toIfcM = await check(
 );
 const stepToIfc = (M, i, o) => M.stepToIfc(i, o, "IFC4X3_ADD2", 2.0, 20.0, 0);
 checkCircles("brep-writer stepToIfc", toIfcM, step(""), badSolids, stepToIfc);
+checkCircles("brep-writer stepToIfc", toIfcM, step(""), manySolids, stepToIfc, "too much:");
+checkDoubled("brep-writer stepToIfc", toIfcM, stepDoubled, stepToIfc);
 checkCuts("brep-writer stepToIfc", toIfcM, stepCuts, stepToIfc, [ 300, 1001, 20000 ], 1);
 const toStepM = await check(
     "brep-writer ifcToStep",
@@ -300,6 +459,8 @@ const toStepM = await check(
 
 const ifcToStep = (M, i, o) => M.ifcToStep(i, o, 2.0, 20.0, 0);
 checkCircles("brep-writer ifcToStep", toStepM, ifc(""), badProducts, ifcToStep);
+checkCircles("brep-writer ifcToStep", toStepM, ifc(""), manyProducts, ifcToStep, "too much:");
+checkDoubled("brep-writer ifcToStep", toStepM, ifcDoubled, ifcToStep);
 checkCuts("brep-writer ifcToStep", toStepM, ifcCuts, ifcToStep, [ 300, 1001, 20000 ], 2);
 
 if (failures) {

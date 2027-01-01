@@ -49,6 +49,7 @@
 #include "ngeom_bspline.h"  // BSplineCurve / BSplineSurface / expand_knots
 #include "ngeom_sweep.h"    // make_swept_disk (shared with the IFC reader)
 #include "ngeom_topology.h" // pulls ngeom_curves.h / ngeom_surfaces.h / ngeom_math.h
+#include "../../geom/neutral/amount_limits.h"
 #include "record_path.h"
 #include "step_binio.h"
 #include "operator_axes.h"
@@ -1237,6 +1238,9 @@ public:
         path_ = {};
         circle_ = 0;
         circular_solid_.clear();
+        over_limit_ = nullptr;
+        over_limit_solid_.clear();
+        corners_.clear(face_lo_ != 0 || (face_hi_ != 0 && face_hi_ != (size_t) -1));
         // Collect the shell ids FIRST, then build — `shell_into` may clear parse_cache_ (the
         // bounded giant-shell path), which frees `in` itself. Iterating `in->args` *while* calling
         // shell_into would dereference a freed `in` on the 2nd+ shell (BREP_WITH_VOIDS voids /
@@ -1302,6 +1306,8 @@ public:
         } // end B-rep branch
         if (circle_)
             drop_circular(root, sid);
+        else if (over_limit_)
+            drop_over_limit(root, sid, over_limit_, over_limit_at_);
         root.unread = std::move(unread_);
         unread_.clear();
         if (const auto it = unplaced_.find(sid); it != unplaced_.end()) {
@@ -1351,6 +1357,22 @@ public:
     const std::string &circular_solid() const {
         return circular_solid_;
     }
+    // The same of a solid that it left out as it is over one of the limits (amount_limits.h).
+    const std::string &over_limit_solid() const {
+        return over_limit_solid_;
+    }
+    // What the faces of the window had, for who joins the windows: a solid may have too many corners in all of them and
+    // in none by itself.
+    limits::Corners::Log take_corner_log() {
+        return corners_.take_log();
+    }
+    // over_limit_solid() of a solid that has too many, by the record that was too much.
+    std::string too_many_corners(long sid, long id) {
+        ng::NgeomRoot none;
+        if (const Instance *in = inst(sid))
+            none.id = solid_name(in, sid);
+        return drop(none, sid, TOO_MANY_CORNERS, id);
+    }
 
     // Cheap per-solid cost proxy for LPT scheduling: count the faces in the solid's shell(s) WITHOUT
     // building geometry. Weak (Spearman ~0.47 vs tessellation time — the real cost is B-spline
@@ -1362,18 +1384,10 @@ public:
         if (!in || in->args.size() < 2)
             return 0;
         size_t n = 0;
-        RecordPath path;
-        std::function<void(long)> count_shell = [&](long shell_id) {
-            const Instance *sh = inst(shell_id);
-            if (!sh)
-                return;
-            if (is_oriented_shell(sh->type)) {
-                const RecordPath::Step on(path, shell_id);
-                if (on && sh->args.size() > 2 && sh->args[2].is_ref())
-                    count_shell(sh->args[2].i);
-            } else if (sh->args.size() > 1 && sh->args[1].kind == Kind::List) {
+        const auto count_shell = [&](long shell_id) {
+            const Instance *sh = base_shell(shell_id);
+            if (sh && sh->args.size() > 1 && sh->args[1].kind == Kind::List)
                 n += sh->args[1].items.size();
-            }
         };
         if (in->type == "MANIFOLD_SOLID_BREP") {
             if (in->args[1].is_ref())
@@ -1430,19 +1444,12 @@ public:
             return 0;
         constexpr size_t kSample = 8;
         size_t sampled = 0, weight = 0;
-        RecordPath path;
-        std::function<void(long)> sample_shell = [&](long shell_id) {
+        const auto sample_shell = [&](long shell_id) {
             if (sampled >= kSample)
                 return;
-            const Instance *sh = inst(shell_id);
+            const Instance *sh = base_shell(shell_id);
             if (!sh)
                 return;
-            if (is_oriented_shell(sh->type)) {
-                const RecordPath::Step on(path, shell_id);
-                if (on && sh->args.size() > 2 && sh->args[2].is_ref())
-                    sample_shell(sh->args[2].i);
-                return;
-            }
             if (sh->args.size() > 1 && sh->args[1].kind == Kind::List) {
                 for (const Value &f : sh->args[1].items) {
                     if (sampled >= kSample)
@@ -1730,6 +1737,14 @@ private:
     RecordPath path_;    // of the solid being resolved: the records that can lead to one of their own kind
     long circle_ = 0;    // the first record of it that was found to lead back to itself
     std::string circular_solid_;
+    const char *over_limit_ = nullptr; // which limit it is over, and the first record that was too much
+    long over_limit_at_ = 0;
+    std::string over_limit_solid_;
+    limits::Pieces<std::vector<ng::OrientedEdgeN>> pieces_; // of the outline being read
+    limits::Corners corners_;                               // of the solid's faces
+    limits::Corners face_corners_;                          // of the face being read
+    limits::Corners::Log counts_;                           // room for take_corners
+    static constexpr const char *TOO_MANY_CORNERS = "too-many-pieces:faces";
     std::string pread_scratch_; // reusable per-statement pread buffer (file mode)
 
     // A Part-21 boolean enum is .T. / .F.; anything but explicit F is true (matches the readers).
@@ -2019,9 +2034,23 @@ private:
             const Instance *in = inst(id);
             return !in || in->complex ? std::string("COMPLEX_RECORD") : std::string(in->type);
         };
-        unread_ = "circular-reference:" + type_of(circle_);
-        circular_solid_ = "#" + std::to_string(sid) + " " + type_of(sid) + " '" + root.id + "' (" + unread_ + " (#" +
-                          std::to_string(circle_) + "))";
+        circular_solid_ = drop(root, sid, "circular-reference:" + type_of(circle_), circle_);
+    }
+    // Note that the record is over a limit: the solid is left out, as without this record it would be another one.
+    void over_limit(const char *why, long id) {
+        if (!over_limit_) {
+            over_limit_ = why;
+            over_limit_at_ = id;
+        }
+    }
+    void drop_over_limit(ng::NgeomRoot &root, long sid, const char *why, long id) {
+        over_limit_solid_ = drop(root, sid, why, id);
+    }
+    // Leave the solid out because of the record `id`. Returns both, by number, type and name.
+    std::string drop(ng::NgeomRoot &root, long sid, std::string why, long id) {
+        unread_ = std::move(why);
+        const Instance *in = inst(sid);
+        const std::string type = !in || in->complex ? std::string("COMPLEX_RECORD") : std::string(in->type);
         root.extrusion = nullptr;
         root.revolve = nullptr;
         root.sweep = nullptr;
@@ -2033,6 +2062,8 @@ private:
         surf_cache_.clear();
         curve_cache_.clear();
         face_cache_.clear();
+        return "#" + std::to_string(sid) + " " + type + " '" + root.id + "' (" + unread_ + " (#" + std::to_string(id) +
+               "))";
     }
 
     struct Area {
@@ -2040,11 +2071,11 @@ private:
         std::vector<std::shared_ptr<ng::LoopN>> loops; // in the coordinates of the representation
     };
 
-    static void turn_round(std::vector<ng::OrientedEdgeN> &edges) {
-        std::reverse(edges.begin(), edges.end());
-        for (ng::OrientedEdgeN &e : edges) {
-            e.orientation = !e.orientation;
-            std::swap(e.start, e.end);
+    static void turn_round(std::vector<ng::OrientedEdgeN> &edges, size_t from = 0) {
+        std::reverse(edges.begin() + from, edges.end());
+        for (size_t i = from; i < edges.size(); ++i) {
+            edges[i].orientation = !edges[i].orientation;
+            std::swap(edges[i].start, edges[i].end);
         }
     }
     static ng::OrientedEdgeN edge_between(const ng::Vec3 &a, const ng::Vec3 &b, std::shared_ptr<ng::Curve> curve = {},
@@ -2103,10 +2134,15 @@ private:
     }
 
     // Append the edges of a curve with two ends, or of a closed one, in its own direction. False for another curve.
+    // False for too many of them, too.
     bool edges_of_curve(long id, std::vector<ng::OrientedEdgeN> &out, int depth = 0) {
         const Instance *in = curve_in_space(id);
-        if (!in || depth > 8)
+        if (!in)
             return false;
+        if (depth > 8) {
+            over_limit("nested-too-deep:outline", id);
+            return false;
+        }
         const std::vector<Value> *segments = in->complex ? sub(in, "COMPOSITE_CURVE") : nullptr;
         size_t at = 0;
         if (!in->complex && (in->type == "COMPOSITE_CURVE" || in->type == "COMPOSITE_CURVE_ON_SURFACE" ||
@@ -2122,18 +2158,39 @@ private:
                 circular(in->id);
                 return false;
             }
+            size_t pieces = 0;
             for (const Value &v : (*segments)[at].items) {
                 const Instance *s = v.is_ref() ? inst(v.i) : nullptr; // (transition, same_sense, #curve)
                 const std::vector<Value> *args = !s           ? nullptr
                                                  : s->complex ? sub(s, "COMPOSITE_CURVE_SEGMENT")
                                                               : &s->args;
-                std::vector<ng::OrientedEdgeN> part;
-                if (!args || args->size() < 3 || !(*args)[2].is_ref() || !edges_of_curve((*args)[2].i, part, depth + 1))
+                if (!args || args->size() < 3 || !(*args)[2].is_ref())
                     return false;
+                const long of = (*args)[2].i;
+                if (pieces_.too_many(pieces, of)) { // for one named again, before it is read again
+                    over_limit("too-many-pieces:outline", in->id);
+                    return false;
+                }
+                bool ok = true;
+                const auto read = [&] {
+                    std::vector<ng::OrientedEdgeN> edges;
+                    ok = edges_of_curve(of, edges, depth + 1);
+                    return edges;
+                };
+                const auto part = pieces_.part(of, read, [](const auto &edges) { return edges.size(); });
+                if (!ok)
+                    return false;
+                pieces += pieces_.pieces(of);
+                if (pieces_.too_many(pieces)) {
+                    over_limit("too-many-pieces:outline", in->id);
+                    return false;
+                }
+                const size_t first = out.size();
+                out.insert(out.end(), part->begin(), part->end());
                 if (!enum_true((*args)[1]))
-                    turn_round(part);
-                out.insert(out.end(), part.begin(), part.end());
+                    turn_round(out, first);
             }
+            pieces_.consists_of(id, pieces);
             return true;
         }
         if (!in->complex && in->type == "POLYLINE") {
@@ -2191,6 +2248,7 @@ private:
         for (const Value &v : in->args[bounded ? 2 : 1].items) {
             auto lp = std::make_shared<ng::LoopN>();
             if (bounded) {
+                pieces_.clear();
                 if (!v.is_ref() || !edges_of_curve(v.i, lp->edges))
                     return no(":outline-of-another-curve");
             } else {
@@ -2475,17 +2533,24 @@ private:
     // is a thousand levels deep, which is more than the stack of some threads holds.
     ng::SolidItemN build_solid_item(long id) {
         struct Open {
-            Open(RecordPath &path, long id) : on(path, id) {}
+            Open(RecordPath &path, long id) : id(id), on(path, id) {}
+            long id;
             RecordPath::Step on;
             std::shared_ptr<ng::BooleanN> boolean; // null for a CSG_SOLID, which is what it names
             long second = 0;
             bool has_first = false;
         };
         std::forward_list<Open> open;
+        // What each boolean came to, null if to nothing. One that is named again is the same solid: where each names
+        // the next one twice, reading it anew would take twice the time for every level.
+        std::unordered_map<long, std::shared_ptr<ng::BooleanN>> known;
         for (;;) {
             ng::SolidItemN item;
-            const Instance *in = inst(id);
-            if (!in) {
+            const auto again = known.find(id);
+            const Instance *in = again == known.end() ? inst(id) : nullptr;
+            if (again != known.end()) {
+                item.boolean = again->second;
+            } else if (!in) {
                 unread("solid:operand-missing");
             } else {
                 open.emplace_front(path_, id);
@@ -2525,6 +2590,7 @@ private:
                     now.boolean->b = std::exchange(item, {});
                     if (is_solid(now.boolean->a) && is_solid(now.boolean->b))
                         item.boolean = std::move(now.boolean);
+                    known.emplace(now.id, item.boolean);
                 }
                 open.pop_front();
             }
@@ -2860,7 +2926,7 @@ private:
     // Edge geometry. CIRCLE/ELLIPSE -> conic curves; B_SPLINE_CURVE_WITH_KNOTS, the types with implied
     // knots and rational complex records -> B-spline curves; LINE (and anything unsupported) -> null, so the edge
     // discretizes straight through its endpoints (matches the Python serializer's geom=-1 for Line).
-    std::shared_ptr<ng::Curve> curve(long id) {
+    std::shared_ptr<ng::Curve> curve(long id, int depth = 0) {
         auto c = curve_cache_.find(id);
         if (c != curve_cache_.end())
             return c->second;
@@ -2882,10 +2948,12 @@ private:
                 // curve (arg1). Exporters like OCC wrap CIRCLE/LINE in these; without unwrapping the
                 // edge geometry is null and a closed (full-circle) edge collapses to a point.
                 const RecordPath::Step on(path_, id);
-                if (on)
-                    cv = curve(in->args[1].i);
-                else
+                if (!on)
                     circular(id);
+                else if (depth < limits::MAX_NESTING)
+                    cv = curve(in->args[1].i, depth + 1);
+                else
+                    over_limit("nested-too-deep:curve", id);
                 if (unusable_.count(in->args[1].i))
                     unusable_.insert(id);
             } else if (in->args.size() >= 2 && in->args[1].is_ref()) {
@@ -2937,6 +3005,7 @@ private:
     // EDGE_LOOP('',(#oe,...)) or POLY_LOOP('',(#pt,...)).
     std::shared_ptr<ng::LoopN> loop(long id) {
         auto lp = std::make_shared<ng::LoopN>();
+        lp->src_id = id;
         const Instance *in = inst(id);
         if (in && in->type == "POLY_LOOP" && in->args.size() > 1 && in->args[1].kind == Kind::List) {
             lp->is_poly = true;
@@ -3014,10 +3083,18 @@ private:
         }
         const Instance *in = inst(id);
         if (in && (in->type == "ADVANCED_FACE" || in->type == "FACE_SURFACE") && in->args.size() >= 4) {
+            face_corners_.clear();
             if (in->args[1].kind == Kind::List)
                 for (const Value &b : in->args[1].items)
-                    if (b.is_ref())
+                    if (b.is_ref()) {
                         f->bounds.push_back(face_bound(b.i));
+                        const ng::FaceBoundN &made = f->bounds.back();
+                        if (made.loop && face_corners_.too_many(made.loop->src_id, corners_of(made))) {
+                            corners_.over(id);
+                            over_limit(TOO_MANY_CORNERS, id);
+                            return nullptr;
+                        }
+                    }
             if (in->args[2].is_ref())
                 f->surface = surface(in->args[2].i);
             f->same_sense = enum_true(in->args[3]);
@@ -3028,6 +3105,7 @@ private:
                 f->surface = plane_from_loop(*f->bounds[0].loop);
                 if (!f->surface) {
                     ++degenerate_faces_skipped_;
+                    take_corners(*f, 0);
                     face_cache_[id] = nullptr;
                     return nullptr;
                 }
@@ -3037,12 +3115,33 @@ private:
         return f;
     }
 
+    static size_t corners_of(const ng::FaceBoundN &b) {
+        return b.loop ? b.loop->edges.size() + b.loop->polygon.size() : 0;
+    }
+
+    // Count a use of the face, of which each further one takes so many corners. False if the solid has too many.
+    bool take_corners(const ng::FaceSurfaceN &f, size_t corners) {
+        counts_.assign(1, limits::Corners::count(f.src_id, corners));
+        for (const ng::FaceBoundN &b : f.bounds)
+            if (b.loop)
+                counts_.push_back(limits::Corners::count(b.loop->src_id, corners_of(b)));
+        if (!corners_.too_many(counts_.data(), counts_.size()))
+            return true;
+        over_limit(TOO_MANY_CORNERS, f.src_id);
+        return false;
+    }
+
     // Append face `id`, looking the other way if `turned`. A loop runs counter-clockwise about the normal of
     // its FACE (the surface's, flipped by same_sense), so a turned face has its sense and every bound the other
     // way. It is a copy: face_cache_ and other uses of the shell share the face itself.
     void face_into(long id, bool turned, std::vector<std::shared_ptr<ng::FaceSurfaceN>> &out) {
-        std::shared_ptr<ng::FaceSurfaceN> f = face(id);
+        std::shared_ptr<ng::FaceSurfaceN> f = over_limit_ ? nullptr : face(id);
         if (!f)
+            return;
+        size_t corners = 1;
+        for (const ng::FaceBoundN &b : f->bounds)
+            corners += corners_of(b);
+        if (!take_corners(*f, corners))
             return;
         if (turned) {
             f = std::make_shared<ng::FaceSurfaceN>(*f);
@@ -3056,11 +3155,18 @@ private:
     static bool is_oriented_shell(std::string_view type) {
         return type == "ORIENTED_CLOSED_SHELL" || type == "ORIENTED_OPEN_SHELL";
     }
+    // The shell under the oriented ones. Null if there is none, or under more of them than shell_into follows.
+    const Instance *base_shell(long id) {
+        const Instance *in = inst(id);
+        for (int k = 0; in && is_oriented_shell(in->type); ++k)
+            in = k < limits::MAX_NESTING && in->args.size() > 2 && in->args[2].is_ref() ? inst(in->args[2].i) : nullptr;
+        return in;
+    }
     // CLOSED_SHELL / OPEN_SHELL('',(#face,...)) -> append its faces, turned if `turned`.
     // ORIENTED_CLOSED_SHELL('',*,#base_shell,orient) (BREP_WITH_VOIDS void shells) -> its base shell, whose
     // faces .F. turns: a cavity's shell may look out of the cavity by itself, into the material.
     // ORIENTED_OPEN_SHELL is the same of an open one.
-    void shell_into(long id, std::vector<std::shared_ptr<ng::FaceSurfaceN>> &out, bool turned = false) {
+    void shell_into(long id, std::vector<std::shared_ptr<ng::FaceSurfaceN>> &out, bool turned = false, int depth = 0) {
         const Instance *in = inst(id);
         if (!in)
             return;
@@ -3068,8 +3174,10 @@ private:
             const RecordPath::Step on(path_, id);
             if (!on)
                 circular(id);
+            else if (depth >= limits::MAX_NESTING)
+                over_limit("nested-too-deep:shell", id);
             else if (in->args.size() > 2 && in->args[2].is_ref())
-                shell_into(in->args[2].i, out, turned != (in->args.size() > 3 && !enum_true(in->args[3])));
+                shell_into(in->args[2].i, out, turned != (in->args.size() > 3 && !enum_true(in->args[3])), depth + 1);
             return;
         }
         if (in->type != "CLOSED_SHELL" && in->type != "OPEN_SHELL") {
@@ -3339,6 +3447,17 @@ private:
     double length_unit_scale(long unit_id, int depth = 0) {
         if (depth > 8) // guard against a malformed self-referencing unit chain
             return -1.0;
+        // One that came to nothing does so again: a damaged unit can name another one any number of times, and that
+        // one the next.
+        const std::pair<long, int> key{unit_id, depth};
+        if (!no_length_.empty() && no_length_.count(key))
+            return -1.0;
+        const double scale = length_unit_scale_of(unit_id, depth);
+        if (scale <= 0)
+            no_length_.insert(key);
+        return scale;
+    }
+    double length_unit_scale_of(long unit_id, int depth) {
         const Instance *in = inst(unit_id);
         if (!in)
             return -1.0;
@@ -3498,6 +3617,8 @@ private:
         }
         return -1.0;
     }
+
+    std::set<std::pair<long, int>> no_length_; // see length_unit_scale
 
     // rep_id -> its length unit relative to the global unit (rep_scale / global_scale). 1.0 when the
     // rep is in the global unit (the common case). A metre-context fastener in an mm file gives 1000.
@@ -3691,8 +3812,9 @@ private:
     // More places of one solid than this aren't followed, nor parts that are deeper in others: a few parts that each
     // have the next one twice make billions of them. places_of() calls itself for each level, which takes 0.6 KiB of
     // stack, or 0.8 without optimisation: DEEPEST has to fit into the 512 KiB that a thread may have.
-    static constexpr size_t MOST_PLACES = 1'000'000, MOST_PLACES_OF_ALL = 10'000'000, DEEPEST = 400;
-    static constexpr size_t MOST_BESIDE_CIRCLES = 100'000;
+    static constexpr size_t MOST_PLACES = limits::MAX_PLACES, MOST_PLACES_OF_ALL = limits::MAX_PLACES_OF_ALL,
+                            DEEPEST = limits::MAX_ASSEMBLY_DEPTH;
+    static constexpr size_t MOST_BESIDE_CIRCLES = limits::MAX_STEPS_BESIDE_CIRCLES;
 
     struct Place {
         Mat4 matrix;

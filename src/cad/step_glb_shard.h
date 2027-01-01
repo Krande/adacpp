@@ -125,7 +125,12 @@ public:
         r_->set_face_window((size_t) f0, (size_t) f1);
         ngeom::NgeomDoc one;
         one.roots.push_back(r_->resolve_root(huge_[(size_t) h].first));
-        const std::string circular = r_->circular_solid();
+        const limits::Corners::Log corners = r_->take_corner_log();
+        std::string left_out;
+        if (!r_->circular_solid().empty())
+            left_out = "a solid refers to itself and is NOT in the GLB: " + r_->circular_solid();
+        else if (!r_->over_limit_solid().empty())
+            left_out = OVER_A_LIMIT + r_->over_limit_solid();
         r_->clear_face_window();
         ngeom::TessParams tpu = tp_;
         tpu.weld = false;         // welded once over the whole root by assemble_huge
@@ -133,7 +138,7 @@ public:
         ngeom::TessMesh tm = ngeom::tessellate_doc(one, tpu);
         one.roots.clear();
         r_->clear_geom_cache();
-        return shard::write_part(shard::part_path(parts_dir, h, f0), tm, circular);
+        return shard::write_part(shard::part_path(parts_dir, h, f0), tm, left_out, corners);
     }
     // Join huge root `h`'s parts (ranges of `chunk` faces), weld once and bake it into this shard's lane
     // (same `lane_dir` / `lane` as process()). Returns the triangles added, or -1 when a part is missing.
@@ -141,12 +146,14 @@ public:
         if (h < 0 || h >= huge_count())
             return -1;
         ngeom::TessMesh tm;
-        std::string circular;
-        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm, circular))
+        std::string left_out;
+        long too_much = 0;
+        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm, left_out, too_much))
             return -1;
-        if (!circular.empty()) {
-            std::fprintf(stderr, "[STEP-DROPPED] a solid refers to itself and is NOT in the GLB: %s\n",
-                         circular.c_str());
+        if (left_out.empty() && too_much)
+            left_out = OVER_A_LIMIT + r_->too_many_corners(huge_[(size_t) h].first, too_much);
+        if (!left_out.empty()) {
+            std::fprintf(stderr, "[STEP-DROPPED] %s\n", left_out.c_str());
             return 0;
         }
         open_lane(lane_dir, lane);
@@ -164,6 +171,7 @@ public:
 
 private:
     static constexpr uint64_t kMagic = 0x3458444950455453ull; // "STEPIDX4"
+    static constexpr const char *OVER_A_LIMIT = "a solid is over a limit and is NOT in the GLB: ";
     void open_lane(const std::string &lane_dir, int lane) {
         if (!lane_)
             lane_ = std::make_unique<adacpp::glb::GlbSpillWriter>(lane_dir, lane);

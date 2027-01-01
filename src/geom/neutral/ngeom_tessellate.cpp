@@ -4319,10 +4319,13 @@ static bool item_anchor(const SolidItemN &it, Vec3 &p) {
 // The same of the first operand that has one.
 static bool boolean_anchor(const BooleanN &bn, Vec3 &p) {
     std::vector<const SolidItemN *> open{&bn.b, &bn.a};
+    std::unordered_set<const BooleanN *> shared; // those that are done
     while (!open.empty()) {
         const SolidItemN *it = open.back();
         open.pop_back();
         if (it->boolean) {
+            if (it->boolean.use_count() > 1 && !shared.insert(it->boolean.get()).second)
+                continue;
             open.push_back(&it->boolean->b);
             open.push_back(&it->boolean->a);
         } else if (item_anchor(*it, p)) {

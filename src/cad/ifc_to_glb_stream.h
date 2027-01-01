@@ -364,18 +364,24 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
                         rs.back()->copy_metadata_from(master);
                     }
                 adacpp::ifc_read::ProductLoss loss; // of all the slices
+                bool over = false;
                 HugeRootMesh hm = tessellate_root_by_faces(nthreads, nf, tp, [&](int t, size_t lo, size_t hi) {
                     adacpp::ifc_read::IfcResolver &rt = *rs[(size_t) t];
                     rt.set_face_window(lo, hi);
-                    NgeomRoot slice = rt.resolve_product_partial(roots[i]);
+                    FaceSlice slice{rt.resolve_product_partial(roots[i]), rt.take_corner_log()};
                     rt.clear_face_window();
                     rt.clear_cache();
                     if (!rt.loss().empty()) {
                         std::lock_guard<std::mutex> lk(drop_mu);
                         loss.merge(rt.loss());
+                        over |= rt.body_over();
                     }
                     return slice;
                 });
+                if (hm.too_much) // in whichever slices it was met: say the same for any number of them
+                    loss = adacpp::ifc_read::IfcResolver::too_many_corners(hm.too_much);
+                if (over)
+                    hm.mesh = {}; // all of it or nothing
                 prof.solid(hm.mesh.indices.size() / 3);
                 account(ifc_bake_mesh_status(hm.meta, std::move(hm.mesh), usc, lanes[0]), roots[i], loss);
             }

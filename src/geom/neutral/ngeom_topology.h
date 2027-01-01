@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -365,6 +366,7 @@ struct LoopN {
     bool is_poly = false;
     std::vector<OrientedEdgeN> edges; // when !is_poly
     std::vector<Vec3> polygon;        // when is_poly
+    int64_t src_id = 0;               // its record in a STEP file, 0 when unknown
 
     // Ordered closed polyline of the whole loop (shared vertices de-duplicated).
     std::vector<Vec3> discretize(double deflection, double max_angle) const {
@@ -587,24 +589,48 @@ struct BooleanN {
 // Works a tree of booleans out from its ends: leaf(item) for each operand that is no boolean, and join(boolean, a, b)
 // with what its two operands gave, in the order in which a function that calls itself would do it. A plate with a
 // thousand openings is a thousand levels deep, and a call for each is more than the stack of some threads holds.
+// A boolean that several others share is worked out once: where each names the next one twice, the work would double
+// with every level. Its result is held until the last of them has it.
 template <class Leaf, class Join> auto fold_boolean(const BooleanN &root, Leaf leaf, Join join) {
     using Result = std::decay_t<decltype(leaf(root.a))>;
     struct Open {
         const BooleanN *boolean = nullptr;
+        long uses = 0; // by others than the one that asked for it, at most
         bool has_first = false;
         Result first{};
     };
+    struct Shared {
+        Result result;
+        long uses;
+    };
+    std::unordered_map<const BooleanN *, Shared> shared;
     std::vector<Open> open;
     open.push_back({&root});
     const SolidItemN *item = &root.a;
     for (;;) {
+        auto known = shared.end();
         while (item->boolean) {
-            open.push_back({item->boolean.get()});
+            const long uses = item->boolean.use_count() - 1;
+            if (uses > 0)
+                known = shared.find(item->boolean.get());
+            if (known != shared.end())
+                break;
+            open.push_back({item->boolean.get(), uses});
             item = &open.back().boolean->a;
         }
-        Result result = leaf(*item);
+        const auto take = [&]() -> Result {
+            if (--known->second.uses > 0)
+                return known->second.result;
+            Result last = std::move(known->second.result);
+            shared.erase(known);
+            return last;
+        };
+        Result result = known != shared.end() ? take() : leaf(*item);
         while (open.back().has_first) {
-            result = join(*open.back().boolean, std::move(open.back().first), std::move(result));
+            Open &now = open.back();
+            result = join(*now.boolean, std::move(now.first), std::move(result));
+            if (now.uses > 0)
+                shared.emplace(now.boolean, Shared{result, now.uses});
             open.pop_back();
             if (open.empty())
                 return result;

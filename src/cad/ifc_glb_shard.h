@@ -118,14 +118,18 @@ public:
         r_->set_face_window((size_t) f0, (size_t) f1);
         ngeom::NgeomDoc one;
         one.roots.push_back(r_->resolve_product_partial(huge_[(size_t) h].first));
+        const limits::Corners::Log corners = r_->take_corner_log();
         r_->clear_face_window();
-        report_loss(huge_[(size_t) h].first);
+        // A body over a limit is left out whole: the worker that joins the ranges says so.
+        const std::string left_out = r_->body_over() ? r_->loss().text() : std::string();
+        if (left_out.empty())
+            report_loss(huge_[(size_t) h].first);
         r_->clear_cache();
         ngeom::TessParams tpu = tp_;
         tpu.weld = false;         // welded once over the whole product by assemble_huge
         tpu.whole_solids = false; // see SLICED_FACES
         ngeom::TessMesh tm = ngeom::tessellate_doc(one, tpu);
-        return shard::write_part(shard::part_path(parts_dir, h, f0), tm);
+        return shard::write_part(shard::part_path(parts_dir, h, f0), tm, left_out, corners);
     }
     // Join huge product `h`'s parts, weld once and bake it into this shard's lane. Returns 1 when it
     // added triangles, 0 when not, -1 when a part is missing.
@@ -133,9 +137,16 @@ public:
         if (h < 0 || h >= huge_count())
             return -1;
         ngeom::TessMesh tm;
-        std::string left_out; // never: a range that lost something is drawn without it, and process_huge has said so
-        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm, left_out))
+        std::string left_out; // a range that lost a face is drawn without it, and process_huge has said so
+        long too_much = 0;
+        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm, left_out, too_much))
             return -1;
+        if (too_much)
+            left_out = adacpp::ifc_read::IfcResolver::too_many_corners(too_much).text();
+        if (!left_out.empty()) {
+            say(huge_[(size_t) h].first, left_out, "is over a limit and is NOT in the GLB");
+            return 0;
+        }
         open_lane(lane_dir, lane);
         // One face is enough to carry the colour, names and the composed object placement: the
         // placement is applied only to a product that resolved geometry.
@@ -162,13 +173,16 @@ private:
         const adacpp::ifc_read::ProductLoss &loss = r_->loss();
         if (!loss.body)
             return;
-        const std::string text = loss.text();
+        say(pid, loss.text(),
+            r_->body_over() ? "is over a limit and is NOT in the GLB"
+                            : "is in the GLB WITHOUT a part of its body, or not at all");
+    }
+    void say(long pid, const std::string &text, const char *what) {
         if (!said_.insert(std::to_string(pid) + text).second)
             return; // the same loss, in another slice of the same product
         const std::vector<IfcDroppedProduct> one = {
             {pid, r_->product_guid(pid), r_->product_name(pid), r_->product_type(pid), text}};
-        std::fprintf(stderr, "[IFC-DROPPED] a product is in the GLB WITHOUT a part of its body, or not at all: %s\n",
-                     adacpp::ifc_read::dropped_text(one, 1).c_str());
+        std::fprintf(stderr, "[IFC-DROPPED] a product %s: %s\n", what, adacpp::ifc_read::dropped_text(one, 1).c_str());
     }
 
     static constexpr uint64_t kMagic = 0x3458444943464949ull; // "IIFCIDX4"
