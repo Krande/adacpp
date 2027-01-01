@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import time
+from itertools import pairwise
 
 import numpy as np
 import pytest
@@ -193,7 +194,8 @@ def test_an_outline_off_a_long_chain_ends_soon(off):
 
 # --- coordinates too large to compute with ------------------------------------------------------------
 
-BAD = {"nan": math.nan, "inf": math.inf, "1e154": 1e154, "1e200": 1e200, "1e300": 1e300}
+# From about 1.3e154 on a square is infinite, and already the sum of two a little below.
+BAD = {"nan": math.nan, "inf": math.inf, "1e154": 1e154, "1e155": 1e155, "1e200": 1e200, "1e300": 1e300}
 
 RUN = """
 import sys
@@ -203,21 +205,39 @@ for name in sys.argv[2:]:
     try:
         m = cad.tessellate_stream(blob)
         d = cad.stream_ngeom_to_glb([("part", blob)], sys.argv[1], num_threads=1)
-        print("MESH", len(m.indices) // 3, d["faces_total"], d["faces_dropped"], flush=True)
+        print("MESH", len(m.indices) // 3, d["triangles"], d["faces_total"], d["faces_dropped"], flush=True)
     except RuntimeError as e:
         print("REFUSED", e, flush=True)
 """
 
 
-def damaged(kind, turned, where, bad) -> bytes:
+def sound(turned):
+    """A profile with a kink, the outline of a face on its surface, and the face's area.
+
+    It is pushed by 2, or turned by a quarter about the line it stands beside.
+    """
+    if not turned:
+        along = [(1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 2.0, 0.0)]
+        return along, along + [(x, y, 2.0) for x, y, _ in reversed(along)], 2 * (1 + math.sqrt(2))
+    along = [(2.0, 0.0, 0.0), (2.5, 0.0, 1.0), (2.5, 0.0, 2.0)]
+
+    def turn(p, u):
+        return (p[0] * math.cos(u), p[0] * math.sin(u), p[2])
+
+    turns = [QUARTER * i / 12 for i in range(13)]
+    border = [turn(along[0], u) for u in turns] + [turn(along[1], QUARTER)]
+    border += [turn(along[2], u) for u in reversed(turns)] + [along[1]]
+    return along, border, QUARTER * sum((a[0] + b[0]) / 2 * math.dist(a, b) for a, b in pairwise(along))
+
+
+def damaged(kind, turned, where="nothing", bad=0.0) -> bytes:
     g = Ngeom()
-    along = [(1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 2.0, 0.0)]
-    border = along + [(x, y, 2.0) for x, y, _ in reversed(along)]
+    along, border, _ = sound(turned)
     direction, depth = [0.0, 0.0, 1.0], 2.0
     if where == "profile":
-        along[1] = (bad, 1.0, 0.0)
+        along[1] = (bad, *along[1][1:])
     elif where == "outline":
-        border[3] = (0.0, bad, 2.0)
+        border[3] = (border[3][0], bad, border[3][2])
     elif where == "direction":
         direction[0] = bad
     elif where == "depth":
@@ -246,29 +266,35 @@ def run(tmp_path, *blobs) -> list[str]:
     return r.stdout.splitlines()
 
 
+@pytest.mark.parametrize("pipeline", ["libtess2", "cdt"])
+@pytest.mark.parametrize("turned", [False, True], ids=["pushed", "turned"])
+@pytest.mark.parametrize("kind", ["polyline", "chain"])
+def test_the_face_without_damage_is_sound(kind, turned, pipeline):
+    p, _, t = mesh(damaged(kind, turned), pipeline)
+    _, border, exact = sound(turned)
+    assert area(p, t) == pytest.approx(exact, rel=0.01)
+    assert np.allclose([p.min(axis=0), p.max(axis=0)], [np.min(border, axis=0), np.max(border, axis=0)], atol=0.01)
+
+
 @pytest.mark.parametrize("bad", BAD)
 @pytest.mark.parametrize("turned", [False, True], ids=["pushed", "turned"])
 @pytest.mark.parametrize("kind", ["polyline", "chain"])
 def test_a_profile_too_large_is_counted_as_not_meshed(kind, turned, bad, tmp_path):
     """The squares of such a point overflow, and the search for a place on the profile comes to NaN."""
     (line,) = run(tmp_path, damaged(kind, turned, "profile", BAD[bad]))
-    assert line == "MESH 0 1 1" or (line.startswith("REFUSED") and bad in ("nan", "inf"))
+    assert line == "MESH 0 0 1 1" or (line.startswith("REFUSED") and bad in ("nan", "inf"))
 
 
-def test_other_numbers_too_large_end_in_a_mesh_or_a_reason(tmp_path):
-    cases = [
-        (kind, turned, where, bad)
-        for kind in ("polyline", "chain")
-        for turned in (False, True)
-        for where in ("nothing", "outline", "direction", "depth")
-        for bad in BAD
-    ]
-    lines = run(tmp_path, *(damaged(k, t, w, BAD[b]) for k, t, w, b in cases))
-    assert len(lines) == len(cases)
-    for (kind, turned, where, bad), line in zip(cases, lines):
+@pytest.mark.parametrize("where", ["outline", "direction", "depth"])
+@pytest.mark.parametrize("turned", [False, True], ids=["pushed", "turned"])
+@pytest.mark.parametrize("kind", ["polyline", "chain"])
+def test_other_numbers_too_large_end_in_a_mesh_or_a_reason(kind, turned, where, tmp_path):
+    """What is left of such a face isn't told here, only that it is counted when nothing is."""
+    lines = run(tmp_path, *(damaged(kind, turned, where, bad) for bad in BAD.values()))
+    assert len(lines) == len(BAD)
+    for bad, line in zip(BAD, lines):
         if line.startswith("REFUSED"):
-            assert bad in ("nan", "inf") and where != "nothing", (kind, turned, where, bad, line)
+            assert bad in ("nan", "inf"), (bad, line)
         else:
-            triangles, total, dropped = map(int, line.split()[1:])
-            assert total == 1 and dropped == (triangles == 0), (kind, turned, where, bad, line)
-            assert where != "nothing" or triangles > 0
+            _, triangles, total, dropped = map(int, line.split()[1:])
+            assert total == 1 and dropped == (triangles == 0), (bad, line)
