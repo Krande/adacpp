@@ -8,7 +8,9 @@
 #include <TopoDS_Shape.hxx>
 #include "../geom/Mesh.h"
 
-Mesh tessellate_shape(int id, const TopoDS_Shape &shape, bool compute_edges, float mesh_quality, bool parallel_meshing);
+// The triangles cad.tessellate gives for the shape, with its default deflection. Only for a shape made here, such as
+// a box: an imported one can need the repair that cad.tessellate makes when no face gets a triangle.
+Mesh tessellate_shape(int id, const TopoDS_Shape &shape);
 
 Mesh get_box_mesh(const std::vector<float> &box_origin, const std::vector<float> &box_dims);
 

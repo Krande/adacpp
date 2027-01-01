@@ -40,9 +40,6 @@
 9 src/helpers/helpers.cpp
 3 src/helpers/helpers.h
 2 src/occt_compat.h
-18 src/visit/ShapeTesselator.cpp
-3 src/visit/ShapeTesselator.h
-2 src/visit/manual/solids/boxes.cpp
 1 src/visit/tess_helpers.cpp
 1 src/visit/tess_helpers.h
 0 src/visit/visit_py_wrap.cpp
