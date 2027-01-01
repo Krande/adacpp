@@ -208,9 +208,7 @@ else()
         src/geom/geometries.cpp
         # NOT src/fem/simple_mesh.cpp: it calls gmsh, so it is compiled only into the separate
         # _ada_cpp_gmsh_ext module (cmake/build_python.cmake) and the core module links no gmsh.
-        src/visit/ShapeTesselator.cpp
         src/visit/tess_helpers.cpp
-        src/visit/manual/solids/boxes.cpp
         src/visit/TessellateFactory.cpp
         # NGEOM: OCC-free libtess2 path + the taxonomy (ifcopenshell) path
         src/geom/neutral/ngeom_tessellate.cpp
@@ -235,7 +233,6 @@ set(ADA_CPP_HEADERS
     src/geom/Color.h
     src/geom/geometries.h
     src/helpers/helpers.h
-    src/visit/ShapeTesselator.h
     src/visit/tess_helpers.h
     src/visit/TessellateFactory.h
 )
