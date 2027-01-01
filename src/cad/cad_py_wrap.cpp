@@ -8017,6 +8017,8 @@ void cad_module(nb::module_ &m) {
           "('byName'|'byGuid'|'byCentroid'|'byProperty'|'nameThenCentroid'), and return "
           "{ops:[(node_id,status)], removed:[node_id], added:[node_id], counts:{...}, overlay:bytes}. "
           "status 0=unchanged 1=added 2=removed 3=modified; overlay is a red GLB of the ref-only geometry. "
+          "An element drawn in several materials is one element; points are taken where their nodes place them, "
+          "and as they are stored in a node that the scene doesn't reach. "
           "Handles EXT_meshopt_compression (the viewer GLB format).");
 #endif // __EMSCRIPTEN__
 

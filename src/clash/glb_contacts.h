@@ -23,7 +23,6 @@
 #ifndef ADACPP_CLASH_GLB_CONTACTS_H
 #define ADACPP_CLASH_GLB_CONTACTS_H
 
-#include <array>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -50,70 +49,6 @@ struct GlbContactResult {
     ConvexContactResult contacts;
 };
 
-namespace glb_detail {
-
-using Mat4 = std::array<double, 16>; // column-major, as glTF writes it
-
-inline Mat4 identity() {
-    return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-}
-
-inline Mat4 mul(const Mat4 &a, const Mat4 &b) {
-    Mat4 r{};
-    for (int c = 0; c < 4; ++c)
-        for (int row = 0; row < 4; ++row) {
-            double s = 0;
-            for (int k = 0; k < 4; ++k)
-                s += a[k * 4 + row] * b[c * 4 + k];
-            r[c * 4 + row] = s;
-        }
-    return r;
-}
-
-inline Mat4 local_matrix(const gdiff::njson &node) {
-    // .at(): a matrix / TRS array shorter than its type throws instead of reading past its end.
-    if (node.contains("matrix")) {
-        Mat4 m{};
-        for (int k = 0; k < 16; ++k)
-            m[k] = node["matrix"].at(k).get<double>();
-        return m;
-    }
-    // T * R * S
-    double t[3] = {0, 0, 0}, q[4] = {0, 0, 0, 1}, s[3] = {1, 1, 1};
-    if (node.contains("translation"))
-        for (int k = 0; k < 3; ++k)
-            t[k] = node["translation"].at(k).get<double>();
-    if (node.contains("rotation"))
-        for (int k = 0; k < 4; ++k)
-            q[k] = node["rotation"].at(k).get<double>();
-    if (node.contains("scale"))
-        for (int k = 0; k < 3; ++k)
-            s[k] = node["scale"].at(k).get<double>();
-    const double x = q[0], y = q[1], z = q[2], w = q[3];
-    const double r[9] = {1 - 2 * (y * y + z * z), 2 * (x * y + z * w),     2 * (x * z - y * w),
-                         2 * (x * y - z * w),     1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
-                         2 * (x * z + y * w),     2 * (y * z - x * w),     1 - 2 * (x * x + y * y)};
-    Mat4 m{};
-    for (int c = 0; c < 3; ++c)
-        for (int row = 0; row < 3; ++row)
-            m[c * 4 + row] = r[c * 3 + row] * s[c];
-    m[12] = t[0];
-    m[13] = t[1];
-    m[14] = t[2];
-    m[15] = 1;
-    return m;
-}
-
-inline bool is_identity(const Mat4 &m) {
-    const Mat4 i = identity();
-    for (int k = 0; k < 16; ++k)
-        if (m[k] != i[k])
-            return false;
-    return true;
-}
-
-} // namespace glb_detail
-
 /** The members of a viewer GLB with their vertices in the Z-up model frame.
  *
  *  `up_axis` is the GLB's up axis: "z" (adapy's GLBs; no conversion) or "y" (glTF's convention: the
@@ -133,43 +68,11 @@ inline std::vector<GlbMember> glb_members_impl(const unsigned char *data, std::s
     gdiff::ViewerGlb tables;
     if (!gdiff::viewer_tables(doc.json, tables))
         return members;
-    const njson &scene0 = *tables.scene;
     const njson &extras = *tables.extras;
     const njson &nodes = *tables.nodes;
 
-    // World matrix per node, down from the scene's roots. glTF's node graph is a strict tree: a node
-    // reached twice (a cycle, or two parents) is malformed, and walking it would not end.
-    std::vector<glb_detail::Mat4> world(nodes.size(), glb_detail::identity());
-    std::vector<char> seen(nodes.size(), 0);
-    std::vector<std::size_t> stack;
-    std::vector<glb_detail::Mat4> parent_of_stack;
-    auto push = [&](const njson &ref, const glb_detail::Mat4 &parent) {
-        if (!ref.is_number_integer() || ref.get<std::int64_t>() < 0 ||
-            std::uint64_t(ref.get<std::int64_t>()) >= nodes.size())
-            throw std::runtime_error("malformed GLB: a scene or node refers to a node that is out of range");
-        const std::size_t n = std::size_t(ref.get<std::int64_t>());
-        if (seen[n])
-            throw std::runtime_error("malformed GLB: node " + std::to_string(n) +
-                                     " is reached twice (the node graph is not a tree)");
-        seen[n] = 1;
-        stack.push_back(n);
-        parent_of_stack.push_back(parent);
-    };
-    if (scene0.contains("nodes"))
-        for (const njson &r : scene0["nodes"])
-            push(r, glb_detail::identity());
-    while (!stack.empty()) {
-        const std::size_t n = stack.back();
-        const glb_detail::Mat4 parent = parent_of_stack.back();
-        stack.pop_back();
-        parent_of_stack.pop_back();
-        if (!nodes[n].is_object())
-            throw std::runtime_error("malformed GLB: node " + std::to_string(n) + " is not an object");
-        world[n] = glb_detail::mul(parent, glb_detail::local_matrix(nodes[n]));
-        if (nodes[n].contains("children"))
-            for (const njson &c : nodes[n]["children"])
-                push(c, world[n]);
-    }
+    // World matrix per node, down from the scene's roots; identity for a node the scene doesn't reach.
+    const std::vector<gdiff::Mat4> world = gdiff::world_matrices(*tables.scene, nodes);
 
     const std::unordered_map<std::string, std::string> name_of = gdiff::element_names(extras);
     const std::unordered_map<std::string, int> node_idx = gdiff::node_indices(nodes);
@@ -186,8 +89,8 @@ inline std::vector<GlbMember> glb_members_impl(const unsigned char *data, std::s
         gdiff::PrimitiveView prim;
         if (!gdiff::node_primitive(nodes[nit->second], tables, doc.bin, doc.bin_size, false, prim))
             continue;
-        const glb_detail::Mat4 &m = world[nit->second];
-        const bool identity = glb_detail::is_identity(m);
+        const gdiff::Mat4 &m = world[nit->second];
+        const bool identity = gdiff::is_identity(m);
 
         for (auto rit = kit.value().begin(); rit != kit.value().end(); ++rit) {
             std::size_t start, count;
@@ -216,14 +119,8 @@ inline std::vector<GlbMember> glb_members_impl(const unsigned char *data, std::s
                 if (!fresh_vertex)
                     continue;
                 double p[3] = {f[0], f[1], f[2]};
-                if (!identity) {
-                    const double q[3] = {m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
-                                         m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
-                                         m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]};
-                    p[0] = q[0];
-                    p[1] = q[1];
-                    p[2] = q[2];
-                }
+                if (!identity)
+                    gdiff::place(m, f, p);
                 if (y_up) {
                     const double y = p[1];
                     p[1] = -p[2];
