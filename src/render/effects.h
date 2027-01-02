@@ -116,6 +116,11 @@ struct AppearanceDesc {
     // amount). Like the weathering detail terms, it fades out with distance/screen size (presentation_shaders.h's
     // detail_fade) so a far view stays as clean as a plain colour and the cost is only ever paid up close.
     float orange_peel_strength = 0.15f;
+    // Clouds, 0..1 of the sky they take: broken ones at about 2 km, and a thin high deck at 4.5 km. They drift
+    // with the ocean's wind, show in the water and shade it and the model. Drawn with the ocean's sky, so only while
+    // it is on. 0 = none.
+    float cloud_cover = 0.0f;
+    float cloud_cover_high = 0.0f;
 };
 
 // Clamps every field to a valid, stable range (jitter/weathering/orange-peel strength to 0..1), and gives one that
@@ -214,7 +219,7 @@ struct OceanDesc {
     float swell_period = 10.0f;   // seconds, the swell's peak period
     // Linear RGB, the colour deep water fades to. Its hue also sets which light the water takes first
     // (fx::ocean_extinction): the channel it holds least of.
-    std::array<float, 3> water_color{0.02f, 0.08f, 0.11f};
+    std::array<float, 3> water_color{0.009f, 0.036f, 0.058f};
     // 1/m, the extinction `clarity` stands for (3 / clarity). Only read when `clarity` is 0.
     float absorption = 0.12f;
     // See-through water: what lies below the surface shows, refracted by the waves and faded with the distance
@@ -222,7 +227,7 @@ struct OceanDesc {
     bool transparent = true;
     // Metres of visibility: the distance in the water after which about 5% of a thing's contrast is left (in
     // the clearest channel). Around 50 is clear ocean water, 25 a clear day in the North Sea, 8 murky coastal
-    // water. 0 = use `absorption` instead.
+    // water. 0 = use `absorption` instead. That is in a calm sea: waves over a metre stir bubbles into it.
     float clarity = 25.0f;
     // The surface's own alpha where there is nothing beneath it to tint (open sea, or the far background):
     // 1 = opaque deep-water look: < 1 lets a little of the background show at the horizon.
@@ -253,6 +258,15 @@ struct OceanDesc {
     float cutaway_position = 0.0f;
     // Cut the model at the same plane too (a section plane, with its caps). Off = the structure stays whole.
     bool cutaway_steel = false;
+    // The foam where the waves break against what goes through the surface, and its wake: 0 = none, 1 = as the sea
+    // state gives it, up to 2.
+    float structure_foam = 1.0f;
+    // How dark and glossy the steel is where the waves have just been, and damp up to where they reached in the
+    // last minute: 0 = dry, 1 = wet.
+    float wetness = 1.0f;
+    // Scales the movement of the floating instances (Renderer::set_instance_floating): 0 = held still, 1 = as the
+    // waves move a hull of that size, up to 2.
+    float motion = 1.0f;
 };
 
 inline constexpr float kOceanDefaultDepth = 30.0f;
@@ -267,6 +281,42 @@ namespace fx {
 // brightest in (so exp(-3), about 5%, is left at `clarity` metres), more in the others -- red goes first in
 // blue or green water, which is why yellow steel turns green on its way down. ocean_shaders.h applies it.
 std::array<float, 3> ocean_extinction(const OceanDesc &desc);
+// One long-crested component of the simulated sea: the still water's point (x, y) is lifted by
+// amp * cos(kx * x + ky * y - omega * t + phase), and moved along its k by -amp * sin(the same).
+struct OceanWave {
+    float kx = 0, ky = 0; // 1/m
+    float omega = 0;      // rad/s
+    float amp = 0;        // m
+    float phase = 0;
+};
+// The `count` components with the most energy of the sea the GPU simulates (the first, coarsest cascade of an
+// `n` x `n` FFT; the same random numbers), largest first: for what has to know the water at another time or place
+// than the frame's own surface (floating structures, wet steel).
+std::vector<OceanWave> ocean_waves(const OceanDesc &desc, uint32_t n, size_t count);
+float ocean_wave_height(const std::vector<OceanWave> &waves, float x, float y, double time);
+
+// How a floating body lies on the waves: up along z, and the slopes dz/dx and dz/dy of what was level.
+struct FloatingPose {
+    float heave = 0, slope_x = 0, slope_y = 0;
+};
+// Where a body meets the water: points of its waterline (world xy) and how much each counts.
+struct FloatingBody {
+    std::vector<std::array<float, 3>> points; // x, y, weight
+    float draft = 10.0f;                      // metres
+};
+// What each of the wave components above does to a body: heave and the two slopes, as complex numbers (real,
+// imaginary) turned by exp(-i omega t). It rides the plane that best fits the water at its waterline, less the
+// deeper it lies (the pressure of short waves does not reach down there), with a delay and a resonance of its own.
+struct FloatingResponse {
+    std::array<float, 2> center{}; // world xy it turns about
+    struct Term {
+        float omega, heave_re, heave_im, sx_re, sx_im, sy_re, sy_im;
+    };
+    std::vector<Term> terms;
+};
+FloatingResponse floating_response(const FloatingBody &body, const std::vector<OceanWave> &waves);
+FloatingPose floating_pose(const FloatingResponse &response, double time, float motion);
+
 // World z of the seabed for a model with these bounds (min xyz, max xyz).
 float ocean_seabed_z(const OceanDesc &desc, const std::array<float, 6> &bounds);
 // The cutaway's plane as (nx, ny, nz, constant), nz = 0, its normal towards the viewer: the water is where
@@ -422,6 +472,13 @@ EnvImage ocean_sky_environment(float sun_elevation = 0.6458f, float sun_azimuth 
 // image): the same horizon band, but never the sun disk itself (sky_environment's own horizon colour alone
 // would risk landing exactly on the sun at some azimuths; this does not sample the image at all).
 std::array<float, 3> ocean_horizon_color(bool overcast = false, float haze = 0.3f);
+
+// The light the clouds are drawn with (linear RGB): the sun's, and the sky's at the horizon and overhead, in the
+// colours of the sky image they stand in front of.
+struct CloudLight {
+    std::array<float, 3> sun{}, horizon{}, zenith{};
+};
+CloudLight cloud_light(float sun_elevation, const std::array<float, 3> &sun_color, bool overcast, float haze = 0.3f);
 
 // A procedural sky environment (sun, Rayleigh-ish blue gradient to the zenith, a hazy horizon band) in the
 // same equirectangular, +y-up frame as studio_environment: the ocean's background and the source of its

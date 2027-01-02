@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 
 namespace adacpp::render {
 
@@ -46,6 +47,37 @@ constexpr float kSwellGamma = 6.0f;
 
 float wrap_angle(float a) {
     return a - 2.0f * kPi * std::floor((a + kPi) / (2.0f * kPi));
+}
+
+// Low sun (Evening): warm the whole sky, not just the disk -- a real sunset/sunrise sky reddens well
+// beyond the sun itself. Nothing above ~20 deg elevation, all of it at the horizon.
+std::array<float, 3> warmed(std::array<float, 3> c, float sun_elevation) {
+    const float warm = std::clamp(1.0f - sun_elevation / 0.35f, 0.0f, 1.0f);
+    const std::array<float, 3> tint{1.08f, 0.85f, 0.62f};
+    for (int k = 0; k < 3; ++k)
+        c[k] *= 1.0f + (tint[k] - 1.0f) * warm;
+    return c;
+}
+
+// The sky's own colours at the horizon and overhead.
+struct SkyColors {
+    std::array<float, 3> horizon, zenith;
+};
+SkyColors sky_colors(float sun_elevation, bool overcast, float haze) {
+    if (overcast)
+        return {warmed({0.58f, 0.60f, 0.62f}, sun_elevation), warmed({0.68f, 0.70f, 0.72f}, sun_elevation)};
+    return {warmed({0.55f + 0.30f * haze, 0.62f + 0.20f * haze, 0.72f}, sun_elevation),
+            warmed({0.10f, 0.28f, 0.62f}, sun_elevation)};
+}
+
+// SIM_INIT's random numbers, the same ones: pcgHash and rand01 in ocean_shaders.h.
+uint32_t pcg_hash(uint32_t v) {
+    const uint32_t s = v * 747796405u + 2891336453u;
+    const uint32_t w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+float rand01(uint32_t s) {
+    return (float(pcg_hash(s) >> 8u) + 0.5f) / 16777216.0f;
 }
 } // namespace
 
@@ -75,6 +107,9 @@ OceanDesc sanitize_ocean(const OceanDesc &desc) {
     if (d.cutaway_direction != OceanCut::X && d.cutaway_direction != OceanCut::Y)
         d.cutaway_direction = OceanCut::Camera;
     d.cutaway_position = fix(d.cutaway_position, -4.0f, 4.0f, 0.0f);
+    d.structure_foam = fix(d.structure_foam, 0.0f, 2.0f, 1.0f);
+    d.wetness = fix(d.wetness, 0.0f, 1.0f, 1.0f);
+    d.motion = fix(d.motion, 0.0f, 2.0f, 1.0f);
     return d;
 }
 
@@ -210,6 +245,129 @@ float ocean_spectrum(const std::array<float, 2> &k, const OceanDesc &desc) {
     return sw;
 }
 
+std::vector<OceanWave> ocean_waves(const OceanDesc &desc, uint32_t n, size_t count) {
+    constexpr float kSurf = 7.4e-5f;
+    constexpr float kCutoff = 0.02f; // SIM_INIT's short-wave cutoff, S.misc.y
+    constexpr uint32_t kSeed = 7919u;
+    const float length = desc.patch_size, dk = 2.0f * kPi / length;
+    const float w0 = 2.0f * kPi / 200.0f; // the simulation repeats every 200 s
+    std::vector<OceanWave> waves;
+    waves.reserve(size_t(n) * n);
+    for (uint32_t y = 0; y < n; ++y) {
+        for (uint32_t x = 0; x < n; ++x) {
+            OceanWave w;
+            w.kx = float(x >= n / 2 ? int(x) - int(n) : int(x)) * dk;
+            w.ky = float(y >= n / 2 ? int(y) - int(n) : int(y)) * dk;
+            const float kl = std::sqrt(w.kx * w.kx + w.ky * w.ky);
+            if (kl < 1e-5f || kl >= kPi * float(n) / length)
+                continue;
+            const float omega = std::sqrt(kGrav * kl + kSurf * kl * kl * kl);
+            const float jacobian = (kGrav + 3.0f * kSurf * kl * kl) / (2.0f * omega) / kl;
+            const float s = ocean_spectrum({w.kx, w.ky}, desc) * std::exp(-kl * kl * kCutoff * kCutoff) * jacobian;
+            const uint32_t seed = kSeed + y * n + x;
+            const float r = std::sqrt(-2.0f * std::log(rand01(seed * 2u + 17u)));
+            // An inverse FFT without a factor in front: the two halves of the spectrum make it 2 |a|.
+            w.amp = std::sqrt(std::max(s, 0.0f)) * dk * r;
+            if (!(w.amp > 0.0f))
+                continue;
+            w.omega = std::floor(omega / w0) * w0;
+            // The texture's first texel is the point 0, and its centre is sampled half a texel further on.
+            w.phase = 2.0f * kPi * rand01(seed * 2u + 18u + pcg_hash(seed)) - (w.kx + w.ky) * 0.5f * length / float(n);
+            waves.push_back(w);
+        }
+    }
+    const size_t keep = std::min(count, waves.size());
+    std::partial_sort(waves.begin(), waves.begin() + std::ptrdiff_t(keep), waves.end(),
+                      [](const OceanWave &a, const OceanWave &b) { return a.amp > b.amp; });
+    waves.resize(keep);
+    return waves;
+}
+
+float ocean_wave_height(const std::vector<OceanWave> &waves, float x, float y, double time) {
+    double h = 0.0;
+    for (const OceanWave &w : waves)
+        h += double(w.amp) * std::cos(double(w.kx) * x + double(w.ky) * y - double(w.omega) * time + double(w.phase));
+    return float(h);
+}
+
+FloatingResponse floating_response(const FloatingBody &body, const std::vector<OceanWave> &waves) {
+    FloatingResponse out;
+    double sw = 0, sx = 0, sy = 0;
+    for (const auto &p : body.points) {
+        sw += p[2];
+        sx += double(p[2]) * p[0];
+        sy += double(p[2]) * p[1];
+    }
+    if (!(sw > 0.0))
+        return out;
+    const double cx = sx / sw, cy = sy / sw;
+    out.center = {float(cx), float(cy)};
+    // The plane through the water at the points, by weighted least squares: its height at the middle is their mean,
+    // its slopes solve a 2x2 system. A body narrow in one direction would follow every ripple across it: it is
+    // given a few metres.
+    double xx = 0, yy = 0, xy = 0;
+    for (const auto &p : body.points) {
+        const double x = p[0] - cx, y = p[1] - cy;
+        xx += p[2] * x * x;
+        yy += p[2] * y * y;
+        xy += p[2] * x * y;
+    }
+    xx += sw * 9.0;
+    yy += sw * 9.0;
+    const double det = xx * yy - xy * xy;
+    // A hull's own period in heave, from its draft (wall-sided, and it moves about as much water again), and a
+    // slower one in roll and pitch.
+    const double wn = std::sqrt(double(kGrav) / (2.2 * std::max(body.draft, 0.5f)));
+    auto oscillator = [](double omega, double natural, double damping) {
+        const double r = omega / natural;
+        return 1.0 / std::complex<double>(1.0 - r * r, -2.0 * damping * r); // time runs as exp(-i omega t)
+    };
+    out.terms.reserve(waves.size());
+    for (const OceanWave &w : waves) {
+        std::complex<double> h(0), gx(0), gy(0);
+        for (const auto &p : body.points) {
+            const auto e = std::polar(double(p[2]), double(w.kx) * p[0] + double(w.ky) * p[1] + double(w.phase));
+            h += e;
+            gx += e * (p[0] - cx);
+            gy += e * (p[1] - cy);
+        }
+        const double k = std::sqrt(double(w.kx) * w.kx + double(w.ky) * w.ky);
+        const double deep = double(w.amp) * std::exp(-k * body.draft);
+        const auto heave = h / sw * deep * oscillator(w.omega, wn, 0.25);
+        const auto turn = deep * oscillator(w.omega, 0.6 * wn, 0.3);
+        const auto a = (gx * yy - gy * xy) / det * turn, b = (gy * xx - gx * xy) / det * turn;
+        out.terms.push_back({w.omega, float(heave.real()), float(heave.imag()), float(a.real()), float(a.imag()),
+                             float(b.real()), float(b.imag())});
+    }
+    return out;
+}
+
+FloatingPose floating_pose(const FloatingResponse &response, double time, float motion) {
+    double heave = 0, sx = 0, sy = 0;
+    for (const auto &t : response.terms) {
+        // The real part of the response turned by exp(-i omega t).
+        const double c = std::cos(double(t.omega) * time), s = std::sin(double(t.omega) * time);
+        heave += t.heave_re * c + t.heave_im * s;
+        sx += t.sx_re * c + t.sx_im * s;
+        sy += t.sy_re * c + t.sy_im * s;
+    }
+    auto slope = [&](double v) { return float(std::clamp(v * motion, -0.35, 0.35)); };
+    return {float(heave * motion), slope(sx), slope(sy)};
+}
+
+CloudLight cloud_light(float sun_elevation, const std::array<float, 3> &sun_color, bool overcast, float haze) {
+    const SkyColors sky = sky_colors(sun_elevation, overcast, std::clamp(haze, 0.0f, 1.0f));
+    CloudLight out;
+    out.horizon = sky.horizon;
+    out.zenith = sky.zenith;
+    // Gone once the sun is under the horizon; under an overcast sky these clouds hang in the shade of the deck.
+    const float up = std::clamp(std::sin(sun_elevation) * 8.0f + 0.4f, 0.0f, 1.0f);
+    out.sun = warmed(sun_color, sun_elevation);
+    for (float &c : out.sun)
+        c *= (overcast ? 0.45f : 3.0f) * up;
+    return out;
+}
+
 std::array<float, 3> ocean_sun_direction(float sun_elevation, float sun_azimuth) {
     return {std::cos(sun_elevation) * std::cos(sun_azimuth), std::cos(sun_elevation) * std::sin(sun_azimuth),
             std::sin(sun_elevation)};
@@ -242,22 +400,14 @@ EnvImage sky_environment(float sun_elevation, float sun_azimuth, bool overcast, 
     const float se = std::clamp(sun_elevation, -1.55f, 1.55f);
     const std::array<float, 3> sun_dir{std::cos(se) * std::sin(sun_azimuth), std::sin(se),
                                        -std::cos(se) * std::cos(sun_azimuth)};
-    // Low sun (Evening): warm the whole sky, not just the disk -- a real sunset/sunrise sky reddens well
-    // beyond the sun itself. 0 above ~20 deg elevation, 1 at the horizon.
-    const float warm = std::clamp(1.0f - se / 0.35f, 0.0f, 1.0f);
-    const std::array<float, 3> warm_tint{1.08f, 0.85f, 0.62f};
-    auto apply_warmth = [&](std::array<float, 3> c) {
-        for (int k = 0; k < 3; ++k)
-            c[k] *= 1.0f + (warm_tint[k] - 1.0f) * warm;
-        return c;
-    };
+    auto apply_warmth = [&](const std::array<float, 3> &c) { return warmed(c, se); };
     const std::array<float, 3> sea{0.015f, 0.05f, 0.07f}; // looking down: a dim sea-coloured underside
     if (overcast) {
         // A flat, bright, sunless cloud deck (soft light, no hard shadows): a little darker toward the horizon (real
         // overcast skies still have SOME gradient), a touch brighter on the sun's own side (clouds are not perfectly
         // opaque), no disk and no haze-dependent tinting at all.
-        const std::array<float, 3> cloud = apply_warmth({0.68f, 0.70f, 0.72f});
-        const std::array<float, 3> cloud_low = apply_warmth({0.58f, 0.60f, 0.62f});
+        const SkyColors deck = sky_colors(se, true, haze);
+        const std::array<float, 3> &cloud = deck.zenith, &cloud_low = deck.horizon;
         for (uint32_t y = 0; y < height; ++y) {
             for (uint32_t x = 0; x < width; ++x) {
                 const auto d = env_direction((x + 0.5f) / width, (y + 0.5f) / height);

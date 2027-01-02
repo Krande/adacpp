@@ -58,7 +58,7 @@
   {
     "id": "render-frame-sea",
     "title": "One frame of a model in the sea, call by call",
-    "sentence": "Waves worked out on the GPU, shadows and a mirrored view of the model, and the water drawn over it, in thirteen passes.",
+    "sentence": "Waves worked out on the GPU, foam and spray where they hit the model, its shadows and mirrored view, and the water drawn over it, in eighteen passes.",
     "file": "docs/explain/render-frame-sea.html",
     "system": "renderer",
     "files": [
@@ -70,9 +70,11 @@
     "symbols": [
       "encode_presentation",
       "encode_ocean",
-      "encode_ocean_footprint",
+      "encode_ocean_slice",
       "Ocean::simulate",
       "Ocean::encode_footprint",
+      "Ocean::encode_waterline",
+      "Ocean::encode_spray",
       "vs_shadow"
     ]
   }

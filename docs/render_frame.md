@@ -21,9 +21,17 @@ flowchart TD
     evolve["adacpp.ocean_evolve<br/>move the waves on"] --> rows["adacpp.ocean_fft_rows<br/>add them up along the rows"]
     rows --> cols["adacpp.ocean_fft_cols<br/>and along the columns"]
     cols --> foot["adacpp.ocean_foot<br/>what stands on the seabed"]
-    foot --> wshadow["adacpp.ocean_shadow<br/>the model from the sun, for the water"]
+    foot --> line["adacpp.ocean_line<br/>what goes through the surface, for the foam and the water that piles up"]
+    line --> crest["adacpp.ocean_crest<br/>what stands in the way of the crests, higher each time"]
+    crest --> find["adacpp.ocean_spray_find<br/>where the waves hit it"]
+    find -->|"three times"| crest
+    find --> wet["adacpp.ocean_wet<br/>how far up the steel is wet"]
+    wet --> fly["adacpp.ocean_spray_fly<br/>the spray in the air"]
+    fly --> wshadow["adacpp.ocean_shadow<br/>the model from the sun, for the water"]
   end
-  wshadow --> cast["adacpp.shadow_cast<br/>the model from the sun, for the model: up to three times"]
+  wshadow --> views["adacpp.sky_views<br/>the model from all the sides that light comes from"]
+  views --> sky["adacpp.sky<br/>how much of the sky each place in and around it sees"]
+  sky --> cast["adacpp.shadow_cast<br/>the model from the sun, for the model: up to three times"]
   cast --> mirror["adacpp.ocean_reflection<br/>the model mirrored in the water"]
   mirror --> how{"many triangles?"}
   how -->|"no: culled on the CPU"| main["adacpp.main<br/>the model"]
@@ -52,7 +60,7 @@ flowchart TD
   faces --> lines["4. Edges, lines and points<br/>adacpp.edge, adacpp.edge_line_culled, adacpp.edge_far_culled, adacpp.edge_culled, adacpp.wide, adacpp.wide_culled, adacpp.lines, adacpp.lines_culled, adacpp.points"]
   lines --> caps["5. Cut faces of a section<br/>adacpp.cap_count, adacpp.cap_fill, adacpp.cap_reset"]
   caps --> bed["6. The seabed, with a sea<br/>adacpp.ocean_seabed"]
-  bed --> water["7. The water, in a pass of its own<br/>adacpp.ocean_surface, adacpp.ocean_volume"]
+  bed --> water["7. The water, in a pass of its own<br/>adacpp.ocean_surface, adacpp.ocean_volume, adacpp.ocean_spray"]
   water --> blend["8. See-through parts, from far to near<br/>adacpp.tri_blend_inner, adacpp.tri_blend_cull, adacpp.wide_blend, adacpp.lines_blend"]
   blend --> particles["9. Smoke and sparks<br/>fs_alpha, fs_additive"]
   particles --> quads["10. Pictures lying in the scene<br/>adacpp.quad_tested, adacpp.quad_front"]
@@ -75,7 +83,7 @@ flowchart TD
 
 **The water comes between the solid and the see-through parts.** It shows the model through its surface, so the solid model has to be finished. It reads the model's colour from a copy and its depth from the depth texture itself. The pass therefore cannot write depth. That is why the water has a pass of its own, and why what follows needs another one.
 
-**The views from the sun, from above the seabed and in the water's mirror come before the model.** The model and the water read them. The slice at the seabed and the sun's view for the water are kept from frame to frame, so a frame in which nothing has changed goes without them.
+**The views from the sun, from above the seabed and the water, and in the water's mirror come before the model.** The model and the water read them. The slices and the sun's view for the water are kept from frame to frame, so a frame in which nothing has changed goes without them.
 
 ## Two culling passes
 
@@ -105,6 +113,7 @@ The pages are not complete. No recorded scene has these:
 - **Setting up:** the surroundings to reflect (`adacpp.env_pass`), the foam and the starting waves are worked out once, before the recorded frame
 - **A picture without multisampling**, where nothing has to be resolved
 - **A water that is cut open**, or a camera under water
+- **Clouds**, whose picture of the sky is worked out right after the waves, and **structures that float**
 - **What the driver and the GPU do on their own**, such as waiting between passes. The pages say where that is so.
 
 ## How the pages are made

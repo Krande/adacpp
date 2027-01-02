@@ -9,12 +9,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <vector>
 
 #include "glb_effects.h"
+#include "effects_gpu.h"
 #include "native_device.h"
+#include "ocean_gpu.h"
 #include "renderer.h"
 
 using namespace adacpp::render;
@@ -82,6 +85,12 @@ Mat4 perspective_proj(float fov_deg, float aspect, float n, float f) {
     proj[11] = -1;
     proj[14] = 2 * f * n / (n - f);
     return proj;
+}
+
+float half_to_float(uint16_t h) {
+    const int e = (h >> 10) & 31, m = h & 1023;
+    const float v = e == 0 ? std::ldexp(float(m), -24) : std::ldexp(float(m + 1024), e - 25);
+    return h & 0x8000 ? -v : v;
 }
 
 // A top-down orthographic view of the water from z = 10, as test_render_scene.cpp's own Stage: simple
@@ -593,6 +602,92 @@ struct SideStage : Stage {
     }
 };
 
+// A floating part goes up and down with the waves, and what is picked there with it; one that is fixed, or held
+// still, does not, and without the ocean both are where they were.
+void test_floating_part_moves_with_the_waves(NativeDevice &dev) {
+    SideStage s(dev); // red to the left, yellow to the right, both 2 m under water
+    const float up[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 8, 1};
+    for (uint32_t i : {0u, 1u})
+        s.r.set_instance_model(i, up); // now from 4 m under the surface to 6 m above it
+    s.look({0, -34, 4}, {0, 0, 4});
+    // The highest row that shows red or yellow.
+    auto top = [&](bool yellow) {
+        const auto image = s.target.read_rgba();
+        for (uint32_t i = 0; i < image.size(); i += 4)
+            if (image[i] > 250 && image[i + 2] < 5 && (image[i + 1] > 250) == yellow)
+                return i / 4 / Stage::kSize;
+        return Stage::kSize;
+    };
+    s.draw();
+    const auto before = s.target.read_rgba();
+    const uint32_t red = top(false), yellow = top(true);
+    CHECK(red < 60 && yellow < 60);
+
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.wind_speed = 14.0f;
+    ocean.swell_hs = 4.0f;
+    ocean.swell_period = 11.0f;
+    s.r.set_ocean(ocean);
+    s.r.set_instance_floating(0, 1);
+    const auto bounds = s.r.bounds();
+    uint32_t lowest = 0, highest = Stage::kSize;
+    double high_at = 0.0;
+    for (int i = 0; i < 12; ++i) {
+        s.r.set_time(1.5 * i);
+        s.draw();
+        const uint32_t row = top(false);
+        if (row < highest)
+            high_at = 1.5 * i;
+        highest = std::min(highest, row);
+        lowest = std::max(lowest, row);
+        CHECK(top(true) == yellow);
+    }
+    std::fprintf(stderr, "the floating part's top: row %u without waves, %u to %u on them\n", red, highest, lowest);
+    CHECK(highest + 3 < red && lowest > red + 3);
+    CHECK(s.r.bounds() == bounds);
+
+    // Above where its top was, there is something to pick while it is up there.
+    auto picked = [&](double time) {
+        s.r.set_time(time);
+        s.draw();
+        bool done = false, hit = false;
+        s.r.pick(64 - 24, highest + 1, Stage::kSize, Stage::kSize, [&](const PickResult &p) {
+            done = true;
+            hit = p.hit && p.instance == 0;
+        });
+        while (!done)
+            dev.wait_idle();
+        return hit;
+    };
+    CHECK(picked(high_at));
+    ocean.motion = 0.0f;
+    s.r.set_ocean(ocean);
+    CHECK(!picked(high_at));
+    CHECK(top(false) == red);
+    ocean.motion = 1.0f;
+    s.r.set_ocean(ocean);
+    CHECK(picked(high_at));
+    s.r.set_instance_floating(0, 0);
+    s.draw();
+    CHECK(top(false) == red);
+    s.r.set_instance_floating(0, 3);
+    s.draw();
+    CHECK(top(false) != red);
+    ocean.enabled = false;
+    s.r.set_ocean(ocean);
+    s.draw();
+    CHECK(s.target.read_rgba() == before);
+    // And with the mode itself off.
+    ocean.enabled = true;
+    s.r.set_ocean(ocean);
+    s.draw();
+    CHECK(top(false) != red);
+    s.r.set_presentation_mode(false);
+    s.draw();
+    CHECK(top(false) == red);
+}
+
 // The cutaway: the water on the viewer's side is gone (the part that stood in it shows its own plain colour),
 // behind the plane it still is there and the submerged part shows through it, over an earthen edge of the
 // seabed. Moving the plane past a part takes the water from it too.
@@ -602,6 +697,7 @@ void test_cutaway_takes_the_water_on_the_viewers_side(NativeDevice &dev) {
     ocean.enabled = true;
     ocean.wind_speed = 3.0f;
     ocean.water_depth = 16.0f;
+    ocean.water_color = {0.02f, 0.08f, 0.11f};
     s.draw_ocean(ocean);
     const auto wet = s.shown(-5, -6, -7);
     CHECK(wet[0] < 120); // through 28 m of water
@@ -722,6 +818,401 @@ void test_far_plane_does_not_end_the_sea(NativeDevice &dev) {
 
 // The seabed shows through shallow water and not through deep, and is gone with `seabed` off; what reaches
 // down to it darkens the sand around it.
+// The waves the CPU works with (fx::ocean_waves) are the ones the GPU simulates: the height of the first cascade,
+// read back, is the sum of all of them.
+void test_cpu_knows_the_gpus_waves(NativeDevice &dev) {
+    WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    e.binding = 0;
+    e.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
+    e.buffer.type = WGPUBufferBindingType_Uniform;
+    WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    ld.entryCount = 1;
+    ld.entries = &e;
+    BindGroupLayoutRef frame(wgpuDeviceCreateBindGroupLayout(dev.device(), &ld));
+    WGPUQueue queue = wgpuDeviceGetQueue(dev.device());
+    detail::Environment env(dev.device(), queue);
+    detail::Ocean ocean(dev.device(), queue, frame.get(), env.layout());
+    OceanDesc d;
+    d.enabled = true;
+    d.wind_speed = 11.0f;
+    d.wind_direction = 0.8f;
+    d.swell_hs = 2.0f;
+    d.swell_direction = -0.4f;
+    d.quality = OceanQuality::Low;
+    ocean.set_desc(d);
+    for (double t : {0.0, 37.25}) {
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev.device(), nullptr);
+        ocean.simulate(enc, t, {});
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+        wgpuQueueSubmit(queue, 1, &cmd);
+        wgpuCommandBufferRelease(cmd);
+        wgpuCommandEncoderRelease(enc);
+        const uint32_t n = 128; // of the Low tier
+        const auto texels = read_texels(dev, ocean.displacement(), n, n, 8);
+        const auto all = fx::ocean_waves(d, n, size_t(n) * n);
+        double off = 0, of = 0, off_some = 0;
+        for (uint32_t y = 3; y < n; y += 13)
+            for (uint32_t x = 5; x < n; x += 11) {
+                uint16_t h;
+                std::memcpy(&h, &texels[(size_t(y) * n + x) * 8 + 2], 2);
+                const double gpu = half_to_float(h), step = double(d.patch_size) / n;
+                const float at[2] = {float((x + 0.5) * step), float((y + 0.5) * step)};
+                off += std::pow(fx::ocean_wave_height(all, at[0], at[1], t) - gpu, 2);
+                off_some += std::pow(fx::ocean_wave_height(ocean.waves(), at[0], at[1], t) - gpu, 2);
+                of += gpu * gpu;
+            }
+        std::printf("at %.2f s: all the waves are %.4f of the height off, the %zu largest %.3f\n", t,
+                    std::sqrt(off / of), ocean.waves().size(), std::sqrt(off_some / of));
+        CHECK(std::sqrt(off / of) < 0.01);
+        CHECK(std::sqrt(off_some / of) < 0.45);
+    }
+    wgpuQueueRelease(queue);
+}
+
+// Clouds show in the sky and in the water, take sunlight from it, and are gone with the ocean.
+void test_clouds(NativeDevice &dev) {
+    auto image = [&](float cover, float high, bool on, bool level) {
+        Stage s(dev, 300.0f);
+        if (level)
+            s.r.set_camera(look_at({0, 0, 12}, {0, 100, 32}, {0, 0, 1}).data(),
+                           perspective_proj(60, 1, 0.5f, 5000).data(), false);
+        OceanDesc ocean;
+        ocean.enabled = on;
+        ocean.wind_speed = 4.0f;
+        ocean.quality = OceanQuality::Low;
+        s.r.set_ocean(ocean);
+        AppearanceDesc look;
+        look.realistic = true;
+        look.cloud_cover = cover;
+        look.cloud_cover_high = high;
+        s.r.set_appearance(look);
+        s.r.set_time(3.0);
+        s.draw();
+        return s.target.read_rgba();
+    };
+    auto mean = [](const std::vector<uint8_t> &image, uint32_t y0, uint32_t y1, int k) {
+        double sum = 0;
+        for (uint32_t y = y0; y < y1; ++y)
+            for (uint32_t x = 0; x < Stage::kSize; ++x)
+                sum += image[(size_t(y) * Stage::kSize + x) * 4 + k];
+        return sum / ((y1 - y0) * Stage::kSize);
+    };
+    auto blue = [&](const std::vector<uint8_t> &i, uint32_t y0, uint32_t y1) {
+        return mean(i, y0, y1, 2) - mean(i, y0, y1, 0);
+    };
+    const auto clear = image(0, 0, true, true), full = image(1, 0, true, true), high = image(0, 1, true, true);
+    CHECK(blue(full, 0, 30) < 0.6 * blue(clear, 0, 30));
+    CHECK(blue(high, 0, 30) < 0.8 * blue(clear, 0, 30));
+    const auto sea = image(0, 0, true, false), shaded = image(1, 0, true, false);
+    CHECK(mean(shaded, 0, Stage::kSize, 1) < mean(sea, 0, Stage::kSize, 1) - 4);
+    CHECK(image(0, 0, false, true) == image(1, 1, false, true));
+}
+
+// Steel is dark where the waves have just been, on what stands and on what floats, and dry well above them; what it
+// shows at a time does not depend on what was drawn before.
+void test_steel_is_wet_where_the_waves_have_been(NativeDevice &dev) {
+    for (uint32_t floating : {0u, 1u}) {
+        SideStage s(dev); // red to the left, yellow to the right
+        const float up[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 9, 1};
+        for (uint32_t i : {0u, 1u}) {
+            InstanceDesc d = s.r.instance_desc(i);
+            d.color = {0.4f, 0.4f, 0.4f, 1};
+            d.flags = kDoubleSided;
+            std::copy(up, up + 16, d.model.begin()); // from 3 m under the surface to 7 m above it
+            s.r.set_instance(i, d);
+            s.r.set_instance_floating(i, floating);
+        }
+        s.look({0, -34, 4}, {0, 0, 4});
+        s.r.set_lighting(0.5f, 0.5f);
+        AppearanceDesc look;
+        look.realistic = true;
+        look.jitter_strength = look.weathering_strength = look.orange_peel_strength = 0.0f;
+        s.r.set_appearance(look);
+        OceanDesc ocean;
+        ocean.enabled = true;
+        ocean.wind_speed = 10.0f;
+        ocean.structure_foam = 0.0f;
+        auto image = [&](float wetness, double time) {
+            ocean.wetness = wetness;
+            s.r.set_ocean(ocean);
+            s.r.set_time(time);
+            s.draw();
+            return s.target.read_rgba();
+        };
+        // How much darker the wet steel is, in rows of the picture from `from` to `to`, on both plates.
+        const auto wet = image(1.0f, 20.0), dry = image(0.0f, 20.0), half = image(0.5f, 20.0);
+        auto darker = [&](const std::vector<uint8_t> &a, const std::vector<uint8_t> &b, uint32_t from, uint32_t to) {
+            double sum = 0;
+            for (uint32_t y = from; y < to; ++y)
+                for (uint32_t x = 40; x < 60; ++x)
+                    for (uint32_t c = 0; c < 3; ++c)
+                        sum += int(b[(y * Stage::kSize + x) * 4 + c]) - int(a[(y * Stage::kSize + x) * 4 + c]);
+            return sum / (20.0 * (to - from));
+        };
+        // The front plate is 28 m away: 4.9 pixels a metre, z = 4 in row 64. Its top is in row 49.
+        const uint32_t water = 84;
+        std::fprintf(stderr, "%s steel at the water %.1f darker, half wet %.1f, near its top %.2f\n",
+                     floating ? "floating" : "standing", darker(wet, dry, water - 5, water),
+                     darker(half, dry, water - 5, water), darker(wet, dry, 50, 58));
+        // So small a thing goes up and down with the waves: they hardly wash over it.
+        CHECK(darker(wet, dry, water - 5, water) > (floating ? 1.5 : 15.0));
+        CHECK(darker(half, dry, water - 5, water) > 0.25 * darker(wet, dry, water - 5, water));
+        CHECK(darker(half, dry, water - 5, water) < 0.85 * darker(wet, dry, water - 5, water));
+        CHECK(darker(wet, dry, 50, 58) == 0.0);
+
+        image(1.0f, 47.0);
+        CHECK(image(1.0f, 20.0) == wet);
+        look.realistic = false;
+        s.r.set_appearance(look);
+        CHECK(image(1.0f, 20.0) == image(0.0f, 20.0));
+    }
+}
+
+// The wet edge runs down the steel evenly: it is never a line, and never jumps from one picture of a film to the next.
+void test_wet_edge_moves_smoothly(NativeDevice &dev) {
+    SideStage s(dev);
+    const float up[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 9, 1};
+    for (uint32_t i : {0u, 1u}) {
+        InstanceDesc d = s.r.instance_desc(i);
+        d.color = {0.6f, 0.6f, 0.6f, 1};
+        d.flags = kDoubleSided;
+        std::copy(up, up + 16, d.model.begin());
+        s.r.set_instance(i, d);
+    }
+    s.look({0, -34, 4}, {0, 0, 4});
+    s.r.set_lighting(0.5f, 0.5f);
+    AppearanceDesc look;
+    look.realistic = true;
+    look.jitter_strength = look.weathering_strength = look.orange_peel_strength = 0.0f;
+    s.r.set_appearance(look);
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.wind_speed = 24.0f;
+    ocean.swell_hs = 8.0f;
+    ocean.swell_period = 12.0f;
+    ocean.structure_foam = 0.0f;
+    // How much darker the wet steel is, in bands of 0.4 m from 7 m above the still water down to 1.6 m above it.
+    std::array<double, 13> before{};
+    double most = 0, jump = 0, edge = 0;
+    for (int i = 90; i < 150; ++i) {
+        std::vector<uint8_t> image[2];
+        for (int wet : {0, 1}) {
+            ocean.wetness = float(wet);
+            s.r.set_ocean(ocean);
+            s.r.set_time(20.0 + i / 30.0);
+            s.draw();
+            image[wet] = s.target.read_rgba();
+        }
+        std::array<double, 13> dark{};
+        for (uint32_t y = 50; y < 76; ++y)
+            for (uint32_t x = 30; x < 62; ++x)
+                for (uint32_t c = 0; c < 3; ++c) {
+                    const size_t at = (y * Stage::kSize + x) * 4 + c;
+                    dark[(y - 50) / 2] += (int(image[0][at]) - int(image[1][at])) / 64.0;
+                }
+        for (size_t k = 0; k < dark.size(); ++k) {
+            most = std::max(most, dark[k]);
+            if (i > 90)
+                jump = std::max(jump, std::fabs(dark[k] - before[k]));
+            if (k > 0)
+                edge = std::max(edge, std::fabs(dark[k] - dark[k - 1]));
+        }
+        before = dark;
+    }
+    std::fprintf(stderr, "wet steel up to %.1f darker, %.1f more in 0.4 m, %.1f more from picture to picture\n", most,
+                 edge, jump);
+    CHECK(most > 10);
+    CHECK(edge < 10);
+    CHECK(jump < 4);
+}
+
+// The waves break white on what goes through the surface, and the foam drifts away with them: on the side they go to,
+// not on the one they come from. The four thin walls of a tube, which cover nothing from above.
+void test_foam_at_the_waterline(NativeDevice &dev) {
+    auto image = [&](float foam, float direction, float bottom) {
+        Stage s(dev, 32.0f);
+        for (float a : {-3.0f, 3.0f}) {
+            add_quad(s.r, {a, -3, bottom, a, 3, bottom, a, 3, 6, a, -3, 6}, {0.5f, 0.5f, 0.5f, 1});
+            add_quad(s.r, {-3, a, bottom, 3, a, bottom, 3, a, 6, -3, a, 6}, {0.5f, 0.5f, 0.5f, 1});
+        }
+        OceanDesc ocean;
+        ocean.enabled = true;
+        ocean.seabed = ocean.shadows = ocean.reflections = false;
+        ocean.wind_speed = 16.0f;
+        ocean.wind_direction = ocean.swell_direction = 1.0f; // turned after the first picture
+        ocean.structure_foam = foam;
+        s.r.set_ocean(ocean);
+        s.r.set_time(3.0);
+        s.draw();
+        ocean.wind_direction = ocean.swell_direction = direction;
+        s.r.set_ocean(ocean);
+        s.draw();
+        return s.target.read_rgba();
+    };
+    // Mean brightness of a square of the picture, in metres from its middle; two pixels a metre.
+    auto mean = [](const std::vector<uint8_t> &image, int x0, int x1, int y0, int y1) {
+        double sum = 0;
+        for (int y = 64 - 2 * y1; y < 64 - 2 * y0; ++y)
+            for (int x = 64 + 2 * x0; x < 64 + 2 * x1; ++x)
+                sum += image[(size_t(y) * Stage::kSize + x) * 4];
+        return sum / (4.0 * (x1 - x0) * (y1 - y0));
+    };
+    const auto with = image(1, 0, -3), without = image(0, 0, -3);
+    auto more = [&](int x0, int x1, int y0, int y1) {
+        return mean(with, x0, x1, y0, y1) - mean(without, x0, x1, y0, y1);
+    };
+    std::fprintf(stderr, "foam at the wall %.1f, in its lee %.1f, on the other side %.1f\n", more(-2, 2, -3, 3),
+                 more(10, 18, -4, 4), more(-18, -10, -4, 4));
+    CHECK(more(-2, 2, -3, 3) > 15);
+    CHECK(more(10, 18, -4, 4) > 4 * std::fabs(more(-18, -10, -4, 4)) + 1);
+    CHECK(std::fabs(more(-32, -24, -32, 32)) < 0.01 && std::fabs(more(-32, 32, 20, 32)) < 0.01);
+    // Out of the water there is nothing to break on.
+    CHECK(image(1, 0, 3) == image(0, 0, 3));
+}
+
+// A storm throws spray up from steel that stands in the way of its waves, a moderate sea does not, nor is there any
+// over steel that the water does not reach. What flies at a time does not depend on what was drawn before.
+void test_spray_in_a_storm(NativeDevice &dev) {
+    SideStage s(dev);
+    s.look({0, -34, 4}, {0, 0, 4});
+    s.r.set_lighting(0.5f, 0.5f);
+    auto lift = [&](float z) {
+        const float up[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, z, 1};
+        for (uint32_t i : {0u, 1u}) {
+            InstanceDesc d = s.r.instance_desc(i);
+            d.flags = kDoubleSided;
+            std::copy(up, up + 16, d.model.begin());
+            s.r.set_instance(i, d);
+        }
+    };
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.shadows = ocean.reflections = ocean.seabed = false;
+    float towards = 1.5708f; // onto the plates
+    auto image = [&](float foam, double time) {
+        ocean.structure_foam = foam;
+        ocean.wind_direction = ocean.swell_direction = towards;
+        s.r.set_ocean(ocean);
+        s.r.set_time(time);
+        s.draw();
+        return s.target.read_rgba();
+    };
+    // Over the horizon, which is in the middle of the picture, spray is all that the setting changes.
+    auto flying = [&] {
+        size_t most = 0;
+        for (int i = 0; i < 8; ++i) {
+            const auto with = image(1.0f, 20.0 + 1.7 * i), without = image(0.0f, 20.0 + 1.7 * i);
+            size_t n = 0;
+            for (size_t k = 0; k < size_t(Stage::kSize) * 60 * 4; k += 4)
+                n += std::abs(int(with[k]) - int(without[k])) > 3;
+            most = std::max(most, n);
+        }
+        return most;
+    };
+    lift(9); // from 3 m under the surface to 7 m above it
+    ocean.wind_speed = 7.0f;
+    ocean.swell_hs = 0.5f;
+    const size_t moderate = flying();
+    ocean.wind_speed = 22.0f;
+    ocean.swell_hs = 5.0f;
+    const size_t storm = flying();
+    const auto then = image(1.0f, 21.7);
+    image(1.0f, 90.0);
+    CHECK(image(1.0f, 21.7) == then);
+    towards = 0.8f;
+    const size_t askew = flying();
+    towards = 0.0f;
+    const size_t edge = flying();
+    towards = 1.5708f;
+    lift(18);
+    const size_t clear = flying();
+    std::fprintf(
+        stderr,
+        "pixels with spray over the horizon: %zu in a storm, %zu when it comes askew, %zu at the plates' edges, "
+        "%zu in a moderate sea, %zu clear of the water\n",
+        storm, askew, edge, moderate, clear);
+    CHECK(storm > 30);
+    CHECK(askew > 30);
+    CHECK(edge < askew);
+    CHECK(moderate == 0);
+    CHECK(clear == 0);
+}
+
+// The waves pile up against a wide column and leave a hollow behind it. They go round a slender one.
+void test_water_piles_up(NativeDevice &dev) {
+    // How much higher the water stands on the side of a square column, metres: the red it hides.
+    auto rise = [&](float width, bool behind) {
+        Stage s(dev, 20.0f);
+        const float w = 0.5f * width, side = behind ? 1.0f : -1.0f;
+        for (float a : {-w, w}) {
+            add_quad(s.r, {a, -w, -9, a, w, -9, a, w, 6, a, -w, 6}, {1, 0, 0, 1}, kDoubleSided);
+            add_quad(s.r, {-w, a, -9, w, a, -9, w, a, 6, -w, a, 6}, {1, 0, 0, 1}, kDoubleSided);
+        }
+        const float off = 0.75f * width + 6.0f;
+        const Mat4 view = look_at({side * (w + off), 0, 3}, {0, 0, 3}, {0, 0, 1});
+        const Mat4 proj = perspective_proj(50.0f, 1.0f, 0.1f, 300.0f);
+        s.r.set_camera(view.data(), proj.data(), false);
+        OceanDesc ocean;
+        ocean.enabled = true;
+        ocean.shadows = ocean.reflections = ocean.seabed = false;
+        ocean.transparent = false; // or the red shows through the water
+        ocean.wetness = 0.0f;
+        ocean.wind_speed = 5.0f;
+        ocean.swell_hs = 1.0f; // no spray yet
+        ocean.wind_direction = ocean.swell_direction = 0.0f;
+        const float metre = 0.5f * Stage::kSize / (std::tan(25.0f * 3.14159265f / 180.0f) * off); // pixels
+        const int half = std::max(1, int(0.25f * width * metre));
+        auto red = [&](float foam, double time) {
+            ocean.structure_foam = foam;
+            s.r.set_ocean(ocean);
+            s.r.set_time(time);
+            s.draw();
+            const auto image = s.target.read_rgba();
+            double n = 0;
+            for (int y = 0; y < int(Stage::kSize); ++y)
+                for (int x = int(Stage::kSize) / 2 - half; x < int(Stage::kSize) / 2 + half; ++x) {
+                    const uint8_t *c = &image[(size_t(y) * Stage::kSize + x) * 4];
+                    n += c[0] > 30 && c[0] > 2 * std::max(c[1], c[2]);
+                }
+            return n / (2 * half * metre);
+        };
+        double sum = 0;
+        for (int i = 0; i < 12; ++i)
+            sum += red(0.0f, 20.0 + 1.3 * i) - red(1.0f, 20.0 + 1.3 * i);
+        return sum / 12;
+    };
+    const double front = rise(10.0f, false), back = rise(10.0f, true), slender = rise(0.6f, false);
+    std::fprintf(stderr, "the water: %.2f m higher before a wide column, %.2f m behind it, %.2f m at a slender one\n",
+                 front, back, slender);
+    CHECK(front > 0.04);
+    CHECK(back < -0.02);
+    CHECK(std::fabs(slender) < 0.25 * front);
+}
+
+// The sea itself: little white on it in a light or a fresh wind, much in a storm.
+void test_foam_goes_with_the_wind(NativeDevice &dev) {
+    Stage s(dev, 60.0f);
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.shadows = ocean.reflections = ocean.seabed = false;
+    auto white = [&](float wind) {
+        ocean.wind_speed = wind;
+        s.r.set_ocean(ocean);
+        s.r.set_time(12.0);
+        s.draw();
+        const auto image = s.target.read_rgba();
+        double sum = 0;
+        for (size_t k = 0; k < image.size(); k += 4)
+            sum += image[k];
+        return sum * 4.0 / double(image.size());
+    };
+    const double calm = white(4.0f), fresh = white(12.0f), storm = white(26.0f);
+    std::fprintf(stderr, "the sea's red: %.1f in a light wind, %.1f in a fresh one, %.1f in a storm\n", calm, fresh,
+                 storm);
+    CHECK(std::fabs(fresh - calm) < 10);
+    CHECK(storm > fresh + 20);
+}
+
 void test_seabed(NativeDevice &dev) {
     // A thin upright wall, from `bottom` to over the water: seen from straight above it covers nothing. Another
     // one, all over the water, puts it off the middle of the model.
@@ -1191,6 +1682,90 @@ void test_ocean_off_restores_background_and_environment(NativeDevice &dev) {
     CHECK(image(u) == image(red_reference));
 }
 
+// The ocean has its sky unless the host has an environment of its own: one that is switched off, or an image that is
+// reset, is none, whether that was before the ocean went on or while it is.
+void test_ocean_has_its_sky_when_the_host_has_no_environment(NativeDevice &dev) {
+    OceanDesc on, off;
+    on.enabled = true;
+    EnvironmentDesc own, none;
+    own.enabled = true;
+    own.intensity = 0.3f;
+    none.enabled = false;
+    none.intensity = 1.0f;
+    const std::vector<float> red{2, 0, 0, 2, 0, 0};
+    AppearanceDesc evening;
+    evening.sun_elevation = 0.2f;
+    // A polished plate over the water, which shows the environment and how strong it is.
+    auto scene = [](Stage &s) {
+        s.r.set_lighting(0.0f, 0.0f); // or it is white whatever it reflects
+        const uint32_t plate = add_quad(s.r, {-15, -15, 3, 0, -15, 3, 0, 0, 3, -15, 0, 3}, {1, 1, 1, 1});
+        InstanceDesc d = s.r.instance_desc(plate);
+        d.flags = kDoubleSided;
+        d.metalness = 1.0f;
+        d.roughness = 0.2f;
+        s.r.set_instance(plate, d);
+    };
+    auto image = [](Stage &s) {
+        s.r.set_time(0.0);
+        s.draw();
+        return s.target.read_rgba();
+    };
+
+    Stage plain(dev, 20.0f);
+    scene(plain);
+    const auto without = image(plain);
+    plain.r.set_ocean(on);
+    const auto with_sky = image(plain);
+    plain.r.set_appearance(evening);
+    const auto with_evening_sky = image(plain);
+    CHECK(with_evening_sky != with_sky);
+
+    // Before the ocean goes on.
+    Stage s(dev, 20.0f);
+    scene(s);
+    s.r.set_environment(none);
+    s.r.set_ocean(on);
+    CHECK(image(s) == with_sky);
+    s.r.set_ocean(off);
+    s.r.set_environment(own);
+    s.r.set_environment_map(red.data(), 2, 1);
+    s.r.set_environment(none);
+    s.r.reset_environment_map();
+    s.r.set_ocean(on);
+    CHECK(image(s) == with_sky);
+
+    // While it is on: its own environment is drawn, then the sky is back, as the sun stands by then.
+    s.r.set_environment(none);
+    CHECK(image(s) == with_sky);
+    s.r.set_environment(own);
+    CHECK(image(s) != with_sky);
+    s.r.set_appearance(evening);
+    s.r.set_environment(none);
+    CHECK(image(s) == with_evening_sky);
+    s.r.set_environment_map(red.data(), 2, 1);
+    CHECK(image(s) != with_evening_sky);
+    s.r.reset_environment_map();
+    CHECK(image(s) == with_evening_sky);
+    s.r.set_ocean(off);
+    CHECK(!s.r.environment().enabled);
+    CHECK(image(s) == without);
+
+    // An environment of its own when the ocean goes on, and off later: the background is the sky's too, unless the
+    // host has set one meanwhile.
+    Stage t(dev, 20.0f);
+    scene(t);
+    t.r.set_environment(own);
+    t.r.set_ocean(on);
+    t.r.set_environment(none);
+    CHECK(image(t) == with_sky);
+    t.r.set_background(0.8f, 0.2f, 0.4f);
+    t.r.set_environment(own);
+    t.r.set_environment(none);
+    t.r.set_ocean(off);
+    const auto c = (t.draw(), t.center());
+    CHECK(c[0] == 204 && c[1] == 51 && c[2] == 102);
+}
+
 // What a section plane cuts away casts no shadow on the water either: the shadow map, which is kept from frame to
 // frame, is drawn again when the planes change, and only parts the planes apply to are cut.
 void test_cut_parts_cast_no_shadow_on_the_water(NativeDevice &dev) {
@@ -1290,6 +1865,15 @@ int main() {
     test_cutaway_cuts_the_steel_when_asked(*dev);
     test_camera_under_water(*dev);
     test_far_plane_does_not_end_the_sea(*dev);
+    test_cpu_knows_the_gpus_waves(*dev);
+    test_clouds(*dev);
+    test_foam_at_the_waterline(*dev);
+    test_foam_goes_with_the_wind(*dev);
+    test_spray_in_a_storm(*dev);
+    test_water_piles_up(*dev);
+    test_floating_part_moves_with_the_waves(*dev);
+    test_steel_is_wet_where_the_waves_have_been(*dev);
+    test_wet_edge_moves_smoothly(*dev);
     test_seabed(*dev);
     test_controlled_camera_keeps_the_near_water(*dev);
     test_reflection_starts_at_the_waterline(*dev);
@@ -1297,6 +1881,7 @@ int main() {
     test_shadow_in_the_water(*dev);
     test_ocean_passes_after_the_scene_buffers_grow(*dev);
     test_ocean_off_restores_background_and_environment(*dev);
+    test_ocean_has_its_sky_when_the_host_has_no_environment(*dev);
     test_cut_parts_cast_no_shadow_on_the_water(*dev);
     test_settings_from_json();
     test_bad_input_does_not_crash(*dev);

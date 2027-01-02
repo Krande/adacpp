@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "effects.h"
 #include "gpu.h"
@@ -57,6 +58,25 @@ struct OceanView {
     float shadow_depth = 1.0f;    // metres from its near side to its far side
 };
 
+// The sky over the water (AppearanceDesc's own values, handed over every frame so both always agree).
+struct OceanSky {
+    float sun_elevation = 0.6458f; // radians, the convention fx::ocean_sun_direction takes
+    float sun_azimuth = 0.9f;
+    std::array<float, 3> sun_color{1, 1, 1};
+    bool overcast = false;
+    float cloud_cover = 0.0f;
+    float cloud_cover_high = 0.0f;
+};
+
+// A part of the model that moves as one -- what stands on the seabed, or one floating structure -- for the map of how
+// wet its steel is (Ocean::encode_wet).
+struct OceanWetPart {
+    static constexpr uint32_t kSamples = 50; // the present, and whole seconds of the last minute
+    std::array<float, 4> box{}; // min x, min y, size x, size y (m), where it is without waves; no size: there is none
+    std::array<std::array<float, 3>, kSamples> planes{}; // at each of wet_times(): its lift at x = y = 0, its slopes
+    std::array<std::array<float, 3>, kSamples> rates{};  // and how fast they change (1/s)
+};
+
 class Ocean {
 public:
     // `frame_layout` (group 0, the Frame uniform) and `env_layout` (the renderer's group 2, Environment::
@@ -79,12 +99,13 @@ public:
     // Runs this frame's spectrum evolution + inverse FFT, and writes the uniform draw() will use (cheap
     // enough to call every frame the ocean is on; does nothing when it is not, besides remembering the sun
     // for the next time it is). Call once per render(), before the pass that draws the surface, once
-    // `view` (the frame's camera) is known. `sun_elevation`/`sun_azimuth` are AppearanceDesc's
-    // own (radians, the same convention fx::ocean_sun_direction takes): kept in step with the model/sky's
-    // own sun every frame, cheaply, rather than through a separate setter that every appearance change
-    // would have to remember to call.
-    void simulate(WGPUCommandEncoder enc, double time, const OceanView &view, float sun_elevation = 0.6458f,
-                  float sun_azimuth = 0.9f);
+    // `view` (the frame's camera) is known.
+    void simulate(WGPUCommandEncoder enc, double time, const OceanView &view, const OceanSky &sky = {});
+
+    // The largest waves of the sea as it is now (fx::ocean_waves), and the texture the first cascade of it is in
+    // (layer 0; patch_size metres across, xyz = along world x, up, along world y): a test holds one against the other.
+    const std::vector<fx::OceanWave> &waves() const;
+    WGPUTexture displacement() const;
 
     // What stands on the seabed, for the hollows and the dark contact around it: the caller draws the model's
     // slice at the seabed from straight above into footprint_target() (a kFootprintSize square of 32-bit float
@@ -94,8 +115,36 @@ public:
     WGPUTextureView footprint_target() const;
     void encode_footprint(WGPUCommandEncoder enc, float min_x, float min_y, float size);
 
+    // The same for the model's slice at the water's level, for the foam around it: kWaterlineSize square, and with
+    // kWaterlineMargin metres of water around the model for that to drift away in. It holds for the direction
+    // the waves have when it is made.
+    static constexpr uint32_t kWaterlineSize = 1024;
+    static constexpr float kWaterlineMargin = 41.0f;
+    WGPUTextureView waterline_target() const;
+    void encode_waterline(WGPUCommandEncoder enc, float min_x, float min_y, float size);
+
+    // And for the model's slices at crest_level(0 .. kCrests - 1), the lowest first, always all of them: the heights at
+    // which the waves that throw up spray hit it. A brace that leans is metres aside of where it goes through the still
+    // water. They use waterline_target() again, one after the other, so encode_waterline() comes first if that is due.
+    static constexpr uint32_t kCrests = 3;
+    float crest_level(uint32_t i) const;
+    void encode_crest(WGPUCommandEncoder enc, uint32_t i, float min_x, float min_y, float size);
+
+    // The spray the waves throw up on the model, from that slice, at `time`; draw() draws it. Once per render(), after
+    // encode_crest() if that is due. Its strength goes with OceanDesc::structure_foam and the height of the waves.
+    void encode_spray(WGPUCommandEncoder enc, double time);
+
     // The sun's view of the model (a kShadowSize square of 32-bit float depth, 1 = nothing there), for its shadow
     // on the water, in it and on the seabed: the caller draws it with OceanView::shadow_vp. Kept between frames.
+    // The map of how wet the steel of each part of the model is (kOceanWetWGSL): `kWetSize` texels across its box, and
+    // `kWetLevels` up through wet_span(), one part's after the other's. The view stays the same as long as the ocean
+    // lives; null before it is first on.
+    static constexpr uint32_t kWetSize = 64, kWetParts = 4, kWetLevels = 40;
+    std::array<float, 2> wet_span() const; // the lowest level and the highest, metres from the still water
+    static std::array<double, OceanWetPart::kSamples> wet_times(double time);
+    void encode_wet(WGPUCommandEncoder enc, double time, const std::array<OceanWetPart, kWetParts> &parts);
+    WGPUTextureView wet_view() const;
+
     static constexpr uint32_t kShadowSize = 2048;
     WGPUTextureView shadow_target() const;
 

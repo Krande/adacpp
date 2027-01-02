@@ -31,6 +31,7 @@ constexpr uint32_t kPoints = 1u << 10;      // internal: a points instance, for 
 constexpr uint32_t kDashed = 1u << 13;      // internal: a dashed lines instance (material.y dash, .z gap)
 constexpr uint32_t kLineCulled = 1u << 21;  // internal: lines the GPU culling draws chunk by chunk
 constexpr uint32_t kLineEdge = 1u << 22;    // internal: lines drawn by vs_edge (12 vertices a segment)
+constexpr uint32_t kFloatingShift = 24;     // internal: bits 24 and 25, the floating group of what the waves move
 // Lines are culled in chunks of this many consecutive segments (LINE_CHUNK in both shaders), each with a
 // bounding sphere: a surface's feature edges come object by object, so a run of them is one place in the model.
 // Drawn whole, the edges of a 50M-triangle model (34M segments, 12 vertices each in vs_edge) cost far more than
@@ -49,9 +50,11 @@ constexpr size_t kSpriteFrameBytes = 240;       // WGSL `SpriteFrame`
 constexpr size_t kQuadBytes = 96;               // WGSL `Quad`
 constexpr size_t kCounters = 8;                 // cull counters, see kCullWGSL
 
-constexpr size_t kPresentationFrameBytes = kFrameBytes + 48; // WGSL `Frame` in the presentation mode: 3 x vec4 more
-constexpr size_t kMaterialBytes = 32;                        // WGSL `SteelMaterial` (2 x vec4)
-constexpr size_t kMaterialSlots = kMaxSteelMaterials;        // no "slot 0 = none" here, see kSegmentMaterial
+// WGSL `Frame` in the presentation mode: 3 x vec4 more, 3 for each floating group, and 5 for the wet steel
+constexpr size_t kPresentationFrameBytes = kFrameBytes + 48 + 48 * Renderer::kMaxFloatingGroups + 80 + 32;
+static_assert(detail::Ocean::kWetParts == Renderer::kMaxFloatingGroups + 1);
+constexpr size_t kMaterialBytes = 32;                 // WGSL `SteelMaterial` (2 x vec4)
+constexpr size_t kMaterialSlots = kMaxSteelMaterials; // no "slot 0 = none" here, see kSegmentMaterial
 
 // Two-pass occlusion culling costs ~0.35 ms a frame where nothing is hidden (an extra render pass, the
 // multisampled targets stored and reloaded, the depth pyramid) and saves tens of ms where most of a big
@@ -1186,7 +1189,8 @@ struct PresentationCache : PipeSet {
     BindGroupLayoutRef shadow_layout; // group 3: the sun shadows
     // vs_shadow reads neither the environment nor the shadows: groups 0 and 1 alone.
     PipelineLayoutRef shadow_cast_pipeline_layout;
-    RenderPipelineRef shadow_cast_pipes[2]; // [1]: cut by the section planes
+    RenderPipelineRef shadow_cast_pipes[2], sky_views_pipes[2]; // [1]: cut by the section planes
+    ComputePipelineRef sky_pipe;
 
     static std::shared_ptr<PresentationCache> acquire(DeviceCache &shared) {
         std::lock_guard<std::mutex> lock(shared.mu);
@@ -1215,10 +1219,11 @@ struct PresentationCache : PipeSet {
         fd.entries = fe;
         frame_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &fd));
 
-        // Group 3: the sun shadows (ShadowU, a depth texture a cascade, a comparison sampler).
-        WGPUBindGroupLayoutEntry se[5] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
-                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
-                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+        // Group 3: the sun shadows (ShadowU, a depth texture a cascade, a comparison sampler), the map of how wet the
+        // steel is with its sampler, and the one of how much of the sky it sees.
+        WGPUBindGroupLayoutEntry se[8];
+        for (auto &e : se)
+            e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         se[0].binding = 0;
         se[0].visibility = WGPUShaderStage_Fragment;
         se[0].buffer.type = WGPUBufferBindingType_Uniform;
@@ -1231,9 +1236,18 @@ struct PresentationCache : PipeSet {
         se[4].binding = 4;
         se[4].visibility = WGPUShaderStage_Fragment;
         se[4].sampler.type = WGPUSamplerBindingType_Comparison;
+        se[5].binding = 5;
+        se[5].visibility = WGPUShaderStage_Fragment;
+        se[5].texture.sampleType = WGPUTextureSampleType_Float;
+        se[5].texture.viewDimension = WGPUTextureViewDimension_3D;
+        se[6].binding = 6;
+        se[6].visibility = WGPUShaderStage_Fragment;
+        se[6].sampler.type = WGPUSamplerBindingType_Filtering;
+        se[7] = se[5];
+        se[7].binding = 7;
         WGPUBindGroupLayoutDescriptor shd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
         shd.label = sv("adacpp.shadow_layout");
-        shd.entryCount = 5;
+        shd.entryCount = 8;
         shd.entries = se;
         shadow_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &shd));
 
@@ -1270,7 +1284,15 @@ struct PresentationCache : PipeSet {
     // Not reversed-Z (presentation_shaders.h's own note on why): `LessEqual` against a plain 0 = near, 1 = far depth.
     // `cut`: with a fragment stage, which leaves out what the section planes cut away.
     WGPURenderPipeline get_shadow_cast(bool cut) {
-        RenderPipelineRef &pipe = shadow_cast_pipes[cut ? 1 : 0];
+        return cast_pipeline(shadow_cast_pipes[cut ? 1 : 0], "adacpp.shadow_cast", cut ? "vs_shadow_cut" : "vs_shadow",
+                             cut ? "fs_shadow_cut" : nullptr);
+    }
+    // The same from all the sides of kSkyViewsWGSL at once.
+    WGPURenderPipeline get_sky_views(bool cut) {
+        return cast_pipeline(sky_views_pipes[cut ? 1 : 0], "adacpp.sky_views", "vs_sky", cut ? "fs_sky_cut" : nullptr);
+    }
+    WGPURenderPipeline cast_pipeline(RenderPipelineRef &pipe, const char *label, const char *vertex,
+                                     const char *fragment) {
         std::lock_guard<std::mutex> lock(mu);
         if (pipe)
             return pipe.get();
@@ -1280,10 +1302,10 @@ struct PresentationCache : PipeSet {
         ds.depthCompare = WGPUCompareFunction_LessEqual;
 
         WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        d.label = sv("adacpp.shadow_cast");
+        d.label = sv(label);
         d.layout = shadow_cast_pipeline_layout.get();
         d.vertex.module = shader.get();
-        d.vertex.entryPoint = sv(cut ? "vs_shadow_cut" : "vs_shadow");
+        d.vertex.entryPoint = sv(vertex);
         d.primitive.topology = WGPUPrimitiveTopology_TriangleList;
         d.primitive.frontFace = WGPUFrontFace_CCW;
         d.primitive.cullMode = WGPUCullMode_None;
@@ -1292,10 +1314,31 @@ struct PresentationCache : PipeSet {
         d.multisample.mask = 0xFFFFFFFFu;
         WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
         fs.module = shader.get();
-        fs.entryPoint = sv("fs_shadow_cut");
-        d.fragment = cut ? &fs : nullptr;
+        if (fragment)
+            fs.entryPoint = sv(fragment);
+        d.fragment = fragment ? &fs : nullptr;
         pipe.reset(wgpuDeviceCreateRenderPipeline(device, &d));
         return pipe.get();
+    }
+
+    // How much of the sky is seen from everywhere in and around the model (kSkyVisibilityWGSL).
+    WGPUComputePipeline get_sky() {
+        std::lock_guard<std::mutex> lock(mu);
+        if (sky_pipe)
+            return sky_pipe.get();
+        const std::string source = std::string(kSkyViewsWGSL) + kSkyVisibilityWGSL;
+        WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+        src.code = sv(source);
+        WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+        sd.nextInChain = &src.chain;
+        sd.label = sv("adacpp.sky");
+        const ShaderModuleRef module(wgpuDeviceCreateShaderModule(device, &sd));
+        WGPUComputePipelineDescriptor d = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+        d.label = sv("adacpp.sky");
+        d.compute.module = module.get();
+        d.compute.entryPoint = sv("sky");
+        sky_pipe.reset(wgpuDeviceCreateComputePipeline(device, &d));
+        return sky_pipe.get();
     }
 };
 
@@ -1317,6 +1360,9 @@ struct Renderer::Impl {
         bool inst_dirty = true;
         bool seg_dirty = true;
         bool has_emissive = false;
+        uint8_t floating = 0; // Renderer::set_instance_floating
+        bool afloat = false;  // drawn at `placed`, where the waves have moved it (pose_floating), not at desc.model
+        Mat4 placed{};
         uint32_t id = 0, gpu_index = 0, seg_base = 0, vis_base = 0, vis_draw_base = 0, vis_count = 0;
         // Lines: where its chunks' cull items were last written (ensure_gpu_cull_data); kNoItems: nowhere.
         uint32_t items_base = kNoItems, items_index = 0, items_geometry = 0;
@@ -1583,7 +1629,8 @@ struct Renderer::Impl {
     AppearanceDesc appearance;
     std::vector<SteelMaterial> materials;
     std::unordered_map<uint32_t, SegmentPaint> paint; // by instance id
-    bool env_touched_by_host = false;                 // see set_ocean()
+    // What the host has of an environment of its own, see set_ocean(): one that is on, or an image.
+    bool host_env_on = false, host_env_image = false;
 
     // What the mode holds on the GPU, and what it has taken over: all of it exists only while the mode is on.
     // NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding): one a renderer, in the order it reads best
@@ -1598,6 +1645,7 @@ struct Renderer::Impl {
         // What the ocean has replaced of the host's, each thing until the host sets it anew or the ocean goes off.
         struct Replaced {
             bool background = false, env = false;
+            bool background_set = false; // by the host, since the ocean went on: not to be replaced again
             float clear[4] = {};
             EnvironmentDesc env_desc;
             std::unique_ptr<detail::Environment> environment; // null: the host's own is in use
@@ -1606,7 +1654,21 @@ struct Renderer::Impl {
 
         // The model's opaque bounds, for the ocean (solid_bounds()).
         std::array<float, 6> solid{0, 0, 0, 0, 0, 0};
+        std::array<float, 6> standing{0, 0, 0, 0, 0, 0}; // those of what does not float; min > max: all of it does
         bool solid_dirty = true;
+
+        // The floating structures (Renderer::set_instance_floating), by group - 1: how the waves move each, where it
+        // is now, and the way back. `reach`: about the most that takes a point of theirs from its place, in x, y, z.
+        struct Body {
+            fx::FloatingResponse response;
+            Mat4 pose{}, inverse{};
+            std::array<float, 6> box{}; // its bounds without waves
+        };
+        std::array<Body, Renderer::kMaxFloatingGroups> bodies;
+        std::array<float, 3> reach{};
+        bool bodies_dirty = true;
+        bool moving = false; // this frame, the waves move what floats
+        double posed_time = 0.0;
 
         // The opaque scene resolved to one sample, for the water to look through. `ocean_views` counts the views
         // handed to the ocean (detail::OceanScene::generation).
@@ -1642,16 +1704,33 @@ struct Renderer::Impl {
         BindGroupRef shadow_cast_frame_binds[kShadowCascades];
         BufferRef shadow_sample_buf; // group 3's ShadowU uniform
         SamplerRef shadow_sampler;
+        // The map of how wet the steel is, and the one bound: a dry stand-in until there is an ocean.
+        SamplerRef wet_sampler;
+        TextureRef dry_tex;
+        TextureViewRef dry_view;
+        WGPUTextureView wet_bound = nullptr;
         BindGroupRef shadow_bind; // group 3, rebuilt only when the shadow textures themselves are (re)built
         bool shadow_bind_dirty = true;
 
-        // What stands on the seabed (encode_ocean_footprint).
-        static constexpr uint32_t kFootprintLeans = 4;
-        BufferRef foot_frame_bufs[kFootprintLeans], visible_foot_buf;
-        BindGroupRef foot_frame_binds[kFootprintLeans];
-        size_t visible_cap_foot = 0;
-        bool footprint_dirty = true;
-        float footprint_bed = 0.0f;
+        // A level slice through the model (encode_ocean_slice): what stands on the seabed, and what goes through
+        // the water's surface.
+        struct Slice {
+            static constexpr uint32_t kLeans = 4;
+            BufferRef frame_bufs[kLeans], visible_buf;
+            BindGroupRef frame_binds[kLeans];
+            size_t visible_cap = 0;
+            bool dirty = true;
+            float z = 0.0f;
+            const char *label = "adacpp.ocean_crest", *frame_label = "adacpp.ocean_crest_frame",
+                       *visible_label = "adacpp.visible_crest";
+        };
+        Slice foot{.label = "adacpp.ocean_foot",
+                   .frame_label = "adacpp.ocean_foot_frame",
+                   .visible_label = "adacpp.visible_foot"};
+        Slice waterline{.label = "adacpp.ocean_line",
+                        .frame_label = "adacpp.ocean_line_frame",
+                        .visible_label = "adacpp.visible_line"};
+        Slice crests[detail::Ocean::kCrests];
 
         // The model's shadow on the water (encode_water_shadow), kept from frame to frame.
         BufferRef water_shadow_frame_buf, visible_water_shadow_buf;
@@ -1661,23 +1740,44 @@ struct Renderer::Impl {
         Mat4 water_shadow_vp{};
         std::vector<float> water_shadow_planes; // and the section planes it was cut by
 
+        // How much of the sky each place in and around the model sees (encode_sky), kept from frame to frame.
+        TextureRef sky_views_tex, sky_tex;
+        TextureViewRef sky_views_view, sky_view;
+        std::array<uint32_t, 3> sky_cells{};
+        BufferRef sky_buf, sky_frame_buf, visible_sky_buf;
+        BindGroupRef sky_frame_bind, sky_bind;
+        size_t visible_cap_sky = 0;
+        bool sky_dirty = true;
+        std::vector<float> sky_planes;
+
         // The scene's buffers have been made anew: so must every bind group that holds one.
         void drop_scene_binds() {
             frame_bind_reflect.reset();
             water_shadow_frame_bind.reset();
+            sky_frame_bind.reset();
             for (auto &b : shadow_cast_frame_binds)
                 b.reset();
-            for (auto &b : foot_frame_binds)
-                b.reset();
+            for (Slice *s : slices())
+                for (auto &b : s->frame_binds)
+                    b.reset();
+        }
+        std::array<Slice *, 2 + detail::Ocean::kCrests> slices() {
+            return {&foot, &waterline, &crests[0], &crests[1], &crests[2]};
         }
     };
     static constexpr uint32_t kShadowCascades = Presentation::kShadowCascades;
-    static constexpr uint32_t kFootprintLeans = Presentation::kFootprintLeans;
     std::unique_ptr<Presentation> mode; // null: the mode is off
     PipeSet *pipes = nullptr;           // the scene's pipelines: the device cache's own, or the mode's
 
     bool ocean_on() const {
         return mode && mode->ocean_on;
+    }
+
+    // Set while a view takes the floating structures where the waves have not moved them.
+    bool at_rest = false;
+    // The matrix the instance is drawn with.
+    const Mat4 &placed(const Instance &inst) const {
+        return inst.afloat && !at_rest ? inst.placed : inst.desc.model;
     }
 
     // Reusable scratch vectors (avoid per-frame heap alloc/free).
@@ -1955,6 +2055,9 @@ struct Renderer::Impl {
         const bool was_on = mode->ocean_on;
         mode->ocean_on = ocean_desc.enabled;
         mode->ocean->set_desc(ocean_desc);
+        for (Presentation::Slice *s : mode->slices()) // the foam drifts with the waves, and they hit that side
+            s->dirty = s->dirty || s != &mode->foot;
+        mode->bodies_dirty = true;
         if (mode->ocean_on && !was_on)
             take_over_sky();
         else if (!mode->ocean_on && was_on)
@@ -1965,16 +2068,26 @@ struct Renderer::Impl {
     // The ocean supplies the environment (its sky) and the background, unless the host has set an environment of
     // its own: see Renderer::set_ocean.
     void take_over_sky() {
-        if (env_touched_by_host)
+        if (host_has_environment())
             return;
         auto &r = mode->replaced;
-        r.background = r.env = true;
-        std::copy(clear, clear + 4, r.clear);
-        r.env_desc = env;
-        r.environment =
-            std::exchange(environment, std::make_unique<detail::Environment>(device, queue, cache->env_layout.get()));
+        if (!r.background && !r.background_set) {
+            r.background = true;
+            std::copy(clear, clear + 4, r.clear);
+        }
+        if (!r.env) {
+            r.env = true;
+            r.env_desc = env;
+        }
         env.enabled = true;
+        if (!r.environment)
+            r.environment = std::exchange(
+                environment, std::make_unique<detail::Environment>(device, queue, cache->env_layout.get()));
         refresh_ocean_sky();
+    }
+
+    bool host_has_environment() const {
+        return host_env_on || host_env_image;
     }
 
     // Puts back what take_over_sky() replaced, each thing on its own: what the host has set meanwhile stays.
@@ -1985,7 +2098,7 @@ struct Renderer::Impl {
         if (r.env)
             env = r.env_desc;
         host_environment();
-        r.background = r.env = false;
+        r.background = r.env = r.background_set = false;
     }
 
     // The host's own environment object, back in use when the ocean's sky had its place.
@@ -1998,7 +2111,7 @@ struct Renderer::Impl {
     // The ocean's sky for the sun as it stands now, as the environment's image, and its horizon as the background,
     // while they are the ocean's to set.
     void refresh_ocean_sky() {
-        if (!ocean_on() || env_touched_by_host)
+        if (!ocean_on() || host_has_environment())
             return;
         environment->set_image(
             fx::ocean_sky_environment(appearance.sun_elevation, appearance.sun_azimuth, appearance.overcast));
@@ -2029,8 +2142,11 @@ struct Renderer::Impl {
 
     // The scene's structure, placing or visibility has changed: what the mode keeps of it from frame to frame is old.
     void scene_changed() {
-        if (mode)
-            mode->footprint_dirty = mode->water_shadow_dirty = true;
+        if (!mode)
+            return;
+        mode->water_shadow_dirty = mode->sky_dirty = mode->bodies_dirty = true;
+        for (Presentation::Slice *s : mode->slices())
+            s->dirty = true;
     }
 
     // Packs the SteelMaterial table (effects.h) into the WGSL `SteelMaterial` layout: x/y/z = colour (linear
@@ -2876,7 +2992,7 @@ struct Renderer::Impl {
     void pack_instance(Instance *inst, uint32_t *rec) {
         const Geometry &g = geometry(inst->geometry);
         std::memset(rec, 0, kInstanceBytes);
-        std::memcpy(rec, inst->desc.model.data(), 64);
+        std::memcpy(rec, placed(*inst).data(), 64);
         std::memcpy(rec + 16, inst->desc.color.data(), 16);
         uint32_t flags = inst->desc.flags;
         if (g.has_morph && inst->desc.morph_influence != 0.0f)
@@ -2895,6 +3011,8 @@ struct Renderer::Impl {
             flags |= kLineCulled;
         if (g.edge_faces)
             flags |= kLineEdge;
+        if (inst->afloat)
+            flags |= uint32_t(inst->floating) << kFloatingShift;
         rec[20] = flags;
         rec[21] = inst->seg_base;
         std::memcpy(rec + 22, &inst->desc.morph_influence, 4);
@@ -2935,28 +3053,176 @@ struct Renderer::Impl {
                 wgpuQueueWriteBuffer(queue, instance_buf.get(), 0, upload_scratch.data(), upload_scratch.size() * 4);
             instances_all_dirty = false;
         } else {
-            // Sub-range dirty upload: coalesce contiguous dirty runs in GPU order.
-            size_t i = 0;
-            while (i < order.size()) {
-                if (!order[i]->inst_dirty) {
-                    ++i;
-                    continue;
-                }
-                const size_t start = i;
-                while (i < order.size() && order[i]->inst_dirty)
-                    ++i;
-                const size_t count = i - start;
-                upload_scratch.resize(count * words);
-                for (size_t k = 0; k < count; ++k)
-                    pack_instance(order[start + k], upload_scratch.data() + k * words);
-                wgpuQueueWriteBuffer(queue, instance_buf.get(), uint64_t(start) * kInstanceBytes, upload_scratch.data(),
-                                     count * kInstanceBytes);
-            }
+            upload_dirty_instances();
         }
         any_emissive = false;
         for (Instance *inst : order)
             any_emissive |= inst->has_emissive;
         instances_dirty = false;
+    }
+
+    // Sub-range dirty upload: coalesce contiguous dirty runs in GPU order.
+    void upload_dirty_instances() {
+        constexpr size_t words = kInstanceBytes / 4;
+        size_t i = 0;
+        while (i < order.size()) {
+            if (!order[i]->inst_dirty) {
+                ++i;
+                continue;
+            }
+            const size_t start = i;
+            while (i < order.size() && order[i]->inst_dirty)
+                ++i;
+            const size_t count = i - start;
+            upload_scratch.resize(count * words);
+            for (size_t k = 0; k < count; ++k)
+                pack_instance(order[start + k], upload_scratch.data() + k * words);
+            wgpuQueueWriteBuffer(queue, instance_buf.get(), uint64_t(start) * kInstanceBytes, upload_scratch.data(),
+                                 count * kInstanceBytes);
+        }
+    }
+
+    // How the waves move each of the floating structures, from where its triangles go through the still water.
+    void rebuild_bodies() {
+        mode->bodies_dirty = false;
+        mode->reach = {};
+        const float level = ocean_desc.level_z;
+        for (uint32_t group = 1; group <= Renderer::kMaxFloatingGroups; ++group) {
+            auto &body = mode->bodies[group - 1];
+            body.response = {};
+            std::array<float, 6> b{INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY};
+            std::vector<std::array<float, 3>> wet; // x, y, weight
+            for (const Instance *inst : order) {
+                const Geometry &g = geometry(inst->geometry);
+                if (inst->floating != group || !is_opaque(*inst) || g.topology != Topology::Triangles)
+                    continue;
+                const Mat4 &m = inst->desc.model;
+                grow_box(b, g.aabb, m);
+                const float scale = std::cbrt(std::fabs(det3(m)));
+                for (const ClusterCull &c : g.clusters) {
+                    float p[3];
+                    for (int k = 0; k < 3; ++k)
+                        p[k] = m[k] * c.center[0] + m[4 + k] * c.center[1] + m[8 + k] * c.center[2] + m[12 + k];
+                    const float dz = p[2] - level, r = c.radius * scale;
+                    if (std::fabs(dz) < r)
+                        wet.push_back({p[0], p[1], std::sqrt(r * r - dz * dz)});
+                }
+            }
+            if (b[0] > b[3] || b[2] >= level)
+                continue; // there is none, or it does not reach the water
+            fx::FloatingBody at;
+            at.draft = level - b[2];
+            at.points = gathered(wet, b);
+            if (at.points.empty()) // nothing goes through the surface: all of it is under water
+                at.points = {{b[0], b[1], 1}, {b[3], b[1], 1}, {b[0], b[4], 1}, {b[3], b[4], 1}};
+            body.response = fx::floating_response(at, mode->ocean->waves());
+            body.box = b;
+
+            // 3.5 standard deviations: a wave train this long hardly ever has more.
+            double heave = 0, sx = 0, sy = 0;
+            for (const auto &t : body.response.terms) {
+                heave += double(t.heave_re) * t.heave_re + double(t.heave_im) * t.heave_im;
+                sx += double(t.sx_re) * t.sx_re + double(t.sx_im) * t.sx_im;
+                sy += double(t.sy_re) * t.sy_re + double(t.sy_im) * t.sy_im;
+            }
+            const auto most = [&](double v) { return 3.5f * ocean_desc.motion * float(std::sqrt(0.5 * v)); };
+            const float x = std::min(most(sx), 0.35f), y = std::min(most(sy), 0.35f);
+            const float tall = std::max(std::fabs(b[5] - level), std::fabs(b[2] - level));
+            const auto &c = body.response.center;
+            const float wide[2] = {std::max(b[3] - c[0], c[0] - b[0]), std::max(b[4] - c[1], c[1] - b[1])};
+            mode->reach[0] = std::max(mode->reach[0], x * tall);
+            mode->reach[1] = std::max(mode->reach[1], y * tall);
+            mode->reach[2] = std::max(mode->reach[2], most(heave) + x * wide[0] + y * wide[1]);
+        }
+    }
+
+    // The points (x, y, weight) in each cell of a 12 x 12 grid over the box `b` as one.
+    static std::vector<std::array<float, 3>> gathered(const std::vector<std::array<float, 3>> &points,
+                                                      const std::array<float, 6> &b) {
+        constexpr int kSide = 12;
+        std::vector<std::array<double, 3>> cells(size_t(kSide) * kSide, {0, 0, 0});
+        const auto cell = [&](float v, float lo, float hi) {
+            return std::clamp(int((v - lo) / std::max(hi - lo, 1e-3f) * kSide), 0, kSide - 1);
+        };
+        for (const auto &p : points) {
+            auto &c = cells[size_t(cell(p[1], b[1], b[4])) * kSide + size_t(cell(p[0], b[0], b[3]))];
+            c[0] += double(p[0]) * p[2];
+            c[1] += double(p[1]) * p[2];
+            c[2] += p[2];
+        }
+        std::vector<std::array<float, 3>> out;
+        for (const auto &c : cells)
+            if (c[2] > 0.0)
+                out.push_back({float(c[0] / c[2]), float(c[1] / c[2]), float(c[2])});
+        return out;
+    }
+
+    // Where a floating structure is now: turned about the middle of its waterline, and lifted.
+    void pose_body(Presentation::Body &body) const {
+        const auto p = fx::floating_pose(body.response, time, ocean_desc.motion);
+        // The shortest turn that takes the upright to the normal of the plane it lies in; by columns.
+        const double z = 1.0 / std::sqrt(1.0 + double(p.slope_x) * p.slope_x + double(p.slope_y) * p.slope_y);
+        const double x = -p.slope_x * z, y = -p.slope_y * z, k = 1.0 / (1.0 + z);
+        const double r[9] = {1 - x * x * k, -x * y * k, -x, -x * y * k, 1 - y * y * k, -y, x, y, z};
+        const double from[3] = {body.response.center[0], body.response.center[1], ocean_desc.level_z};
+        const double to[3] = {from[0], from[1], from[2] + p.heave};
+        body.pose = body.inverse = {};
+        for (int i = 0; i < 3; ++i) {
+            double there = to[i], back = from[i];
+            for (int c = 0; c < 3; ++c) {
+                body.pose[c * 4 + i] = float(r[c * 3 + i]);
+                body.inverse[c * 4 + i] = float(r[i * 3 + c]);
+                there -= r[c * 3 + i] * from[c];
+                back -= r[i * 3 + c] * to[c];
+            }
+            body.pose[12 + i] = float(there);
+            body.inverse[12 + i] = float(back);
+        }
+        body.pose[15] = body.inverse[15] = 1.0f;
+    }
+
+    // Puts the floating structures where the waves have them now, or back in their places without waves; returns
+    // whether any instance is to be uploaded for it.
+    bool pose_floating() {
+        const bool any = std::any_of(order.begin(), order.end(), [](const Instance *i) { return i->floating != 0; });
+        const bool on = any && ocean_on() && ocean_desc.motion > 0.0f;
+        bool posed = false;
+        if (mode)
+            mode->moving = on;
+        if (on) {
+            const bool rebuild = mode->bodies_dirty || instances_dirty;
+            if (rebuild)
+                rebuild_bodies();
+            posed = rebuild || mode->posed_time != time;
+            mode->posed_time = time;
+            for (auto &body : mode->bodies)
+                if (posed && !body.response.terms.empty())
+                    pose_body(body);
+        } else if (mode) {
+            mode->reach = {};
+            mode->bodies_dirty = true;
+        }
+        bool moved = false;
+        for (Instance *inst : order) {
+            const bool afloat = on && inst->floating && !mode->bodies[inst->floating - 1].response.terms.empty();
+            if (afloat ? !posed && inst->afloat : !inst->afloat)
+                continue;
+            inst->afloat = afloat;
+            if (afloat)
+                inst->placed = mul(mode->bodies[inst->floating - 1].pose, inst->desc.model);
+            inst->inst_dirty = moved = true;
+        }
+        if (moved && mode)
+            mode->water_shadow_dirty = true;
+        return moved;
+    }
+
+    // What takes a point of a floating structure back to its place without waves, for the shader (rest_point).
+    void write_floating(float *f) const {
+        for (const auto &body : mode->bodies)
+            for (int row = 0; row < 3; ++row)
+                for (int c = 0; c < 4; ++c)
+                    *f++ = body.inverse[c * 4 + row];
     }
 
     void rebuild_opaque_order() {
@@ -3001,7 +3267,7 @@ struct Renderer::Impl {
     // The instance's bounding sphere in world space: its centre into `c`, returns the radius.
     float world_sphere(const Instance &inst, float c[3]) const {
         const Geometry &g = *geometries[inst.geometry];
-        const Mat4 &m = inst.desc.model;
+        const Mat4 &m = placed(inst);
         float scale = 0.0f;
         for (int k = 0; k < 3; ++k) {
             c[k] = m[k] * g.sphere[0] + m[4 + k] * g.sphere[1] + m[8 + k] * g.sphere[2] + m[12 + k];
@@ -3112,7 +3378,7 @@ struct Renderer::Impl {
     // Cull one triangle instance's clusters contiguously into `visible` starting at `vis_cursor`.
     void cull(Instance &inst, const Mat4 &view_proj, const float cam_world[3], uint32_t &vis_cursor, RenderStats &st) {
         const Geometry &g = geometry(inst.geometry);
-        const Mat4 &model = inst.desc.model;
+        const Mat4 &model = placed(inst);
         const Mat4 mvp = mul(view_proj, model);
         const auto planes = frustum_planes(mvp);
         const bool morph = g.has_morph && inst.desc.morph_influence != 0.0f;
@@ -3218,16 +3484,7 @@ struct Renderer::Impl {
         for (auto &inst : instances) {
             if (!inst || (inst->desc.flags & kHidden))
                 continue;
-            const auto &g = *geometries[inst->geometry];
-            const auto &m = inst->desc.model;
-            for (int corner = 0; corner < 8; ++corner) {
-                float p[3] = {g.aabb[(corner & 1) ? 3 : 0], g.aabb[(corner & 2) ? 4 : 1], g.aabb[(corner & 4) ? 5 : 2]};
-                for (int k = 0; k < 3; ++k) {
-                    float w = m[k] * p[0] + m[4 + k] * p[1] + m[8 + k] * p[2] + m[12 + k];
-                    b[k] = std::min(b[k], w);
-                    b[3 + k] = std::max(b[3 + k], w);
-                }
-            }
+            grow_box(b, geometries[inst->geometry]->aabb, inst->desc.model);
             any = true;
         }
         for (auto &quad : quads) {
@@ -3253,6 +3510,18 @@ struct Renderer::Impl {
         return cached_bounds;
     }
 
+    // Grows the box `b` (min xyz, max xyz) by the box `aabb` under `m`.
+    template <class Box> static void grow_box(std::array<float, 6> &b, const Box &aabb, const Mat4 &m) {
+        for (int corner = 0; corner < 8; ++corner) {
+            const float p[3] = {aabb[(corner & 1) ? 3 : 0], aabb[(corner & 2) ? 4 : 1], aabb[(corner & 4) ? 5 : 2]};
+            for (int k = 0; k < 3; ++k) {
+                const float w = m[k] * p[0] + m[4 + k] * p[1] + m[8 + k] * p[2] + m[12 + k];
+                b[k] = std::min(b[k], w);
+                b[3 + k] = std::max(b[3 + k], w);
+            }
+        }
+    }
+
     // Drawn, and part of the opaque model: what casts a shadow, is mirrored in the sea and hollows its bed.
     static bool is_opaque(const Instance &inst) {
         return !(inst.desc.flags & (kHidden | kTransparent | kOnTop));
@@ -3264,27 +3533,33 @@ struct Renderer::Impl {
         const auto &all = scene_bounds(); // says when they are old
         if (!mode->solid_dirty)
             return mode->solid;
-        std::array<float, 6> s{INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY};
+        std::array<float, 6> s{INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY}, standing = s;
         for (const auto &inst : instances) {
             if (!inst || !is_opaque(*inst))
                 continue;
             const auto &g = *geometries[inst->geometry];
             if (g.topology != Topology::Triangles)
                 continue;
-            const auto &m = inst->desc.model;
-            for (int corner = 0; corner < 8; ++corner) {
-                const float p[3] = {g.aabb[(corner & 1) ? 3 : 0], g.aabb[(corner & 2) ? 4 : 1],
-                                    g.aabb[(corner & 4) ? 5 : 2]};
-                for (int k = 0; k < 3; ++k) {
-                    const float w = m[k] * p[0] + m[4 + k] * p[1] + m[8 + k] * p[2] + m[12 + k];
-                    s[k] = std::min(s[k], w);
-                    s[3 + k] = std::max(s[3 + k], w);
-                }
-            }
+            grow_box(s, g.aabb, inst->desc.model);
+            if (!inst->floating)
+                grow_box(standing, g.aabb, inst->desc.model);
         }
         mode->solid = s[0] <= s[3] ? s : all;
+        mode->standing = standing;
         mode->solid_dirty = false;
         return mode->solid;
+    }
+
+    // The seabed: under what stands on it, and with nothing there well below what floats.
+    float seabed_z() const {
+        const auto &all = solid_bounds();
+        const auto &standing = mode->standing;
+        const bool stands = standing[0] <= standing[3] && standing[2] < ocean_desc.level_z - 2.0f;
+        const float z = fx::ocean_seabed_z(ocean_desc, stands ? standing : all);
+        const bool floats = std::any_of(order.begin(), order.end(), [](const Instance *i) { return i->floating; });
+        if (stands || !floats || ocean_desc.water_depth > 0.0f)
+            return z;
+        return std::min(ocean_desc.level_z - kOceanDefaultDepth, all[2] - 10.0f);
     }
 
     std::array<float, 4> ocean_cut() const {
@@ -3328,9 +3603,13 @@ struct Renderer::Impl {
         v.pixels = float(target_h);
         const auto &b = solid_bounds();
         v.middle = {0.5f * (b[0] + b[3]), 0.5f * (b[1] + b[4])};
-        v.seabed_z = fx::ocean_seabed_z(ocean_desc, b);
+        v.seabed_z = seabed_z();
         v.cut = ocean_cut();
         v.box = b;
+        for (int k = 0; k < 3; ++k) {
+            v.box[k] -= mode->reach[k];
+            v.box[3 + k] += mode->reach[k];
+        }
         if (tri_inst_count == 0)
             v.box = {1, 1, 1, 0, 0, 0};
         fit_water_shadow(v);
@@ -3377,6 +3656,68 @@ struct Renderer::Impl {
     // The mode's frame block: `frame` as the normal view has it, lit by the sun instead of from the camera while the
     // appearance is realistic, and what the mode's shader has after it. `floor_z`: nothing below it is drawn (the
     // reflection's own frame).
+    bool steel_gets_wet() const {
+        return ocean_on() && appearance.realistic && ocean_desc.wetness > 0.0f;
+    }
+
+    // World xy the wet steel's map covers for what stands (0) and each floating group: min and size, or no size.
+    std::array<float, 4> wet_box(uint32_t part) const {
+        const auto afloat = [&](uint32_t p) { return mode->moving && !mode->bodies[p - 1].response.terms.empty(); };
+        bool any = false;
+        for (uint32_t p = 1; p < detail::Ocean::kWetParts; ++p)
+            any = any || afloat(p);
+        const auto &all = solid_bounds();
+        const auto &b = part ? mode->bodies[part - 1].box : any ? mode->standing : all;
+        if ((part && !afloat(part)) || !(b[0] <= b[3]) || !std::isfinite(b[3] - b[0]))
+            return {};
+        return {b[0] - 1.0f, b[1] - 1.0f, b[3] - b[0] + 2.0f, b[4] - b[1] + 2.0f};
+    }
+
+    void encode_wet(WGPUCommandEncoder enc) {
+        if (!steel_gets_wet())
+            return;
+        std::array<detail::OceanWetPart, detail::Ocean::kWetParts> parts;
+        const auto times = detail::Ocean::wet_times(time);
+        for (uint32_t p = 0; p < parts.size(); ++p) {
+            parts[p].box = wet_box(p);
+            if (p == 0 || parts[p].box[2] <= 0.0f)
+                continue;
+            const auto &response = mode->bodies[p - 1].response;
+            const auto plane = [&](double t) -> std::array<float, 3> {
+                const auto pose = fx::floating_pose(response, t, ocean_desc.motion);
+                return {pose.heave - pose.slope_x * response.center[0] - pose.slope_y * response.center[1],
+                        pose.slope_x, pose.slope_y};
+            };
+            constexpr double kStep = 0.05;
+            for (size_t s = 0; s < times.size(); ++s) {
+                parts[p].planes[s] = plane(times[s]);
+                const auto before = plane(times[s] - kStep), after = plane(times[s] + kStep);
+                for (int k = 0; k < 3; ++k)
+                    parts[p].rates[s][k] = (after[k] - before[k]) / float(2.0 * kStep);
+            }
+        }
+        mode->ocean->encode_wet(enc, time, parts);
+    }
+
+    void write_wet(float *f) const {
+        if (!steel_gets_wet())
+            return;
+        for (uint32_t p = 0; p < detail::Ocean::kWetParts; ++p, f += 4) {
+            const auto b = wet_box(p);
+            if (b[2] > 0.0f) {
+                f[0] = b[0];
+                f[1] = b[1];
+                f[2] = 1.0f / b[2];
+                f[3] = 1.0f / b[3];
+            }
+        }
+        f[0] = ocean_desc.wetness;
+        f[1] = ocean_desc.level_z;
+        const auto span = mode->ocean->wet_span();
+        f[2] = span[0];
+        f[3] = 1.0f / (span[1] - span[0]);
+    }
+
     void write_presentation_frame(WGPUBuffer buf, const float *frame, const float *floor_z = nullptr) {
         float f[kPresentationFrameBytes / 4] = {};
         std::memcpy(f, frame, kFrameBytes);
@@ -3399,6 +3740,18 @@ struct Renderer::Impl {
                                 floor_z ? *floor_z : 0.0f,
                                 0.0f};
         std::copy(tail, tail + 12, f + kFrameBytes / 4);
+        write_floating(f + kFrameBytes / 4 + 12);
+        write_wet(f + kFrameBytes / 4 + 12 + 12 * Renderer::kMaxFloatingGroups);
+        if (sees_sky()) {
+            const SkyGrid g = sky_grid();
+            float *sky = f + kFrameBytes / 4 + 12 + 12 * Renderer::kMaxFloatingGroups + 20;
+            for (int k = 0; k < 3; ++k) {
+                sky[k] = g.min[k];
+                sky[4 + k] = 1.0f / (float(g.cells[k]) * g.cell);
+            }
+            sky[3] = 1.3f * g.cell; // so that what the surface itself is in does not count
+            sky[7] = std::clamp(1.5f - 0.125f * g.cell, 0.0f, 1.0f); // over cells as large as that it says little
+        }
         wgpuQueueWriteBuffer(queue, buf, 0, f, sizeof(f));
     }
 
@@ -3862,10 +4215,32 @@ struct Renderer::Impl {
             sd.compare = WGPUCompareFunction_LessEqual;
             mode->shadow_sampler.reset(wgpuDeviceCreateSampler(device, &sd));
         }
-        if (mode->shadow_bind_dirty || !mode->shadow_bind) {
-            WGPUBindGroupEntry e[5] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
-                                       WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
-                                       WGPU_BIND_GROUP_ENTRY_INIT};
+        if (!mode->wet_sampler) {
+            WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+            sd.label = sv("adacpp.wet_sampler");
+            sd.addressModeU = WGPUAddressMode_ClampToEdge;
+            sd.addressModeV = WGPUAddressMode_ClampToEdge;
+            sd.addressModeW = WGPUAddressMode_ClampToEdge;
+            sd.magFilter = WGPUFilterMode_Linear;
+            sd.minFilter = WGPUFilterMode_Linear;
+            mode->wet_sampler.reset(wgpuDeviceCreateSampler(device, &sd));
+            WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
+            d.label = sv("adacpp.dry");
+            d.dimension = WGPUTextureDimension_3D;
+            d.size = {1, 1, 1};
+            d.usage = WGPUTextureUsage_TextureBinding;
+            d.format = WGPUTextureFormat_RGBA16Float;
+            mode->dry_tex.reset(wgpuDeviceCreateTexture(device, &d));
+            mode->dry_view.reset(wgpuTextureCreateView(mode->dry_tex.get(), nullptr));
+        }
+        WGPUTextureView wet = mode->ocean ? mode->ocean->wet_view() : nullptr;
+        if (!wet)
+            wet = mode->dry_view.get();
+        if (mode->shadow_bind_dirty || !mode->shadow_bind || wet != mode->wet_bound) {
+            mode->wet_bound = wet;
+            WGPUBindGroupEntry e[8];
+            for (auto &entry : e)
+                entry = WGPU_BIND_GROUP_ENTRY_INIT;
             e[0].binding = 0;
             e[0].buffer = mode->shadow_sample_buf.get();
             e[0].size = wgpuBufferGetSize(mode->shadow_sample_buf.get());
@@ -3875,10 +4250,16 @@ struct Renderer::Impl {
             }
             e[4].binding = 4;
             e[4].sampler = mode->shadow_sampler.get();
+            e[5].binding = 5;
+            e[5].textureView = wet;
+            e[6].binding = 6;
+            e[6].sampler = mode->wet_sampler.get();
+            e[7].binding = 7;
+            e[7].textureView = mode->sky_view ? mode->sky_view.get() : mode->dry_view.get();
             WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
             d.label = sv("adacpp.shadow_bind");
             d.layout = mode->cache->shadow_layout.get();
-            d.entryCount = 5;
+            d.entryCount = 8;
             d.entries = e;
             mode->shadow_bind.reset(wgpuDeviceCreateBindGroup(device, &d));
             mode->shadow_bind_dirty = false;
@@ -4265,7 +4646,7 @@ struct Renderer::Impl {
     }
 
     // What the last cull_view() left, with the pipeline and bind group 0 set.
-    void draw_shadow_casters(WGPURenderPassEncoder pass) {
+    void draw_shadow_casters(WGPURenderPassEncoder pass, uint32_t views = 1) {
         WGPUBindGroup bound = nullptr;
         for (uint32_t i = 0; i < tri_inst_count; ++i) {
             const Presentation::Range range = mode->ranges[i];
@@ -4275,80 +4656,106 @@ struct Renderer::Impl {
             if (bound != geom)
                 wgpuRenderPassEncoderSetBindGroup(pass, 1, geom, 0, nullptr);
             bound = geom;
-            wgpuRenderPassEncoderDraw(pass, range.count * kClusterMaxTriangles * 3, 1,
+            wgpuRenderPassEncoderDraw(pass, range.count * kClusterMaxTriangles * 3, views,
                                       range.base * kClusterMaxTriangles * 3, 0);
         }
     }
 
-    // What stands on or goes through the seabed, for the hollows the ocean draws around it: the model's slice
-    // there, seen from straight above, into the ocean's own target. A wall that stands upright covers nothing
-    // from above, so it is drawn leaning a couple of texels to each of the four sides. Only when the model or
-    // the seabed has moved.
-    void encode_ocean_footprint(WGPUCommandEncoder enc, float bed) {
-        if (!mode->ocean->seabed_drawn() || (!mode->footprint_dirty && bed == mode->footprint_bed))
-            return;
-        mode->footprint_dirty = false;
-        mode->footprint_bed = bed;
-        constexpr float kAbove = 0.8f, kBelow = 1.0f; // metres of the slice over and under the seabed
-        const auto &b = solid_bounds();
-        if (tri_inst_count == 0 || b[2] > bed + kAbove || b[5] < bed - kBelow) {
-            mode->ocean->encode_footprint(enc, 0, 0, 0);
-            return;
+    // What stands on or goes through the seabed, for the hollows the ocean draws around it, and what goes through
+    // the water's surface and stands in the way of the crests, for the foam and the spray there: the model's slices at
+    // those levels, seen from straight above, into the ocean's own targets. A wall that stands upright covers nothing
+    // from above, so it is drawn leaning a couple of texels to each of the four sides. Only when the model or the level
+    // has moved.
+    void encode_ocean_slices(WGPUCommandEncoder enc, float bed) {
+        auto &o = *mode->ocean;
+        auto place = [&](Presentation::Slice &s, float z, float above, float below, float margin, uint32_t texels,
+                         WGPUTextureView target, const auto &made) {
+            if (!s.dirty && z == s.z)
+                return;
+            s.dirty = false;
+            s.z = z;
+            float min[2] = {0, 0}, size = 0;
+            encode_ocean_slice(enc, s, above, below, margin, texels, target, min, size);
+            made(min[0], min[1], size);
+        };
+        if (o.seabed_drawn()) // the margin: room for the hollows at the edges
+            place(mode->foot, bed, 0.8f, 1.0f, 6.0f, detail::Ocean::kFootprintSize, o.footprint_target(),
+                  [&](float x, float y, float size) { o.encode_footprint(enc, x, y, size); });
+        if (o.desc().structure_foam > 0.0f) {
+            place(mode->waterline, o.desc().level_z, 0.5f, 0.5f, detail::Ocean::kWaterlineMargin,
+                  detail::Ocean::kWaterlineSize, o.waterline_target(),
+                  [&](float x, float y, float size) { o.encode_waterline(enc, x, y, size); });
+            for (uint32_t i = 0; i < detail::Ocean::kCrests; ++i)
+                place(mode->crests[i], o.crest_level(i), 0.5f, 0.5f, detail::Ocean::kWaterlineMargin,
+                      detail::Ocean::kWaterlineSize, o.waterline_target(),
+                      [&](float x, float y, float size) { o.encode_crest(enc, i, x, y, size); });
         }
-        const float size = std::max(b[3] - b[0], b[4] - b[1]) + 12.0f; // room for the hollows at the edges
+    }
+    // Draws the model from `above` over s.z down to `below` it into the depth texture `target`; the square of
+    // the world it covers is [min, min + size], size 0 = the model does not reach there.
+    void encode_ocean_slice(WGPUCommandEncoder enc, Presentation::Slice &s, float above, float below, float margin,
+                            uint32_t texels, WGPUTextureView target, float min[2], float &size) {
+        const float z = s.z;
+        const auto &b = solid_bounds();
+        if (tri_inst_count == 0 || b[2] > z + above || b[5] < z - below)
+            return;
+        size = std::max(b[3] - b[0], b[4] - b[1]) + 2.0f * margin;
         const float cx = 0.5f * (b[0] + b[3]), cy = 0.5f * (b[1] + b[4]);
-        const float lean = std::max(2.5f * size / float(detail::Ocean::kFootprintSize), 0.15f) / kAbove;
+        min[0] = cx - 0.5f * size;
+        min[1] = cy - 0.5f * size;
+        const float lean = std::max(2.5f * size / float(texels), 0.15f) / above;
         // As the shadow maps: not reversed, the near side (the top of the slice) at 0.
         auto slice = [&](float half, float lean_x, float lean_y) {
             Mat4 m{};
             m[0] = m[5] = 1.0f / half;
             m[8] = lean_x / half;
             m[9] = lean_y / half;
-            m[10] = -1.0f / (kAbove + kBelow);
-            m[12] = -(cx + lean_x * bed) / half;
-            m[13] = -(cy + lean_y * bed) / half;
-            m[14] = (bed + kAbove) / (kAbove + kBelow);
+            m[10] = -1.0f / (above + below);
+            m[12] = -(cx + lean_x * z) / half;
+            m[13] = -(cy + lean_y * z) / half;
+            m[14] = (z + above) / (above + below);
             m[15] = 1.0f;
             return m;
         };
-        const float sides[kFootprintLeans][2] = {{lean, 0}, {-lean, 0}, {0, lean}, {0, -lean}};
-        for (uint32_t k = 0; k < kFootprintLeans; ++k) {
-            if (!mode->foot_frame_bufs[k])
-                mode->foot_frame_bufs[k] =
-                    make_buffer(kPresentationFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst,
-                                "adacpp.ocean_foot_frame");
+        const float sides[][2] = {{lean, 0}, {-lean, 0}, {0, lean}, {0, -lean}};
+        for (uint32_t k = 0; k < s.kLeans; ++k) {
+            if (!s.frame_bufs[k])
+                s.frame_bufs[k] = make_buffer(kPresentationFrameBytes,
+                                              WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, s.frame_label);
             float frame[kPresentationFrameBytes / 4] = {};
             const Mat4 vp = slice(0.5f * size, sides[k][0], sides[k][1]);
             std::memcpy(frame, vp.data(), 64);
-            wgpuQueueWriteBuffer(queue, mode->foot_frame_bufs[k].get(), 0, frame, sizeof(frame));
+            // The floating structures where they are without waves: the slice is kept while they come and go.
+            frame[kFrameBytes / 4 + 11] = 1.0f;
+            write_floating(frame + kFrameBytes / 4 + 12);
+            wgpuQueueWriteBuffer(queue, s.frame_bufs[k].get(), 0, frame, sizeof(frame));
         }
 
-        const Mat4 all = slice(0.5f * size + lean * (kAbove + kBelow), 0, 0);
-        const float above[3] = {cx, cy, bed + kAbove};
-        const bool made =
-            cull_view(all, above, true, mode->visible_foot_buf, mode->visible_cap_foot, "adacpp.visible_foot");
+        const Mat4 all = slice(0.5f * size + lean * (above + below), 0, 0);
+        const float eye[3] = {cx, cy, z + above};
+        at_rest = true;
+        const bool made = cull_view(all, eye, true, s.visible_buf, s.visible_cap, s.visible_label);
+        at_rest = false;
 
         WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-        da.view = mode->ocean->footprint_target();
+        da.view = target;
         da.depthLoadOp = WGPULoadOp_Clear;
         da.depthStoreOp = WGPUStoreOp_Store;
         da.depthClearValue = 1.0f;
         WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-        rp.label = sv("adacpp.ocean_foot");
+        rp.label = sv(s.label);
         rp.colorAttachmentCount = 0;
         rp.depthStencilAttachment = &da;
         WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
         // Not cut by the section planes: a member hollows the sand it stands in, also with its top taken off.
         wgpuRenderPassEncoderSetPipeline(pass, mode->cache->get_shadow_cast(false));
-        for (uint32_t k = 0; k < kFootprintLeans; ++k) {
-            if (made || !mode->foot_frame_binds[k])
-                mode->foot_frame_binds[k] = make_scene_bind(mode->foot_frame_bufs[k].get(),
-                                                            mode->visible_foot_buf.get(), "adacpp.ocean_foot_frame");
-            wgpuRenderPassEncoderSetBindGroup(pass, 0, mode->foot_frame_binds[k].get(), 0, nullptr);
+        for (uint32_t k = 0; k < s.kLeans; ++k) {
+            if (made || !s.frame_binds[k])
+                s.frame_binds[k] = make_scene_bind(s.frame_bufs[k].get(), s.visible_buf.get(), s.frame_label);
+            wgpuRenderPassEncoderSetBindGroup(pass, 0, s.frame_binds[k].get(), 0, nullptr);
             draw_shadow_casters(pass);
         }
         end_pass(pass);
-        mode->ocean->encode_footprint(enc, cx - 0.5f * size, cy - 0.5f * size, size);
     }
 
     // The sea, once the opaque model is drawn in `pass`: the seabed, which is like more of that model, at the end of
@@ -4395,15 +4802,141 @@ struct Renderer::Impl {
                               ortho);
     }
 
+    // Whether the light from around the model is less where that is in the way: with the shadows, which are the sun's.
+    bool sees_sky() const {
+        return appearance.realistic && appearance.shadows && tri_inst_count > 0 &&
+               solid_bounds()[0] < solid_bounds()[3];
+    }
+
+    // The box of cells in and around the model that encode_sky() looks from.
+    struct SkyGrid {
+        float min[3], cell;
+        uint32_t cells[3];
+    };
+    SkyGrid sky_grid() const {
+        const auto &b = solid_bounds();
+        SkyGrid g{};
+        float volume = 1.0f, longest = 0.0f;
+        for (int k = 0; k < 3; ++k) {
+            volume *= std::max(b[3 + k] - b[k], 1.0f);
+            longest = std::max(longest, b[3 + k] - b[k]);
+        }
+        g.cell = std::max({std::cbrt(volume / 700000.0f), longest / 250.0f, 0.4f});
+        for (int k = 0; k < 3; ++k) {
+            g.cells[k] = std::min(uint32_t((b[3 + k] - b[k]) / g.cell) + 5, 256u); // two more on each side
+            g.min[k] = 0.5f * (b[k] + b[3 + k] - float(g.cells[k]) * g.cell);
+        }
+        return g;
+    }
+
+    // How much of the sky each place in and around the model sees: the model drawn from 48 sides into one depth
+    // texture, then looked up from every cell. Only when the model or a section plane has moved; what floats is where
+    // it is without waves, and takes its light with it.
+    void encode_sky(WGPUCommandEncoder enc) {
+        if (!sees_sky() || (!mode->sky_dirty && clip_planes == mode->sky_planes))
+            return;
+        mode->sky_dirty = false;
+        mode->sky_planes = clip_planes;
+        const auto &b = solid_bounds();
+        const SkyGrid g = sky_grid();
+        const float radius = 0.5f * std::hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]) + 2.0f * g.cell;
+        Mat4 ball{};
+        for (int k = 0; k < 3; ++k) {
+            ball[k * 5] = 1.0f / radius;
+            ball[12 + k] = -0.5f * (b[k] + b[3 + k]) / radius;
+        }
+        ball[15] = 1.0f;
+        if (!mode->sky_frame_buf) {
+            mode->sky_frame_buf = make_buffer(kPresentationFrameBytes,
+                                              WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.sky_views_u");
+            mode->sky_buf = make_buffer(32, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.sky_u");
+        }
+        write_cast_frame(mode->sky_frame_buf.get(), ball);
+        const float u[8] = {ball[12], ball[13], ball[14], 1.0f / radius, g.min[0], g.min[1], g.min[2], g.cell};
+        wgpuQueueWriteBuffer(queue, mode->sky_buf.get(), 0, u, sizeof(u));
+
+        // All of it, whichever the side: what takes the ball to clip space with nothing outside.
+        Mat4 all = ball;
+        all[10] *= 0.5f;
+        all[14] = 0.5f * all[14] + 0.5f;
+        const float eye[3] = {0, 0, 0};
+        at_rest = true;
+        const bool made = cull_view(all, eye, true, mode->visible_sky_buf, mode->visible_cap_sky, "adacpp.visible_sky");
+        at_rest = false;
+        if (made || !mode->sky_frame_bind)
+            mode->sky_frame_bind =
+                make_scene_bind(mode->sky_frame_buf.get(), mode->visible_sky_buf.get(), "adacpp.sky_views");
+
+        WGPUComputePipeline pl = mode->cache->get_sky();
+        if (const std::array<uint32_t, 3> cells{g.cells[0], g.cells[1], g.cells[2]};
+            !mode->sky_tex || cells != mode->sky_cells) {
+            mode->sky_cells = cells;
+            WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+            if (!mode->sky_views_tex) {
+                td.label = sv("adacpp.sky_views");
+                td.size = {8 * kSkyViewSize, 6 * kSkyViewSize, 1};
+                td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+                td.format = kDepthFormat;
+                mode->sky_views_tex.reset(wgpuDeviceCreateTexture(device, &td));
+                mode->sky_views_view.reset(wgpuTextureCreateView(mode->sky_views_tex.get(), nullptr));
+            }
+            td.label = sv("adacpp.sky");
+            td.dimension = WGPUTextureDimension_3D;
+            td.size = {cells[0], cells[1], cells[2]};
+            td.usage = WGPUTextureUsage_StorageBinding | WGPUTextureUsage_TextureBinding;
+            td.format = WGPUTextureFormat_RGBA16Float;
+            mode->sky_tex.reset(wgpuDeviceCreateTexture(device, &td));
+            mode->sky_view.reset(wgpuTextureCreateView(mode->sky_tex.get(), nullptr));
+            mode->shadow_bind_dirty = true; // which holds it
+            const BindGroupLayoutRef layout(wgpuComputePipelineGetBindGroupLayout(pl, 0));
+            std::vector<WGPUBindGroupEntry> e(3, WGPU_BIND_GROUP_ENTRY_INIT);
+            e[0].buffer = mode->sky_buf.get();
+            e[0].size = 32;
+            e[1].textureView = mode->sky_views_view.get();
+            e[2].textureView = mode->sky_view.get();
+            mode->sky_bind = make_bind(layout, e, "adacpp.sky");
+        }
+
+        WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        da.view = mode->sky_views_view.get();
+        da.depthLoadOp = WGPULoadOp_Clear;
+        da.depthStoreOp = WGPUStoreOp_Store;
+        da.depthClearValue = 1.0f;
+        WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rp.label = sv("adacpp.sky_views");
+        rp.colorAttachmentCount = 0;
+        rp.depthStencilAttachment = &da;
+        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
+        wgpuRenderPassEncoderSetPipeline(pass, mode->cache->get_sky_views(!clip_planes.empty()));
+        wgpuRenderPassEncoderSetBindGroup(pass, 0, mode->sky_frame_bind.get(), 0, nullptr);
+        draw_shadow_casters(pass, 48);
+        end_pass(pass);
+
+        WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+        cd.label = sv("adacpp.sky");
+        WGPUComputePassEncoder cp = wgpuCommandEncoderBeginComputePass(enc, &cd);
+        wgpuComputePassEncoderSetPipeline(cp, pl);
+        wgpuComputePassEncoderSetBindGroup(cp, 0, mode->sky_bind.get(), 0, nullptr);
+        wgpuComputePassEncoderDispatchWorkgroups(cp, (g.cells[0] + 3) / 4, (g.cells[1] + 3) / 4, (g.cells[2] + 3) / 4);
+        wgpuComputePassEncoderEnd(cp);
+        wgpuComputePassEncoderRelease(cp);
+    }
+    static constexpr uint32_t kSkyViewSize = 320;
+
     // What the mode draws before the frame's own passes: the waves, and the views of the model from the sun, from
     // the seabed and in the water. Returns the last.
     detail::OceanReflection encode_presentation(WGPUCommandEncoder enc, const Mat4 &view_proj, const float cam[3]) {
         if (ocean_on()) {
             const detail::OceanView ov = ocean_view(cam);
-            mode->ocean->simulate(enc, time, ov, appearance.sun_elevation, appearance.sun_azimuth);
-            encode_ocean_footprint(enc, ov.seabed_z);
+            const detail::OceanSky sky{appearance.sun_elevation, appearance.sun_azimuth, appearance.sun_color,
+                                       appearance.overcast,      appearance.cloud_cover, appearance.cloud_cover_high};
+            mode->ocean->simulate(enc, time, ov, sky);
+            encode_ocean_slices(enc, ov.seabed_z);
+            encode_wet(enc);
+            mode->ocean->encode_spray(enc, time);
             encode_water_shadow(enc, ov);
         }
+        encode_sky(enc);
         encode_shadow_pass(enc, view_proj);
         return encode_reflection_pass(enc);
     }
@@ -4884,8 +5417,11 @@ struct Renderer::Impl {
         ensure_targets(w, h);
         if (structure_dirty)
             rebuild_structure();
+        const bool moved = pose_floating();
         if (instances_dirty)
             upload_instances();
+        else if (moved)
+            upload_dirty_instances();
         if (opaque_order_dirty)
             rebuild_opaque_order();
         if (segstate_dirty)
@@ -5350,6 +5886,17 @@ void Renderer::set_instance_model(uint32_t instance, const float model[16]) {
     impl_->bounds_dirty = true;
 }
 
+void Renderer::set_instance_floating(uint32_t instance, uint32_t group) {
+    auto &inst = impl_->instance(instance);
+    group = std::min(group, kMaxFloatingGroups);
+    if (inst.floating == group)
+        return;
+    inst.floating = uint8_t(group);
+    inst.inst_dirty = true;
+    impl_->instances_dirty = true;
+    impl_->bounds_dirty = true;
+}
+
 const InstanceDesc &Renderer::instance_desc(uint32_t instance) const {
     return impl_->instance(instance).desc;
 }
@@ -5515,10 +6062,22 @@ const PostSettings &Renderer::post() const {
 }
 
 void Renderer::set_environment(const EnvironmentDesc &env) {
+    const bool had_one = impl_->host_has_environment();
     impl_->env = env;
-    impl_->env_touched_by_host = true;
-    if (impl_->mode)
-        impl_->mode->replaced.env = false; // it stays when the ocean goes off
+    impl_->host_env_on = env.enabled;
+    if (!impl_->mode)
+        return;
+    auto &r = impl_->mode->replaced;
+    const bool sky = std::exchange(r.env, false); // it stays when the ocean goes off
+    if (!impl_->ocean_on() || impl_->host_has_environment())
+        return;
+    if (sky && !had_one) { // the ocean's sky is in place, and only what it gives back is another
+        r.env = true;
+        r.env_desc = env;
+        impl_->env.enabled = true;
+    } else {
+        impl_->take_over_sky();
+    }
 }
 
 const EnvironmentDesc &Renderer::environment() const {
@@ -5533,18 +6092,20 @@ void Renderer::set_environment_map(const float *rgb, uint32_t width, uint32_t he
     img.height = height;
     img.rgb.assign(rgb, rgb + size_t(width) * height * 3);
     impl_->host_environment().set_image(std::move(img));
-    impl_->env_touched_by_host = true;
+    impl_->host_env_image = true;
 }
 
 void Renderer::set_environment_hdr(const uint8_t *bytes, size_t size) {
     fx::EnvImage img = fx::decode_hdr(bytes, size); // throws before anything has changed
     impl_->host_environment().set_image(std::move(img));
-    impl_->env_touched_by_host = true;
+    impl_->host_env_image = true;
 }
 
 void Renderer::reset_environment_map() {
     impl_->host_environment().set_image(fx::EnvImage{});
-    impl_->env_touched_by_host = true;
+    impl_->host_env_image = false;
+    if (impl_->ocean_on())
+        impl_->take_over_sky();
 }
 
 void Renderer::set_presentation_mode(bool on) {
@@ -5555,14 +6116,14 @@ bool Renderer::presentation_mode() const {
     return bool(impl_->mode);
 }
 
-// While the ocean is on and the host has not touched the environment itself (see env_touched_by_host), it supplies
+// While the ocean is on and the host has no environment of its own (see host_has_environment), it supplies
 // the environment's image (a procedural sky: fx::ocean_sky_environment) and a representative background colour
 // sampled from it, and switches the environment on so the ocean (and the model's own surfaces) pick up its IBL.
 // Turning the ocean, or the mode, off puts back what it replaced, each thing on its own: what the host has set
-// meanwhile stays. Once the host calls set_environment, set_environment_map, set_environment_hdr or
-// reset_environment_map, this stops: from then on the ocean draws against whatever the host has set, untouched.
-// set_background() alone does NOT count as touching the environment -- hosts call it routinely just to mirror a
-// scene's own background colour.
+// meanwhile stays. The host has an environment of its own while the one it set is enabled, and while it has an image
+// set (set_environment_map, set_environment_hdr): the ocean then draws against that, untouched. When the host switches
+// it off, or resets the image, the ocean's sky is in its place again. set_background() alone does NOT count -- hosts
+// call it routinely just to mirror a scene's own background colour.
 void Renderer::set_ocean(const OceanDesc &desc) {
     impl_->ocean_desc = sanitize_ocean(desc);
     impl_->apply_ocean();
@@ -5719,8 +6280,10 @@ void Renderer::set_background(float r, float g, float b, float a) {
     impl_->clear[1] = g;
     impl_->clear[2] = b;
     impl_->clear[3] = a;
-    if (impl_->mode)
+    if (impl_->mode) {
         impl_->mode->replaced.background = false; // it stays when the ocean goes off
+        impl_->mode->replaced.background_set = impl_->ocean_on();
+    }
 }
 
 void Renderer::set_clip_planes(const float *planes, size_t count) {

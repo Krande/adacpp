@@ -353,11 +353,14 @@ class Frame:
                     ("Bytes", f"{number(call['size'])} from byte {number(call['offset'])}{all_of_it}"),
                 ]
                 step.rows.append(("Called", self._called(index)))
-                for other, old in ((o, c) for o, c in writes if o < index and c["buffer"] == call["buffer"]):
+                before = [(o, c) for o, c in writes if o < index and c["buffer"] == call["buffer"]]
+                if before and before[0][1]["size"] != buffer["size"]:
+                    raise ValueError(f"{label} is uploaded in parts, which the page has no words for")
+                for other, old in before:
                     first = max(old["offset"], call["offset"])
                     last = min(old["offset"] + old["size"], call["offset"] + call["size"])
                     if first >= last:
-                        raise ValueError(f"{label} is uploaded in parts, which the page has no words for")
+                        continue
                     span_ = f"bytes {number(first)} to {number(last - 1)}"
                     step_of[other].rows.append(("Written again", f"{span_}, in step {step.number}"))
                     step.rows.append(("Written before", f"{span_}, in step {step_of[other].number}"))

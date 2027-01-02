@@ -405,6 +405,9 @@ OceanDesc ocean_from_json(const std::string &text) {
         }
         d.cutaway_position = num(o, "cutawayPosition", d.cutaway_position);
         d.cutaway_steel = flag(o, "cutawaySteel", d.cutaway_steel);
+        d.structure_foam = num(o, "structureFoam", d.structure_foam);
+        d.wetness = num(o, "wetness", d.wetness);
+        d.motion = num(o, "motion", d.motion);
         return sanitize_ocean(d);
     });
 }
@@ -423,6 +426,8 @@ AppearanceDesc appearance_from_json(const std::string &text) {
         d.sun_color = vec3(o, "sunColor", d.sun_color);
         d.overcast = flag(o, "overcast", d.overcast);
         d.orange_peel_strength = num(o, "orangePeelStrength", d.orange_peel_strength);
+        d.cloud_cover = num(o, "cloudCover", d.cloud_cover);
+        d.cloud_cover_high = num(o, "cloudCoverHigh", d.cloud_cover_high);
         return sanitize_appearance(d);
     });
 }

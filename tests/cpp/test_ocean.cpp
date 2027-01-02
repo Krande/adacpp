@@ -269,6 +269,82 @@ void test_ocean_sun_direction_follows_elevation_azimuth() {
     CHECK(std::fabs(east[0] - north[0]) > 0.5f); // a different azimuth is a different horizontal direction
 }
 
+// The waves the CPU knows are the sea of the same settings: their height squares up with the significant wave height,
+// and the largest few carry most of it.
+void test_ocean_waves_make_the_sea_state() {
+    OceanDesc d;
+    d.wind_speed = 12.0f;
+    d.swell_hs = 2.0f;
+    auto hs = [&](size_t count) {
+        double energy = 0.0;
+        for (const auto &w : fx::ocean_waves(d, 128, count))
+            energy += 0.5 * double(w.amp) * w.amp;
+        return 4.0 * std::sqrt(energy);
+    };
+    const double all = hs(128 * 128), some = hs(96);
+    std::fprintf(stderr, "Hs %.2f m, of the 96 largest waves %.2f m\n", all, some);
+    CHECK(all > 2.0 && all < 6.0);
+    CHECK(some > 0.75 * all && some <= all);
+
+    const auto waves = fx::ocean_waves(d, 128, 96);
+    CHECK(waves.size() == 96);
+    CHECK(waves.front().amp >= waves.back().amp);
+    // It repeats every 200 s, like the simulation.
+    CHECK(std::fabs(fx::ocean_wave_height(waves, 13.0f, -40.0f, 7.0) -
+                    fx::ocean_wave_height(waves, 13.0f, -40.0f, 207.0)) < 1e-2f);
+}
+
+// A body on one long wave goes up and down and tilts with it; a small wave leaves a big one alone; a point of the
+// waterline on one side only does not make it lean in still water.
+void test_floating_body_follows_the_waves() {
+    fx::FloatingBody body;
+    for (float x : {-20.0f, 20.0f})
+        for (float y : {-20.0f, 20.0f})
+            body.points.push_back({x + 100.0f, y, 1.0f});
+    body.draft = 10.0f;
+    auto wave = [](float length, float amp) {
+        fx::OceanWave w;
+        w.kx = 2.0f * 3.14159265f / length;
+        w.omega = std::sqrt(9.81f * w.kx);
+        w.amp = amp;
+        return std::vector<fx::OceanWave>{w};
+    };
+    auto most = [&](const std::vector<fx::OceanWave> &waves, float motion) {
+        const auto r = fx::floating_response(body, waves);
+        fx::FloatingPose out;
+        for (int i = 0; i < 400; ++i) {
+            const auto p = fx::floating_pose(r, 0.1 * i, motion);
+            out.heave = std::max(out.heave, std::fabs(p.heave));
+            out.slope_x = std::max(out.slope_x, std::fabs(p.slope_x));
+            out.slope_y = std::max(out.slope_y, std::fabs(p.slope_y));
+        }
+        return out;
+    };
+    const auto lg = most(wave(1000.0f, 2.0f), 1.0f);
+    CHECK(lg.heave > 1.6f && lg.heave < 2.4f);
+    CHECK(lg.slope_x > 0.008f && lg.slope_x < 0.025f); // the wave's own steepest slope is 0.0126
+    CHECK(lg.slope_y < 1e-5f);
+    CHECK(most(wave(15.0f, 0.5f), 1.0f).heave < 0.02f);
+    CHECK(most(wave(1000.0f, 2.0f), 0.0f).heave == 0.0f);
+    // It is up when the long wave's top is at its own middle (x = 100), not the origin.
+    const auto r = fx::floating_response(body, wave(1000.0f, 2.0f));
+    CHECK(std::fabs(r.center[0] - 100.0f) < 1e-3f && std::fabs(r.center[1]) < 1e-3f);
+    const double top = 100.0 * wave(1000.0f, 2.0f)[0].kx / wave(1000.0f, 2.0f)[0].omega;
+    CHECK(fx::floating_pose(r, top, 1.0f).heave > 1.6f);
+    CHECK(fx::floating_response({}, wave(1000.0f, 2.0f)).terms.empty());
+}
+
+void test_cloud_light_follows_the_sun() {
+    const std::array<float, 3> white{1, 1, 1};
+    const auto day = fx::cloud_light(0.7f, white, false);
+    const auto evening = fx::cloud_light(0.05f, white, false);
+    const auto grey = fx::cloud_light(0.7f, white, true);
+    CHECK(day.zenith[2] > day.zenith[0]);
+    CHECK(evening.sun[0] / evening.sun[2] > 1.4f * day.sun[0] / day.sun[2]); // redder
+    CHECK(grey.sun[1] < 0.3f * day.sun[1]);
+    CHECK(fx::cloud_light(-0.3f, white, false).sun[1] == 0.0f);
+}
+
 // The presentation mode's shader is the normal view's with some places replaced: each of those is still there once
 // (presentation_shader() throws otherwise), and the normal view's own text has nothing of the mode in it.
 void test_presentation_shader_fits_the_normal_one() {
@@ -300,6 +376,9 @@ int main() {
     test_sky_environment_shape();
     test_sky_environment_overcast_has_no_sun_disk();
     test_ocean_sun_direction_follows_elevation_azimuth();
+    test_ocean_waves_make_the_sea_state();
+    test_floating_body_follows_the_waves();
+    test_cloud_light_follows_the_sun();
     test_presentation_shader_fits_the_normal_one();
     std::fprintf(stderr, "%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
