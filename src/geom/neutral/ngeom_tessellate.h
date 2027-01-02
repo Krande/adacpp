@@ -105,6 +105,9 @@ std::vector<std::pair<std::string, std::uint64_t>> tess_dropped_by_surface();
 // entry points so the shape stays identical across every conversion path.
 std::string tess_geomhealth_json();
 void reset_tess_face_stats();
+// The loops on tori that the readers turned, or left as unclear, in the bodies that were meshed (NgeomRoot::loops).
+TurnedLoops tess_turned_loops();
+void count_turned_loops(const TurnedLoops &n);
 
 // Tessellate a whole decoded document (all roots), one TessMesh with a Group per root.
 TessMesh tessellate_doc(const NgeomDoc &doc, const TessParams &tp);

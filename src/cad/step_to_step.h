@@ -339,6 +339,7 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
                 break;
             const long degenerate = r.degenerate_faces_skipped_;
             NgeomRoot root = r.resolve_root(roots[i]);
+            L.stats.note_loops(root.loops);
             prof.solid(root.faces.size());
             ++w_solids;
             bool skipped = false, any_solid = false, any_surface = false;

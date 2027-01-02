@@ -29,6 +29,11 @@ void check(const char *name, bool ok, long a = 0, long b = 0) {
         ++failures;
 }
 
+std::string text_of(const fs::path &path) {
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
 template <class Shard, class Single> int run(const std::string &model, const fs::path &dir, int n, Single single) {
     const fs::path lanes = dir / "lanes", parts = dir / "parts", spill = dir / "spill";
     for (const fs::path &d : {lanes, parts, spill})
@@ -44,7 +49,10 @@ template <class Shard, class Single> int run(const std::string &model, const fs:
     for (int k = 0; k < n; ++k)
         sh.push_back(std::make_unique<Shard>(model, idx, 2.0, 20.0));
     check("every shard opens the index", sh.back()->root_count() == nroots, sh.back()->root_count(), nroots);
-    check("the big root takes the face split", sh[0]->huge_count() > 0, sh[0]->huge_count());
+    // not a cut: a slice would cut a part of the solid
+    const bool cut = text_of(model).find("=IFCBOOLEANRESULT(") != std::string::npos;
+    check(cut ? "a cut isn't split by faces" : "the big root takes the face split", (sh[0]->huge_count() > 0) != cut,
+          sh[0]->huge_count());
 
     long got = 0;
     for (long h = 0; h < sh[0]->huge_count(); ++h) {
@@ -98,11 +106,6 @@ template <class Shard, class Single> int run(const std::string &model, const fs:
     Shard older(model, bad, 2.0, 20.0);
     check("index of an older layout", older.root_count() == -1);
     return failures;
-}
-
-std::string text_of(const fs::path &path) {
-    std::ifstream in(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(in), {}};
 }
 
 // The model with a circle under the surface of some faces of its big root, by their place in the shell. The k-th of

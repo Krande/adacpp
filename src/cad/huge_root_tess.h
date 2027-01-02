@@ -20,6 +20,7 @@
 
 #include "../geom/neutral/ngeom_tessellate.h"
 #include "../geom/neutral/ngeom_weld.h"
+#include "sliced_loops.h"
 #include "worker_pool.h"
 
 namespace adacpp {
@@ -31,9 +32,10 @@ struct HugeRootMesh {
 
 // `slice(t, lo, hi)` resolves faces [lo, hi) of the root on thread `t`'s resolver and returns the
 // NgeomRoot (each thread uses only its own resolver). `nfaces` is the root's face count as the face
-// window counts it.
-template <class Slice>
-HugeRootMesh tessellate_root_by_faces(int nthreads, size_t nfaces, const ngeom::TessParams &tp, Slice slice) {
+// window counts it. `pick(t, records)` resolves the faces of these records only.
+template <class Slice, class Pick>
+HugeRootMesh tessellate_root_by_faces(int nthreads, size_t nfaces, const ngeom::TessParams &tp, Slice slice,
+                                      Pick pick) {
     HugeRootMesh out;
     nthreads = std::max(1, nthreads);
     // 16 slices per thread: face costs vary a lot across a solid, and smaller slices keep the in-flight
@@ -47,10 +49,12 @@ HugeRootMesh tessellate_root_by_faces(int nthreads, size_t nfaces, const ngeom::
 
     struct Done {
         ngeom::TessMesh tm;
+        SlicedLoops loops;
         size_t nresolved = 0; // faces the slice resolved (face_seq continues across slices)
     };
     std::vector<std::optional<Done>> done(nchunks);
     std::mutex mu;
+    SlicedLoops loops;
     size_t next_merge = 0, face_base = 0;
     bool have_meta = false;
     std::atomic<size_t> next{0};
@@ -61,6 +65,7 @@ HugeRootMesh tessellate_root_by_faces(int nthreads, size_t nfaces, const ngeom::
             Done &d = *done[next_merge];
             const uint32_t vbase = (uint32_t) (m.positions.size() / 3);
             const uint32_t ibase = (uint32_t) m.indices.size();
+            loops.append(std::move(d.loops), vbase, ibase, (uint32_t) face_base);
             m.positions.insert(m.positions.end(), d.tm.positions.begin(), d.tm.positions.end());
             m.normals.insert(m.normals.end(), d.tm.normals.begin(), d.tm.normals.end());
             m.indices.reserve(m.indices.size() + d.tm.indices.size());
@@ -83,7 +88,7 @@ HugeRootMesh tessellate_root_by_faces(int nthreads, size_t nfaces, const ngeom::
             one.roots.push_back(slice(t, lo, hi));
             Done d;
             d.nresolved = one.roots[0].faces.size();
-            d.tm = ngeom::tessellate_doc(one, tpu);
+            d.tm = d.loops.mesh_slice(one, tpu);
             std::lock_guard<std::mutex> lk(mu);
             // Meta from a slice that resolved faces: IFC composes the object placement onto a product
             // only when it has geometry.
@@ -97,6 +102,7 @@ HugeRootMesh tessellate_root_by_faces(int nthreads, size_t nfaces, const ngeom::
         }
     };
     adacpp::run_workers(nthreads, next, worker);
+    ngeom::count_turned_loops(loops.finish(m, tp, nthreads, pick));
     if (tp.weld && !m.indices.empty())
         ngeom::weld_mesh(m.positions, m.indices, m.normals);
     return out;

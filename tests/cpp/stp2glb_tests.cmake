@@ -64,15 +64,22 @@ if(Python3_Interpreter_FOUND)
         glb_shards_fixtures
         PROPERTIES FIXTURES_SETUP glb_shard_models
     )
-    foreach(ext stp ifc)
+    foreach(
+        model
+        faceted_huge.stp
+        faceted_huge.ifc
+        faceted_rings.stp
+        faceted_rings.ifc
+        faceted_cut.ifc
+    )
         add_test(
-            NAME glb_shards_${ext}
+            NAME glb_shards_${model}
             COMMAND
-                test_glb_shards ${GLB_SHARD_FIXTURES}/faceted_huge.${ext}
-                ${CMAKE_CURRENT_BINARY_DIR}/glb_shards_${ext} 3
+                test_glb_shards ${GLB_SHARD_FIXTURES}/${model}
+                ${CMAKE_CURRENT_BINARY_DIR}/glb_shards_${model} 3
         )
         set_tests_properties(
-            glb_shards_${ext}
+            glb_shards_${model}
             PROPERTIES FIXTURES_REQUIRED glb_shard_models
         )
     endforeach()

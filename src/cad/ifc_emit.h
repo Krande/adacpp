@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "turned_loops_report.h"
 #include "../cadit/step/spf_text.h"
 #include "../geom/neutral/ngeom_bspline.h"
 #include "../geom/neutral/ngeom_curves.h"
@@ -82,7 +83,18 @@ struct EmitStats {
     // "shell:edge-of-more-than-two-faces", "shell:faces-turned-against-each-other". Each one counts once, under
     // the worst of them. No loss by itself: a face that is missing is in drop_reasons. And "shell:nesting-unknown",
     // once for a solid with a shell that may be a cavity of it, but is written as a solid of its own.
+    // STEP and IFC: "shell:loop-turned" and "shell:loop-unclear", loops as the source has them (see note_loops).
     std::unordered_map<std::string, long> shell_notes;
+    void note_loops(const TurnedLoops &loops) {
+        note_turned_loops(loops, [&](const char *what, long n) { shell_notes[what] += n; });
+    }
+    TurnedLoops loops() const {
+        const auto n = [&](const char *what) {
+            const auto at = shell_notes.find(what);
+            return at == shell_notes.end() ? 0L : at->second;
+        };
+        return {n("shell:loop-turned"), n("shell:loop-unclear")};
+    }
     void drop(const std::string &why) {
         ++faces_dropped;
         ++reasons;

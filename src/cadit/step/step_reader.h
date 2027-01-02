@@ -46,9 +46,10 @@
 #include <zlib.h>
 #endif
 
-#include "ngeom_bspline.h"  // BSplineCurve / BSplineSurface / expand_knots
-#include "ngeom_sweep.h"    // make_swept_disk (shared with the IFC reader)
-#include "ngeom_topology.h" // pulls ngeom_curves.h / ngeom_surfaces.h / ngeom_math.h
+#include "ngeom_bspline.h"     // BSplineCurve / BSplineSurface / expand_knots
+#include "ngeom_shell_sense.h" // turn_loops_by_neighbours
+#include "ngeom_sweep.h"       // make_swept_disk (shared with the IFC reader)
+#include "ngeom_topology.h"    // pulls ngeom_curves.h / ngeom_surfaces.h / ngeom_math.h
 #include "record_path.h"
 #include "step_binio.h"
 #include "operator_axes.h"
@@ -1217,9 +1218,15 @@ public:
         face_lo_ = lo;
         face_hi_ = hi;
     }
+    // Of the faces in the window only those whose records are in `records`, until clear_face_window().
+    void set_face_window(size_t lo, size_t hi, const std::unordered_set<int64_t> &records) {
+        set_face_window(lo, hi);
+        face_records_ = &records;
+    }
     void clear_face_window() {
         face_lo_ = 0;
         face_hi_ = (size_t) -1;
+        face_records_ = nullptr;
     }
     size_t root_faces_seen() const {
         return face_seen_;
@@ -1229,6 +1236,8 @@ public:
     ng::NgeomRoot resolve_root(long sid) {
         ng::NgeomRoot root;
         face_seen_ = 0;
+        loops_ = {};
+        window_records_.clear();
         const Instance *in = inst(sid);
         if (!in || in->args.size() < 2)
             return root;
@@ -1296,10 +1305,15 @@ public:
                 const bool open = sh && (sh->type == "OPEN_SHELL" || sh->type == "ORIENTED_OPEN_SHELL");
                 const size_t first = root.faces.size();
                 shell_into(shid, root.faces);
+                if (!open && !face_windowed()) // a part of a shell doesn't tell: see SlicedLoops
+                    loops_.add(ng::turn_loops_by_neighbours(root.faces, first, kind));
                 using Called = ng::ShellN::Called;
-                root.shells.push_back({kind, first, root.faces.size() - first, open ? Called::Open : Called::Closed});
+                root.shells.push_back({kind, first, root.faces.size() - first, open ? Called::Open : Called::Closed,
+                                       (unsigned) root.shells.size(), std::move(window_records_)});
+                window_records_.clear();
             }
         } // end B-rep branch
+        root.loops = loops_;
         if (circle_)
             drop_circular(root, sid);
         root.unread = std::move(unread_);
@@ -1650,6 +1664,12 @@ private:
     // parallel writers for those other paths too.
     bool bound_parse_cache_ = false;
     size_t face_lo_ = 0, face_hi_ = (size_t) -1, face_seen_ = 0; // set_face_window
+    const std::unordered_set<int64_t> *face_records_ = nullptr;
+    std::vector<int64_t> window_records_; // ShellN::records of the shell being read
+    ng::TurnedLoops loops_;               // of the root being read
+    bool face_windowed() const {
+        return face_lo_ != 0 || face_hi_ != (size_t) -1;
+    }
     double unit_scale_ = 1.0;
     double angle_scale_ = 1.0; // radians per the file's plane-angle unit (1.0 = radians; ~0.01745 = degrees)
     std::unordered_map<long, std::shared_ptr<ng::Surface>> surf_cache_;
@@ -2561,8 +2581,13 @@ private:
                                                       sh->args.size() > 3 && sh->args[3].kind == Kind::Enum &&
                                                       sh->args[3].s == "F")
                     return it;
-            for (const long shell : shells)
+            for (const long shell : shells) {
+                const size_t first = it.faces.size();
                 shell_into(shell, it.faces);
+                if (!face_windowed())
+                    loops_.add(ng::turn_loops_by_neighbours(
+                        it.faces, first, shell == shells[0] ? ng::ShellN::Kind::Outer : ng::ShellN::Kind::Cavity));
+            }
         } else {
             unread("not-read:" + (in->complex ? "COMPLEX_RECORD" : std::string(in->type)));
         }
@@ -3050,6 +3075,7 @@ private:
             for (ng::FaceBoundN &b : f->bounds)
                 b.orientation = !b.orientation;
         }
+        loops_.turned += ng::turn_seam_bounds(f);
         out.push_back(std::move(f));
     }
 
@@ -3077,16 +3103,19 @@ private:
             return;
         }
         if (in->args.size() > 1 && in->args[1].kind == Kind::List) {
-            if (face_lo_ != 0 || face_hi_ != (size_t) -1) {
+            if (face_windowed()) {
                 // Face window (set_face_window): build only the faces whose running index falls in it.
                 std::vector<long> face_ids;
                 for (const Value &fr : in->args[1].items)
                     if (fr.is_ref())
                         face_ids.push_back(fr.i);
                 for (long fid : face_ids) {
-                    const size_t k = face_seen_++;
-                    if (k >= face_lo_ && k < face_hi_)
-                        face_into(fid, turned, out);
+                    const size_t k = face_seen_++, before = out.size();
+                    if (k < face_lo_ || k >= face_hi_ || (face_records_ && !face_records_->count(fid)))
+                        continue;
+                    face_into(fid, turned, out);
+                    if (out.size() > before) // not one that can't be read
+                        window_records_.push_back(fid);
                 }
                 return;
             }
