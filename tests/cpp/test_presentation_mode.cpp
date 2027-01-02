@@ -394,6 +394,55 @@ void test_the_hosts_own_settings_stay() {
     CHECK_SAME(calls_of([&] { s.draw(); }), calls_of([&] { never.draw(); }));
 }
 
+// Setting an environment and map before enabling presentation mode with ocean lets the ocean sky take precedence
+// while active, and turning presentation mode off restores the exact rendered image and identical WebGPU call trace
+// as a renderer that never entered presentation mode.
+void test_ocean_with_prior_host_environment() {
+    NativeDevice dev;
+    Image expected_ocean;
+    {
+        Stage ocean_only(dev);
+        set_all(ocean_only);
+        ocean_only.r.set_presentation_mode(true);
+        ocean_only.r.set_time(2.0);
+        expected_ocean = ocean_only.image();
+        ocean_only.r.set_presentation_mode(false);
+    }
+
+    Stage s(dev), never(dev);
+    EnvironmentDesc env;
+    env.enabled = true;
+    env.intensity = 1.8f;
+    env.rotation = 0.9f;
+    const std::vector<float> custom_map{2, 0, 0, 0, 0, 2};
+
+    for (Stage *t : {&s, &never}) {
+        t->r.set_environment(env);
+        t->r.set_environment_map(custom_map.data(), 2, 1);
+    }
+    const Image expected = never.image();
+    CHECK(s.image() == expected);
+    const Trace expected_trace = calls_of([&] { never.draw(); });
+    const wgpu_calls::Counts before = wgpu_calls::now;
+
+    set_all(s);
+    s.r.set_presentation_mode(true);
+    s.r.set_time(2.0);
+    const Image active = s.image();
+    CHECK(active != expected);
+    CHECK(active == expected_ocean);
+
+    s.r.set_presentation_mode(false);
+    s.r.set_time(0.0);
+    CHECK(s.r.environment().enabled == env.enabled && s.r.environment().intensity == env.intensity &&
+          s.r.environment().rotation == env.rotation && s.r.environment().up == env.up);
+    CHECK(s.image() == expected);
+    CHECK_SAME(calls_of([&] { s.draw(); }), expected_trace);
+    for (int k = 0; k < wgpu_calls::Kinds; ++k)
+        CHECK(wgpu_calls::now.live[k] == before.live[k]);
+    CHECK(wgpu_calls::now.live_bytes == before.live_bytes);
+}
+
 } // namespace
 
 int main() {
@@ -413,6 +462,7 @@ int main() {
     test_two_renderers_on_a_device();
     test_settings_are_kept_for_the_mode();
     test_the_hosts_own_settings_stay();
+    test_ocean_with_prior_host_environment();
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
