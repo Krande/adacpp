@@ -1,6 +1,138 @@
 # CHANGELOG
 
 
+## v0.64.0 (2027-01-01)
+
+### Bug Fixes
+
+- **cad**: Keep a mesh cut of flat faces from slowing down with the square of their triangles
+  ([#181](https://github.com/Krande/adacpp/pull/181),
+  [`7e8bb90`](https://github.com/Krande/adacpp/commit/7e8bb904fa7141dd9073f265d97148c854bc24cd))
+
+- **cad**: Keep a solid with many cuts in a row from grouping its faces at every cut
+  ([#185](https://github.com/Krande/adacpp/pull/185),
+  [`a184852`](https://github.com/Krande/adacpp/commit/a18485284c19599e23764587560564ddd9ca76ca))
+
+- **cad**: Keep long chains of cuts, and leave out solids that refer to themselves
+  ([#183](https://github.com/Krande/adacpp/pull/183),
+  [`455f195`](https://github.com/Krande/adacpp/commit/455f19592f3b23ab868a13d90eb6e7cea99a4e36))
+
+- **cad**: Keep the imprint of many plates from slowing down with their number
+  ([#174](https://github.com/Krande/adacpp/pull/174),
+  [`ecbcfc0`](https://github.com/Krande/adacpp/commit/ecbcfc062e300a72d20d094858615d245cd85294))
+
+- **cad**: Keep the reading cost of a solid independent of the size of the model
+  ([#172](https://github.com/Krande/adacpp/pull/172),
+  [`b3884f1`](https://github.com/Krande/adacpp/commit/b3884f11d2233d9db16ee6a5c862325b4aeaf184))
+
+- **cad**: Keep the unit of STEP reads independent of earlier calls
+  ([#182](https://github.com/Krande/adacpp/pull/182),
+  [`c0a6373`](https://github.com/Krande/adacpp/commit/c0a6373aa040453356ba4783187fb151a0770177))
+
+- **cad**: Write open shells as surfaces, not as solids
+  ([#179](https://github.com/Krande/adacpp/pull/179),
+  [`87db9cb`](https://github.com/Krande/adacpp/commit/87db9cb03c0cfe339f27d8fa8ce6a56b396e1231))
+
+- **diff**: Compare GLBs by whole elements, where their nodes place them
+  ([#191](https://github.com/Krande/adacpp/pull/191),
+  [`7f35a49`](https://github.com/Krande/adacpp/commit/7f35a4981624581a2b1602436488408febf539b4))
+
+- **diff**: Match elements by the distance of their centres, not by a grid cell
+  ([#197](https://github.com/Krande/adacpp/pull/197),
+  [`886e22d`](https://github.com/Krande/adacpp/commit/886e22d194c65aae38a7a2815613943c94a02676))
+
+- **ifc**: Keep circles, fillets and arcs of profiles round
+  ([#175](https://github.com/Krande/adacpp/pull/175),
+  [`5b00646`](https://github.com/Krande/adacpp/commit/5b00646fd6cb2e34b25312f90cc16a10485c1ff6))
+
+- **kernel**: Keep the way to OCCT from slowing down for faces across the x axis
+  ([#190](https://github.com/Krande/adacpp/pull/190),
+  [`c9a128e`](https://github.com/Krande/adacpp/commit/c9a128ead88566e58a9b4f92fbc2c299ebd2f1f4))
+
+- **mesh**: Read chained curves right as the profile of a swept face
+  ([#194](https://github.com/Krande/adacpp/pull/194),
+  [`547a3de`](https://github.com/Krande/adacpp/commit/547a3dedc6775efb9014ba43b32773ca86cbfdb5))
+
+- **render**: Keep the particle pipelines when the sample count changes
+  ([#195](https://github.com/Krande/adacpp/pull/195),
+  [`7eff422`](https://github.com/Krande/adacpp/commit/7eff42278f727fb7c65695ac71e8180333d2ea53))
+
+- **step**: Keep the second operand of a cut whose first one has many faces
+  ([#177](https://github.com/Krande/adacpp/pull/177),
+  [`0dae682`](https://github.com/Krande/adacpp/commit/0dae6827f11bac943fe41a250ee8162b9d99be08))
+
+- **step**: Place assembly parts right whichever way the file names them
+  ([#186](https://github.com/Krande/adacpp/pull/186),
+  [`94344b7`](https://github.com/Krande/adacpp/commit/94344b73fb4f96ffb967d953857b08dc8aaff495))
+
+- **step**: Read every valid form of a swept solid, and count every shape that is left out
+  ([#170](https://github.com/Krande/adacpp/pull/170),
+  [`5489f7f`](https://github.com/Krande/adacpp/commit/5489f7fa69f03c77a5f47f2e5f09e8f4f9c7656c))
+
+- **step**: Read splines whose knots are implied ([#167](https://github.com/Krande/adacpp/pull/167),
+  [`2e73087`](https://github.com/Krande/adacpp/commit/2e7308701afbddf6e90f2196ba0c5a2959ca8d20))
+
+- **step**: Write extrusions as exact faces that CAD kernels read as solids
+  ([#168](https://github.com/Krande/adacpp/pull/168),
+  [`0dfbd3a`](https://github.com/Krande/adacpp/commit/0dfbd3aa0671c77600a2eea51851abbe6fca8c0f))
+
+- **tess**: Mesh the right part of round faces cut beside their poles
+  ([#178](https://github.com/Krande/adacpp/pull/178),
+  [`90b826b`](https://github.com/Krande/adacpp/commit/90b826bec5e8b6395ab9e86373b6bde7ce06df74))
+
+### Chores
+
+- **ci**: Pin the actions to commits and give each job only the rights it uses
+  ([#162](https://github.com/Krande/adacpp/pull/162),
+  [`06282a5`](https://github.com/Krande/adacpp/commit/06282a519297634c53080fa42c23972d9a8c999a))
+
+- **ci**: Run the checks once, cache compiles and leave out what a change can't affect
+  ([#153](https://github.com/Krande/adacpp/pull/153),
+  [`32490bc`](https://github.com/Krande/adacpp/commit/32490bc8c81887ccfc292b4b030f69ae409698bf))
+
+- **deps**: Bump prefix-dev/setup-pixi from 0.11.3 to 0.11.4 in the dependencies group
+  ([#198](https://github.com/Krande/adacpp/pull/198),
+  [`b53ea8d`](https://github.com/Krande/adacpp/commit/b53ea8d3d1fdacb999eeae25b814e7bcc6f5b168))
+
+- **kernel**: Add a layer for CAD kernels, with exact cuts as its first operations
+  ([#151](https://github.com/Krande/adacpp/pull/151),
+  [`a3c4a8d`](https://github.com/Krande/adacpp/commit/a3c4a8d0eaf2c0a001da4062d4b48aa6d1776c53))
+
+- **kernel**: Count uses of an adapter's own headers in the kernel use test
+  ([#184](https://github.com/Krande/adacpp/pull/184),
+  [`634816a`](https://github.com/Krande/adacpp/commit/634816a62138dbcf2f4325b267b3be2c3a7d66c4))
+
+- **render**: Print a summary of the edge scenes before the other times
+  ([#173](https://github.com/Krande/adacpp/pull/173),
+  [`1d01457`](https://github.com/Krande/adacpp/commit/1d01457b4f9810c51628629f0ebd236e45fdd7b4))
+
+- **render**: Run the tests of the renderer's Python module instead of skipping them
+  ([#196](https://github.com/Krande/adacpp/pull/196),
+  [`3343879`](https://github.com/Krande/adacpp/commit/3343879e6c358ec3d02b7bf54c582d4801fb1489))
+
+- **render**: Time a scene of small parts far away, and count edge vertices as drawn
+  ([#166](https://github.com/Krande/adacpp/pull/166),
+  [`3fd10a2`](https://github.com/Krande/adacpp/commit/3fd10a29e668e70b406f5419d33368bb1b64a880))
+
+- **visit**: Mesh boxes like cad.tessellate and remove unused mesh helpers
+  ([#193](https://github.com/Krande/adacpp/pull/193),
+  [`bf22256`](https://github.com/Krande/adacpp/commit/bf2225635f58429ffc1b09b0216426c07f6f1533))
+
+### Features
+
+- **build**: Build folders can share one copy of the fetched sources
+  ([#180](https://github.com/Krande/adacpp/pull/180),
+  [`1d8873e`](https://github.com/Krande/adacpp/commit/1d8873e1c34964f05c6012111d23fa36e211e20d))
+
+- **cad**: Check the results of boolean and cut_surfaces, and warn of wrong ones
+  ([#188](https://github.com/Krande/adacpp/pull/188),
+  [`6af0f2c`](https://github.com/Krande/adacpp/commit/6af0f2c1675d1afb6c3d6b77e3a3eb225df2e8ce))
+
+- **step**: Make the shapes of read_step_shapes from the native reader when asked
+  ([#176](https://github.com/Krande/adacpp/pull/176),
+  [`bf6fe52`](https://github.com/Krande/adacpp/commit/bf6fe5292d5311dee5d40b6520a07179ec093aae))
+
+
 ## v0.63.1 (2026-12-28)
 
 ### Bug Fixes

@@ -1124,8 +1124,10 @@ long stream_step_to_mesh_impl(const std::string &in_path, const std::string &out
 nb::dict glb_diff_impl(const std::string &scene_path, const std::string &ref_path, const std::string &mode_s,
                        double tol, uint32_t overlay_rgba) {
     using namespace adacpp::gdiff;
-    // Throws std::invalid_argument (a Python ValueError) for an unknown mode, before any file is read.
+    // Both throw std::invalid_argument (a Python ValueError), for an unknown mode and for a tolerance that isn't a
+    // finite number, before any file is read.
     const Mode mode = parse_mode(mode_s);
+    match_distance(tol);
 
     std::vector<ElementSummary> ss = summarize_glb_file(scene_path);
     std::vector<ElementSummary> rs = summarize_glb_file(ref_path);
@@ -7963,6 +7965,9 @@ void cad_module(nb::module_ &m) {
           "status 0=unchanged 1=added 2=removed 3=modified; overlay is a red GLB of the ref-only geometry. "
           "An element drawn in several materials is one element; points are taken where their nodes place them, "
           "and as they are stored in a node that the scene doesn't reach. "
+          "By centroid, two elements match when their centres are at most tol apart, the closest pair first, "
+          "whatever the order in the files; zero and less stand for 1e-6, and a tol that isn't a finite number "
+          "raises ValueError in every mode. "
           "Handles EXT_meshopt_compression (the viewer GLB format).");
 #endif // __EMSCRIPTEN__
 

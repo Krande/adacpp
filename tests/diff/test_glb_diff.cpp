@@ -5,12 +5,16 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <new>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -358,7 +362,233 @@ static DiffResult diff(const std::vector<Elem> &scene, const std::vector<Elem> &
     return diff_summaries(ss, rs, mode, 1e-3);
 }
 
+// ── matching by centre, on summaries ─────────────────────────────────────────────────────────────
+
+static ElementSummary at(const std::string &id, const std::string &name, double x, double y = 0, double z = 0) {
+    ElementSummary e;
+    e.node_id = id;
+    e.name = name;
+    e.centroid = {x, y, z};
+    return e;
+}
+
+static std::vector<std::string> sorted(std::vector<std::string> v) {
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+// What a result says, whatever the order it says it in.
+static std::string verdict(const DiffResult &r) {
+    std::string s;
+    std::vector<std::string> ops;
+    for (const DiffOp &o : r.ops)
+        ops.push_back(o.node_id + "=" + std::to_string((int) o.status));
+    for (const std::string &o : sorted(ops))
+        s += o + " ";
+    s += "removed:";
+    for (const std::string &id : sorted(r.removed_node_ids))
+        s += " " + id;
+    return s;
+}
+
+static void check_verdict(const DiffResult &r, const std::string &want, const char *what) {
+    const std::string got = verdict(r);
+    if (got != want)
+        std::printf("  %s: got '%s', expected '%s'\n", what, got.c_str(), want.c_str());
+    CHECK(got == want, what);
+}
+
+static void test_centre_matching() {
+    const double inf = std::numeric_limits<double>::infinity(), nan = std::numeric_limits<double>::quiet_NaN();
+    using Elements = std::vector<ElementSummary>;
+
+    for (Mode mode : {Mode::ByCentroid, Mode::NameThenCentroid}) {
+        // The distance decides, wherever the two centres lie.
+        check_verdict(diff_summaries({at("s", "a", 0.005001)}, {at("r", "b", 0.004999)}, mode, 0.01),
+                      "s=0 removed:", "2e-6 apart across a multiple of half the tolerance");
+        check_verdict(
+            diff_summaries({at("s", "a", -0.004, 0.006, 0.014)}, {at("r", "b", 0.001, 0.001, 0.0139)}, mode, 0.01),
+            "s=0 removed:", "within the tolerance along several axes");
+        check_verdict(
+            diff_summaries({at("s", "a", 0.004, 0.004, 0.004)}, {at("r", "b", -0.004, -0.004, -0.004)}, mode, 0.01),
+            "s=1 removed: r", "1.4 tolerances apart");
+        check_verdict(diff_summaries({at("s", "a", 2)}, {at("r", "b", 0)}, mode, 2),
+                      "s=0 removed:", "exactly the tolerance apart");
+        // The nearest one, not the first one.
+        check_verdict(
+            diff_summaries({at("s", "a", 0)}, {at("r1", "b", 0.3), at("r2", "c", 0.1), at("r3", "d", -0.2)}, mode, 1),
+            "s=0 removed: r1 r3", "the nearest of three");
+        // The closest pair goes first: s1 would take r2 from s2 if it were asked first.
+        check_verdict(
+            diff_summaries({at("s1", "a", 0), at("s2", "b", 0.5)}, {at("r1", "c", -0.9), at("r2", "d", 0.4)}, mode, 1),
+            "s1=0 s2=0 removed:", "the closest pair first");
+        // Equal distances: the lower centre, then the lower name, then the lower id.
+        check_verdict(diff_summaries({at("s", "a", 0)}, {at("r1", "b", 1), at("r2", "c", -1)}, mode, 1),
+                      "s=0 removed: r1", "two at the same distance");
+        check_verdict(diff_summaries({at("s", "a", 0)}, {at("r1", "c", 0), at("r2", "b", 0)}, mode, 1),
+                      "s=0 removed: r1", "two names in one place");
+        check_verdict(diff_summaries({at("s", "a", 0)}, {at("r2", "b", 0), at("r1", "b", 0)}, mode, 1),
+                      "s=0 removed: r2", "one name twice in one place");
+        // A centre that isn't finite is no place to match.
+        for (double bad : {nan, inf, -inf})
+            check_verdict(
+                diff_summaries({at("s", "a", bad), at("t", "c", 1)}, {at("r", "b", bad), at("u", "d", 1)}, mode, 1),
+                "s=1 t=0 removed: r", "centres that aren't finite");
+        // Zero and negative tolerances stand for 1e-6.
+        for (double tol : {0.0, -5.0}) {
+            check_verdict(diff_summaries({at("s", "a", 1)}, {at("r", "b", 1 + 2e-7)}, mode, tol),
+                          "s=0 removed:", "2e-7 apart without a tolerance");
+            check_verdict(diff_summaries({at("s", "a", 1)}, {at("r", "b", 1 + 2e-6)}, mode, tol), "s=1 removed: r",
+                          "2e-6 apart without a tolerance");
+        }
+        // Centre divided by tolerance is past any integer, and its square past any number.
+        check_verdict(diff_summaries({at("s", "a", 3e38)}, {at("r", "b", -3e38)}, mode, 1e-3), "s=1 removed: r",
+                      "far apart at the end of the 32-bit range");
+        check_verdict(diff_summaries({at("s", "a", 3e38)}, {at("r", "b", 3e38)}, mode, 1e-300),
+                      "s=0 removed:", "one place, and a tolerance whose square is zero");
+        check_verdict(diff_summaries({at("s", "a", 5)}, {at("r", "b", -5)}, mode, 1e300),
+                      "s=0 removed:", "a tolerance whose square is no number");
+        CHECK(diff_summaries({}, {at("r", "b", 0)}, mode, 1).n_removed == 1, "no scene elements");
+        CHECK(diff_summaries({at("s", "a", 0)}, {}, mode, 1).n_added == 1, "no reference elements");
+    }
+    // By centre only, those in one place pair up by name first.
+    check_verdict(diff_summaries({at("s", "b", 0)}, {at("r1", "a", 0), at("r2", "b", 0)}, Mode::ByCentroid, 1),
+                  "s=0 removed: r1", "the same name in the same place");
+
+    // A name that is there more often in one file than in the other: the one in the same place is the same one.
+    for (bool swap : {false, true}) {
+        Elements ref = {at("r1", "a", 0), at("r2", "a", 10)};
+        if (swap)
+            std::swap(ref[0], ref[1]);
+        check_verdict(diff_summaries({at("s1", "a", 0), at("s2", "b", 10)}, ref, Mode::NameThenCentroid, 0.01),
+                      "s1=0 s2=0 removed:", "a name twice in the reference, one of them renamed");
+        check_verdict(diff_summaries({at("s1", "a", 10)}, ref, Mode::NameThenCentroid, 0.01), "s1=0 removed: r1",
+                      "a name twice in the reference, one of them gone");
+        check_verdict(diff_summaries({at("s1", "a", nan)}, ref, Mode::NameThenCentroid, 0.01), "s1=0 removed: r2",
+                      "a name matches whatever the centre");
+    }
+
+    // A tolerance that isn't a finite number is refused in every mode.
+    for (Mode mode : {Mode::ByName, Mode::ByGuid, Mode::ByCentroid, Mode::ByProperty, Mode::NameThenCentroid})
+        for (double bad : {nan, inf, -inf}) {
+            bool threw = false;
+            try {
+                diff_summaries({at("s", "a", 0)}, {at("r", "a", 70)}, mode, bad);
+            } catch (const std::invalid_argument &e) {
+                threw = std::string(e.what()).find("tolerance") != std::string::npos;
+            }
+            CHECK(threw, "a tolerance that isn't finite is an error that says so");
+        }
+
+    // Against the rule written out: all pairs within the tolerance, the closest first, equal ones by place. Centres on
+    // a coarse lattice give many equal distances and shared places, the others few. And in any order of both files.
+    std::mt19937 rng(7);
+    for (int round = 0; round < 400; ++round) {
+        const bool lattice = round % 2;
+        auto some = [&](const char *prefix) {
+            Elements v;
+            const size_t n = rng() % 40;
+            for (size_t i = 0; i < n; ++i) {
+                double c[3];
+                for (double &x : c)
+                    x = lattice ? (double) (rng() % 4) : (double) (rng() % 100000) * 4e-5;
+                v.push_back(at(prefix + std::to_string(i), std::string(1, char('a' + rng() % 6)), c[0], c[1], c[2]));
+            }
+            return v;
+        };
+        Elements scene = some("s"), ref = some("r");
+        const double tol = lattice ? 1.0 + (double) (rng() % 2) : 0.2 + 0.001 * (double) (rng() % 1500);
+
+        struct Pair {
+            double d2;
+            std::array<double, 3> s, r;
+            size_t si, ri;
+        };
+        std::vector<Pair> pairs;
+        for (size_t si = 0; si < scene.size(); ++si)
+            for (size_t ri = 0; ri < ref.size(); ++ri) {
+                double d2 = 0;
+                for (int k = 0; k < 3; ++k)
+                    d2 += (scene[si].centroid[k] - ref[ri].centroid[k]) * (scene[si].centroid[k] - ref[ri].centroid[k]);
+                if (d2 <= tol * tol)
+                    pairs.push_back({d2, scene[si].centroid, ref[ri].centroid, si, ri});
+            }
+        std::sort(pairs.begin(), pairs.end(),
+                  [](const Pair &a, const Pair &b) { return std::tie(a.d2, a.s, a.r) < std::tie(b.d2, b.s, b.r); });
+        std::vector<char> s_used(scene.size()), r_used(ref.size());
+        uint32_t want = 0;
+        for (const Pair &p : pairs)
+            if (!s_used[p.si] && !r_used[p.ri]) {
+                s_used[p.si] = r_used[p.ri] = 1;
+                ++want;
+            }
+        // Which places keep how many elements; which of those in one place is up to their names.
+        auto left = [](const Elements &all, auto is_left) {
+            std::vector<std::array<double, 3>> v;
+            for (size_t i = 0; i < all.size(); ++i)
+                if (is_left(i))
+                    v.push_back(all[i].centroid);
+            std::sort(v.begin(), v.end());
+            return v;
+        };
+        auto among = [](const std::vector<std::string> &ids, const Elements &all) {
+            return [&ids, &all](size_t i) { return std::find(ids.begin(), ids.end(), all[i].node_id) != ids.end(); };
+        };
+        const DiffResult r = diff_summaries(scene, ref, Mode::ByCentroid, tol);
+        CHECK(r.n_unchanged == want && r.n_added == scene.size() - want && r.n_removed == ref.size() - want,
+              "as many pairs as the rule gives");
+        CHECK(left(scene, among(r.added_node_ids, scene)) == left(scene, [&](size_t i) { return !s_used[i]; }),
+              "the added elements are those of the rule");
+        CHECK(left(ref, among(r.removed_node_ids, ref)) == left(ref, [&](size_t i) { return !r_used[i]; }),
+              "the removed elements are those of the rule");
+
+        const DiffResult by_name = diff_summaries(scene, ref, Mode::NameThenCentroid, tol);
+        for (int k = 0; k < 3; ++k) {
+            std::shuffle(scene.begin(), scene.end(), rng);
+            std::shuffle(ref.begin(), ref.end(), rng);
+            CHECK(verdict(diff_summaries(scene, ref, Mode::ByCentroid, tol)) == verdict(r),
+                  "byCentroid in another order of the elements");
+            CHECK(verdict(diff_summaries(scene, ref, Mode::NameThenCentroid, tol)) == verdict(by_name),
+                  "nameThenCentroid in another order of the elements");
+        }
+    }
+
+    // All within the tolerance of each other: work that grows with the number of pairs would take minutes here.
+    const size_t n = 50000;
+    std::uniform_real_distribution<double> jitter(-1e-5, 1e-5);
+    Elements one_place, around, again;
+    for (size_t i = 0; i < n; ++i) {
+        const std::string k = std::to_string(i);
+        one_place.push_back(at("o" + k, "o" + k, 1, 2, 3));
+        around.push_back(at("a" + k, "a" + k, 1 + jitter(rng), 2 + jitter(rng), 3 + jitter(rng)));
+        again.push_back(at("b" + k, "b" + k, 1 + jitter(rng), 2 + jitter(rng), 3 + jitter(rng)));
+    }
+    CHECK(diff_summaries(one_place, one_place, Mode::ByCentroid, 1e-3).n_unchanged == n, "all in one place");
+    CHECK(diff_summaries(one_place, around, Mode::ByCentroid, 1e-3).n_unchanged == n, "one place against many");
+    CHECK(diff_summaries(around, again, Mode::NameThenCentroid, 1e-3).n_unchanged == n, "many places close together");
+}
+
+// A triangle mesh with a draw range of one or two indices has an element that draws nothing. It has no centre, so it is
+// not at the origin either.
+static void test_elements_without_a_point() {
+    const Tris around_origin = box(-0.5f, -0.5f, -0.5f);
+    const auto real = nodes_glb({{{{"1", around_origin}}}});
+    const auto nothing = edit(real, [](njson &j) {
+        for (auto &[key, ranges] : j["scenes"][0]["extras"].items())
+            if (key.rfind("draw_ranges_", 0) == 0)
+                ranges["1"] = {0, 2};
+    });
+    CHECK(near(summary(real)[0].centroid, 0, 0, 0) && summary(nothing).size() == 1, "one element each");
+    for (const auto &[scene, ref] : {std::pair{&nothing, &nothing}, {&nothing, &real}, {&real, &nothing}}) {
+        const DiffResult r = diff_glbs(*scene, *ref, Mode::ByCentroid);
+        CHECK(r.n_unchanged == 0 && r.n_added == 1 && r.n_removed == 1, "no centre matches nothing by centre");
+        CHECK(diff_glbs(*scene, *ref, Mode::NameThenCentroid).n_unchanged == 1, "it still matches by name");
+    }
+}
+
 int main() {
+    test_elements_without_a_point();
+    test_centre_matching();
     const std::vector<Elem> base = {{"1", "a", 0}, {"2", "b", 10}, {"3", "c", 20}};
 
     {
