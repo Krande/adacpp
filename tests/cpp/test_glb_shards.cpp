@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -34,13 +35,52 @@ std::string text_of(const fs::path &path) {
     return {std::istreambuf_iterator<char>(in), {}};
 }
 
+// What `work` says on stderr, which is a file from then on. Shown on stdout, for a sanitizer's report.
+template <class Work> std::string said_by(const fs::path &file, Work work) {
+    std::fflush(stderr);
+    if (!std::freopen(file.string().c_str(), "w", stderr))
+        check("stderr to a file", false);
+    work();
+    std::fflush(stderr);
+    const std::string said = text_of(file);
+    std::printf("%s", said.c_str());
+    return said;
+}
+
+// The sums of the numbers that the lines on turned loops and on lost faces have, by name.
+std::map<std::string, long> counts_in(const std::string &said) {
+    std::map<std::string, long> out;
+    const auto number = [&](size_t at) { return std::atol(said.c_str() + at); };
+    for (const std::string name : {"shell:loop-turned", "shell:loop-unclear"})
+        for (size_t at = said.find(name); at != std::string::npos; at = said.find(name, at + 1))
+            out[name] += number(said.find_last_of(" ", at - 2) + 1); // "2 shell:loop-turned"
+    for (const std::string name : {"\"dropped_faces\":", "\"suspect_faces\":"})
+        for (size_t at = said.find(name); at != std::string::npos; at = said.find(name, at + 1))
+            out[name] += number(at + name.size());
+    const std::string kinds = "\"drop_by_surface\":{";
+    for (size_t at = said.find(kinds); at != std::string::npos; at = said.find(kinds, at + 1))
+        for (size_t from = at + kinds.size(); said[from] == '"' || said[from] == ',';) {
+            from += said[from] == ',';
+            const size_t colon = said.find("\":", from);
+            out[said.substr(from, colon + 1 - from)] += number(colon + 2);
+            from = said.find_first_of(",}", colon);
+        }
+    for (auto it = out.begin(); it != out.end();)
+        it = it->second ? std::next(it) : out.erase(it);
+    return out;
+}
+
 template <class Shard, class Single> int run(const std::string &model, const fs::path &dir, int n, Single single) {
     const fs::path lanes = dir / "lanes", parts = dir / "parts", spill = dir / "spill";
     for (const fs::path &d : {lanes, parts, spill})
         fs::create_directories(d);
     const std::string idx = (dir / "model.idx").string();
 
-    const long want = single((dir / "single.glb").string(), spill.string());
+    const fs::path said = dir / "said.txt";
+    long want = 0;
+    const auto convert = [&] { want = single((dir / "single.glb").string(), spill.string()); };
+    const std::map<std::string, long> counts = counts_in(said_by(said, convert));
+    check("a second conversion counts from 0", counts_in(said_by(said, convert)) == counts);
     check("single-worker conversion", want > 0, want);
 
     const long nroots = Shard::prepare(model, idx, n);
@@ -51,25 +91,37 @@ template <class Shard, class Single> int run(const std::string &model, const fs:
     check("every shard opens the index", sh.back()->root_count() == nroots, sh.back()->root_count(), nroots);
     // not a cut: a slice would cut a part of the solid
     const bool cut = text_of(model).find("=IFCBOOLEANRESULT(") != std::string::npos;
-    check(cut ? "a cut isn't split by faces" : "the big root takes the face split", (sh[0]->huge_count() > 0) != cut,
-          sh[0]->huge_count());
+    check(cut ? "a cut isn't split by faces" : "the big root takes the face split",
+          (sh[0]->huge_count() > 0) == (!cut && n > 1), sh[0]->huge_count());
 
     long got = 0;
-    for (long h = 0; h < sh[0]->huge_count(); ++h) {
-        const long nf = sh[0]->huge_faces(h), chunk = std::max(64L, (nf + 4L * n - 1) / (4L * n));
-        long k = 0;
-        for (long f0 = 0; f0 < nf; f0 += chunk, ++k)
-            check("process_huge",
-                  sh[(size_t) (k % n)]->process_huge(h, f0, std::min(nf, f0 + chunk), parts.string()) >= 0);
-        const long r = sh[0]->assemble_huge(h, chunk, parts.string(), lanes.string(), 0);
-        check("assemble_huge", r >= 0, r);
-        got += r;
-    }
-    const std::vector<long> ends = sh[0]->plan_batches(32L * n);
-    for (size_t b = 0, begin = 0; b < ends.size(); begin = (size_t) ends[b], ++b)
-        got += sh[b % (size_t) n]->process((long) begin, ends[b], lanes.string(), (int) (b % (size_t) n));
-    for (auto &s : sh)
-        s->persist();
+    const auto shards = [&] {
+        for (long h = 0; h < sh[0]->huge_count(); ++h) {
+            const long nf = sh[0]->huge_faces(h), chunk = std::max(64L, (nf + 4L * n - 1) / (4L * n));
+            long k = 0;
+            for (long f0 = 0; f0 < nf; f0 += chunk, ++k)
+                check("process_huge",
+                      sh[(size_t) (k % n)]->process_huge(h, f0, std::min(nf, f0 + chunk), parts.string()) >= 0);
+            const long r = sh[0]->assemble_huge(h, chunk, parts.string(), lanes.string(), 0);
+            check("assemble_huge", r >= 0, r);
+            got += r;
+        }
+        const std::vector<long> ends = sh[0]->plan_batches(32L * n);
+        for (size_t b = 0, begin = 0; b < ends.size(); begin = (size_t) ends[b], ++b)
+            got += sh[b % (size_t) n]->process((long) begin, ends[b], lanes.string(), (int) (b % (size_t) n));
+        for (auto &s : sh)
+            s->persist();
+    };
+    const std::map<std::string, long> told = counts_in(said_by(said, shards));
+    for (const auto &[name, count] : counts)
+        check(name.c_str(), told.count(name) && told.at(name) == count, told.count(name) ? told.at(name) : 0, count);
+    check("the shards tell nothing else", told.size() == counts.size());
+    if (model.find("faceted_mixed") != std::string::npos)
+        check("loops and lost faces", counts.count("shell:loop-turned") && counts.count("\"dropped_faces\":"));
+    check("told once", counts_in(said_by(said, [&] {
+                           for (auto &s : sh)
+                               s->persist();
+                       })).empty());
     sh.clear();
     const fs::path out = dir / "sharded.glb";
     const long merged = Shard::merge_lanes(lanes.string(), n, out.string());
@@ -237,11 +289,11 @@ int main(int argc, char **argv) {
                 : run<StepShard>(model, dir, n, [&](const std::string &out, const std::string &spill) {
                       return adacpp::step_to_glb_single(model, out, spill, 2.0, 20.0, false);
                   });
-    if (!ifc) {
+    if (!ifc && n > 1 && model.find("faceted_mixed") == std::string::npos) {
         run_circles(model, dir, n, {1000});
         run_circles(model, dir, n, {700, 2500}); // in two ranges, of two shards
-        f = failures;
     }
+    f = failures;
     std::fclose(stderr); // it may be a file in `dir`
     fs::remove_all(dir);
     return f ? 1 : 0;

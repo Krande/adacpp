@@ -9,6 +9,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -1012,5 +1013,39 @@ struct RevolutionSurface : Surface {
         return profile_bbox_diag(*profile, vmin, vmax) * 2.0; // Rust curve.approx_size()*2
     }
 };
+
+// The stretch of a hyperbola or a parabola from a to b as a spline of degree 2, which is that very curve. None for
+// another curve, or one without a length. Each middle control point is where the tangents at the ends of its piece
+// meet. A hyperbola is in several pieces of the same range: in a single long one the weight of the middle is so large
+// that nearly all of the parameter is at the tip, and who steps along it evenly misses the sides.
+inline std::optional<BSplineCurve> conic_as_spline(const Curve *c, const Vec3 &a, const Vec3 &b) {
+    if (!((b - a).norm() > 0))
+        return std::nullopt;
+    if (const auto *p = dynamic_cast<const ParabolaCurve *>(c)) {
+        const double from = p->param(a), to = p->param(b);
+        const Vec3 middle = p->f.to_world(p->fd * from * to, p->fd * (from + to), 0.0);
+        return BSplineCurve(2, {a, middle, b}, {0, 1}, {3, 3}, {}, false);
+    }
+    const auto *h = dynamic_cast<const HyperbolaCurve *>(c);
+    if (!h)
+        return std::nullopt;
+    const double from = h->param(a), range = h->param(b) - from;
+    if (!std::isfinite(range) || range == 0)
+        return std::nullopt;
+    const int pieces = static_cast<int>(clampd(std::ceil(std::abs(range)), 1, 64));
+    const double weight = std::cosh(0.5 * range / pieces);
+    std::vector<Vec3> ctrl{a};
+    std::vector<double> knots{0}, weights{1};
+    std::vector<int> mults{3};
+    for (int i = 0; i < pieces; ++i) {
+        const double at = from + range * (i + 0.5) / pieces;
+        ctrl.push_back(h->f.to_world(h->sa * std::cosh(at) / weight, h->si * std::sinh(at) / weight, 0.0));
+        ctrl.push_back(i + 1 < pieces ? h->point(from + range * (i + 1) / pieces) : b);
+        weights.insert(weights.end(), {weight, 1});
+        knots.push_back(i + 1);
+        mults.push_back(i + 1 < pieces ? 2 : 3);
+    }
+    return BSplineCurve(2, std::move(ctrl), knots, mults, std::move(weights), false);
+}
 
 } // namespace adacpp::ngeom

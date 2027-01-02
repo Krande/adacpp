@@ -233,6 +233,15 @@ private:
             put_v3(b, l->pnt);
             put_v3(b, l->dir);
             idx = add(tag::LINE, std::move(b));
+        } else if (auto *h = dynamic_cast<HyperbolaCurve *>(c.get())) {
+            put_i32(b, placement3(h->f));
+            put_f64(b, h->sa);
+            put_f64(b, h->si);
+            idx = add(tag::HYPERBOLA, std::move(b));
+        } else if (auto *p = dynamic_cast<ParabolaCurve *>(c.get())) {
+            put_i32(b, placement3(p->f));
+            put_f64(b, p->fd);
+            idx = add(tag::PARABOLA, std::move(b));
         } else if (auto *pl = dynamic_cast<PolylineCurve *>(c.get())) {
             put_i32(b, (int) pl->pts.size());
             for (const auto &p : pl->pts)

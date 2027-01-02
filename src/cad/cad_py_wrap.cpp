@@ -4667,6 +4667,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
         std::vector<IfcPath> proxy_paths; // assembly path per proxy (parallel to proxies)
         EmitStats stats;
         BodyCounts bodies;
+        adacpp::step::StraightEdges straight;
     };
     std::vector<Lane> lanes(nth);
     for (int t = 0; t < nth; ++t) {
@@ -4733,6 +4734,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
         }
         if (r.degenerate_faces_skipped_ > 0)
             L.stats.drop_reasons["face:degenerate-skipped(read)"] += r.degenerate_faces_skipped_;
+        L.straight = r.straight_edges();
         flush(true);
         std::fclose(L.fp);
         L.fp = nullptr;
@@ -4768,6 +4770,7 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
             all_paths.push_back(std::move(pth));
         fs.add_bodies(L.bodies);
         fs.geom.add(L.stats);
+        fs.edges_straightened.add(L.straight);
     }
     fs.solids_in = solids_in.load() - fs.surfaces_only;
     // Nested IfcElementAssembly tree over all proxies (ids from the shared atomic counter).
@@ -4792,7 +4795,9 @@ static adacpp::ifc_emit::FileStats write_ifc_file_parallel_impl(const std::strin
 struct ParityFormat : adacpp::ifc_emit::BodyCounts { // roots, by what they emitted in this format
     long instances = 0; // placed occurrences written (proxies / baked parts) — the parity metric
     adacpp::ifc_emit::EmitStats geom;
+    adacpp::step::StraightEdges straight;
     void merge(const ParityFormat &o) {
+        straight.add(o.straight);
         add_bodies(o);
         instances += o.instances;
         geom.add(o.geom);
@@ -4918,6 +4923,7 @@ static void step_parity_impl(const std::string &in_path, double deflection, doub
             if (++local % 128 == 0)
                 adacpp::mem_trim();
         }
+        LI.straight = LS.straight = r.straight_edges();
         // Read-side skips (zero-area `$`-surface faces) — informational, not a
         // faces_dropped leg: the face carries no geometry in the source.
         if (r.degenerate_faces_skipped_ > 0) {
@@ -6416,8 +6422,7 @@ static nb::dict stream_ngeom_to_glb_impl(nb::iterable records, const std::string
     }
     ::rmdir(spill.c_str());
     prof.note("threads", nthreads);
-    if (adacpp::ngeom::tess_dropped_faces() || adacpp::ngeom::tess_suspect_faces())
-        std::fprintf(stderr, "[GEOMHEALTH-JSON] %s\n", adacpp::ngeom::tess_geomhealth_json().c_str());
+    adacpp::ngeom::report_geomhealth();
     adacpp::report_turned_loops(adacpp::ngeom::tess_turned_loops());
     if (!ok)
         throw std::runtime_error("stream_ngeom_to_glb: GLB write failed");
@@ -6479,8 +6484,7 @@ static nb::dict stream_ngeom_to_mesh_impl(nb::iterable records, const std::strin
     }
     ::rmdir(spill.c_str());
     prof.note("threads", nthreads);
-    if (adacpp::ngeom::tess_dropped_faces() || adacpp::ngeom::tess_suspect_faces())
-        std::fprintf(stderr, "[GEOMHEALTH-JSON] %s\n", adacpp::ngeom::tess_geomhealth_json().c_str());
+    adacpp::ngeom::report_geomhealth();
     adacpp::report_turned_loops(adacpp::ngeom::tess_turned_loops());
     if (total < 0)
         throw std::runtime_error("stream_ngeom_to_mesh: file write failed");
@@ -6522,6 +6526,15 @@ static nb::tuple ngeom_to_ifc_body_spf_impl(nb::bytes blob, long first_id, doubl
         return nb::make_tuple(nb::str(""), first_id, (long) 0, nb::str(""));
     return nb::make_tuple(nb::str(buf.c_str(), buf.size()), em.current_id() + 1, body,
                           nb::str(rep_type.c_str(), rep_type.size()));
+}
+
+// The edges that are straight because their curves can't be read, for the stats dict of every conversion of a file:
+// always there, empty if there are none.
+static nb::dict straight_edges_dict(const adacpp::step::StraightEdges &edges) {
+    nb::dict d;
+    for (const auto &[why, n] : edges.counts())
+        d[why.c_str()] = n;
+    return d;
 }
 
 // EmitStats::shell_notes, for the stats dict of every writer: always there, empty if there is nothing to say.
@@ -7417,6 +7430,7 @@ void cad_module(nb::module_ &m) {
             for (const auto &[k, v] : fs.geom.drop_reasons)
                 reasons[k.c_str()] = v;
             d["drop_reasons"] = reasons;
+            d["edges_straightened"] = straight_edges_dict(fs.edges_straightened);
             d["shell_notes"] = shell_notes_dict(fs.geom);
             return d;
         },
@@ -7424,10 +7438,13 @@ void cad_module(nb::module_ &m) {
         "max_solids"_a = 0, "num_threads"_a = 0,
         "Native STEP->IFC: write a full IFC file (header + spatial block + "
         "one IfcAdvancedBrep+proxy per solid). Returns the losslessness audit dict (solids_in/out, "
-        "surfaces_out, faces_in/out/dropped, drop_reasons, shell_notes). schema: 'IFC4X3_ADD2' | 'IFC4'. shell_notes "
+        "surfaces_out, faces_in/out/dropped, drop_reasons, edges_straightened, shell_notes). schema: 'IFC4X3_ADD2' | "
+        "'IFC4'. shell_notes "
         "counts the loops on tori that run the wrong way round or contradict the faces beside them: "
         "'shell:loop-turned' were repaired, "
         "'shell:loop-unclear' are as they were.\n\n"
+        "edges_straightened counts the edges that run straight between their ends because their curve can't be read, "
+        "as {'curve:<type>' | 'curve:damaged': count}. Nothing is missing there, so they are not in drop_reasons.\n\n"
         "The OPEN_SHELLs of a surface model are written as IfcOpenShells in an IfcShellBasedSurfaceModel, and "
         "surfaces_out counts the bodies that have any. One without a closed shell is no solid and counts in neither "
         "solids_in nor solids_out.");
@@ -7710,6 +7727,7 @@ void cad_module(nb::module_ &m) {
                 reasons[k.c_str()] = v;
             d["drop_reasons"] = reasons;
             d["shell_notes"] = shell_notes_dict(fs.geom);
+            d["edges_straightened"] = straight_edges_dict(fs.edges_straightened);
             nb::dict not_kept;
             for (const auto &[type, n] : fs.not_kept)
                 not_kept[type.c_str()] = n;
@@ -7750,7 +7768,8 @@ void cad_module(nb::module_ &m) {
         "counts once in each product, and once for each time that mapped items place it. So solids_in is solids_out "
         "and these reasons together. A solid "
         "that is written but lacks faces counts in solids_out, and has a reason for each of these faces as well "
-        "('face:no-bounds', 'surface:null', ...).\n"
+        "('face:no-bounds', 'surface:null', 'surface:OFFSET_SURFACE', ...). edges_straightened is as in "
+        "stream_step_to_ifc.\n"
         "not_kept counts what is no solid, by entity type: PRODUCT and NEXT_ASSEMBLY_USAGE_OCCURRENCE (no solid below "
         "them, or a link in a circle), STYLED_ITEM (on anything but a written solid or face, without a colour, or a "
         "second style of the same item), layers, invisibility, colours that differ between the occurrences of a solid, "
@@ -7794,6 +7813,7 @@ void cad_module(nb::module_ &m) {
                 for (const auto &[k, v] : f.geom.drop_reasons)
                     reasons[k.c_str()] = v;
                 d["drop_reasons"] = reasons;
+                d["edges_straightened"] = straight_edges_dict(f.straight);
                 return d;
             };
             nb::dict d;
@@ -7841,6 +7861,7 @@ void cad_module(nb::module_ &m) {
                 reasons[k.c_str()] = v;
             d["drop_reasons"] = reasons;
             d["shell_notes"] = shell_notes_dict(fs.geom);
+            d["edges_straightened"] = straight_edges_dict(fs.edges_straightened);
             nb::dict not_kept;
             for (const auto &[type, n] : fs.not_kept)
                 not_kept[type.c_str()] = n;
@@ -7853,7 +7874,9 @@ void cad_module(nb::module_ &m) {
         "Native IFC->STEP (AP242): read an IFC advanced-B-rep file (IfcAdvancedBrep + analytic "
         "surfaces/curves + IfcMappedItem instancing) and re-export as STEP MANIFOLD_SOLID_BREP parts with their "
         "colours, no OCC. An extrusion becomes a B-rep too, with its exact faces, other solids keep their "
-        "definition. Returns the losslessness audit dict (shell_notes as in stream_ngeom_to_step). not_brep counts the "
+        "definition. Returns the losslessness audit dict (shell_notes as in stream_ngeom_to_step, edges_straightened "
+        "as in "
+        "stream_step_to_ifc). not_brep counts the "
         "solids that are written as a definition, by its type, e.g. {'EXTRUDED_AREA_SOLID': 1}: they are complete, "
         "but many readers open B-reps only. native_solids and not_exact are as in stream_ngeom_to_step; "
         "'extrusion:radius-too-large' is one with a radius, and 'extrusion:slope-too-steep' one with a slope, that the "

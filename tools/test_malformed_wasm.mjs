@@ -17,6 +17,7 @@ import {fileURLToPath} from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
+const fixtures = join(root, "tests/fixtures/brep_writer");
 const [stepJs, ifcJs, brepJs] = [
     process.argv[2] ?? join(root, "build-wasm-stepglb/wasm_output/adacpp_step_glb.js"),
     process.argv[3] ?? join(root, "build-wasm-ifcglb/wasm_output/adacpp_ifc_glb.js"),
@@ -93,6 +94,7 @@ const badProducts = {
 };
 
 let failures = 0;
+const told = []; // on stderr, by all modules
 const fail = (msg) => {
     console.error("FAIL:", msg);
     failures++;
@@ -113,7 +115,12 @@ async function check(name, jsPath, bad, run, valid, isError) {
         console.log(`SKIP ${name}: ${jsPath} is not built`);
         return;
     }
-    const M = await (await import(jsPath)).default();
+    const M = await (await import(jsPath)).default({
+        printErr : (line) => {
+            told.push(line);
+            console.error(line);
+        }
+    });
     try {
         M.FS.mkdir("/spill");
     } catch {
@@ -165,6 +172,22 @@ function checkCircles(name, M, good, bad, run) {
             console.log(`ok   ${name}/circular ${label}: the rest is converted`);
     }
 }
+// Edges that are straight because their curves can't be read are told, by the names the native module has for them.
+function checkStraightEdges(name, M, file, run) {
+    if (!M)
+        return;
+    const want = JSON.parse(readFileSync(join(fixtures, "losses.json")))[file].edges_straightened;
+    M.FS.writeFile("/straight.in", readFileSync(join(fixtures, file)));
+    told.length = 0;
+    const r = attempt(() => run(M, "/straight.in", "/straight.out"));
+    const line = told.find((l) => l.startsWith("[GEOMHEALTH-JSON] "));
+    const got = line ? JSON.parse(line.slice(line.indexOf("{"))).edges_straightened ?? {} : {};
+    const kinds = new Set([...Object.keys(want), ...Object.keys(got) ]);
+    if (r.threw || !(r.value > 0) || [...kinds ].some((k) => got[k] !== want[k]))
+        fail(`${name}/${file}: ${r.threw ? r.error : r.value}, told ${line}`);
+    else
+        console.log(`ok   ${name}/${file}: told ${JSON.stringify(got)}`);
+}
 // A long chain of cuts is converted: it takes no stack, of which there is 1 MiB here.
 const stepCuts = (n) => part21(`#1=CARTESIAN_POINT('',(0.,0.,0.));\n${spheres}${cuts(n)}`);
 const ifcCuts = (n) =>
@@ -203,6 +226,14 @@ const stepM = await check(
 );
 const stepToGlb = (M, i, o) => M.stepToGlb(i, o, "/spill", 2.0, 20.0, false);
 checkCircles("step-glb", stepM, step(""), badSolids, stepToGlb);
+checkStraightEdges("step-glb", stepM, "straight.step", stepToGlb);
+checkStraightEdges("step-glb in shards", stepM, "straight.step", (M, i) => {
+    M.StepGlbShard.prepare(i, "/straight.bin", 2);
+    const s = new M.StepGlbShard(i, "/straight.bin", 2.0, 20.0);
+    const triangles = s.process(0, s.rootCount(), "/spill", 7);
+    s.delete();
+    return triangles;
+});
 checkCuts("step-glb", stepM, stepCuts, (M, i, o) => M.stepToGlb(i, o, "/spill", 2.0, 20.0, false), [ 300, 1001 ], 576);
 if (stepM) {
     // A solid so large that the shards share its faces, of which one leads back to itself: none of it is written.
@@ -251,6 +282,7 @@ const ifcGlbM = await check(
     neg,
 );
 checkCircles("ifc-glb", ifcGlbM, ifc(""), badProducts, (M, i, o) => M.ifcToGlb(i, o, "/spill", 2.0, 20.0, false));
+checkStraightEdges("ifc-glb", ifcGlbM, "straight.ifc", (M, i, o) => M.ifcToGlb(i, o, "/spill", 2.0, 20.0, false));
 checkCuts("ifc-glb", ifcGlbM, ifcCuts, (M, i, o) => M.ifcToGlb(i, o, "/spill", 2.0, 20.0, false), [ 300, 1001, 5000 ],
           2);
 const ifcM = await check(

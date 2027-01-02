@@ -128,6 +128,7 @@ struct Read {
     double area = 0;
     Vec3 vector_area{0, 0, 0};
     TessMesh mesh;
+    std::map<std::string, long> straight; // edges, by why they are
 
     const FaceSurfaceN *face() const {
         return root.faces.empty() ? nullptr : root.faces[0].get();
@@ -142,11 +143,16 @@ static Read read(const File &f) {
     adacpp::step::StreamIndex idx{std::string_view(text)};
     Read r;
     if (f.step()) {
-        adacpp::step::stream_step(idx, [&](const NgeomRoot &root, double) { r.root = root; });
+        adacpp::step::Resolver resolver(idx);
+        resolver.build_metadata(idx.lists);
+        for (const long id : idx.lists.roots)
+            r.root = resolver.resolve_root(id);
+        r.straight = resolver.straight_edges().counts();
     } else {
         adacpp::ifc_read::IfcResolver resolver(idx);
         for (long id : resolver.proxy_roots())
             r.root = resolver.resolve_product_partial(id);
+        r.straight = resolver.straight_edges().counts();
         r.lost = resolver.loss().empty() ? 0 : 1;
     }
     reset_tess_face_stats();
@@ -321,6 +327,7 @@ static const Curve *edge_curve(const Read &r) {
 static void kept_curve(Format format, const CurveArgs &args, double area) {
     const Read r = read_bulge(format, args);
     CHECK(r.lost == 0 && dynamic_cast<const BSplineCurve *>(edge_curve(r)) != nullptr, "the edge has its B-spline");
+    CHECK(r.straight.empty(), "no edge is counted as straight");
     CHECK(std::abs(r.area - area) < 0.01, "the area inside the curve");
 }
 // As same_patch.
@@ -341,6 +348,7 @@ static void lost_curve(Format format, const CurveArgs &args) {
     const Read r = read_bulge(format, args);
     CHECK(r.face() != nullptr && edge_curve(r) == nullptr, "the edge has no curve");
     CHECK(std::abs(r.area - 1.0) < 1e-6, "the area inside the straight edge");
+    CHECK(r.straight == (std::map<std::string, long>{{"curve:damaged", 1}}), "which is counted");
 }
 
 // The unit square again, on the surface that sweeps a B-spline of the given arguments along y.
@@ -853,6 +861,7 @@ static void lost_implied_curve(const std::string &record) {
     const Read r = read(f);
     CHECK(r.face() != nullptr && edge_curve(r) == nullptr, "the edge has no curve");
     CHECK(std::abs(r.area - 1.0) < 1e-6, "the area inside the straight edge");
+    CHECK(r.straight == (std::map<std::string, long>{{"curve:damaged", 1}}), "which is counted");
     // A surface swept from it has no profile, and is lost as one is whose profile is damaged.
     File g{Format::Step, {}};
     write_plane(g);

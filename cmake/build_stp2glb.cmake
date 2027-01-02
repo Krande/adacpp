@@ -27,6 +27,10 @@ set_target_properties(
 # OCC-free: link only manifold (mesh-boolean for the libtess2 path), pthreads, and the C++ stdlib.
 # Deliberately NOT ${ADA_CPP_LINK_LIBS} (which pulls in OCCT).
 target_link_libraries(STP2GLB PRIVATE manifold Threads::Threads)
+if(MSVC)
+    # The header-only readers and writers in main.cpp make more sections than an object file has by default.
+    target_compile_options(STP2GLB PRIVATE /bigobj)
+endif()
 # libtess2 / meshopt include dirs are already on the global include path (top-level CMakeLists);
 # CLI11 (CLI/CLI.hpp) comes from the conda/pixi env include dir.
 

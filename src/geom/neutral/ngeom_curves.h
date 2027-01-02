@@ -144,6 +144,12 @@ struct PolylineCurve : Curve {
     }
 };
 
+// The spans to start from, for a stretch of a hyperbola or a parabola; the most for a range that is no number.
+inline int spans_of(double range) {
+    const double n = std::ceil(std::abs(range) / 0.25);
+    return !(n < 64.0) ? 64 : n > 1.0 ? static_cast<int>(n) : 1;
+}
+
 // HYPERBOLA — P(u)=C+sa*cosh(u)*x+si*sinh(u)*y (ISO 10303-42; model.rs curve_polyline).
 struct HyperbolaCurve : Curve {
     Frame f;
@@ -157,6 +163,11 @@ struct HyperbolaCurve : Curve {
     }
     double param(const Vec3 &p) const { // invert: u = asinh(localY/si)
         return std::asinh(f.to_local(p).y / si);
+    }
+    // Its long sides are nearly straight: by the angle alone their chords would be too long for a curved face beside
+    // them.
+    int nominal_spans(double a, double b) const override {
+        return spans_of(b - a);
     }
     void range(double &lo, double &hi, bool &per, double &period) const override {
         lo = -1;
@@ -179,6 +190,9 @@ struct ParabolaCurve : Curve {
     }
     double param(const Vec3 &p) const {
         return f.to_local(p).y / (2.0 * fd);
+    }
+    int nominal_spans(double a, double b) const override { // as for a hyperbola
+        return spans_of(b - a);
     }
     void range(double &lo, double &hi, bool &per, double &period) const override {
         lo = -1;

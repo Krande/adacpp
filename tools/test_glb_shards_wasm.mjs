@@ -215,23 +215,44 @@ async function browser(input, want, label, said) {
 const said = [];
 await browser(input, want, "", said);
 // faceted_rings: six loops of tori contradict the planes beside them, which are in other face ranges.
-const rings = new TextDecoder().decode(input).includes("TOROIDAL");
+const mixed = model.includes("faceted_mixed"); // small solids as well, in several batches: loops and lost faces in turn
+const rings = !mixed && new TextDecoder().decode(input).includes("TOROIDAL");
 const loops = said.filter((line) => line.startsWith("[SHELL-LOOPS]"))
                   .map((line) => [...line.matchAll(/(\d+) shell:/g)].map((m) => Number(m[1])));
-check("turned loops are told once", JSON.stringify(loops) === (rings ? "[[6,0]]" : "[]"), JSON.stringify(loops));
-if (rings) {
+check("turned loops are told once", mixed || JSON.stringify(loops) === (rings ? "[[6,0]]" : "[]"),
+      JSON.stringify(loops));
+// The sums of what the lines tell of turned loops and of lost faces.
+const sums = (lines) => {
+    const out = {};
+    const add = (name, n) => n && (out[name] = (out[name] || 0) + n);
+    for (const line of lines) {
+        if (line.startsWith("[SHELL-LOOPS]"))
+            for (const [, n, name] of line.matchAll(/(\d+) (shell:[\w-]+)/g))
+                add(name, Number(n));
+        if (line.startsWith("[GEOMHEALTH-JSON]")) {
+            const {dropped_faces, suspect_faces, drop_by_surface} = JSON.parse(line.slice(line.indexOf("{")));
+            for (const [name, n] of Object.entries({dropped_faces, suspect_faces, ...drop_by_surface}))
+                add(name, n);
+        }
+    }
+    return JSON.stringify(Object.entries(out).sort());
+};
+if (rings || mixed) {
     const alone = [];
     const A = await create({printErr : (line) => alone.push(line)});
     A.FS.writeFile("/in", input);
     A.FS.mkdir("/spill");
     (ifc ? A.ifcToGlb : A.stepToGlb)("/in", "/out.glb", "/spill", DEFL, ANG, false);
     const told = alone.filter((line) => line.startsWith("[SHELL-LOOPS]"));
-    check("and by a single worker as well", told.length === 1 && told[0].includes(" 6 shell:loop-turned"), told.join());
+    check("and by a single worker as well", told.length === 1 && (mixed || told[0].includes(" 6 shell:loop-turned")),
+          told.join());
+    check("the workers' counts sum up to the same", sums(said) === sums(alone), `${sums(said)} vs ${sums(alone)}`);
+    check("lost faces among them", !mixed || sums(alone).includes("dropped_faces"));
 }
-check("a good file says nothing on stderr", !said.some((line) => line.includes("DROPPED")));
+check("a good file says nothing on stderr", mixed || !said.some((line) => line.includes("DROPPED")));
 
 // A big STEP root of which one face leads back to itself: one worker meets that, and another one joins the parts.
-if (!ifc) {
+if (!ifc && !mixed) {
     let text = new TextDecoder().decode(input);
     const faces = text.match(/=CLOSED_SHELL\('',\(([^)]*)\)/)[1].split(",");
     const face = new RegExp(`(\n${faces[1000]}=FACE_SURFACE\\('',\\(#\\d+\\)),#\\d+`);

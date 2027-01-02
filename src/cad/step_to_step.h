@@ -306,6 +306,7 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
         std::vector<StepStructureWriter::Item> items;
         std::vector<StepStructureWriter::Styled> styled;
         std::unordered_set<long> used; // of left_out.candidates()
+        adacpp::step::StraightEdges straight;
     };
     std::vector<Lane> lanes(nth);
     for (int t = 0; t < nth; ++t) {
@@ -430,6 +431,7 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
         if (r.degenerate_faces_skipped_ > 0)
             L.stats.drop_reasons["face:degenerate-skipped(read)"] += r.degenerate_faces_skipped_;
         L.used = r.met();
+        L.straight = r.straight_edges();
         flush(true);
         std::fclose(L.fp);
         L.fp = nullptr;
@@ -465,6 +467,7 @@ inline StepToStepStats write_step_file_impl(const std::string &in_path, const st
         items.insert(items.end(), L.items.begin(), L.items.end());
         styled.insert(styled.end(), L.styled.begin(), L.styled.end());
         used.insert(L.used.begin(), L.used.end());
+        fs.edges_straightened.add(L.straight);
     }
     fs.solids_in = solids_in.load() - fs.surfaces_only;
     std::string tail;

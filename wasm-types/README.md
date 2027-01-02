@@ -166,6 +166,11 @@ What is missing in the written file is told on stderr, which `printErr` in the f
 `[BREP-DROPPED] ...: <n> <reason>, ...` for geometry and, from IFC, `[BREP-NOT-KEPT] ...: <n> <type>, ...` for the rest.
 The numbers and names are those of `drop_reasons` and `not_kept` in Python. No line, nothing missing.
 
+Edges whose curve can't be read run straight between their ends, and their faces stay. These are told on a line of their
+own, `[EDGES-STRAIGHTENED] ...: <n> <reason>, ...`, and in the modules that write GLB as `edges_straightened` in the line
+`[GEOMHEALTH-JSON] {...}`. It is `edges_straightened` in Python, too. An edge counts once, however many faces have it. The
+reasons are `curve:<type of the record>` for a type that isn't read, `curve:damaged` and `curve:missing-record`.
+
 Every conversion, also those to GLB, has one more line there, `[SHELL-LOOPS] ...`, if loops on tori contradict the faces
 beside them, or are made of the seams only and run the wrong way round: how many were turned (`shell:loop-turned`, the
 shape is repaired) and how many were left as they are (`shell:loop-unclear`), because nothing tells which face is wrong or

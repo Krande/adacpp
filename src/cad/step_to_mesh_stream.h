@@ -347,6 +347,8 @@ inline long stream_step_to_mesh(const std::string &in_path, const std::string &o
         lanes.emplace_back(spill, t, fmt);
     std::atomic<size_t> next{n_huge};
     adacpp::step::CircularSolids circular;
+    adacpp::step::StraightEdges straight; // of both phases
+    std::mutex straight_mutex;
 
     // One root: resolve with the caller's resolver, tessellate (``tpp.threads`` > 1 runs the
     // face-level pool), bake into the caller's lane. Shared by the huge-prefix phase and the pool.
@@ -386,6 +388,7 @@ inline long stream_step_to_mesh(const std::string &in_path, const std::string &o
             process_root(r0, lanes[0], i, tph);
             r0.clear_geom_cache();
         }
+        straight.add(r0.straight_edges());
         adacpp::mem_trim();
     }
 
@@ -405,6 +408,8 @@ inline long stream_step_to_mesh(const std::string &in_path, const std::string &o
                 adacpp::mem_trim();
         }
         lane.flush();
+        const std::lock_guard<std::mutex> lock(straight_mutex);
+        straight.add(r.straight_edges());
     };
 
     adacpp::run_workers(nthreads, next, worker);
@@ -419,8 +424,7 @@ inline long stream_step_to_mesh(const std::string &in_path, const std::string &o
     if (remove_after)
         ::rmdir(spill.c_str());
     prof.note("threads", nthreads);
-    if (adacpp::ngeom::tess_dropped_faces() || adacpp::ngeom::tess_suspect_faces())
-        std::fprintf(stderr, "[GEOMHEALTH-JSON] %s\n", adacpp::ngeom::tess_geomhealth_json().c_str());
+    adacpp::ngeom::report_geomhealth(straight.counts());
     adacpp::report_turned_loops(adacpp::ngeom::tess_turned_loops());
     return total;
 }

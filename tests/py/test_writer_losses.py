@@ -20,11 +20,24 @@ from adacpp import cad
 
 FIXTURES = pathlib.Path(__file__).resolve().parents[1] / "fixtures" / "brep_writer"
 PROGRAM = shutil.which("adacpp")
-KINDS = {"drop_reasons": "[BREP-DROPPED]", "not_kept": "[BREP-NOT-KEPT]"}
+KINDS = {
+    "drop_reasons": "[BREP-DROPPED]",
+    "not_kept": "[BREP-NOT-KEPT]",
+    "edges_straightened": "[EDGES-STRAIGHTENED]",
+}
+
+
+def other_lines(path, curves):
+    """Put the curves in the place of the first lines."""
+    text = path.read_text()
+    for curve in curves:
+        text = re.sub(r"=(IFC)?LINE\(.*\);", f"={curve};", text, count=1)
+    path.write_text(text)
 
 
 def losses(folder):
-    """losses.ifc: a sweep along no way, and a product with two colours. losses.step: a face without an outline."""
+    """losses.ifc: a sweep along no way, and a product with two colours. losses.step: a face without an outline.
+    straight.ifc, straight.step: an edge on a curve that isn't read, and one on a spline without control points."""
     m = IfcModel()
     m.part("two colours", *[m.paint(m.brep((3 * i, 0, 0), (3 * i + 1, 1, 1)), c) for i, c in enumerate((RED, BLUE))])
     m.part("no way", m.disk([(0, 0, 0), (0, 0, 0)], 0.1))
@@ -35,6 +48,14 @@ def losses(folder):
     shell = m.add(f"CLOSED_SHELL('',({','.join(f'#{i}' for i in sides)}))")
     m.part("part", m.add(f"MANIFOLD_SOLID_BREP('',#{shell})"))
     m.write(folder / "losses.step")
+    m = StepModel()
+    m.part("part", m.body())
+    lost = ["OFFSET_CURVE_3D('',#10,0.,.F.,#11)", "B_SPLINE_CURVE_WITH_KNOTS('',3,(),.U.,.F.,.F.,(4,4),(0.,1.),.U.)"]
+    other_lines(m.write(folder / "straight.step"), lost)
+    m = IfcModel()
+    m.part("part", m.drilled())
+    lost = ["IFCOFFSETCURVE3D(#1,0.,.F.,#2)", "IFCBSPLINECURVEWITHKNOTS(3,(),.U.,.F.,.F.,(4,4),(0.,1.),.U.)"]
+    other_lines(m.write(folder / "straight.ifc"), lost)
 
 
 def told_by_python(source, target, **options):
@@ -55,7 +76,7 @@ def told_by_program(source, target):
     return told, run.stderr
 
 
-CASES = {"losses.ifc": "out.step", "losses.step": "out.ifc"}
+CASES = {"losses.ifc": "out.step", "losses.step": "out.ifc", "straight.ifc": "out.step", "straight.step": "out.ifc"}
 installed = pytest.mark.skipif(PROGRAM is None, reason="the program isn't installed")
 
 
@@ -63,9 +84,9 @@ installed = pytest.mark.skipif(PROGRAM is None, reason="the program isn't instal
 def test_python(name, tmp_path):
     losses(tmp_path)
     expected = json.loads((FIXTURES / "losses.json").read_text())[name]
-    assert expected["drop_reasons"]
+    assert expected["drop_reasons"] or expected["edges_straightened"]
     assert (tmp_path / name).read_text() == (FIXTURES / name).read_text()
-    for threads in (1, 3) if name == "losses.step" else (None,):
+    for threads in (1, 3) if name.endswith(".step") else (None,):
         options = {"num_threads": threads} if threads else {}
         assert told_by_python(FIXTURES / name, tmp_path / CASES[name], **options) == expected
 
@@ -80,5 +101,5 @@ def test_program(name, tmp_path):
 @installed
 def test_program_has_nothing_to_tell(tmp_path):
     source = FIXTURES / "ring.step"
-    assert told_by_python(source, tmp_path / "a.ifc") == {"drop_reasons": {}, "not_kept": {}}
+    assert told_by_python(source, tmp_path / "a.ifc") == {field: {} for field in KINDS}
     assert told_by_program(source, tmp_path / "b.ifc")[1] == ""

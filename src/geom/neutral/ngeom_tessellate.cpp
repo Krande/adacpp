@@ -3804,6 +3804,8 @@ static std::atomic<std::uint64_t> g_suspect_faces{0};
 // report a per-type breakdown ({"cone":N,...}) and the audit can bucket dropped geometry automatically
 // rather than by a manual probe. Parallel to g_dropped_faces: their sum equals it.
 static std::atomic<std::uint64_t> g_dropped_by_kind[kNumSurfKinds];
+// Those that the reader left without a surface, by the reason it gave.
+static std::atomic<std::uint64_t> g_dropped_by_reason[LeftOutReasons::COUNT];
 static std::atomic<long> g_turned_loops{0}, g_unclear_loops{0};
 TurnedLoops tess_turned_loops() {
     return {g_turned_loops.load(std::memory_order_relaxed), g_unclear_loops.load(std::memory_order_relaxed)};
@@ -3828,9 +3830,17 @@ std::vector<std::pair<std::string, std::uint64_t>> tess_dropped_by_surface() {
         if (c)
             out.emplace_back(surf_kind_names()[i], c);
     }
+    for (int i = 1; i < LeftOutReasons::COUNT; ++i)
+        if (const std::uint64_t c = g_dropped_by_reason[i].load(std::memory_order_relaxed))
+            out.emplace_back(LeftOutReasons::text(i), c);
     return out;
 }
-std::string tess_geomhealth_json() {
+std::string tess_geomhealth_json(const std::map<std::string, long> &edges_straightened) {
+    std::string straight;
+    for (const auto &[why, n] : edges_straightened)
+        straight += (straight.empty() ? ",\"edges_straightened\":{\"" : ",\"") + why + "\":" + std::to_string(n);
+    if (!straight.empty())
+        straight += '}';
     std::string by_surf;
     for (const auto &kv : tess_dropped_by_surface()) {
         if (!by_surf.empty())
@@ -3839,7 +3849,12 @@ std::string tess_geomhealth_json() {
     }
     return "{\"dropped_faces\":" + std::to_string(tess_dropped_faces()) +
            ",\"suspect_faces\":" + std::to_string(tess_suspect_faces()) +
-           ",\"total_faces\":" + std::to_string(tess_total_faces()) + ",\"drop_by_surface\":{" + by_surf + "}}";
+           ",\"total_faces\":" + std::to_string(tess_total_faces()) + ",\"drop_by_surface\":{" + by_surf + "}" +
+           straight + "}";
+}
+void report_geomhealth(const std::map<std::string, long> &edges_straightened) {
+    if (tess_dropped_faces() || tess_suspect_faces() || !edges_straightened.empty())
+        std::fprintf(stderr, "[GEOMHEALTH-JSON] %s\n", tess_geomhealth_json(edges_straightened).c_str());
 }
 void reset_tess_face_stats() {
     g_dropped_faces.store(0, std::memory_order_relaxed);
@@ -3848,6 +3863,8 @@ void reset_tess_face_stats() {
     g_turned_loops.store(0, std::memory_order_relaxed);
     g_unclear_loops.store(0, std::memory_order_relaxed);
     for (auto &c : g_dropped_by_kind)
+        c.store(0, std::memory_order_relaxed);
+    for (auto &c : g_dropped_by_reason)
         c.store(0, std::memory_order_relaxed);
 }
 
@@ -3908,11 +3925,13 @@ bool tessellate_face(const FaceSurfaceN &face, const TessParams &tp, TessMesh &o
     // silently dropped geometry — count it. Uses the emitted-triangle delta, not `ok`, since some
     // failures still return true with an empty result.
     g_total_faces.fetch_add(1, std::memory_order_relaxed);
-    bool dropped = outm.indices.size() == i0 && !face.bounds.empty();
+    bool dropped = outm.indices.size() == i0 && (!face.bounds.empty() || face.left_out);
     if (dropped) {
         g_dropped_faces.fetch_add(1, std::memory_order_relaxed);
         if (face.surface)
             g_dropped_by_kind[surf_kind_index(*face.surface)].fetch_add(1, std::memory_order_relaxed);
+        else if (face.left_out)
+            g_dropped_by_reason[face.left_out].fetch_add(1, std::memory_order_relaxed);
     }
     // Partial fill: tessellated (not dropped) but covered < half the expected area — the detection gap.
     else if (face_notes().any_part ||

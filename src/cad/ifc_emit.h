@@ -15,12 +15,14 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "turned_loops_report.h"
 #include "../cadit/step/spf_text.h"
+#include "../cadit/step/straight_edges.h"
 #include "../geom/neutral/ngeom_bspline.h"
 #include "../geom/neutral/ngeom_curves.h"
 #include "../geom/neutral/ngeom_surfaces.h"
@@ -719,7 +721,7 @@ private:
             return bspline_curve(out, *b);
         if (const auto *p = dynamic_cast<const PolylineCurve *>(g))
             return polyline(out, p->pts);
-        return 0; // no analytic IFC entity (hyperbola/parabola/composite/trimmed) -> caller discretizes
+        return 0; // no analytic IFC entity (hyperbola/parabola/composite/trimmed): see oriented_edge
     }
 
     long polyline(std::string &out, const std::vector<Vec3> &pts) {
@@ -757,7 +759,16 @@ private:
             ++stats_.edges_analytic;
             return emit(out, "IfcOrientedEdge(*,*,#" + std::to_string(ec) + "," + ifc_bool(oe.orientation) + ")");
         }
-        // No analytic IFC entity (hyperbola/parabola/composite/trimmed/...): discretize the edge to a
+        // IFC has neither a hyperbola nor a parabola, but a spline of degree 2 is the very same curve.
+        if (const std::optional<BSplineCurve> exact = ngeom::conic_as_spline(g, oe.e_start, oe.e_end)) {
+            const long crv = bspline_curve(out, *exact);
+            const long v0 = vertex(out, oe.e_start), v1 = vertex(out, oe.e_end);
+            ec = emit(out, "IfcEdgeCurve(#" + std::to_string(v0) + ",#" + std::to_string(v1) + ",#" +
+                               std::to_string(crv) + ",.T.)");
+            ++stats_.edges_analytic;
+            return emit(out, "IfcOrientedEdge(*,*,#" + std::to_string(ec) + "," + ifc_bool(oe.orientation) + ")");
+        }
+        // No analytic IFC entity (composite/trimmed/...): discretize the edge to a
         // faithful IfcPolyline (tolerance-bounded) with orientation BAKED IN â€” never a wrong straight
         // chord, never silently dropped. NOTHING LEFT BEHIND. The oriented endpoints + .T./.T. then
         // match the baked traversal.
@@ -849,7 +860,9 @@ private:
         return polyline(out, pts);
     }
 
-    long surface(std::string &out, const Surface *s, const std::vector<Vec3> &fpts = {}) {
+    // `fpts`: the ends of the face's edges; `between`: points of its curved edges, see points_between_ends.
+    long surface(std::string &out, const Surface *s, const std::vector<Vec3> &fpts = {},
+                 const std::vector<Vec3> &between = {}) {
         if (const auto *bs = dynamic_cast<const BSplineSurface *>(s))
             return bspline_surface(out, *bs);
         if (const auto *ex = dynamic_cast<const LinearExtrusionSurface *>(s)) {
@@ -894,6 +907,22 @@ private:
                 double pad = 0.05 * (vmax - vmin) + 1e-6;
                 vmin -= pad;
                 vmax += pad;
+                // A cut's edge can rise far above its ends: the segment has to reach that far too, but not past the
+                // tip.
+                double low = vmin, high = vmax;
+                for (const Vec3 &p : between) {
+                    const double v = co->f.z.dot(p - co->f.o);
+                    low = std::min(low, v);
+                    high = std::max(high, v);
+                }
+                if (low < vmin || high > vmax) {
+                    const double more = 0.05 * (high - low), tip = ta != 0.0 ? -co->r0 / ta : 0.0;
+                    const bool above = ta != 0.0 && low >= tip, below = ta != 0.0 && high <= tip;
+                    if (low < vmin)
+                        vmin = above ? std::max(low - more, tip) : low - more;
+                    if (high > vmax)
+                        vmax = below ? std::min(high + more, tip) : high + more;
+                }
             }
             Vec3 a = co->f.to_world(co->r0 + vmin * ta, 0.0, vmin);
             Vec3 b = co->f.to_world(co->r0 + vmax * ta, 0.0, vmax);
@@ -923,15 +952,34 @@ private:
         }
     }
 
+    // Points between the ends of a cone's edges. A line lies between its ends, and a circle on a cone is level.
+    std::vector<Vec3> points_between_ends(const FaceSurfaceN &fc) const {
+        std::vector<Vec3> out;
+        if (!dynamic_cast<const ConeSurface *>(fc.surface.get()))
+            return out;
+        for (const auto &b : fc.bounds) {
+            if (!b.loop || b.loop->is_poly)
+                continue;
+            for (const auto &e : b.loop->edges) {
+                const Curve *g = e.geometry.get();
+                if (!g || dynamic_cast<const LineCurve *>(g) || dynamic_cast<const CircleCurve *>(g))
+                    continue;
+                const std::vector<Vec3> pts = e.discretize(0.0, 10.0 * PI / 180.0);
+                out.insert(out.end(), pts.begin(), pts.end());
+            }
+        }
+        return out;
+    }
+
     long face(std::string &out, const FaceSurfaceN &fc) {
         ++stats_.faces_in;
         std::vector<Vec3> fpts;
         for (const auto &b : fc.bounds)
             if (b.loop)
                 gather_loop_pts(*b.loop, fpts);
-        long surf = fc.surface ? surface(out, fc.surface.get(), fpts) : 0;
+        long surf = fc.surface ? surface(out, fc.surface.get(), fpts, points_between_ends(fc)) : 0;
         if (!surf) {
-            stats_.drop(fc.surface ? "surface:unrepresentable" : "surface:null");
+            stats_.drop(fc.surface ? "surface:unrepresentable" : ngeom::LeftOutReasons::text(fc.left_out));
             return 0;
         }
         std::vector<long> bounds;
@@ -1050,6 +1098,9 @@ struct FileStats : BodyCounts {
     // skipped => the native path is INCOMPLETE; the caller falls back to OCC to avoid silent loss.
     long products_total = 0, products_skipped = 0;
     EmitStats geom;
+    // The edges that are written as straight lines because their curves can't be read from the source, by why:
+    // "curve:<type>", or "curve:damaged". No drop reasons: nothing is missing there.
+    adacpp::step::StraightEdges edges_straightened;
 };
 
 } // namespace adacpp::ifc_emit

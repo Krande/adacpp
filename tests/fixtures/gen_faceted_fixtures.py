@@ -11,6 +11,10 @@ A second pair of files, faceted_rings, has rings in the big solid too, each cut 
 two circles. The plane comes after all other faces, so that no slice has both, and the circles run the same way round for
 both, which is wrong for the torus.
 
+A third pair, faceted_mixed, has small solids after those, each with fewer faces than the one before. They take turns:
+one with such a ring, one with faces that nothing can be drawn of, one with a ring and so on, a ring in the last. The big
+solid has such faces, too.
+
     python tests/fixtures/gen_faceted_fixtures.py <out_dir> [nu nv nboxes]
 """
 
@@ -66,7 +70,7 @@ def _f(x: float) -> str:
     return f"{x:.6f}"
 
 
-def _rings(ent, prefix: str, n: int) -> tuple[list[int], list[int]]:
+def _rings(ent, prefix: str, n: int, y: float = 5000.0) -> tuple[list[int], list[int]]:
     """The tori and the planes of `n` rings. `prefix`: "IFC", or "" for STEP."""
     step = not prefix
     name = "''," if step else ""
@@ -75,7 +79,7 @@ def _rings(ent, prefix: str, n: int) -> tuple[list[int], list[int]]:
         return ent(f"{prefix}{kind if step else kind.replace('_', '')}({name}{body})")
 
     def axes(x: float, z: float) -> int:
-        at = put("CARTESIAN_POINT", f"({_f(x)},5000.000000,{_f(z)})")
+        at = put("CARTESIAN_POINT", f"({_f(x)},{_f(y)},{_f(z)})")
         up, side = put("DIRECTION", "(0.,0.,1.)"), put("DIRECTION", "(1.,0.,0.)")
         return put("AXIS2_PLACEMENT_3D", f"#{at},#{up},#{side}")
 
@@ -85,7 +89,7 @@ def _rings(ent, prefix: str, n: int) -> tuple[list[int], list[int]]:
         radii = (major + 40.0, major - 40.0)  # where z is 30
         edges = []
         for r in radii:
-            p = put("CARTESIAN_POINT", f"({_f(x + r)},5000.000000,{_f(z)})")
+            p = put("CARTESIAN_POINT", f"({_f(x + r)},{_f(y)},{_f(z)})")
             v = put("VERTEX_POINT", f"#{p}")
             c = put("CIRCLE", f"#{axes(x, z)},{_f(r)}")
             edges.append(put("EDGE_CURVE", f"#{v},#{v},#{c},.T."))
@@ -103,7 +107,43 @@ def _rings(ent, prefix: str, n: int) -> tuple[list[int], list[int]]:
     return tori, planes
 
 
-def write_step(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6, rings: int = 0) -> None:
+MIXED = 13
+
+
+def _lost(ent, prefix: str, x: float) -> tuple[list[tuple[float, float, float]], list[int]]:
+    """What nothing can be drawn of: a flat face with all corners on one line, and for STEP an offset past the axis."""
+    line = [(x, 7000.0, 0.0), (x + 10.0, 7000.0, 0.0), (x + 20.0, 7000.0, 0.0)]
+    if prefix:
+        return line, []
+    at, up = ent(f"CARTESIAN_POINT('',({_f(x)},7000.,0.))"), ent("DIRECTION('',(0.,0.,1.))")
+    axes = ent(f"AXIS2_PLACEMENT_3D('',#{at},#{up},$)")
+    of = ent(f"CYLINDRICAL_SURFACE('',#{axes},10.)")
+    surface = ent(f"OFFSET_SURFACE('',#{of},-20.,.F.)")
+    corners = [ent(f"CARTESIAN_POINT('',({_f(x + u)},{_f(7000.0 + v)},0.))") for u, v in ((0, 0), (9, 0), (0, 9))]
+    loop = ent(f"POLY_LOOP('',({','.join(f'#{c}' for c in corners)}))")
+    bound = ent(f"FACE_OUTER_BOUND('',#{loop},.T.)")
+    return line, [ent(f"FACE_SURFACE('',(#{bound}),#{surface},.T.)")]
+
+
+def _all_solids(ent, prefix: str, nu: int, nv: int, nboxes: int, mixed: int) -> list[tuple[list, list[int]]]:
+    """The corners of the flat faces of each solid, and its other faces."""
+    solids = [(s, []) for s in _solids(nu, nv, nboxes)]
+    if mixed:
+        line, others = _lost(ent, prefix, -400.0)
+        solids[0] = ([*solids[0][0], line], others)
+    for k in range(mixed):
+        x = 400.0 * k
+        ball = [[(a + x, b + 7000.0, c) for a, b, c in poly] for poly in _sphere(8, 20 - k, 50.0)]
+        if k % 3 == 1:
+            line, others = _lost(ent, prefix, x)
+            solids.append(([*ball, line], others))
+        else:
+            (torus,), (plane,) = _rings(ent, prefix, 1, 7500.0 + 500.0 * k)
+            solids.append((ball, [torus, plane]))
+    return solids
+
+
+def write_step(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6, rings: int = 0, mixed: int = 0) -> None:
     lines: list[str] = []
     nid = [0]
 
@@ -113,8 +153,8 @@ def write_step(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6, rings: i
         return nid[0]
 
     tori, planes = _rings(ent, "", rings)
-    for k, solid in enumerate(_solids(nu, nv, nboxes)):
-        faces = tori[:] if k == 0 else []
+    for k, (solid, others) in enumerate(_all_solids(ent, "", nu, nv, nboxes, mixed)):
+        faces = [*tori, *others] if k == 0 else others
         for poly in solid:
             pts = [ent(f"CARTESIAN_POINT('',({_f(x)},{_f(y)},{_f(z)}))") for x, y, z in poly]
             loop = ent(f"POLY_LOOP('',({','.join(f'#{p}' for p in pts)}))")
@@ -141,7 +181,14 @@ def write_step(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6, rings: i
 
 
 def write_ifc(
-    path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6, rings: int = 0, cut: bool = False, mapped: bool = False
+    path: Path,
+    nu: int = 64,
+    nv: int = 40,
+    nboxes: int = 6,
+    rings: int = 0,
+    cut: bool = False,
+    mapped: bool = False,
+    mixed: int = 0,
 ) -> None:
     """`cut`: the big solid is the first operand of a boolean. `mapped`: which is in a mapped item."""
     lines: list[str] = []
@@ -159,8 +206,8 @@ def write_ifc(
     ctx = ent(f"IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#{wcs},$)")
     ent(f"IFCPROJECT('0faceted0project0000000',$,'faceted',$,$,$,$,(#{ctx}),#{units})")
     tori, planes = _rings(ent, "IFC", rings)
-    for k, solid in enumerate(_solids(nu, nv, nboxes)):
-        faces = tori[:] if k == 0 else []
+    for k, (solid, others) in enumerate(_all_solids(ent, "IFC", nu, nv, nboxes, mixed)):
+        faces = [*tori, *others] if k == 0 else others
         for poly in solid:
             pts = [ent(f"IFCCARTESIANPOINT(({_f(x)},{_f(y)},{_f(z)}))") for x, y, z in poly]
             loop = ent(f"IFCPOLYLOOP(({','.join(f'#{p}' for p in pts)}))")
@@ -205,4 +252,6 @@ if __name__ == "__main__":
     write_step(out / "faceted_rings.stp", *args, rings=3)
     write_ifc(out / "faceted_rings.ifc", *args, rings=3)
     write_ifc(out / "faceted_cut.ifc", *args, rings=3, cut=True, mapped=True)
+    write_step(out / "faceted_mixed.stp", *args, rings=3, mixed=MIXED)
+    write_ifc(out / "faceted_mixed.ifc", *args, rings=3, mixed=MIXED)
     print(out / "faceted_huge.stp", out / "faceted_huge.ifc")

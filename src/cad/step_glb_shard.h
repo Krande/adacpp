@@ -102,12 +102,14 @@ public:
             return -1;
         open_lane(lane_dir, lane);
         long ntri = 0;
+        ngeom::reset_tess_face_stats();
         adacpp::step::CircularSolids circular;
         for (long i = std::max(0L, begin); i < end && i < (long) order_.size(); ++i) {
             ntri += step_bake_root_single(*r_, order_[(size_t) i], tp_, *lane_);
             circular.add(order_[(size_t) i], *r_);
         }
         circular.report("the GLB", order_.size() + huge_.size());
+        note_batch();
         return ntri;
     }
 
@@ -131,9 +133,11 @@ public:
         tpu.weld = false;         // welded once over the whole root by assemble_huge
         tpu.whole_solids = false; // see SLICED_FACES
         SlicedLoops loops;
+        ngeom::reset_tess_face_stats();
         ngeom::TessMesh tm = loops.mesh_slice(one, tpu);
         one.roots.clear();
         r_->clear_geom_cache();
+        note_batch();
         return shard::write_part(shard::part_path(parts_dir, h, f0), tm, loops, circular);
     }
     // Join huge root `h`'s parts (ranges of `chunk` faces), weld once and bake it into this shard's lane
@@ -153,6 +157,7 @@ public:
         const auto finish = [&](ngeom::TessMesh &m, SlicedLoops &loops) {
             ngeom::count_turned_loops(loops.finish(m, tp_, 1, pick));
         };
+        ngeom::reset_tess_face_stats();
         if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm, circular, finish))
             return -1;
         if (!circular.empty()) {
@@ -165,17 +170,27 @@ public:
         ngeom::NgeomRoot rr = r_->resolve_root(huge_[(size_t) h].first);
         r_->clear_face_window();
         r_->clear_geom_cache();
+        r_->forget_straight_edges(); // process_huge has told them
+        note_batch();
         return step_bake_mesh(*r_, rr, std::move(tm), *lane_);
     }
 
     // Spill everything and write the lane manifest for the merge. False if this shard got no work.
     bool persist() {
-        report_turned_loops(ngeom::tess_turned_loops());
-        ngeom::reset_tess_face_stats(); // told once
+        report_turned_loops(loops_);
+        loops_ = {}; // told once
         return lane_ && lane_->persist();
     }
 
 private:
+    // Tell what this batch lost and keep its turned loops until persist(). The counts of the tessellator are those of
+    // the process: each batch starts them at 0. The workers share no memory, so each tells what it met itself: an edge
+    // between two batches of faces may be named twice.
+    void note_batch() {
+        ngeom::report_geomhealth(r_->straight_edges().counts());
+        r_->forget_straight_edges();
+        loops_.add(ngeom::tess_turned_loops());
+    }
     static constexpr uint64_t kMagic = 0x3458444950455453ull; // "STEPIDX4"
     void open_lane(const std::string &lane_dir, int lane) {
         if (!lane_)
@@ -188,6 +203,7 @@ private:
     std::vector<std::pair<long, uint64_t>> huge_; // (root id, face count)
     bool ok_ = false;
     ngeom::TessParams tp_;
+    ngeom::TurnedLoops loops_; // of the batches since the last persist()
     std::unique_ptr<adacpp::glb::GlbSpillWriter> lane_;
 };
 

@@ -97,6 +97,7 @@ inline long step_to_glb_single(const std::string &in_path, const std::string &ou
         circular.add(sid, r);
     }
     circular.report("the GLB", idx.lists.roots.size());
+    report_geomhealth(r.straight_edges().counts());
     report_turned_loops(tess_turned_loops());
     lane.flush();
 

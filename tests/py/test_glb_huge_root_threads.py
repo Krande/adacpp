@@ -82,3 +82,29 @@ def test_a_cut_of_a_huge_solid_is_not_sliced(mapped, rings, tmp_path):
         assert volume[True, threads] - volume[False, threads] == pytest.approx(bar, rel=0.02)
         assert volume[True, threads] == pytest.approx(volume[True, 1], rel=1e-5)
         assert notes[True, threads] == notes[False, threads] == ({"shell:loop-turned": 2 * rings} if rings else {})
+
+
+@pytest.mark.parametrize(
+    "ext, convert",
+    [
+        ("stp", adacpp.cad.stream_step_to_glb),
+        ("ifc", adacpp.cad.stream_ifc_to_glb),
+        ("stp", lambda src, out, **threads: adacpp.cad.stream_step_to_mesh(src, out, "stl", **threads)),
+        ("stp", lambda src, out, **threads: adacpp.cad.stream_step_to_mesh(src, out, "obj", **threads)),
+    ],
+    ids=["STEP to GLB", "IFC to GLB", "STL", "OBJ"],
+)
+def test_lost_faces_and_turned_loops_are_told_once(ext, convert, tmp_path, capfd):
+    """Both are counted by the same means. Each conversion tells all of its own, in the big solid and the small ones."""
+    source = tmp_path / f"mixed.{ext}"
+    write = gen.write_step if ext == "stp" else gen.write_ifc
+    write(source, rings=3, mixed=4)  # three small ones have a ring, one has lost faces
+    lost = {"plane": 2, **({"surface:OFFSET_SURFACE-without-a-radius": 2} if ext == "stp" else {})}
+    for threads in (1, 3, 3, 1):
+        capfd.readouterr()
+        convert(str(source), str(tmp_path / "out"), num_threads=threads)
+        said = capfd.readouterr().err.splitlines()
+        (health,) = (json.loads(line.split(" ", 1)[1]) for line in said if line.startswith("[GEOMHEALTH-JSON]"))
+        assert health["drop_by_surface"] == lost and health["dropped_faces"] == sum(lost.values())
+        (loops,) = (line for line in said if line.startswith("[SHELL-LOOPS]"))
+        assert " 12 shell:loop-turned" in loops and " 0 shell:loop-unclear" in loops

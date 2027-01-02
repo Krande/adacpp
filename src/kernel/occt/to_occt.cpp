@@ -22,7 +22,9 @@
 #include <Geom_ConicalSurface.hxx>
 #include <Geom_CylindricalSurface.hxx>
 #include <Geom_Ellipse.hxx>
+#include <Geom_Hyperbola.hxx>
 #include <Geom_Line.hxx>
+#include <Geom_Parabola.hxx>
 #include <Geom_Plane.hxx>
 #include <Geom_SphericalSurface.hxx>
 #include <Geom_ToroidalSurface.hxx>
@@ -204,6 +206,11 @@ Stretch arc(const Handle(Geom_Conic) & c, const Frame &f, double rx, double ry, 
     return {c, first, last, true};
 }
 
+// Of a curve that doesn't close.
+Stretch between(const Handle(Geom_Curve) & c, double from, double to) {
+    return from <= to ? Stretch{c, from, to, true} : Stretch{c, to, from, false};
+}
+
 Stretch spline_stretch(const BSplineCurve &b, const Vec3 &from, const Vec3 &to, double tolerance) {
     const Handle(Geom_BSplineCurve) c = spline(b, tolerance);
     const double lo = c->FirstParameter(), hi = c->LastParameter();
@@ -263,11 +270,13 @@ std::vector<Stretch> stretches(const OrientedEdgeN &e, double tolerance) {
         s = arc(new Geom_Ellipse(axes(f).Ax2(), major, minor), f, major, minor, a, b);
     } else if (const auto *c = dynamic_cast<const BSplineCurve *>(g)) {
         s = spline_stretch(*c, a, b, tolerance);
+    } else if (const auto *c = dynamic_cast<const HyperbolaCurve *>(g)) {
+        s = between(new Geom_Hyperbola(axes(c->f).Ax2(), c->sa, c->si), c->param(a), c->param(b));
+    } else if (const auto *c = dynamic_cast<const ParabolaCurve *>(g)) { // OCCT's parameter is the y of its point
+        s = between(new Geom_Parabola(axes(c->f).Ax2(), c->fd), 2 * c->fd * c->param(a), 2 * c->fd * c->param(b));
     } else {
         refuse(Code::Unsupported, dynamic_cast<const TrimmedCurve *>(g)      ? "curve: trimmed"
                                   : dynamic_cast<const CompositeCurveN *>(g) ? "curve: composite"
-                                  : dynamic_cast<const HyperbolaCurve *>(g)  ? "curve: hyperbola"
-                                  : dynamic_cast<const ParabolaCurve *>(g)   ? "curve: parabola"
                                                                              : "curve: unknown kind");
     }
     s.along = s.along == (e.same_sense == e.orientation);

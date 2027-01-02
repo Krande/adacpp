@@ -4,7 +4,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -157,6 +161,54 @@ inline std::vector<Vec3> align_polyline_to_vertices(const std::vector<Vec3> &pts
     return std::vector<Vec3>{a, b}; // ia == ib: sub-range within one sample interval
 }
 
+// The stretch of a polyline from a to b, if these aren't its ends: an edge may use a part of it. A closed one is
+// followed through its start.
+inline std::vector<Vec3> stretch_of_polyline(const std::vector<Vec3> &pts, const Vec3 &a, const Vec3 &b) {
+    const size_t n = pts.size();
+    if (n < 2)
+        return pts;
+    double size = 0;
+    for (const Vec3 &p : pts)
+        size = std::max(size, (p - pts[0]).norm());
+    const double tol = 1e-6 * size;
+    const bool closed = (pts[0] - pts[n - 1]).norm() <= tol;
+    if (((pts[0] - a).norm() <= tol && (pts[n - 1] - b).norm() <= tol) || (closed && n < 4))
+        return pts;
+    const auto place = [&](const Vec3 &q) { // in segments from the start
+        double best = std::numeric_limits<double>::max(), at = 0;
+        for (size_t i = 0; i + 1 < n; ++i) {
+            const Vec3 d = pts[i + 1] - pts[i];
+            const double l2 = d.dot(d), t = l2 > 0 ? clampd((q - pts[i]).dot(d) / l2, 0.0, 1.0) : 0.0;
+            if (const double off = (pts[i] + d * t - q).norm(); off < best) {
+                best = off;
+                at = static_cast<double>(i) + t;
+            }
+        }
+        return std::pair(at, best);
+    };
+    const auto [from, off_a] = place(a);
+    const auto [to, off_b] = place(b);
+    if (!(off_a <= 1e-3 * size) || !(off_b <= 1e-3 * size))
+        return pts; // its ends aren't on it: nothing tells which part is meant
+    const double whole = static_cast<double>(n - 1);
+    std::vector<Vec3> out{a};
+    const auto add = [&](double lo, double hi) { // the corners between two places
+        for (long k = static_cast<long>(std::floor(lo)) + 1; static_cast<double>(k) < hi; ++k)
+            out.push_back(pts[static_cast<size_t>(k)]);
+    };
+    if (closed && to <= from) {
+        add(from, whole);
+        add(-1, to);
+    } else if (to < from) {
+        add(to, from);
+        std::reverse(out.begin() + 1, out.end());
+    } else {
+        add(from, to);
+    }
+    out.push_back(b);
+    return out;
+}
+
 // Chord-deflection simplification of a sampled polyline (Douglas-Peucker). The uniform B-spline
 // edge sampler (uniform_edge_segments) emits a fixed cps*4 points REGARDLESS of tolerance, so a
 // coarse `deflection` never coarsens a B-spline boundary — the dominant source of native's
@@ -284,7 +336,7 @@ struct OrientedEdgeN {
                 pts.back() = b;
             }
         } else if (const auto *pl = dynamic_cast<const PolylineCurve *>(g)) {
-            pts = pl->pts;
+            pts = stretch_of_polyline(pl->pts, a, b);
         } else if (const auto *co = dynamic_cast<const CompositeCurveN *>(g)) {
             pts = co->chain(deflection, max_angle);
         } else if (g && g->uniform_edge_segments() > 0) {
@@ -465,6 +517,38 @@ struct FaceBoundN {
     bool orientation = true; // false => reverse the loop's winding relative to the face
 };
 
+// Why a reader left a face without a surface, e.g. "surface:OFFSET_SURFACE", as a small number in the face: a model has
+// millions of them. The reasons are kept for the life of the process, up to a limit.
+class LeftOutReasons {
+public:
+    static constexpr int COUNT = 256;
+    static int32_t of(const std::string &why) {
+        const std::lock_guard<std::mutex> lock(mutex());
+        std::deque<std::string> &all = texts();
+        for (size_t i = 0; i < all.size(); ++i)
+            if (all[i] == why)
+                return static_cast<int32_t>(i);
+        if (all.size() >= COUNT)
+            return 1;
+        all.push_back(why);
+        return static_cast<int32_t>(all.size() - 1);
+    }
+    static std::string text(int32_t reason) {
+        const std::lock_guard<std::mutex> lock(mutex());
+        return texts().at(static_cast<size_t>(reason));
+    }
+
+private:
+    static std::mutex &mutex() {
+        static std::mutex m;
+        return m;
+    }
+    static std::deque<std::string> &texts() {
+        static std::deque<std::string> t{"surface:null", "surface:other"};
+        return t;
+    }
+};
+
 struct FaceSurfaceN {
     std::shared_ptr<Surface> surface;
     bool same_sense = true;         // false => face normal is the surface normal flipped
@@ -479,6 +563,7 @@ struct FaceSurfaceN {
     // decoder / IFC path leave it unset.
     bool has_color = false;
     float cr = 0.5f, cg = 0.5f, cb = 0.5f, ca = 1.0f; // rgba in 0..1 when has_color
+    int32_t left_out = 0;                             // why it has no surface, see LeftOutReasons; 0: not known
 };
 
 struct ConnectedFaceSetN {

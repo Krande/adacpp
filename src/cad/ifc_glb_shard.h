@@ -98,10 +98,12 @@ public:
             return -1;
         open_lane(lane_dir, lane);
         long n = 0;
+        ngeom::reset_tess_face_stats();
         for (long i = std::max(0L, begin); i < end && i < (long) order_.size(); ++i) {
             n += ifc_bake_product(*r_, order_[(size_t) i], tp_, usc_, *lane_) ? 1 : 0;
             report_loss(order_[(size_t) i]);
         }
+        note_batch();
         return n;
     }
 
@@ -125,7 +127,9 @@ public:
         tpu.weld = false;         // welded once over the whole product by assemble_huge
         tpu.whole_solids = false; // see SLICED_FACES
         SlicedLoops loops;
+        ngeom::reset_tess_face_stats();
         ngeom::TessMesh tm = loops.mesh_slice(one, tpu);
+        note_batch();
         return shard::write_part(shard::part_path(parts_dir, h, f0), tm, loops);
     }
     // Join huge product `h`'s parts, weld once and bake it into this shard's lane. Returns 1 when it
@@ -145,6 +149,7 @@ public:
         const auto finish = [&](ngeom::TessMesh &m, SlicedLoops &loops) {
             ngeom::count_turned_loops(loops.finish(m, tp_, 1, pick));
         };
+        ngeom::reset_tess_face_stats();
         if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm, left_out, finish))
             return -1;
         open_lane(lane_dir, lane);
@@ -159,16 +164,26 @@ public:
             if (!rr.faces.empty() || w >= (size_t) huge_faces(h))
                 break;
         }
+        r_->forget_straight_edges(); // process_huge has told them
+        note_batch();
         return ifc_bake_mesh(rr, std::move(tm), usc_, *lane_) ? 1 : 0;
     }
 
     bool persist() {
-        report_turned_loops(ngeom::tess_turned_loops());
-        ngeom::reset_tess_face_stats(); // told once
+        report_turned_loops(loops_);
+        loops_ = {}; // told once
         return lane_ && lane_->persist();
     }
 
 private:
+    // Tell what this batch lost and keep its turned loops until persist(). The counts of the tessellator are those of
+    // the process: each batch starts them at 0. The workers share no memory, so each tells what it met itself: an edge
+    // between two batches of faces may be named twice.
+    void note_batch() {
+        ngeom::report_geomhealth(r_->straight_edges().counts());
+        r_->forget_straight_edges();
+        loops_.add(ngeom::tess_turned_loops());
+    }
     // Name a product that lost a part of its body, on stderr. The workers share no memory, so each names
     // what it met itself: a huge product is named by every worker that lost some of its faces.
     void report_loss(long pid) {
@@ -198,6 +213,7 @@ private:
     double usc_ = 1.0;
     bool ok_ = false;
     ngeom::TessParams tp_;
+    ngeom::TurnedLoops loops_; // of the batches since the last persist()
     std::unique_ptr<adacpp::glb::GlbSpillWriter> lane_;
 };
 

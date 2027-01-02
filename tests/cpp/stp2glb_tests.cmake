@@ -71,6 +71,8 @@ if(Python3_Interpreter_FOUND)
         faceted_rings.stp
         faceted_rings.ifc
         faceted_cut.ifc
+        faceted_mixed.stp
+        faceted_mixed.ifc
     )
         add_test(
             NAME glb_shards_${model}

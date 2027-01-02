@@ -20,6 +20,7 @@
 #include <deque>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -170,6 +171,12 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
     const TempDirGuard spill_guard(spill, remove_after); // when a worker's error leaves here
     bool ok = false;
     std::atomic<int> nwritten{0};
+    adacpp::step::StraightEdges straight; // of all the resolvers below
+    std::mutex straight_mutex;
+    const auto add_straight = [&](const adacpp::step::Resolver &r) {
+        const std::lock_guard<std::mutex> lock(straight_mutex);
+        straight.add(r.straight_edges());
+    };
     if (!spill.empty()) {
         { // lanes scoped so their temp files are removed before we (maybe) rmdir
             std::deque<adacpp::glb::GlbSpillWriter> lanes;
@@ -322,6 +329,9 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
                 }
                 if (tprof)
                     busy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b0).count();
+                add_straight(r0);
+                for (const auto &rt : rs)
+                    add_straight(*rt);
                 prof.thread_done(-1, busy_ms, n_huge); // tid -1 = the huge-prefix phase
                 adacpp::mem_trim();
             }
@@ -349,6 +359,7 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
                     if (++local % 128 == 0)
                         adacpp::mem_trim(); // return per-solid churn to the OS
                 }
+                add_straight(r);
                 prof.thread_done(t, busy_ms, (size_t) local);
             };
             adacpp::run_workers(nthreads, next, worker);
@@ -372,8 +383,7 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
     prof.note("threads", nthreads);
     // Emit a health line the worker folds into the audit (convert_meta) so silently-dropped faces are
     // flagged without visual inspection. Only when something dropped — keep the common case quiet.
-    if (adacpp::ngeom::tess_dropped_faces() || adacpp::ngeom::tess_suspect_faces())
-        std::fprintf(stderr, "[GEOMHEALTH-JSON] %s\n", adacpp::ngeom::tess_geomhealth_json().c_str());
+    adacpp::ngeom::report_geomhealth(straight.counts());
     adacpp::report_turned_loops(adacpp::ngeom::tess_turned_loops());
     return ok ? nwritten.load() : -1;
 }
