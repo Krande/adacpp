@@ -187,7 +187,7 @@ namespace decode_detail {
 
 struct Slot {
     int tag = 0;
-    int levels = 0; // booleans or curves nested in this one, itself included
+    int levels = 0; // curves nested in this one, itself included
     int parts = 1;  // records it unfolds to: one named twice counts twice
     bool skipped = false;
     bool is_edge = false;
@@ -254,9 +254,9 @@ inline NgeomDoc decode(const uint8_t *data, size_t n) {
     };
     // `slot` is made of `child`: count its nesting. A record can name another twice, so its unfolded
     // size can double with every level; no buffer that spells its records out unfolds to more than it
-    // has bytes.
-    auto nest = [&](Slot &slot, int child, int levels = 1) {
-        slot.levels = std::max(slot.levels, S[child].levels + levels);
+    // has bytes. Not for booleans: what walks them works a shared one out once (fold_boolean).
+    auto nest = [&](Slot &slot, int child) {
+        slot.levels = std::max(slot.levels, S[child].levels + 1);
         const int64_t parts = (int64_t) slot.parts + S[child].parts;
         if (slot.levels > MAX_NESTING)
             r.fail("nested " + std::to_string(slot.levels) + " levels deep, the limit is " +
@@ -608,9 +608,7 @@ inline NgeomDoc decode(const uint8_t *data, size_t n) {
             auto bn = std::make_shared<BooleanN>();
             bn->op = r.i32();
             for (SolidItemN *item : {&bn->a, &bn->b}) {
-                int operand = r.i32();
-                *item = solid_item_at(operand);
-                nest(slot, operand, 0);
+                *item = solid_item_at(r.i32()); // shared where it is named twice
             }
             slot.boolean = bn;
             break;

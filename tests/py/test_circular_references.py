@@ -27,6 +27,10 @@ import json, sys
 from adacpp import cad
 
 src, out, answers, *verbs = sys.argv[1:]
+if sys.platform == "linux":  # a guard for the machine: Windows has no such limit, and macOS refuses it
+    import resource
+
+    resource.setrlimit(resource.RLIMIT_AS, (3 << 30, 3 << 30))
 
 
 def call(verb):
@@ -39,6 +43,17 @@ def call(verb):
         return [cad.volume(s.shape) for s in cad.read_step_shapes(open(src, "rb").read(), "M")]
     if verb == "stream_step_to_mesh":
         return cad.stream_step_to_mesh(src, out + ".obj", "obj")
+    if verb == "stl":
+        return cad.stream_step_to_mesh(src, out + ".stl", "stl")
+    if verb in ("read_step_bytes", "step_bytes_to_glb_bytes"):
+        return bool(getattr(cad, verb)(open(src, "rb").read()))
+    if verb == "stp_to_glb":
+        from adacpp import cadit
+
+        return cadit.conversion.stp_to_glb(src, out + ".occt.glb")
+    if verb == "records":
+        stream = cad.StepNgeomStream if src.endswith(".stp") else cad.IfcNgeomStream
+        return [len(cad.tessellate_stream(record).indices) // 3 for record, _ in stream(src)]
     if verb == "ifc_glb_report":
         cad.stream_ifc_to_glb(src, out + ".glb")
         return cad.last_stream_ifc_to_glb_report()
@@ -59,14 +74,14 @@ json.dump(found, open(answers, "w"))
 """
 
 
-def run(src, *verbs, env=None):
+def run(src, *verbs, env=None, seconds=SECONDS):
     """What each call gives, and what it writes to stderr."""
     out, answers = src.with_suffix(""), src.with_suffix(".json")
     done = subprocess.run(
         [sys.executable, "-c", RUN, str(src), str(out), str(answers), *verbs],
         capture_output=True,
         text=True,
-        timeout=SECONDS,
+        timeout=seconds,
         env={**os.environ, **(env or {})},
         check=False,
     )

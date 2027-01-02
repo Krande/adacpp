@@ -65,7 +65,7 @@ class ShapeLister {
 public:
     // More places than this, of parts and of the products they are in, aren't listed: a few products that each have
     // the next one twice make billions of them.
-    static constexpr size_t MOST_PLACES = 1'000'000;
+    static constexpr size_t MOST_PLACES = limits::MAX_PLACES;
 
     // `r` needs no metadata, which has every place of every solid; it gets the units of `idx`.
     ShapeLister(const StreamIndex &idx, Resolver &r) : idx_(idx), r_(r) {}

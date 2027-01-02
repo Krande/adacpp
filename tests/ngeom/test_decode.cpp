@@ -483,7 +483,7 @@ static void test_nesting() {
             else
                 r = e.record(t, Pay().i({1, r, 1}).b);
         }
-        return e.finish({{4, "r"}});
+        return e.finish({{twice ? r : 4, "r"}});
     };
     { // booleans take no stack
         auto buf = chain(tag::BOOLEAN_RESULT, 100000, false);
@@ -495,8 +495,16 @@ static void test_nesting() {
         refused(chain(t, MAX_NESTING + 1, false), "nested " + std::to_string(MAX_NESTING + 1) +
                                                       " levels deep, the limit is " + std::to_string(MAX_NESTING));
     }
-    // each level names the one below twice: 60 records unfold to 2^60
-    refused(chain(tag::BOOLEAN_RESULT, 60, true), "records, more than the buffer has bytes");
+    { // each level names the one below twice: 200 records stand for 2^200, and are worked out once each
+        const auto buf = chain(tag::BOOLEAN_RESULT, 200, true);
+        const auto doc = decode(buf.data(), buf.size());
+        CHECK(doc.roots.size() == 1 && doc.roots[0].boolean, "booleans named twice");
+        int leaves = 0, joins = 0;
+        const size_t size = fold_boolean(
+            *doc.roots[0].boolean, [&](const SolidItemN &) { return ++leaves, size_t(1); },
+            [&](const BooleanN &, size_t a, size_t b) { return ++joins, a + b + 1; });
+        CHECK(joins == 200 && leaves == 2 && size == ~size_t(0), "each boolean is worked out once");
+    }
 }
 
 static void test_repeated_face_set() {

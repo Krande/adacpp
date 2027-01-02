@@ -125,6 +125,7 @@ jobs:
       #   diff    the GLB reader the diff and the clash check share, and the diff core: hand-built valid, malformed,
       #           truncated and unsupported GLBs
       #   step    cuts of bodies so large that the STEP reader drops parsed records while it reads them
+      #           and the limits of what a file may ask for
       - name: C++ unit tests (FEA kernels, geom2d, face decomposition, GLB reader + diff, STEP reader)
         if: steps.changes.outputs.run != 'false'
         env:

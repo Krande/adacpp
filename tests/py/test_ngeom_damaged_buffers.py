@@ -141,10 +141,11 @@ def boolean_chain(levels):
 
 
 def doubling_booleans():
+    """Each names the one before twice: 60 records stand for 2^60 solids, and each is worked out once."""
     g = Ngeom()
     r = solid(g)
     for _ in range(60):
-        r = g.add(BOOLEAN_RESULT, ints(1, r, r))
+        r = g.add(BOOLEAN_RESULT, ints(1, r, r))  # the union of it with itself
     return g.blob(r)
 
 
@@ -192,7 +193,6 @@ DAMAGED = {
     "trimmed curves, one level too deep": (curve_chain(MAX_NESTING + 1, TRIMMED_CURVE), TOO_DEEP),
     "trimmed curves, 100000 deep": (curve_chain(100_000, TRIMMED_CURVE), TOO_DEEP),
     "composite curves, 100000 deep": (curve_chain(100_000, COMPOSITE_CURVE), TOO_DEEP),
-    "booleans doubling 60 times": (doubling_booleans(), "records, more than the buffer has bytes"),
     "a face set named by many roots": (roots_repeating_a_face_set(), "are named too many times"),
 }
 
@@ -230,6 +230,7 @@ def test_the_writers_raise_the_reason(tmp_path, verb, name):
     [
         pytest.param(GOOD, 12, id="one solid"),
         pytest.param(boolean_chain(20_000), 12, id="booleans, 20000 deep"),
+        pytest.param(doubling_booleans(), 12, id="booleans doubling 60 times"),
         pytest.param(header(0) + ints(0), 0, id="no records"),
     ],
 )

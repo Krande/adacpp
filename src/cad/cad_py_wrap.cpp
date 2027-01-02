@@ -35,6 +35,7 @@
 #endif
 #include "../geom/neutral/ngeom_tessellate.h"
 #include "../geom/neutral/ngeom_meshopt.h"
+#include "../cadit/step/file_places.h"
 #include "../cadit/step/step_reader.h"
 #include "../cadit/step/step_shape_list.h"
 #include "../cadit/step/step_shape_solids.h"
@@ -1299,7 +1300,15 @@ std::filesystem::path make_temp_path(const char *prefix, const char *suffix) {
     throw std::runtime_error("make_temp_path: could not allocate a unique temp file");
 }
 
+// Before OCCT reads a file: with the places of its parts beyond any limit it would not end, or crash.
+void refuse_too_many_places(const nb::bytes &data, const char *verb) {
+    const std::string why = adacpp::step::too_many_places(std::string_view(data.c_str(), data.size()));
+    if (!why.empty())
+        throw std::runtime_error(std::string(verb) + ": " + why);
+}
+
 ShapeHandle read_step_bytes_impl(nb::bytes data) {
+    refuse_too_many_places(data, "read_step_bytes");
     const std::filesystem::path tmp = make_temp_path("adacpp_step", ".stp");
     const std::string tmpname = tmp.string();
     {
@@ -1565,15 +1574,17 @@ nb::tuple step_shapes_native_impl(nb::bytes data) {
     return nb::make_tuple(why, out);
 }
 
-// A solid of the file that refers to itself; empty if there is none. OCCT's reader follows it without an end, or
-// crashes.
-std::string circular_solid_in(std::string_view data) {
+// Why OCCT's reader can't be given the file; empty if it can. It would follow a solid that refers to itself without an
+// end, or crash, and go through the same faces again and again. Nested curves and shells are no trouble to it.
+std::string bad_solid_in(std::string_view data) {
     const adacpp::step::StreamIndex idx(data);
     adacpp::step::Resolver r(idx);
     for (const long id : idx.lists.roots) {
         r.resolve_root(id);
         if (!r.circular_solid().empty())
-            return r.circular_solid();
+            return "a solid refers to itself: " + r.circular_solid();
+        if (r.over_limit_solid().find("too-many-pieces:faces") != std::string::npos)
+            return "a solid is over a limit: " + r.over_limit_solid();
         r.clear_geom_cache();
     }
     return {};
@@ -1621,16 +1632,18 @@ std::vector<StepShapeData> read_step_shapes_impl(nb::bytes data, const std::stri
             reason = no.what();
             out.clear();
         }
-        std::string circular;
+        std::string bad;
         try {
-            circular = circular_solid_in(std::string_view(data.c_str(), data.size()));
+            bad = bad_solid_in(std::string_view(data.c_str(), data.size()));
         } catch (const std::bad_alloc &) {
             throw;
         } catch (const std::exception &) { // of the parser: left to OCCT's reader
         }
-        if (!circular.empty())
-            throw std::runtime_error("read_step_shapes: a solid refers to itself: " + circular);
+        if (!bad.empty())
+            throw std::runtime_error("read_step_shapes: " + bad);
     }
+
+    refuse_too_many_places(data, "read_step_shapes");
 
     // Convert the STEP file's native length unit to `unit` on read — mirrors
     // StepStore's "xstep.cascade.unit" so e.g. a 10 m plate reads as 10.0 not
@@ -1681,6 +1694,7 @@ nb::bytes step_bytes_to_glb_bytes_impl(nb::bytes data, double linear_deflection,
                                        const std::string &unit) {
     if (linear_deflection <= 0.0)
         linear_deflection = 0.1;
+    refuse_too_many_places(data, "step_bytes_to_glb_bytes");
     // The unit to read in. A process-global Interface_Static parameter: the guard puts the caller's
     // value back on exit, or it leaks into later reads.
     const InterfaceStaticCValGuard cascade_unit_guard("xstep.cascade.unit", unit.c_str());
@@ -7745,7 +7759,9 @@ void cad_module(nb::module_ &m) {
         "'extrusion:area-not-flat' "
         "and the like for a form of it that isn't read, 'not-placed:<type>' for an occurrence whose place can't be "
         "read, "
-        "by the type of the record at fault, and 'circular-reference:<type>' for one that leads back to itself. A "
+        "by the type of the record at fault, and 'circular-reference:<type>' for one that leads back to itself. "
+        "'too-many-pieces:outline' or ':faces' is a solid whose outline or shell has the same records again and again, "
+        "and 'nested-too-deep:outline', ':curve' or ':shell' one of records in each other at too many levels. A "
         "solid "
         "counts once in each product, and once for each time that mapped items place it. So solids_in is solids_out "
         "and these reasons together. A solid "

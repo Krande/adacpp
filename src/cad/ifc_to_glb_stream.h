@@ -371,7 +371,7 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
                     [&](int t, size_t lo, size_t hi) {
                         adacpp::ifc_read::IfcResolver &rt = *rs[(size_t) t];
                         rt.set_face_window(lo, hi);
-                        NgeomRoot slice = rt.resolve_product_partial(roots[i]);
+                        FaceSlice slice{rt.resolve_product_partial(roots[i]), rt.take_corner_log(), rt.body_over()};
                         rt.clear_face_window();
                         rt.clear_cache();
                         if (!rt.loss().empty()) {
@@ -388,6 +388,8 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
                         rt.clear_cache();
                         return picked;
                     });
+                if (hm.too_much) // in whichever slices it was met: say the same for any number of them
+                    loss = adacpp::ifc_read::IfcResolver::too_many_corners(hm.too_much);
                 prof.solid(hm.mesh.indices.size() / 3);
                 account(ifc_bake_mesh_status(hm.meta, std::move(hm.mesh), usc, lanes[0]), roots[i], loss);
             }

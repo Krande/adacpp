@@ -20,9 +20,11 @@
 #include <map>
 #include <memory>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "amount_limits.h"
 #include "ngeom_surfaces.h"
 #include "ngeom_topology.h"
 
@@ -222,6 +224,28 @@ inline double lowest_at(const Contour &c, double u) {
             low = std::min(low, hi > lo ? a[1] + (b[1] - a[1]) * (at - a[0]) / (b[0] - a[0]) : std::min(a[1], b[1]));
     }
     return low;
+}
+
+// Whether the face has so many contours again, by a loop that is named again, that comparing them takes too long.
+inline bool too_many_again(const FaceSurfaceN &f, const std::vector<Contour> &contours) {
+    // In 64 bits also where size_t has 32: 32,768 contours of 4 points each give 2^32.
+    uint64_t points = 0, again = 0;
+    for (const Contour &c : contours)
+        points += c.points.size();
+    if (contours.size() * points <= limits::MAX_REPEATED_COMPARISONS)
+        return false;
+    std::unordered_set<int64_t> met;
+    size_t bound = f.bounds.size();
+    bool named_again = false;
+    for (const Contour &c : contours) { // those of a bound come one after the other
+        if (c.bound != bound) {
+            bound = c.bound;
+            const int64_t loop = f.bounds[bound].loop->src_id;
+            named_again = loop && !met.insert(loop).second;
+        }
+        again += named_again;
+    }
+    return again * points > limits::MAX_REPEATED_COMPARISONS;
 }
 
 // For each contour: 1 if it has to run as it does, -1 if the other way, 0 if the face by itself doesn't tell. The face
@@ -430,11 +454,12 @@ public:
         using namespace shell_sense;
         std::vector<Contour> contours;
         std::vector<int> edges;
-        const bool closed = contours_of(f, contours, &edges);
+        const bool closed = contours_of(f, contours, &edges) && !too_many_again(f, contours);
         edges.resize(f.bounds.size());
         const std::vector<int> sense = closed ? senses_of(f, contours) : std::vector<int>(contours.size(), 0);
         const auto *torus = dynamic_cast<const TorusSurface *>(f.surface.get());
         const auto *ball = dynamic_cast<const SphereSurface *>(f.surface.get());
+        size_t c = 0; // the contours are in the order of their bounds
         for (size_t b = 0; b < f.bounds.size(); ++b) {
             Says s{shell,
                    (uint32_t) b,
@@ -451,9 +476,7 @@ public:
             bool torn = false;
             if (torus || ball)
                 s.centre = torus ? torus->f.o : ball->f.o;
-            for (size_t c = 0; c < contours.size(); ++c) {
-                if (contours[c].bound != b)
-                    continue;
+            for (; c < contours.size() && contours[c].bound == b; ++c) {
                 torn = torn || (s.sense && sense[c] && s.sense != sense[c]);
                 if (sense[c])
                     s.sense = (int8_t) sense[c];

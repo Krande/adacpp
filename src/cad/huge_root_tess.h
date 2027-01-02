@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "../geom/neutral/amount_limits.h"
 #include "../geom/neutral/ngeom_tessellate.h"
 #include "../geom/neutral/ngeom_weld.h"
 #include "sliced_loops.h"
@@ -25,13 +26,22 @@
 
 namespace adacpp {
 
+// Some faces of a root, and what the reader counted of them.
+struct FaceSlice {
+    ngeom::NgeomRoot root;
+    limits::Corners::Log corners;
+    bool over = false; // the root is over a limit that this slice tells, and is left out whole
+};
+
 struct HugeRootMesh {
     ngeom::TessMesh mesh;  // welded (when tp.weld), face ranges rebased onto the whole root
     ngeom::NgeomRoot meta; // the root's colour, transforms, names and paths (no faces)
+    long too_much = 0;     // the record with which the faces of all slices had too many corners
+    bool over = false;     // over a limit, this one or another: no mesh
 };
 
 // `slice(t, lo, hi)` resolves faces [lo, hi) of the root on thread `t`'s resolver and returns the
-// NgeomRoot (each thread uses only its own resolver). `nfaces` is the root's face count as the face
+// FaceSlice (each thread uses only its own resolver). `nfaces` is the root's face count as the face
 // window counts it. `pick(t, records)` resolves the faces of these records only.
 template <class Slice, class Pick>
 HugeRootMesh tessellate_root_by_faces(int nthreads, size_t nfaces, const ngeom::TessParams &tp, Slice slice,
@@ -51,6 +61,7 @@ HugeRootMesh tessellate_root_by_faces(int nthreads, size_t nfaces, const ngeom::
         ngeom::TessMesh tm;
         SlicedLoops loops;
         size_t nresolved = 0; // faces the slice resolved (face_seq continues across slices)
+        limits::Corners::Log corners;
     };
     std::vector<std::optional<Done>> done(nchunks);
     std::mutex mu;
@@ -58,11 +69,19 @@ HugeRootMesh tessellate_root_by_faces(int nthreads, size_t nfaces, const ngeom::
     size_t next_merge = 0, face_base = 0;
     bool have_meta = false;
     std::atomic<size_t> next{0};
+    limits::Corners corners; // of all slices, counted in face order
+    std::atomic<bool> too_many{false}, over{false};
     ngeom::TessMesh &m = out.mesh;
 
     auto append_ready = [&]() { // under mu: append every slice that is next in face order
         while (next_merge < nchunks && done[next_merge]) {
             Done &d = *done[next_merge];
+            if (corners.too_many(d.corners)) {
+                out.too_much = corners.too_much();
+                too_many = true;
+                m = {};
+                return;
+            }
             const uint32_t vbase = (uint32_t) (m.positions.size() / 3);
             const uint32_t ibase = (uint32_t) m.indices.size();
             loops.append(std::move(d.loops), vbase, ibase, (uint32_t) face_base);
@@ -83,13 +102,21 @@ HugeRootMesh tessellate_root_by_faces(int nthreads, size_t nfaces, const ngeom::
     };
     auto worker = [&](int t) {
         for (size_t c = next.fetch_add(1); c < nchunks; c = next.fetch_add(1)) {
+            if (too_many)
+                return;
             const size_t lo = c * chunk, hi = std::min(nfaces, lo + chunk);
             ngeom::NgeomDoc one;
-            one.roots.push_back(slice(t, lo, hi));
+            FaceSlice faces = slice(t, lo, hi);
+            if (faces.over)
+                over = true;
+            one.roots.push_back(std::move(faces.root));
             Done d;
+            d.corners = std::move(faces.corners);
             d.nresolved = one.roots[0].faces.size();
             d.tm = d.loops.mesh_slice(one, tpu);
             std::lock_guard<std::mutex> lk(mu);
+            if (too_many)
+                return;
             // Meta from a slice that resolved faces: IFC composes the object placement onto a product
             // only when it has geometry.
             if (!have_meta && d.nresolved > 0) {
@@ -102,6 +129,11 @@ HugeRootMesh tessellate_root_by_faces(int nthreads, size_t nfaces, const ngeom::
         }
     };
     adacpp::run_workers(nthreads, next, worker);
+    out.over = over || too_many;
+    if (out.over) {
+        m = {};
+        return out;
+    }
     ngeom::count_turned_loops(loops.finish(m, tp, nthreads, pick));
     if (tp.weld && !m.indices.empty())
         ngeom::weld_mesh(m.positions, m.indices, m.normals);
