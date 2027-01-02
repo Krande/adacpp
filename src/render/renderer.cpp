@@ -301,18 +301,20 @@ struct GeometryCpu {
 // whole number of 32 bit words. Read only by the build that wrote it.
 constexpr uint32_t kPreparedMagic = 0x31504741; // "AGP1"
 struct PreparedHeader {
-    uint32_t magic = kPreparedMagic;
-    uint32_t bytes = 0; // of the whole record, this header included
-    uint32_t topology = 0, vertex_count = 0, list_count = 0;
-    uint32_t has_colors = 0, has_morph = 0, edge_faces = 0;
-    uint32_t clusters = 0, line_chunks = 0, segments = 0, open_segments = 0, prim_words = 0;
-    float aabb[6] = {0, 0, 0, 0, 0, 0};
-    float sphere[4] = {0, 0, 0, 0};
-    float morph_extent = 0.0f;
-    uint32_t reserved = 0;
-    uint64_t triangles = 0;
+    uint32_t magic;
+    uint32_t bytes; // of the whole record, this header included
+    uint32_t topology, vertex_count, list_count;
+    uint32_t has_colors, has_morph, edge_faces;
+    uint32_t clusters, line_chunks, segments, open_segments, prim_words;
+    float aabb[6];
+    float sphere[4];
+    float morph_extent;
+    uint64_t triangles;
 };
-static_assert(sizeof(PreparedHeader) % 8 == 0 && sizeof(ClusterCull) % 4 == 0 && sizeof(Range) % 4 == 0);
+static_assert(std::is_trivially_copyable_v<PreparedHeader> &&
+              std::is_trivially_default_constructible_v<PreparedHeader> && offsetof(PreparedHeader, triangles) == 96 &&
+              sizeof(PreparedHeader) == 104 && sizeof(PreparedHeader) % 8 == 0 && sizeof(ClusterCull) % 4 == 0 &&
+              sizeof(Range) % 4 == 0);
 
 void put_words(std::vector<uint8_t> &out, const void *data, size_t bytes) {
     if (!bytes)
@@ -2546,6 +2548,8 @@ struct Renderer::Impl {
         std::vector<uint32_t> prim;
         prepare(g, desc, vtx, prim);
         PreparedHeader h;
+        std::memset(&h, 0, sizeof h);
+        h.magic = kPreparedMagic;
         h.topology = uint32_t(g.topology);
         h.vertex_count = g.vertex_count;
         h.list_count = g.list_count;

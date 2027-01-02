@@ -986,6 +986,17 @@ void test_fuzz() {
         cuts, fuzz.inputs - cuts, fuzz.accepted, fuzz.refused, fuzz.slowest);
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void dirty_stack_frame(uint8_t fill) {
+    volatile uint8_t buf[2048];
+    for (size_t i = 0; i < sizeof buf; ++i)
+        buf[i] = fill;
+}
+
 // CPU-only validation of Renderer::prepare_geometry(): out-of-bounds indices (all topologies, with and
 // without morph targets), invalid Topology enum values, missing index pointer, and oversized vertex_count.
 void test_prepare_geometry_validation() {
@@ -1075,6 +1086,24 @@ void test_prepare_geometry_validation() {
         gd.positions = pos.data();
         gd.vertex_count = size_t(UINT32_MAX / 6) + 1;
         expect_invalid(gd, "vertex_count exceeds UINT32_MAX / 6");
+    }
+
+    // Two calls on identical input with different stack contents produce bit-identical prepared bytes
+    // (no uninitialized padding bytes leaked from PreparedHeader).
+    {
+        const std::vector<uint32_t> idx = {0, 1, 2};
+        GeometryDesc gd;
+        gd.topology = Topology::Triangles;
+        gd.positions = pos.data();
+        gd.vertex_count = 3;
+        gd.indices = idx.data();
+        gd.index_count = idx.size();
+        std::vector<uint8_t> a, b;
+        dirty_stack_frame(0xAA);
+        Renderer::prepare_geometry(gd, a);
+        dirty_stack_frame(0x55);
+        Renderer::prepare_geometry(gd, b);
+        check(!a.empty() && a == b, "prepare_geometry produces deterministic bit-identical bytes");
     }
 }
 
