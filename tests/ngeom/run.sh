@@ -33,6 +33,12 @@ g++ -std=c++20 -O2 -Wall $INC -I src/cad tests/ngeom/test_outline.cpp -o "$obj/t
 g++ -std=c++20 -O2 -Wall $INC -I third_party/meshoptimizer/src tests/ngeom/test_ngeom_glb.cpp "$obj/mo"/*.o \
     -o "$obj/test_ngeom_glb"
 "$obj/test_ngeom_glb"
+# ngeom_meshopt simplify + codec input/output validation under ASan/UBSan
+g++ -std=c++20 -O1 -g -Wall -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+    $INC -I third_party/meshoptimizer/src \
+    tests/ngeom/test_meshopt.cpp src/geom/neutral/ngeom_meshopt.cpp third_party/meshoptimizer/src/*.cpp \
+    -o "$obj/test_meshopt"
+"$obj/test_meshopt"
 # STEP Part-21 tokenizer and strings — header-only, no OCC/libtess2
 for t in test_spf_text test_step_part21; do
     g++ -std=c++20 -O2 -Wall -I src/cadit/step "tests/step/$t.cpp" -o "$obj/$t"

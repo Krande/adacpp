@@ -252,6 +252,25 @@ def case_exceptions():
     r.render()
 
 
+def case_invalid_mesh():
+    """add_mesh rejects out-of-bounds indices (all topologies) and invalid topology with ValueError without corrupting state."""
+    r = make_renderer()
+    before = r.render().tobytes()
+    bad_tri = np.array([0, 1, 3], np.uint32)
+    bad_pair = np.array([0, 3], np.uint32)
+    morph = np.zeros_like(TRIANGLE)
+    for call in (
+        lambda: r.add_mesh(TRIANGLE, indices=bad_tri, topology="triangles"),
+        lambda: r.add_mesh(TRIANGLE, indices=bad_tri, morph=morph, topology="triangles"),
+        lambda: r.add_mesh(TRIANGLE, indices=bad_pair, topology="lines"),
+        lambda: r.add_mesh(TRIANGLE, indices=bad_pair, topology="points"),
+        lambda: r.add_mesh(TRIANGLE, topology="quads"),
+    ):
+        with pytest.raises(ValueError):
+            call()
+    assert r.render().tobytes() == before
+
+
 def case_turns():
     """A thread that calls without a pause leaves the others their turn."""
     r = make_renderer()

@@ -2853,6 +2853,76 @@ void test_prepared(NativeDevice &dev) {
     CHECK(!prepare_glb_span(moving.data(), moving.size(), options).empty());
 }
 
+// Invalid GeometryDesc indices / Topology enum in add_geometry and invalid topology in add_prepared_geometry
+// are refused with std::invalid_argument without mutating renderer state.
+void test_geometry_validation(NativeDevice &dev) {
+    Stage s(dev, -2, 2, -2, 2);
+    const std::vector<float> pos = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+    const std::vector<float> morph = {0, 0, 1, 0, 0, 1, 0, 0, 1};
+    auto expect_invalid = [&](auto &&fn) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        CHECK(threw);
+    };
+    // Out-of-bounds triangle index (with and without morph)
+    {
+        const std::vector<uint32_t> bad_idx = {0, 1, 3};
+        GeometryDesc gd;
+        gd.topology = Topology::Triangles;
+        gd.positions = pos.data();
+        gd.vertex_count = 3;
+        gd.indices = bad_idx.data();
+        gd.index_count = bad_idx.size();
+        expect_invalid([&] { s.r.add_geometry(gd); });
+        gd.morph = morph.data();
+        expect_invalid([&] { s.r.add_geometry(gd); });
+    }
+    // Out-of-bounds line and point indices
+    for (const Topology topo : {Topology::Lines, Topology::Points}) {
+        const std::vector<uint32_t> bad_idx = {0, 3};
+        GeometryDesc gd;
+        gd.topology = topo;
+        gd.positions = pos.data();
+        gd.vertex_count = 3;
+        gd.indices = bad_idx.data();
+        gd.index_count = bad_idx.size();
+        expect_invalid([&] { s.r.add_geometry(gd); });
+    }
+    // Invalid Topology enum values in add_geometry
+    for (const uint32_t bad_topo : {3u, 99u}) {
+        const std::vector<uint32_t> idx = {0, 1, 2};
+        GeometryDesc gd;
+        gd.topology = static_cast<Topology>(bad_topo);
+        gd.positions = pos.data();
+        gd.vertex_count = 3;
+        gd.indices = idx.data();
+        gd.index_count = idx.size();
+        expect_invalid([&] { s.r.add_geometry(gd); });
+    }
+    // Invalid topology in prepared geometry header (PreparedHeader::topology is at byte offset 8)
+    {
+        const std::vector<uint32_t> idx = {0, 1, 2};
+        GeometryDesc gd;
+        gd.topology = Topology::Triangles;
+        gd.positions = pos.data();
+        gd.vertex_count = 3;
+        gd.indices = idx.data();
+        gd.index_count = idx.size();
+        std::vector<uint8_t> buf;
+        Renderer::prepare_geometry(gd, buf);
+        for (const uint32_t bad_topo : {3u, 99u}) {
+            std::vector<uint8_t> bad_buf = buf;
+            std::memcpy(bad_buf.data() + 8, &bad_topo, sizeof bad_topo);
+            expect_invalid([&] { s.r.add_prepared_geometry(bad_buf.data(), bad_buf.size()); });
+        }
+    }
+    CHECK(s.r.stats().geometries == 0 && s.r.stats().instances == 0);
+}
+
 // Section caps (stencil counting) fill the cut through a closed solid, depth-tested against the rest,
 // using either a uniform override colour or each sliced solid's own colour, with per-instance stencil
 // isolation and transparent solids excluded.
@@ -4745,6 +4815,7 @@ int main() {
     run("test_cost", [&] { test_cost(*dev); });
     run("test_cost_scenes", [&] { test_cost_scenes(*dev, env_int("ADACPP_TEST_COST_FRAMES")); });
     run("test_prepared", [&] { test_prepared(*dev); });
+    run("test_geometry_validation", [&] { test_geometry_validation(*dev); });
     run("test_section_caps", [&] { test_section_caps(*dev); });
     run("test_glb_caps", [&] { test_glb_caps(*dev); });
     run("test_underlay", [&] { test_underlay(*dev, false); });
