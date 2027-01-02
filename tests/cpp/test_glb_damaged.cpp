@@ -986,12 +986,105 @@ void test_fuzz() {
         cuts, fuzz.inputs - cuts, fuzz.accepted, fuzz.refused, fuzz.slowest);
 }
 
+// CPU-only validation of Renderer::prepare_geometry(): out-of-bounds indices (all topologies, with and
+// without morph targets), invalid Topology enum values, missing index pointer, and oversized vertex_count.
+void test_prepare_geometry_validation() {
+    auto expect_invalid = [](const GeometryDesc &desc, const char *what) {
+        std::vector<uint8_t> out;
+        try {
+            Renderer::prepare_geometry(desc, out);
+            check(false, std::string("prepare_geometry accepted invalid input: ") + what);
+        } catch (const std::invalid_argument &) {
+            check(true, what);
+        } catch (const std::exception &e) {
+            check(false, std::string(what) + ": expected invalid_argument, got: " + e.what());
+        }
+    };
+
+    const std::vector<float> pos = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+    const std::vector<float> morph = {0, 0, 1, 0, 0, 1, 0, 0, 1};
+
+    // Valid baseline for all three topologies.
+    for (const Topology topo : {Topology::Triangles, Topology::Lines, Topology::Points}) {
+        const std::vector<uint32_t> idx = {0, 1, 2};
+        GeometryDesc gd;
+        gd.topology = topo;
+        gd.positions = pos.data();
+        gd.vertex_count = 3;
+        gd.indices = idx.data();
+        gd.index_count = idx.size();
+        std::vector<uint8_t> out;
+        Renderer::prepare_geometry(gd, out);
+        check(!out.empty(), "valid prepare_geometry produces bytes");
+    }
+
+    // Out-of-bounds triangle index (without and with morph target).
+    for (const uint32_t bad : {uint32_t(3), uint32_t(100), UINT32_MAX}) {
+        const std::vector<uint32_t> bad_idx = {0, 1, bad};
+        GeometryDesc gd;
+        gd.topology = Topology::Triangles;
+        gd.positions = pos.data();
+        gd.vertex_count = 3;
+        gd.indices = bad_idx.data();
+        gd.index_count = bad_idx.size();
+        expect_invalid(gd, "oob triangle index");
+
+        gd.morph = morph.data();
+        expect_invalid(gd, "oob triangle index with morph");
+    }
+
+    // Out-of-bounds line and point indices.
+    for (const Topology topo : {Topology::Lines, Topology::Points}) {
+        const std::vector<uint32_t> bad_idx = {0, 3};
+        GeometryDesc gd;
+        gd.topology = topo;
+        gd.positions = pos.data();
+        gd.vertex_count = 3;
+        gd.indices = bad_idx.data();
+        gd.index_count = bad_idx.size();
+        expect_invalid(gd, topo == Topology::Lines ? "oob line index" : "oob point index");
+    }
+
+    // Invalid Topology enum values.
+    for (const uint32_t bad_topo : {3u, 99u, UINT32_MAX}) {
+        const std::vector<uint32_t> idx = {0, 1, 2};
+        GeometryDesc gd;
+        gd.topology = static_cast<Topology>(bad_topo);
+        gd.positions = pos.data();
+        gd.vertex_count = 3;
+        gd.indices = idx.data();
+        gd.index_count = idx.size();
+        expect_invalid(gd, "invalid topology enum");
+    }
+
+    // Non-zero index_count with null indices pointer.
+    {
+        GeometryDesc gd;
+        gd.topology = Topology::Triangles;
+        gd.positions = pos.data();
+        gd.vertex_count = 3;
+        gd.indices = nullptr;
+        gd.index_count = 3;
+        expect_invalid(gd, "null indices with non-zero index_count");
+    }
+
+    // Oversized vertex_count (> UINT32_MAX / 6).
+    {
+        GeometryDesc gd;
+        gd.topology = Topology::Triangles;
+        gd.positions = pos.data();
+        gd.vertex_count = size_t(UINT32_MAX / 6) + 1;
+        expect_invalid(gd, "vertex_count exceeds UINT32_MAX / 6");
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     std::vector<Case> all = cases();
     all.push_back({"accepted", [](const std::string &) { test_accepted(); }});
+    all.push_back({"prepare_geometry_validation", [](const std::string &) { test_prepare_geometry_validation(); }});
     all.push_back({"fuzz", [](const std::string &) { test_fuzz(); }});
     bool found = false;
     for (const Case &c : all) {

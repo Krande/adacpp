@@ -2401,6 +2401,28 @@ struct Renderer::Impl {
                         std::vector<uint32_t> &prim) {
         if (!desc.positions || desc.vertex_count == 0)
             throw std::invalid_argument("adacpp.render: geometry without positions");
+        if (desc.topology != Topology::Triangles && desc.topology != Topology::Lines &&
+            desc.topology != Topology::Points)
+            throw std::invalid_argument("adacpp.render: unknown geometry topology " +
+                                        std::to_string(uint32_t(desc.topology)));
+        if (desc.vertex_count > UINT32_MAX / 6)
+            throw std::invalid_argument("adacpp.render: geometry vertex_count " + std::to_string(desc.vertex_count) +
+                                        " exceeds maximum");
+        if (!desc.indices && desc.index_count > 0)
+            throw std::invalid_argument("adacpp.render: geometry has index_count without indices");
+        if (desc.indices && desc.index_count > 0) {
+            uint32_t max_idx = 0;
+            for (size_t i = 0; i < desc.index_count; ++i)
+                max_idx = std::max(max_idx, desc.indices[i]);
+            if (static_cast<size_t>(max_idx) >= desc.vertex_count) {
+                for (size_t i = 0; i < desc.index_count; ++i) {
+                    if (static_cast<size_t>(desc.indices[i]) >= desc.vertex_count)
+                        throw std::invalid_argument("adacpp.render: geometry index " + std::to_string(desc.indices[i]) +
+                                                    " at position " + std::to_string(i) + " >= vertex_count " +
+                                                    std::to_string(desc.vertex_count));
+                }
+            }
+        }
         g.topology = desc.topology;
         g.vertex_count = uint32_t(desc.vertex_count);
 
@@ -2569,6 +2591,9 @@ struct Renderer::Impl {
         std::memcpy(&h, bytes, sizeof h);
         if (h.magic != kPreparedMagic || h.bytes > size || h.vertex_count == 0)
             throw std::invalid_argument("adacpp.render: not a prepared geometry of this build");
+        if (h.topology > uint32_t(Topology::Points))
+            throw std::invalid_argument("adacpp.render: unknown prepared geometry topology " +
+                                        std::to_string(h.topology));
         // Everything the header counts lies inside the record.
         const auto words = [](uint64_t n) { return (n + 3) & ~uint64_t(3); };
         const uint64_t v = h.vertex_count;

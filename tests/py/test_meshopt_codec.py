@@ -66,3 +66,66 @@ def test_encoding_more_than_the_data_holds_raises():
         cad.meshopt_encode_vertex_buffer(POS, 5, 12)
     with pytest.raises(ValueError, match="indices need more"):
         cad.meshopt_encode_index_sequence(struct.pack("<6I", *IDX), 7, 4)
+
+
+def test_encode_index_sequence_out_of_bounds_raises():
+    raw = struct.pack("<6I", *IDX)
+    with pytest.raises(ValueError, match="vertex_count"):
+        cad.meshopt_encode_index_sequence(raw, 6, 3)  # index 3 >= vertex_count 3
+    with pytest.raises(ValueError, match="vertex_count"):
+        cad.meshopt_encode_index_sequence(raw, 6, 0)
+    with pytest.raises(ValueError, match="vertex_count"):
+        cad.meshopt_encode_index_sequence(struct.pack("<3I", 0, 0xFFFFFFFF, 1), 3, 10)
+    # Empty sequence still encodes and decodes cleanly.
+    enc = bytes(cad.meshopt_encode_index_sequence(b"", 0, 0))
+    assert len(enc) > 0
+    assert bytes(cad.meshopt_decode_index_sequence(enc, 0, 4)) == b""
+
+
+def test_simplify_mesh_valid_and_empty():
+    # Empty mesh
+    out_p, out_i = cad.meshopt_simplify_mesh([], [], 0.5, 0.0)
+    assert out_p == [] and out_i == []
+
+    # 5x5 flat grid on z=0 (25 vertices, 32 triangles)
+    n = 5
+    pos = [coord for y in range(n) for x in range(n) for coord in (float(x), float(y), 0.0)]
+    idx = []
+    for y in range(n - 1):
+        for x in range(n - 1):
+            v0 = y * n + x
+            v1 = v0 + 1
+            v2 = v0 + n
+            v3 = v2 + 1
+            idx.extend([v0, v1, v3, v0, v3, v2])
+    sp, si = cad.meshopt_simplify_mesh(pos, idx, 0.5, 1e-2)
+    assert len(sp) % 3 == 0 and len(si) % 3 == 0
+    assert 0 < len(si) < len(idx)
+    nv = len(sp) // 3
+    assert all(i < nv for i in si)
+
+
+@pytest.mark.parametrize(
+    "positions, indices, threshold, target_error",
+    [
+        ([0.0, 1.0], [], 0.5, 0.0),
+        ([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 4.0], [0, 1, 2], 0.5, 0.0),
+        ([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1], 0.5, 0.0),
+        ([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 2, 0], 0.5, 0.0),
+        ([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 3], 0.5, 0.0),
+        ([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 0x55555556], 0.5, 0.0),
+        ([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 0xFFFFFFFF], 0.5, 0.0),
+        ([], [0, 0, 0], 0.5, 0.0),
+        ([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 2], float("nan"), 0.0),
+        ([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 2], float("inf"), 0.0),
+        ([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 2], float("-inf"), 0.0),
+        ([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 2], -0.1, 0.0),
+        ([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 2], 1.1, 0.0),
+        ([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 2], 0.5, float("nan")),
+        ([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 2], 0.5, float("inf")),
+        ([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 2], 0.5, -0.01),
+    ],
+)
+def test_simplify_mesh_invalid_inputs_raise(positions, indices, threshold, target_error):
+    with pytest.raises(ValueError):
+        cad.meshopt_simplify_mesh(positions, indices, threshold, target_error)
