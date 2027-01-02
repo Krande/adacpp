@@ -1583,7 +1583,6 @@ struct Renderer::Impl {
     AppearanceDesc appearance;
     std::vector<SteelMaterial> materials;
     std::unordered_map<uint32_t, SegmentPaint> paint; // by instance id
-    bool env_touched_by_host = false;                 // see set_ocean()
 
     // What the mode holds on the GPU, and what it has taken over: all of it exists only while the mode is on.
     // NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding): one a renderer, in the order it reads best
@@ -1595,12 +1594,12 @@ struct Renderer::Impl {
         BufferRef materials_buf;
         bool materials_dirty = true;
 
-        // What the ocean has replaced of the host's, each thing until the host sets it anew or the ocean goes off.
+        // What the ocean has replaced of the host's while it is on (restored when the ocean or mode goes off).
         struct Replaced {
             bool background = false, env = false;
             float clear[4] = {};
             EnvironmentDesc env_desc;
-            std::unique_ptr<detail::Environment> environment; // null: the host's own is in use
+            std::unique_ptr<detail::Environment> environment; // non-null while the ocean's sky is active
         } replaced;
         WGPUTextureFormat host_depth_format = kDepthFormat; // what depth_format would be without the ocean's caps
 
@@ -1962,43 +1961,43 @@ struct Renderer::Impl {
         update_caps();
     }
 
-    // The ocean supplies the environment (its sky) and the background, unless the host has set an environment of
-    // its own: see Renderer::set_ocean.
+    // The ocean supplies the environment (its procedural sky) and the background while it is on: see
+    // Renderer::set_ocean.
     void take_over_sky() {
-        if (env_touched_by_host)
-            return;
         auto &r = mode->replaced;
         r.background = r.env = true;
         std::copy(clear, clear + 4, r.clear);
         r.env_desc = env;
         r.environment =
             std::exchange(environment, std::make_unique<detail::Environment>(device, queue, cache->env_layout.get()));
+        env = EnvironmentDesc{};
         env.enabled = true;
         refresh_ocean_sky();
     }
 
-    // Puts back what take_over_sky() replaced, each thing on its own: what the host has set meanwhile stays.
+    // Puts back what take_over_sky() replaced: the host's environment (including any updates made while the ocean
+    // was on) and the background (unless the host set its own meanwhile).
     void give_back_sky() {
         auto &r = mode->replaced;
         if (r.background)
             std::copy(r.clear, r.clear + 4, clear);
         if (r.env)
             env = r.env_desc;
-        host_environment();
+        if (r.environment)
+            environment = std::move(r.environment);
         r.background = r.env = false;
     }
 
-    // The host's own environment object, back in use when the ocean's sky had its place.
+    // The host's own environment object: while the ocean's sky is active in `environment`, the host's sits in
+    // `mode->replaced.environment`, so map updates go there without disturbing the ocean sky.
     detail::Environment &host_environment() {
-        if (mode && mode->replaced.environment)
-            environment = std::move(mode->replaced.environment);
-        return *environment;
+        return *(mode && mode->replaced.environment ? mode->replaced.environment : environment);
     }
 
-    // The ocean's sky for the sun as it stands now, as the environment's image, and its horizon as the background,
-    // while they are the ocean's to set.
+    // The ocean's sky for the sun as it stands now, as the environment's image, and its horizon as the background
+    // (unless the host set its own background meanwhile).
     void refresh_ocean_sky() {
-        if (!ocean_on() || env_touched_by_host)
+        if (!ocean_on())
             return;
         environment->set_image(
             fx::ocean_sky_environment(appearance.sun_elevation, appearance.sun_azimuth, appearance.overcast));
@@ -5515,10 +5514,10 @@ const PostSettings &Renderer::post() const {
 }
 
 void Renderer::set_environment(const EnvironmentDesc &env) {
-    impl_->env = env;
-    impl_->env_touched_by_host = true;
-    if (impl_->mode)
-        impl_->mode->replaced.env = false; // it stays when the ocean goes off
+    if (impl_->mode && impl_->mode->replaced.env)
+        impl_->mode->replaced.env_desc = env;
+    else
+        impl_->env = env;
 }
 
 const EnvironmentDesc &Renderer::environment() const {
@@ -5533,18 +5532,15 @@ void Renderer::set_environment_map(const float *rgb, uint32_t width, uint32_t he
     img.height = height;
     img.rgb.assign(rgb, rgb + size_t(width) * height * 3);
     impl_->host_environment().set_image(std::move(img));
-    impl_->env_touched_by_host = true;
 }
 
 void Renderer::set_environment_hdr(const uint8_t *bytes, size_t size) {
     fx::EnvImage img = fx::decode_hdr(bytes, size); // throws before anything has changed
     impl_->host_environment().set_image(std::move(img));
-    impl_->env_touched_by_host = true;
 }
 
 void Renderer::reset_environment_map() {
     impl_->host_environment().set_image(fx::EnvImage{});
-    impl_->env_touched_by_host = true;
 }
 
 void Renderer::set_presentation_mode(bool on) {
@@ -5555,14 +5551,13 @@ bool Renderer::presentation_mode() const {
     return bool(impl_->mode);
 }
 
-// While the ocean is on and the host has not touched the environment itself (see env_touched_by_host), it supplies
-// the environment's image (a procedural sky: fx::ocean_sky_environment) and a representative background colour
-// sampled from it, and switches the environment on so the ocean (and the model's own surfaces) pick up its IBL.
-// Turning the ocean, or the mode, off puts back what it replaced, each thing on its own: what the host has set
-// meanwhile stays. Once the host calls set_environment, set_environment_map, set_environment_hdr or
-// reset_environment_map, this stops: from then on the ocean draws against whatever the host has set, untouched.
-// set_background() alone does NOT count as touching the environment -- hosts call it routinely just to mirror a
-// scene's own background colour.
+// While the ocean is on, its procedural sky (fx::ocean_sky_environment) takes precedence over the host's
+// environment, with clean default EnvironmentDesc settings (enabled = true, intensity = 1, rotation = 0,
+// up = {0, 0, 1}), and sets the background to a representative horizon colour sampled from it (unless the host
+// calls set_background() while the ocean is on). Calls to set_environment(), set_environment_map(),
+// set_environment_hdr() and reset_environment_map() while the ocean is on update the host's saved environment
+// without disturbing the active ocean sky. Turning the ocean, or the mode, off puts back the host's environment
+// (including any updates made while the ocean was on) and the background (unless the host set its own meanwhile).
 void Renderer::set_ocean(const OceanDesc &desc) {
     impl_->ocean_desc = sanitize_ocean(desc);
     impl_->apply_ocean();

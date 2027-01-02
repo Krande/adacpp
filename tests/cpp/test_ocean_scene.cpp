@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <iterator>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "glb_effects.h"
@@ -127,7 +129,7 @@ void test_ocean_draws_and_animates(NativeDevice &dev) {
     CHECK(!s.r.animating());
 
     EnvironmentDesc env;
-    env.enabled = true; // isolates the ocean's own shading from set_ocean's environment auto-wiring
+    env.enabled = true;
     s.r.set_environment(env);
     OceanDesc ocean;
     ocean.enabled = true;
@@ -1225,6 +1227,241 @@ void test_cut_parts_cast_no_shadow_on_the_water(NativeDevice &dev) {
     CHECK(brightness(true) < 0.75 * lit);
 }
 
+// Ocean sky takes precedence over the caller's environment while ocean presentation mode is active, regardless of
+// earlier or concurrent set_environment / set_environment_map / reset_environment_map calls; appearance changes
+// (day / overcast / evening) update the ocean sky and horizon; turning ocean or presentation mode off cleanly restores
+// the caller's EnvironmentDesc and environment map pixel-for-pixel.
+void test_ocean_sky_takes_precedence_over_host_environment(NativeDevice &dev) {
+    const Mat4 view = look_at({0, -18, 3}, {0, 0, 3}, {0, 0, 1});
+    const Mat4 proj = perspective_proj(50.0f, 1.0f, 0.5f, 500.0f);
+
+    auto setup = [&](Stage &s) {
+        s.r.set_camera(view.data(), proj.data(), false);
+        // A vertical metallic plate below the upper sky band so IBL (custom map, intensity, rotation) is directly
+        // visible both with the ocean off and on.
+        const uint32_t plate = add_quad(s.r, {-4, 0, 0.5f, 4, 0, 0.5f, 4, 0, 4.5f, -4, 0, 4.5f}, {1, 1, 1, 1});
+        InstanceDesc d = s.r.instance_desc(plate);
+        d.flags = kDoubleSided;
+        d.metalness = 1.0f;
+        d.roughness = 0.2f;
+        s.r.set_instance(plate, d);
+    };
+    auto image = [](Stage &s) {
+        s.r.set_time(0.0);
+        s.draw();
+        return s.target.read_rgba();
+    };
+    auto sky_mean = [](const std::vector<uint8_t> &img) {
+        std::array<double, 3> sum{};
+        int n = 0;
+        for (uint32_t y = 4; y < Stage::kSize / 5; ++y)
+            for (uint32_t x = Stage::kSize / 4; x < 3 * Stage::kSize / 4; ++x, ++n)
+                for (int k = 0; k < 3; ++k)
+                    sum[k] += img[(size_t(y) * Stage::kSize + x) * 4 + k];
+        for (double &c : sum)
+            c /= n;
+        return sum;
+    };
+    auto sky_diff = [](const std::array<double, 3> &a, const std::array<double, 3> &b) {
+        return std::fabs(a[0] - b[0]) + std::fabs(a[1] - b[1]) + std::fabs(a[2] - b[2]);
+    };
+    auto env_eq = [](const EnvironmentDesc &a, const EnvironmentDesc &b) {
+        return a.enabled == b.enabled && a.intensity == b.intensity && a.rotation == b.rotation && a.up == b.up;
+    };
+
+    OceanDesc on, off;
+    on.enabled = true;
+    on.quality = OceanQuality::Low;
+
+    AppearanceDesc day; // default sunny day
+    AppearanceDesc overcast;
+    overcast.overcast = true;
+    AppearanceDesc evening;
+    evening.sun_elevation = 0.12f;
+    evening.sun_azimuth = 0.9f;
+    evening.overcast = false;
+
+    // Clean reference ocean stage that never touches set_environment / set_environment_map.
+    Stage ocean_ref(dev, 20.0f);
+    setup(ocean_ref);
+    ocean_ref.r.set_ocean(on);
+    ocean_ref.r.set_appearance(day);
+    const auto ref_day = image(ocean_ref);
+    ocean_ref.r.set_appearance(overcast);
+    const auto ref_overcast = image(ocean_ref);
+    ocean_ref.r.set_appearance(evening);
+    const auto ref_evening = image(ocean_ref);
+
+    const auto sky_day = sky_mean(ref_day);
+    const auto sky_overcast = sky_mean(ref_overcast);
+    const auto sky_evening = sky_mean(ref_evening);
+    CHECK(sky_diff(sky_day, sky_overcast) > 20.0);
+    CHECK(sky_diff(sky_day, sky_evening) > 20.0);
+    CHECK(sky_diff(sky_overcast, sky_evening) > 20.0);
+
+    EnvironmentDesc custom_env;
+    custom_env.enabled = true;
+    custom_env.intensity = 2.5f;
+    custom_env.rotation = 1.2f;
+    const std::vector<float> red_map{2, 0, 0, 2, 0, 0};
+
+    // (a1) Caller calls set_environment() with custom intensity/rotation BEFORE enabling ocean presentation mode.
+    {
+        Stage ref(dev, 20.0f);
+        setup(ref);
+        ref.r.set_environment(custom_env);
+        const auto expected_off = image(ref);
+
+        Stage s(dev, 20.0f);
+        setup(s);
+        s.r.set_presentation_mode(false);
+        s.r.set_environment(custom_env);
+        CHECK(image(s) == expected_off);
+
+        s.r.set_ocean(on);
+        s.r.set_presentation_mode(true);
+        s.r.set_appearance(day);
+        const auto s_day = image(s);
+        CHECK(s_day == ref_day);
+        s.r.set_appearance(overcast);
+        const auto s_overcast = image(s);
+        CHECK(s_overcast == ref_overcast);
+        CHECK(sky_diff(sky_mean(s_day), sky_mean(s_overcast)) > 20.0);
+        s.r.set_appearance(evening);
+        const auto s_evening = image(s);
+        CHECK(s_evening == ref_evening);
+        CHECK(sky_diff(sky_mean(s_day), sky_mean(s_evening)) > 20.0);
+        CHECK(sky_diff(sky_mean(s_overcast), sky_mean(s_evening)) > 20.0);
+
+        // Turning ocean off restores the caller's EnvironmentDesc pixel-for-pixel.
+        s.r.set_ocean(off);
+        s.r.set_appearance(day);
+        CHECK(env_eq(s.r.environment(), custom_env));
+        CHECK(image(s) == expected_off);
+
+        // Re-enabling ocean activates the ocean sky again.
+        s.r.set_ocean(on);
+        CHECK(image(s) == ref_day);
+
+        // Turning presentation mode off directly also restores the caller's environment pixel-for-pixel.
+        s.r.set_presentation_mode(false);
+        CHECK(env_eq(s.r.environment(), custom_env));
+        CHECK(image(s) == expected_off);
+    }
+
+    // (a2) Caller calls set_environment_map() and set_environment() BEFORE enabling ocean presentation mode.
+    {
+        Stage ref(dev, 20.0f);
+        setup(ref);
+        ref.r.set_environment_map(red_map.data(), 2, 1);
+        ref.r.set_environment(custom_env);
+        const auto expected_red_off = image(ref);
+
+        Stage s(dev, 20.0f);
+        setup(s);
+        s.r.set_presentation_mode(false);
+        s.r.set_environment_map(red_map.data(), 2, 1);
+        s.r.set_environment(custom_env);
+        CHECK(image(s) == expected_red_off);
+
+        s.r.set_presentation_mode(true);
+        s.r.set_ocean(on);
+        s.r.set_appearance(day);
+        CHECK(image(s) == ref_day);
+        s.r.set_appearance(overcast);
+        CHECK(image(s) == ref_overcast);
+        s.r.set_appearance(evening);
+        CHECK(image(s) == ref_evening);
+
+        // Ocean off restores both custom EnvironmentDesc and custom red map.
+        s.r.set_ocean(off);
+        s.r.set_appearance(day);
+        CHECK(env_eq(s.r.environment(), custom_env));
+        CHECK(image(s) == expected_red_off);
+
+        // Re-enabling ocean activates the ocean sky again, and presentation mode off restores the red map.
+        s.r.set_ocean(on);
+        CHECK(image(s) == ref_day);
+        s.r.set_presentation_mode(false);
+        CHECK(env_eq(s.r.environment(), custom_env));
+        CHECK(image(s) == expected_red_off);
+    }
+
+    // (b) Caller calls set_environment(), set_environment_map(), and reset_environment_map() WHILE ocean is active.
+    {
+        Stage red_ref(dev, 20.0f);
+        setup(red_ref);
+        red_ref.r.set_environment_map(red_map.data(), 2, 1);
+        red_ref.r.set_environment(custom_env);
+        const auto expected_red_off = image(red_ref);
+
+        Stage studio_ref(dev, 20.0f);
+        setup(studio_ref);
+        studio_ref.r.set_environment(custom_env);
+        const auto expected_studio_off = image(studio_ref);
+        CHECK(expected_red_off != expected_studio_off);
+
+        // Updating env + map while ocean is on does not disturb the active ocean sky, and is restored on ocean off.
+        Stage s(dev, 20.0f);
+        setup(s);
+        s.r.set_ocean(on);
+        s.r.set_appearance(day);
+        CHECK(image(s) == ref_day);
+        s.r.set_environment(custom_env);
+        s.r.set_environment_map(red_map.data(), 2, 1);
+        CHECK(image(s) == ref_day);
+        s.r.set_appearance(overcast);
+        CHECK(image(s) == ref_overcast);
+        s.r.set_appearance(evening);
+        CHECK(image(s) == ref_evening);
+
+        // Invalid HDR throws before modifying either the active ocean sky or the saved host environment.
+        bool hdr_threw = false;
+        try {
+            const uint8_t junk[4] = {1, 2, 3, 4};
+            s.r.set_environment_hdr(junk, sizeof(junk));
+        } catch (const std::runtime_error &) {
+            hdr_threw = true;
+        }
+        CHECK(hdr_threw);
+        CHECK(image(s) == ref_evening);
+
+        s.r.set_ocean(off);
+        s.r.set_appearance(day);
+        CHECK(env_eq(s.r.environment(), custom_env));
+        CHECK(image(s) == expected_red_off);
+
+        // Valid HDR set while ocean is active updates the saved host environment without disturbing the ocean sky.
+        const std::string hdr_header = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n";
+        std::vector<uint8_t> hdr_bytes(hdr_header.begin(), hdr_header.end());
+        const uint8_t hdr_px[8] = {0, 0, 128, 130, 0, 0, 128, 130}; // blue (0, 0, 2)
+        hdr_bytes.insert(hdr_bytes.end(), hdr_px, hdr_px + 8);
+        Stage blue_ref(dev, 20.0f);
+        setup(blue_ref);
+        blue_ref.r.set_environment_hdr(hdr_bytes.data(), hdr_bytes.size());
+        blue_ref.r.set_environment(custom_env);
+        const auto expected_blue_off = image(blue_ref);
+        CHECK(expected_blue_off != expected_red_off);
+
+        s.r.set_ocean(on);
+        CHECK(image(s) == ref_day);
+        s.r.set_environment_hdr(hdr_bytes.data(), hdr_bytes.size());
+        CHECK(image(s) == ref_day);
+        s.r.set_ocean(off);
+        CHECK(env_eq(s.r.environment(), custom_env));
+        CHECK(image(s) == expected_blue_off);
+
+        // Calling reset_environment_map() while ocean is active keeps ocean sky active and restores studio when off.
+        s.r.set_ocean(on);
+        CHECK(image(s) == ref_day);
+        s.r.reset_environment_map();
+        CHECK(image(s) == ref_day);
+        s.r.set_presentation_mode(false);
+        CHECK(env_eq(s.r.environment(), custom_env));
+        CHECK(image(s) == expected_studio_off);
+    }
+}
+
 // Renderer::set_ocean sanitizes bad input instead of crashing or hanging the simulation.
 void test_bad_input_does_not_crash(NativeDevice &dev) {
     Stage s(dev, 50.0f);
@@ -1297,6 +1534,7 @@ int main() {
     test_shadow_in_the_water(*dev);
     test_ocean_passes_after_the_scene_buffers_grow(*dev);
     test_ocean_off_restores_background_and_environment(*dev);
+    test_ocean_sky_takes_precedence_over_host_environment(*dev);
     test_cut_parts_cast_no_shadow_on_the_water(*dev);
     test_settings_from_json();
     test_bad_input_does_not_crash(*dev);
