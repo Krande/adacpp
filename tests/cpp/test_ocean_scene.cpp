@@ -1191,6 +1191,90 @@ void test_ocean_off_restores_background_and_environment(NativeDevice &dev) {
     CHECK(image(u) == image(red_reference));
 }
 
+// The ocean has its sky unless the host has an environment of its own: one that is switched off, or an image that is
+// reset, is none, whether that was before the ocean went on or while it is.
+void test_ocean_has_its_sky_when_the_host_has_no_environment(NativeDevice &dev) {
+    OceanDesc on, off;
+    on.enabled = true;
+    EnvironmentDesc own, none;
+    own.enabled = true;
+    own.intensity = 0.3f;
+    none.enabled = false;
+    none.intensity = 1.0f;
+    const std::vector<float> red{2, 0, 0, 2, 0, 0};
+    AppearanceDesc evening;
+    evening.sun_elevation = 0.2f;
+    // A polished plate over the water, which shows the environment and how strong it is.
+    auto scene = [](Stage &s) {
+        s.r.set_lighting(0.0f, 0.0f); // or it is white whatever it reflects
+        const uint32_t plate = add_quad(s.r, {-15, -15, 3, 0, -15, 3, 0, 0, 3, -15, 0, 3}, {1, 1, 1, 1});
+        InstanceDesc d = s.r.instance_desc(plate);
+        d.flags = kDoubleSided;
+        d.metalness = 1.0f;
+        d.roughness = 0.2f;
+        s.r.set_instance(plate, d);
+    };
+    auto image = [](Stage &s) {
+        s.r.set_time(0.0);
+        s.draw();
+        return s.target.read_rgba();
+    };
+
+    Stage plain(dev, 20.0f);
+    scene(plain);
+    const auto without = image(plain);
+    plain.r.set_ocean(on);
+    const auto with_sky = image(plain);
+    plain.r.set_appearance(evening);
+    const auto with_evening_sky = image(plain);
+    CHECK(with_evening_sky != with_sky);
+
+    // Before the ocean goes on.
+    Stage s(dev, 20.0f);
+    scene(s);
+    s.r.set_environment(none);
+    s.r.set_ocean(on);
+    CHECK(image(s) == with_sky);
+    s.r.set_ocean(off);
+    s.r.set_environment(own);
+    s.r.set_environment_map(red.data(), 2, 1);
+    s.r.set_environment(none);
+    s.r.reset_environment_map();
+    s.r.set_ocean(on);
+    CHECK(image(s) == with_sky);
+
+    // While it is on: its own environment is drawn, then the sky is back, as the sun stands by then.
+    s.r.set_environment(none);
+    CHECK(image(s) == with_sky);
+    s.r.set_environment(own);
+    CHECK(image(s) != with_sky);
+    s.r.set_appearance(evening);
+    s.r.set_environment(none);
+    CHECK(image(s) == with_evening_sky);
+    s.r.set_environment_map(red.data(), 2, 1);
+    CHECK(image(s) != with_evening_sky);
+    s.r.reset_environment_map();
+    CHECK(image(s) == with_evening_sky);
+    s.r.set_ocean(off);
+    CHECK(!s.r.environment().enabled);
+    CHECK(image(s) == without);
+
+    // An environment of its own when the ocean goes on, and off later: the background is the sky's too, unless the
+    // host has set one meanwhile.
+    Stage t(dev, 20.0f);
+    scene(t);
+    t.r.set_environment(own);
+    t.r.set_ocean(on);
+    t.r.set_environment(none);
+    CHECK(image(t) == with_sky);
+    t.r.set_background(0.8f, 0.2f, 0.4f);
+    t.r.set_environment(own);
+    t.r.set_environment(none);
+    t.r.set_ocean(off);
+    const auto c = (t.draw(), t.center());
+    CHECK(c[0] == 204 && c[1] == 51 && c[2] == 102);
+}
+
 // What a section plane cuts away casts no shadow on the water either: the shadow map, which is kept from frame to
 // frame, is drawn again when the planes change, and only parts the planes apply to are cut.
 void test_cut_parts_cast_no_shadow_on_the_water(NativeDevice &dev) {
@@ -1297,6 +1381,7 @@ int main() {
     test_shadow_in_the_water(*dev);
     test_ocean_passes_after_the_scene_buffers_grow(*dev);
     test_ocean_off_restores_background_and_environment(*dev);
+    test_ocean_has_its_sky_when_the_host_has_no_environment(*dev);
     test_cut_parts_cast_no_shadow_on_the_water(*dev);
     test_settings_from_json();
     test_bad_input_does_not_crash(*dev);

@@ -414,14 +414,14 @@ public:
     // A wind-driven FFT ocean (effects.h OceanDesc), drawn after the opaque model and section caps, before
     // the transparent instances, against the renderer's own depth buffer. Sanitized first (fx::sanitize_
     // ocean): invalid fields fall back to a safe default rather than breaking the simulation. While it is
-    // enabled and no custom environment map is set (set_environment_map / set_environment_hdr), it also
-    // supplies the environment's image: a procedural sky (fx::ocean_sky_environment), replacing the
-    // procedural studio as the IBL source the ocean (and the model's own PBR surfaces) reflect, and sets
-    // set_background() to that sky's own horizon colour (a flat stand-in for a full per-pixel sky render,
-    // which needs a screen-space ray reconstruction). Switching the ocean off puts back the environment and the
-    // background there were before it, except what the host has set itself meanwhile: that stays. animating() is true
-    // while it is on. All of this in the presentation mode alone (set_presentation_mode): while that is off, `desc` is
-    // only kept, and the sea is off whatever OceanDesc::enabled says.
+    // enabled and the host has no environment of its own (one that is enabled, set_environment, or an image,
+    // set_environment_map / set_environment_hdr), it also supplies the environment's image: a procedural sky
+    // (fx::ocean_sky_environment), replacing the procedural studio as the IBL source the ocean (and the model's own PBR
+    // surfaces) reflect, and sets set_background() to that sky's own horizon colour (a flat stand-in for a full
+    // per-pixel sky render, which needs a screen-space ray reconstruction). Switching the ocean off puts back the
+    // environment and the background there were before it, except what the host has set itself meanwhile: that stays.
+    // animating() is true while it is on. All of this in the presentation mode alone (set_presentation_mode): while
+    // that is off, `desc` is only kept, and the sea is off whatever OceanDesc::enabled says.
     void set_ocean(const OceanDesc &desc);
     const OceanDesc &ocean() const;
     // The clock every time-dependent effect reads (flicker, emissive ramps, particles), in seconds.
