@@ -271,7 +271,8 @@ struct ClusterCull {
     float morph_extent; // max |morph displacement| over the cluster's vertices
     uint32_t triangles;
     uint32_t seg_first, seg_last; // the segments its triangles belong to (a contiguous run)
-    float edge_extent;            // a chunk of feature edges: how far the widest of their faces goes
+    float edge_extent;            // a chunk of feature edges: how far the widest of their faces' triangles goes
+    float edge_size;              // and the most of their GeometryDesc::edge_sizes
 };
 
 struct Range {
@@ -299,7 +300,7 @@ struct GeometryCpu {
 
 // A prepared geometry as bytes (Renderer::prepare_geometry): this header, then the arrays it counts, each a
 // whole number of 32 bit words. Read only by the build that wrote it.
-constexpr uint32_t kPreparedMagic = 0x31504741; // "AGP1"
+constexpr uint32_t kPreparedMagic = 0x32504741; // "AGP2"
 struct PreparedHeader {
     uint32_t magic = kPreparedMagic;
     uint32_t bytes = 0; // of the whole record, this header included
@@ -323,29 +324,95 @@ void put_words(std::vector<uint8_t> &out, const void *data, size_t bytes) {
 }
 
 // A triangle by its (sorted) vertices: maps a meshlet's triangles back to their original index.
-struct TriKey {
-    uint32_t a, b, c;
-    bool operator==(const TriKey &o) const {
-        return a == o.a && b == o.b && c == o.c;
-    }
-};
-struct TriKeyHash {
-    uint64_t operator()(const TriKey &k) const {
-        uint64_t h = k.a * 0x9E3779B97F4A7C15ull;
-        h ^= (uint64_t(k.b) + 0x632BE59BD9B4E019ull + (h << 6) + (h >> 2));
-        h ^= (uint64_t(k.c) + 0x94D049BB133111EBull + (h << 6) + (h >> 2));
-        return h * 0x9E3779B97F4A7C15ull; // well mixed in its high bits, which the table takes
-    }
-};
-TriKey tri_key(uint32_t a, uint32_t b, uint32_t c) {
-    if (a > b)
-        std::swap(a, b);
-    if (b > c)
-        std::swap(b, c);
-    if (a > b)
-        std::swap(a, b);
-    return {a, b, c};
+// Of a triangle's three corners in any order; well mixed in its high bits, which the table takes.
+uint64_t tri_hash(uint32_t a, uint32_t b, uint32_t c) {
+    const auto one = [](uint64_t v) {
+        v = (v + 1) * 0x9E3779B97F4A7C15ull;
+        return v ^ (v >> 32);
+    };
+    return (one(a) + one(b) + one(c)) * 0xC2B2AE3D27D4EB4Full;
 }
+// Whether two triangles have the same corners, in any order. Mostly they come in the same one.
+bool tri_same(std::array<uint32_t, 3> x, std::array<uint32_t, 3> y) {
+    if (x == y)
+        return true;
+    if (std::find(y.begin(), y.end(), x[0]) == y.end())
+        return false;
+    std::sort(x.begin(), x.end());
+    std::sort(y.begin(), y.end());
+    return x == y;
+}
+
+// Finds a triangle of a run of an index buffer by its corners, in whatever order; of equal ones the first. They are in
+// lists by their least corner, as triangles side by side have corners that lie side by side in memory too. Those of a
+// vertex with more than a few, the centre of a disc say, go into a hash table.
+class TriangleLookup {
+public:
+    static constexpr uint32_t kNone = UINT32_MAX;
+
+    explicit TriangleLookup(size_t vertices) : head_(vertices, kNone) {}
+    // From here on the `n` triangles at `idx`, which has to stay.
+    void reset(const unsigned int *idx, size_t n) {
+        for (const uint32_t v : touched_)
+            head_[v] = kNone;
+        touched_.clear();
+        slots_.clear();
+        idx_ = idx;
+        next_.resize(n);
+        for (uint32_t t = 0; t < n; ++t)
+            add(t, n);
+    }
+    uint32_t find(const std::array<uint32_t, 3> &own) const {
+        for (uint32_t t = head_[std::min({own[0], own[1], own[2]})]; t != kNone; t = next_[t])
+            if (tri_same(corners(t), own))
+                return t;
+        return slots_.empty() ? kNone : slots_[slot(own)];
+    }
+
+private:
+    static constexpr int kListed = 32;
+
+    std::array<uint32_t, 3> corners(uint32_t t) const {
+        return {idx_[size_t(t) * 3], idx_[size_t(t) * 3 + 1], idx_[size_t(t) * 3 + 2]};
+    }
+    // The slot that has the triangle, or the empty one where it belongs.
+    size_t slot(const std::array<uint32_t, 3> &own) const {
+        size_t at = size_t(tri_hash(own[0], own[1], own[2]) >> shift_);
+        while (slots_[at] != kNone && !tri_same(corners(slots_[at]), own))
+            at = (at + 1) & (slots_.size() - 1);
+        return at;
+    }
+    void add(uint32_t t, size_t n) {
+        const std::array<uint32_t, 3> own = corners(t);
+        uint32_t &head = head_[std::min({own[0], own[1], own[2]})];
+        if (head == kNone)
+            touched_.push_back(std::min({own[0], own[1], own[2]}));
+        int listed = 0;
+        for (uint32_t o = head; o != kNone; o = next_[o], ++listed)
+            if (tri_same(corners(o), own))
+                return;
+        if (listed < kListed) {
+            next_[t] = head;
+            head = t;
+            return;
+        }
+        if (slots_.empty()) { // twice the triangles, a power of two
+            int bits = 4;
+            while ((size_t(1) << bits) < n * 2)
+                ++bits;
+            slots_.assign(size_t(1) << bits, kNone);
+            shift_ = 64 - bits;
+        }
+        if (uint32_t &to = slots_[slot(own)]; to == kNone)
+            to = t;
+    }
+
+    const unsigned int *idx_ = nullptr;
+    std::vector<uint32_t> head_, next_; // per vertex its first triangle, per triangle the next of its vertex
+    std::vector<uint32_t> touched_;     // the vertices that have one
+    std::vector<uint32_t> slots_;       // open-addressed: a triangle, or none
+    int shift_ = 0;
+};
 
 // Sprite textures arrive sRGB-encoded with straight alpha. Their mip chain is filtered in linear light,
 // weighted by alpha so that transparent texels (whatever colour they hold) do not darken a label's edge.
@@ -419,7 +486,7 @@ enum class MainPipe : uint8_t {
     LinesCulled, // Lines, Wide and Edge through the visible list: the GPU culling's chunks (see kLineChunk)
     WideCulled,
     EdgeCulled,
-    EdgeFarCulled,  // an edge instance's chunks that are small on screen: plain lines (vs_edge_far_culled)
+    EdgeFarCulled,  // an edge instance's chunks that are small on screen: lines at a cheaper depth (vs_edge_far_culled)
     EdgeLineCulled, // a 1-pixel edge instance's near chunks: plain lines at their faces' depth (fs_edge)
     TopDouble,
     TopSingle,
@@ -759,6 +826,7 @@ struct DeviceCache : PipeSet {
         case MainPipe::EdgeFarCulled:
             label = "adacpp.edge_far_culled";
             vs = "vs_edge_far_culled";
+            frag = "fs_edge_far";
             topo = WGPUPrimitiveTopology_LineList;
             blend = true;
             break;
@@ -2216,11 +2284,14 @@ struct Renderer::Impl {
                     lo[k] = std::min(lo[k], desc.positions[size_t(v) * 3 + k]);
                     hi[k] = std::max(hi[k], desc.positions[size_t(v) * 3 + k]);
                 }
-                if (desc.edge_faces) {
+                const uint32_t seg = prim[g.list_count + (g.edge_faces ? i & ~1u : i)];
+                if (g.edge_faces) {
                     const float *d = desc.edge_faces + size_t(v) * 3;
-                    cl.edge_extent = std::max(cl.edge_extent, std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
+                    cl.edge_extent = std::max(cl.edge_extent, d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                    float size = std::bit_cast<float>(prim[g.list_count + (i | 1u)]);
+                    size = size < 0.0f ? -0.5f * size : size;                            // edge_fade in the shader
+                    cl.edge_size = std::max(cl.edge_size, size > 1e-12f ? size : 1e30f); // none: it never fades
                 }
-                const uint32_t seg = prim[g.list_count + i];
                 cl.seg_first = std::min(cl.seg_first, seg);
                 cl.seg_last = std::max(cl.seg_last, seg);
             }
@@ -2230,6 +2301,7 @@ struct Renderer::Impl {
                 r2 += 0.25f * (hi[k] - lo[k]) * (hi[k] - lo[k]);
             }
             cl.radius = std::sqrt(r2);
+            cl.edge_extent = std::sqrt(cl.edge_extent); // so far squared
             cl.morph_extent = g.morph_extent;
             g.line_chunks.push_back(cl);
         }
@@ -2242,15 +2314,21 @@ struct Renderer::Impl {
         return inst.desc.line_width > 1.0f ? 6u : 2u;
     }
 
-    // Whether the GPU culling draws this line instance, chunk by chunk through the visible list: the opaque
-    // lines of the main pass. The others are few and short (overlays, a ground grid) and are drawn whole.
-    // Neither are lines so many that a chunk's first vertex would not fit the draw's 32 bits.
-    // Whether the chunks of a culled edge instance that are small on screen are drawn as plain lines: the
-    // strips of vs_edge are a pixel wide, as a line is.
+    // Whether the edges of this instance are lines up to a pixel wide: plain ones, not vs_edge's strips. Where the GPU
+    // culls, its chunks that are small on screen take vs_edge_far's cheaper depth.
     static bool edge_far(const Instance &inst, const Geometry &g) {
         return g.edge_faces && !(inst.desc.line_width > 1.0f); // as the cull shader's edge_far: NaN is not wide
     }
 
+    // Whether the CPU culls this edge instance chunk by chunk (cull_edges), to be drawn as plain lines. The
+    // presentation mode keeps its strips.
+    bool cpu_culled_edges(const Instance &inst, const Geometry &g) const {
+        return !mode && edge_far(inst, g) && line_culled(inst, g);
+    }
+
+    // Whether the GPU culling draws this line instance, chunk by chunk through the visible list: the opaque
+    // lines of the main pass. The others are few and short (overlays, a ground grid) and are drawn whole.
+    // Neither are lines so many that a chunk's first vertex would not fit the draw's 32 bits.
     bool line_culled(const Instance &inst, const Geometry &g) const {
         if (g.line_chunks.empty() || (inst.desc.flags & (kTransparent | kOnTop | kUnderlay | kDepthOffset)))
             return false;
@@ -2288,35 +2366,17 @@ struct Renderer::Impl {
         }
 
         std::vector<uint32_t> all_vertices, all_triangles; // per triangle: packed, original index, segment
+        all_vertices.reserve(tri_total * 2);
+        all_triangles.reserve(tri_total * 3);
         std::vector<meshopt_Meshlet> meshlets;
         std::vector<unsigned int> mv;
         std::vector<unsigned char> mt;
-        // Open-addressed: per slot a triangle of the batch, or none.
-        std::vector<uint32_t> tri_lookup;
-        int tri_bits = 4;
+        TriangleLookup lookup(nv);
         for (const Range r : batches) {
             const unsigned int *idx = indices.data() + r.start;
             const size_t count = r.count - r.count % 3;
             // Meshlet building reorders triangles; remember where each came from (picking, segment).
-            {
-                tri_bits = 4; // the table: twice the triangles, a power of two
-                while ((size_t(1) << tri_bits) < count / 3 * 2)
-                    ++tri_bits;
-                tri_lookup.assign(size_t(1) << tri_bits, UINT32_MAX);
-                for (uint32_t t = 0; t < count / 3; ++t) {
-                    const TriKey key = tri_key(idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2]);
-                    size_t at = size_t(TriKeyHash{}(key) >> (64 - tri_bits));
-                    // The first of equal triangles keeps the slot.
-                    while (tri_lookup[at] != UINT32_MAX) {
-                        const uint32_t o = tri_lookup[at];
-                        if (tri_key(idx[o * 3], idx[o * 3 + 1], idx[o * 3 + 2]) == key)
-                            break;
-                        at = (at + 1) & (tri_lookup.size() - 1);
-                    }
-                    if (tri_lookup[at] == UINT32_MAX)
-                        tri_lookup[at] = t;
-                }
-            }
+            lookup.reset(idx, count / 3);
             const size_t max_m = meshopt_buildMeshletsBound(count, kClusterMaxVertices, kClusterMinTriangles);
             meshlets.resize(max_m);
             mv.resize(max_m * kClusterMaxVertices);
@@ -2364,17 +2424,9 @@ struct Renderer::Impl {
                 const unsigned int *mvp = &mv[ml.vertex_offset];
                 for (uint32_t t = 0; t < ml.triangle_count; ++t) {
                     const unsigned char *tri = &mt[ml.triangle_offset + t * 3];
-                    const TriKey key = tri_key(mvp[tri[0]], mvp[tri[1]], mvp[tri[2]]);
-                    size_t at = size_t(TriKeyHash{}(key) >> (64 - tri_bits));
-                    uint32_t orig = 0xFFFFFFFFu;
-                    while (tri_lookup[at] != UINT32_MAX) {
-                        const uint32_t o = tri_lookup[at];
-                        if (tri_key(idx[o * 3], idx[o * 3 + 1], idx[o * 3 + 2]) == key) {
-                            orig = uint32_t(r.start / 3) + o;
-                            break;
-                        }
-                        at = (at + 1) & (tri_lookup.size() - 1);
-                    }
+                    const std::array<uint32_t, 3> own = {mvp[tri[0]], mvp[tri[1]], mvp[tri[2]]};
+                    const uint32_t found = lookup.find(own);
+                    const uint32_t orig = found == TriangleLookup::kNone ? 0xFFFFFFFFu : uint32_t(r.start / 3) + found;
                     const uint32_t seg = orig < tri_total ? tri_segment[orig] : tri_segment[r.start / 3];
                     all_triangles.push_back(uint32_t(tri[0]) | (uint32_t(tri[1]) << 8) | (uint32_t(tri[2]) << 16));
                     all_triangles.push_back(orig);
@@ -2392,13 +2444,14 @@ struct Renderer::Impl {
             prim[c * 4] += vbase;
             prim[c * 4 + 1] += tbase;
         }
+        prim.reserve(size_t(tbase) + all_triangles.size());
         prim.insert(prim.end(), all_vertices.begin(), all_vertices.end());
         prim.insert(prim.end(), all_triangles.begin(), all_triangles.end());
     }
 
     // The CPU share of add_geometry: what `g` is, and the two buffers worked out from `desc` (the vertices
     // interleaved, the primitive data). Touches no device.
-    static void prepare(GeometryCpu &g, const GeometryDesc &desc, std::vector<float> &vtx,
+    static void prepare(GeometryCpu &g, const GeometryDesc &desc, std::unique_ptr<float[]> &vtx,
                         std::vector<uint32_t> &prim) {
         if (!desc.positions || desc.vertex_count == 0)
             throw std::invalid_argument("adacpp.render: geometry without positions");
@@ -2406,6 +2459,9 @@ struct Renderer::Impl {
         g.vertex_count = uint32_t(desc.vertex_count);
 
         std::vector<uint32_t> indices;
+        const size_t listed = desc.indices ? desc.index_count : desc.vertex_count;
+        // Of lines and points they become the start of `prim`: with room for the rest of it.
+        indices.reserve(desc.topology == Topology::Triangles ? listed : listed * 2 + 4);
         if (desc.indices) {
             indices.assign(desc.indices, desc.indices + desc.index_count);
         } else {
@@ -2425,17 +2481,20 @@ struct Renderer::Impl {
         }
 
         // Interleaved position + normal; a zero normal tells the shader to derive a flat one.
-        vtx.assign(desc.vertex_count * 6, 0.0f);
+        vtx = std::make_unique_for_overwrite<float[]>(desc.vertex_count * 6);
         float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
         for (size_t v = 0; v < desc.vertex_count; ++v) {
+            const float *p = desc.positions + v * 3;
+            float *to = &vtx[v * 6];
             for (int k = 0; k < 3; ++k) {
-                float p = desc.positions[v * 3 + k];
-                vtx[v * 6 + k] = p;
-                lo[k] = std::min(lo[k], p);
-                hi[k] = std::max(hi[k], p);
-                if (desc.normals)
-                    vtx[v * 6 + 3 + k] = desc.normals[v * 3 + k];
+                to[k] = p[k];
+                lo[k] = std::min(lo[k], p[k]);
+                hi[k] = std::max(hi[k], p[k]);
             }
+            if (desc.normals)
+                std::copy(desc.normals + v * 3, desc.normals + v * 3 + 3, to + 3);
+            else
+                std::fill(to + 3, to + 6, 0.0f);
             // Lines have no normals: the distance along the line goes in that slot instead.
             if (desc.distances && desc.topology == Topology::Lines)
                 vtx[v * 6 + 3] = desc.distances[v];
@@ -2479,6 +2538,19 @@ struct Renderer::Impl {
                 for (uint32_t i = r.start; i < r.start + r.count && i < g.list_count; ++i)
                     prim[g.list_count + i] = s;
             }
+            // Of an edge's two entries the second is its size instead (GeometryDesc::edge_sizes): both ends of a line
+            // are of one segment.
+            for (uint32_t e = 0; g.edge_faces && e < g.list_count / 2; ++e) {
+                float size = 0.0f;
+                if (desc.edge_sizes)
+                    size = desc.edge_sizes[e];
+                for (uint32_t end = 0; !desc.edge_sizes && end < 2; ++end) {
+                    const float *d =
+                        desc.edge_faces + size_t(std::min<uint32_t>(prim[e * 2 + end], g.vertex_count - 1)) * 3;
+                    size = std::max(size, std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
+                }
+                prim[size_t(g.list_count) + e * 2 + 1] = std::bit_cast<uint32_t>(size);
+            }
             // Then the plane the geometry lies in, if it is flat (normal xyz, 1; else all 0): what a kUnderlay
             // instance (a ground grid) is pushed back from by its depth slope, see underlay() in the shader.
             const auto plane = flat_plane(desc.positions, desc.vertex_count, double(g.sphere[3]) * 2.0);
@@ -2513,17 +2585,18 @@ struct Renderer::Impl {
 
     uint32_t add_geometry(const GeometryDesc &desc) {
         auto g = std::make_unique<Geometry>();
-        std::vector<float> vtx;
+        std::unique_ptr<float[]> vtx;
         std::vector<uint32_t> prim;
         prepare(*g, desc, vtx, prim);
-        return commit(std::move(g), vtx.data(), desc.colors, desc.morph, prim.data(), prim.size());
+        return commit(std::move(g), vtx.get(), desc.colors, desc.morph, prim.data(), prim.size());
     }
 
     static void prepare_bytes(const GeometryDesc &desc, std::vector<uint8_t> &out) {
         GeometryCpu g;
-        std::vector<float> vtx;
+        std::unique_ptr<float[]> vtx;
         std::vector<uint32_t> prim;
         prepare(g, desc, vtx, prim);
+        const size_t vtx_floats = size_t(g.vertex_count) * 6;
         PreparedHeader h;
         h.topology = uint32_t(g.topology);
         h.vertex_count = g.vertex_count;
@@ -2543,13 +2616,13 @@ struct Renderer::Impl {
         const size_t at = out.size();
         out.reserve(at + sizeof h + (g.clusters.size() + g.line_chunks.size()) * sizeof(ClusterCull) +
                     g.segments.size() * sizeof(Range) + g.open_segments.size() + 16 +
-                    (vtx.size() + prim.size() + size_t(g.vertex_count) * 4) * 4);
+                    (vtx_floats + prim.size() + size_t(g.vertex_count) * 4) * 4);
         put_words(out, &h, sizeof h);
         put_words(out, g.clusters.data(), g.clusters.size() * sizeof(ClusterCull));
         put_words(out, g.line_chunks.data(), g.line_chunks.size() * sizeof(ClusterCull));
         put_words(out, g.segments.data(), g.segments.size() * sizeof(Range));
         put_words(out, g.open_segments.data(), g.open_segments.size());
-        put_words(out, vtx.data(), vtx.size() * sizeof(float));
+        put_words(out, vtx.get(), vtx_floats * sizeof(float));
         if (g.has_colors)
             put_words(out, desc.colors, size_t(g.vertex_count) * sizeof(uint32_t));
         if (g.has_morph)
@@ -2803,6 +2876,8 @@ struct Renderer::Impl {
             rec[13] = cl.seg_last;
             rec[14] = line;
             std::memcpy(rec + 15, &cl.edge_extent, 4);
+            if (line) // which has no normal cone
+                std::memcpy(rec + 4, &cl.edge_size, 4);
         };
         if (gpu_cull_dirty || lost) {
             std::vector<uint32_t> items(size_t(tri_item_count) * kItemWords, 0);
@@ -2998,19 +3073,24 @@ struct Renderer::Impl {
         return std::fabs(len[1] - len[0]) <= tol && std::fabs(len[2] - len[0]) <= tol;
     }
 
+    // The most `m` lengthens anything by, as the shaders take it: the longest of its columns.
+    static float model_scale(const Mat4 &m) {
+        float scale = 0.0f;
+        for (int k = 0; k < 3; ++k)
+            scale = std::max(scale, m[k * 4] * m[k * 4] + m[k * 4 + 1] * m[k * 4 + 1] + m[k * 4 + 2] * m[k * 4 + 2]);
+        return std::sqrt(scale);
+    }
+
     // The instance's bounding sphere in world space: its centre into `c`, returns the radius.
     float world_sphere(const Instance &inst, float c[3]) const {
         const Geometry &g = *geometries[inst.geometry];
         const Mat4 &m = inst.desc.model;
-        float scale = 0.0f;
-        for (int k = 0; k < 3; ++k) {
+        for (int k = 0; k < 3; ++k)
             c[k] = m[k] * g.sphere[0] + m[4 + k] * g.sphere[1] + m[8 + k] * g.sphere[2] + m[12 + k];
-            scale = std::max(scale, m[k * 4] * m[k * 4] + m[k * 4 + 1] * m[k * 4 + 1] + m[k * 4 + 2] * m[k * 4 + 2]);
-        }
         float r = g.sphere[3];
         if (g.has_morph && inst.desc.morph_influence != 0.0f)
             r += std::fabs(inst.desc.morph_influence) * g.morph_extent;
-        return r * std::sqrt(scale);
+        return r * model_scale(m);
     }
 
     // The instance's bounding sphere is inside or crossing the frustum `planes` (world space).
@@ -3192,6 +3272,47 @@ struct Renderer::Impl {
         inst.vis_count = n;
         vis_cursor += n;
         st.clusters_drawn += n;
+    }
+
+    // Cull the chunks of an instance of feature edges drawn as plain lines, as the GPU culling does (passes and
+    // edge_small in kCullWGSL) but for what is hidden behind the faces: into `visible` from `vis_cursor` on. None of
+    // them take vs_edge_far's cheaper depth: it lets lines through a thin plate, and pays with millions of edges only.
+    void cull_edges(Instance &inst, const Mat4 &view_proj, const std::array<std::array<float, 4>, 6> &planes,
+                    uint32_t &vis_cursor, RenderStats &st) {
+        const Geometry &g = geometry(inst.geometry);
+        const Mat4 &m = inst.desc.model;
+        const float scale = model_scale(m);
+        const float grow =
+            g.has_morph && inst.desc.morph_influence != 0.0f ? std::fabs(inst.desc.morph_influence) : 0.0f;
+        const auto row = [&](int k) { return std::hypot(view_proj[k], view_proj[4 + k], view_proj[8 + k]); };
+        const float focal = row(0) * 0.5f * float(target_w), along = row(3); // pixels a unit of the world at w = 1
+        inst.vis_draw_base = vis_cursor;
+        uint32_t *out = visible.data() + size_t(vis_cursor) * 2;
+        uint32_t n = 0;
+        for (uint32_t c = 0; c < g.line_chunks.size(); ++c) {
+            const ClusterCull &cl = g.line_chunks[c];
+            const float r = (cl.radius + grow * cl.morph_extent) * scale;
+            float p[3];
+            for (int k = 0; k < 3; ++k)
+                p[k] = m[k] * cl.center[0] + m[4 + k] * cl.center[1] + m[8 + k] * cl.center[2] + m[12 + k];
+            if (cull_frustum && std::any_of(planes.begin(), planes.end(), [&](const std::array<float, 4> &pl) {
+                    return pl[0] * p[0] + pl[1] * p[1] + pl[2] * p[2] + pl[3] < -r;
+                }))
+                continue;
+            // Where the chunk comes nearest to the camera.
+            const float w =
+                view_proj[3] * p[0] + view_proj[7] * p[1] + view_proj[11] * p[2] + view_proj[15] - r * along;
+            if (w > 1e-6f && edge_min_px > 0.0f && cl.edge_size > 0.0f &&
+                cl.edge_size * scale * focal / w < edge_min_px)
+                continue;
+            out[n * 2] = inst.gpu_index;
+            out[n * 2 + 1] = c;
+            ++n;
+        }
+        inst.vis_count = n;
+        vis_cursor += n;
+        st.line_chunks_drawn += n;
+        st.line_vertices_drawn += uint64_t(n) * kLineChunk * 2;
     }
 
     // An OpenGL-convention projection (clip z in [-w, w], near at -w) into `proj`: z' = 0.5 w - 0.5 z, so
@@ -3434,6 +3555,16 @@ struct Renderer::Impl {
         std::copy(clip_planes.begin(), clip_planes.end(), frame + 32);
         std::copy(cap_color, cap_color + 4, frame + 56);
         write_effects(frame + 60);
+        // What the plain edges need of the matrix, worked out here rather than for every vertex: see Frame.env_rot.
+        const auto row = [&](int k) { return std::array<float, 3>{view_proj[k], view_proj[4 + k], view_proj[8 + k]}; };
+        const auto dot = [](const std::array<float, 3> &a, const std::array<float, 3> &b) {
+            return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        };
+        const std::array<float, 3> ahead = ortho ? std::array<float, 3>{fwd[0], fwd[1], fwd[2]} : row(3);
+        const float pixel = 2.0f / (std::max(std::sqrt(dot(row(1), row(1))), 1e-20f) * frame[27]);
+        frame[71] = std::sqrt(dot(row(0), row(0))) * 0.5f * frame[26];
+        frame[75] = dot(row(2), ahead) * pixel;
+        frame[79] = dot(row(3), ahead) * pixel;
         if (mode && !pick)
             return write_presentation_frame(buf, frame, floor_z);
         wgpuQueueWriteBuffer(queue, buf, 0, frame, sizeof(frame));
@@ -4517,6 +4648,12 @@ struct Renderer::Impl {
                     wgpuRenderPassEncoderDrawIndirect(pass, line_args, (r.order.size() + inst->gpu_index) * 16);
                     st.draw_calls++;
                 }
+            } else if (r.cpu_culled_edges(*inst, g)) {
+                if (!inst->vis_count)
+                    return;
+                use(MainPipe::EdgeLineCulled);
+                wgpuRenderPassEncoderDraw(pass, inst->vis_count * kLineChunk * 2, 1,
+                                          inst->vis_draw_base * kLineChunk * 2, 0);
             } else if (g.edge_faces && !top && !transparent && !(inst->desc.flags & kUnderlay)) {
                 use(MainPipe::Edge);
                 wgpuRenderPassEncoderDraw(pass, g.list_count / 2 * 12, 1, 0, inst->gpu_index);
@@ -4975,13 +5112,19 @@ struct Renderer::Impl {
             if (!(inst->desc.flags & kHidden))
                 cull(*inst, view_proj, cam, vis_cursor, st);
         }
+        const auto world_planes = frustum_planes(view_proj);
+        for (size_t i = tri_inst_count; i < order.size(); ++i) {
+            Instance *inst = order[i];
+            inst->vis_count = 0;
+            if (!(inst->desc.flags & kHidden) && cpu_culled_edges(*inst, geometry(inst->geometry)))
+                cull_edges(*inst, view_proj, world_planes, vis_cursor, st);
+        }
         if (vis_cursor > 0)
             wgpuQueueWriteBuffer(queue, visible_buf.get(), 0, visible.data(), size_t(vis_cursor) * 8);
 
         // Frustum-cull non-triangle (line/point) instances when frustum culling is active.
         const std::vector<char> *list_in_view = nullptr;
         if (cull_frustum && tri_inst_count < order.size()) {
-            const auto world_planes = frustum_planes(view_proj);
             in_view_scratch.assign(order.size(), 1);
             for (size_t i = tri_inst_count; i < order.size(); ++i) {
                 Instance *inst = order[i];
@@ -5045,10 +5188,13 @@ struct Renderer::Impl {
         const float size[2] = {float(target_w), float(target_h)};
         std::memcpy(frame + 44, size, 8);
         frame[48] = hzb_levels;
-        frame[49] = (cull_frustum ? 1u : 0u) | (cull_cone ? 2u : 0u) | 4u;
+        frame[49] = (cull_frustum ? 1u : 0u) | (cull_cone ? 2u : 0u) | 4u | (mode ? 8u : 0u);
         frame[50] = item_count;
         frame[51] = uint32_t(order.size()); // where the far edge chunks' arguments start
-        std::memcpy(frame + 46, &edge_far_px, 4);
+        // In a picture higher than 1080 the same view shows every chunk larger: were the limit fixed, far more of them
+        // would take the dearer depth, which is worked out in every sample.
+        const float far_px = edge_far_px * std::max(1.0f, float(target_h) / 1080.0f);
+        std::memcpy(frame + 46, &far_px, 4);
         std::memcpy(frame + 47, &edge_min_px, 4);
         // Perspective: the projection's scales and where its centre lies in ndc, out of view_proj, for the
         // cull's sphere rectangles (sphere_rect in kCullWGSL).

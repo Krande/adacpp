@@ -7,11 +7,11 @@ struct SceneCounts {
     bool gpu_culled = false;
     uint32_t draws = 0, line_draws = 0;
     uint64_t triangles = 0, triangles_total = 0;
-    uint64_t chunks = 0, chunks_far = 0, chunks_total = 0; // of 64 lines each; none where the CPU culls
+    uint64_t chunks = 0, chunks_far = 0, chunks_total = 0; // of 64 lines each
     uint64_t line_vertices = 0;
 
-    uint64_t edges(uint64_t of_model) const { // drawn: a chunk is drawn whole, and the CPU draws every edge
-        return gpu_culled ? chunks * 64 : line_draws ? of_model : 0;
+    uint64_t edges(uint64_t of_model) const { // drawn: a chunk is drawn whole
+        return chunks ? chunks * 64 : line_draws ? of_model : 0;
     }
 };
 
@@ -32,6 +32,8 @@ struct SceneView {
 // Each scene at rest and moving. The two whose cost lies in how many pixels and samples their lines and faces cover, or
 // in how much is hidden, at rest at a larger size too: at rest has four times the samples, so there size tells most.
 // The one close up has few faces and lines however large the picture is, and the mixed one is bound by its vertices.
+// The mixed scene is under the GPU culling's threshold. The CPU culls its edges in chunks too, to draw them as lines of
+// 2 vertices; it has 4098 chunks. (Strips of 12 vertices an edge were drawn whole, as no chunk at all.)
 const std::array<SceneView, 12> kSceneViews{{
     {0, 1920, 1080, false, {8, 5000, 2}},
     {0, 1920, 1080, true},
@@ -41,7 +43,7 @@ const std::array<SceneView, 12> kSceneViews{{
     {2, 1920, 1080, false, {8, 9500, 2}},
     {2, 1920, 1080, true},
     {2, 2736, 1824, false},
-    {3, 1920, 1080, false, {6, 0, 12}},
+    {3, 1920, 1080, false, {6, 4300, 2}},
     {3, 1920, 1080, true},
     {4, 1920, 1080, false, {8, 27700, 2}},
     {4, 1920, 1080, true},
@@ -162,7 +164,7 @@ struct LoadedScene {
             n.triangles_total = st.triangles_total;
             n.chunks = st.line_chunks_drawn;
             n.chunks_far = st.line_chunks_far;
-            n.chunks_total = st.gpu_culled ? st.line_chunks_total : 0;
+            n.chunks_total = st.line_chunks_total;
             n.line_vertices = st.line_vertices_drawn;
             done = true;
         });
@@ -488,7 +490,16 @@ void test_cost_scenes(NativeDevice &dev, int frames) {
             continue;
         ++run;
         LoadedScene s(scene, CostScene{dev.device(), nullptr, &dev, nullptr});
-        s.load(cost_scenes::glb(scene));
+        const Bytes glb = cost_scenes::glb(scene);
+        // What a load holds at once, the file aside. The search for the edges needs several times what it finds, so
+        // that has to be gone again before the triangles are copied for the GPU.
+        const size_t before = heap_peak::now;
+        heap_peak::restart();
+        s.load(glb);
+        const double heap = double(heap_peak::most - before) / double(glb.size());
+        say("counted: %s: loading %.1f MiB took %.1f times that on the heap\n", scene.name,
+            double(glb.size()) / (1 << 20), heap);
+        CHECK(heap < 17.0); // 25 with them still there, in the scene that needs the most
         CHECK(s.loaded.triangles == scene.triangles());
         for (const SceneView &view : kSceneViews) {
             if (view.scene != index || view.most.draws == 0)
@@ -527,4 +538,39 @@ void test_cost_scenes(NativeDevice &dev, int frames) {
     CHECK(run > 0); // a name that no scene has measures nothing
     if (frames > 0)
         measure_scenes(dev, frames);
+}
+
+// Which chunks of feature edges take the cheaper depth goes with the view, not with the picture's size: those left with
+// the dearer one, worked out in every sample, were 7 times as many at 2736 x 1824 as at 1920 x 1080 while the limit was
+// a fixed number of pixels. In pictures up to 1080 high it is.
+void test_edge_lod_size(NativeDevice &dev) {
+    const cost_scenes::Scene scene = cost_scenes::make(1);
+    LoadedScene s(scene, CostScene{dev.device(), nullptr, &dev, nullptr});
+    s.load(cost_scenes::glb(scene));
+    auto count = [&](uint32_t width, uint32_t height) {
+        const SceneView view{1, width, height, false};
+        const SceneTarget target(dev.device(), width, height);
+        s.count(view, target.view.get(), 0); // finds what is hidden
+        return s.count(view, target.view.get(), 0);
+    };
+    auto near_chunks = [](const SceneCounts &n) { return n.chunks - n.chunks_far; };
+    const SceneCounts small = count(960, 540), usual = count(1920, 1080), large = count(2736, 1824);
+    std::printf("edge lod: %llu of %llu chunks near at 540 high, %llu of %llu at 1080, %llu of %llu at 1824\n",
+                (unsigned long long) near_chunks(small), (unsigned long long) small.chunks,
+                (unsigned long long) near_chunks(usual), (unsigned long long) usual.chunks,
+                (unsigned long long) near_chunks(large), (unsigned long long) large.chunks);
+    CHECK(small.gpu_culled && usual.gpu_culled && large.gpu_culled);
+    CHECK(near_chunks(usual) > 100 && usual.chunks_far > 0);
+    CHECK(near_chunks(large) <= near_chunks(usual) * 105 / 100);
+    CHECK(near_chunks(small) < near_chunks(usual) / 2);
+    // The two ends of the setting mean the same at any height: no chunk takes the cheaper depth, or all do but the few
+    // whose sphere reaches the camera.
+    for (const uint32_t height : {1080u, 1824u}) {
+        s.r.set_edge_lod(0);
+        const SceneCounts none = count(400, height);
+        CHECK(none.chunks > 0 && none.chunks_far == 0);
+        s.r.set_edge_lod(INFINITY);
+        const SceneCounts all = count(400, height);
+        CHECK(all.chunks > 1000 && near_chunks(all) <= all.chunks / 1000);
+    }
 }

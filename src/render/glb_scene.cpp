@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -93,6 +96,7 @@ struct Walk {
     Batcher &batcher;
     const tinygltf::Model &model;
     const tinygltf::Value &scene_extras;
+    const ObjectTables &tables;
     ObjectTable &objects;
     bool node_objects; // every node is an object (no adapy extras to name them)
     AnimationBuilder *animation = nullptr;
@@ -105,8 +109,14 @@ struct Walk {
             return;
         const auto &prims = model.meshes[n.mesh].primitives;
         const std::string key = "draw_ranges_" + n.name;
-        const tinygltf::Value *ranges =
-            prims.size() == 1 && scene_extras.IsObject() && scene_extras.Has(key) ? &scene_extras.Get(key) : nullptr;
+        std::vector<DrawRange> kept;
+        const std::vector<DrawRange> *ranges = nullptr;
+        if (const auto it = tables.ranges.find(key); prims.size() == 1 && it != tables.ranges.end()) {
+            ranges = &it->second;
+        } else if (prims.size() == 1 && scene_extras.IsObject() && scene_extras.Has(key)) {
+            kept = ranges_from_extras(scene_extras.Get(key));
+            ranges = &kept;
+        }
         for (const auto &prim : prims)
             batcher.add(prim, world, ranges, s.object, s.animated);
     }
@@ -204,7 +214,16 @@ GlbLoadResult load_glb(Renderer &renderer, const std::string &path, const GlbOpt
         std::ifstream f(path, std::ios::binary);
         if (!f)
             throw std::runtime_error("adacpp.render: cannot open " + path);
-        bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        // In one read where the file says its size; a pipe does not.
+        std::error_code unknown;
+        const uintmax_t size = std::filesystem::file_size(path, unknown);
+        if (!unknown && size > 0) {
+            bytes.resize(size_t(size));
+            f.read(reinterpret_cast<char *>(bytes.data()), std::streamsize(size));
+            bytes.resize(size_t(f.gcount()));
+        }
+        if (f)
+            bytes.insert(bytes.end(), std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     }
     return load_glb_bytes(renderer, std::move(bytes), options, path);
 }
@@ -257,7 +276,7 @@ struct PreparedSink final : GeometrySink {
 // A prepared load as bytes: this header, the geometry records (Renderer::prepare_geometry), then from `tail` the
 // options, the instances and the load's result. Read only by the build that wrote it.
 constexpr uint32_t kPreparedGlbMagic = 0x424C4741; // "AGLB"
-constexpr uint32_t kPreparedGlbVersion = 1;
+constexpr uint32_t kPreparedGlbVersion = 2;        // 2: edge_sizes in the prepared geometries
 struct PreparedGlbHeader {
     uint32_t magic = kPreparedGlbMagic;
     uint32_t version = kPreparedGlbVersion;
@@ -392,8 +411,8 @@ GlbLoadResult read_result(Reader &rd, const std::vector<uint32_t> &geometry, con
     return r;
 }
 
-GlbLoadResult load_glb_model(GeometrySink &renderer, const tinygltf::Model &model, GlbLoadResult res,
-                             const GlbOptions &options) {
+GlbLoadResult load_glb_model(GeometrySink &renderer, const tinygltf::Model &model, ObjectTables tables,
+                             GlbLoadResult res, const GlbOptions &options) {
     const Mat4 root = root_matrix(options.y_up_to_z_up, options.offset);
     const tinygltf::Scene *scene = default_scene(model);
     const tinygltf::Value no_extras;
@@ -402,8 +421,9 @@ GlbLoadResult load_glb_model(GeometrySink &renderer, const tinygltf::Model &mode
     ObjectTable objects;
     bool adapy = false;
     if (extras.IsObject()) {
-        if (extras.Has("id_hierarchy") && extras.Get("id_hierarchy").IsObject()) {
-            objects.add_hierarchy(extras.Get("id_hierarchy"));
+        if (!tables.hierarchy.empty() || (extras.Has("id_hierarchy") && extras.Get("id_hierarchy").IsObject())) {
+            objects.add_hierarchy(tables.hierarchy.empty() ? hierarchy_from_extras(extras.Get("id_hierarchy"))
+                                                           : std::move(tables.hierarchy));
             adapy = true;
         }
         for (const auto &key : extras.Keys())
@@ -414,7 +434,7 @@ GlbLoadResult load_glb_model(GeometrySink &renderer, const tinygltf::Model &mode
     if (options.animations && !model.animations.empty())
         animation = std::make_unique<AnimationBuilder>(model);
     Batcher batcher(renderer, model, res, options, objects, animation.get());
-    Walk walk{batcher, model, extras, objects, res.node_objects, animation.get()};
+    Walk walk{batcher, model, extras, tables, objects, res.node_objects, animation.get()};
     walk_nodes(model, scene_roots(model), root, Walk::State{}, walk);
     batcher.finish();
     objects.finish(res);
@@ -423,11 +443,12 @@ GlbLoadResult load_glb_model(GeometrySink &renderer, const tinygltf::Model &mode
     return res;
 }
 
-GlbLoadResult load_into(Renderer &renderer, const tinygltf::Model &model, GlbLoadResult res, const GlbOptions &options,
-                        const std::string &name) {
+GlbLoadResult load_into(Renderer &renderer, const tinygltf::Model &model, ObjectTables tables, GlbLoadResult res,
+                        const GlbOptions &options, const std::string &name) {
     RendererSink sink(renderer);
     try {
-        return with_glb_name(name, [&] { return load_glb_model(sink, model, std::move(res), options); });
+        return with_glb_name(name,
+                             [&] { return load_glb_model(sink, model, std::move(tables), std::move(res), options); });
     } catch (...) {
         sink.undo();
         throw;
@@ -439,21 +460,24 @@ GlbLoadResult load_into(Renderer &renderer, const tinygltf::Model &model, GlbLoa
 GlbLoadResult load_glb_bytes(Renderer &renderer, std::vector<unsigned char> bytes, const GlbOptions &options,
                              const std::string &name) {
     GlbLoadResult res;
-    const tinygltf::Model model = parse_glb(std::move(bytes), name, &res);
-    return load_into(renderer, model, std::move(res), options, name);
+    ObjectTables tables;
+    const tinygltf::Model model = parse_glb(std::move(bytes), name, &res, &tables);
+    return load_into(renderer, model, std::move(tables), std::move(res), options, name);
 }
 
 GlbLoadResult load_glb_span(Renderer &renderer, const unsigned char *bytes, size_t size, const GlbOptions &options,
                             const std::string &name) {
     GlbLoadResult res;
-    const tinygltf::Model model = parse_glb_span(bytes, size, name, &res);
-    return load_into(renderer, model, std::move(res), options, name);
+    ObjectTables tables;
+    const tinygltf::Model model = parse_glb_span(bytes, size, name, &res, &tables);
+    return load_into(renderer, model, std::move(tables), std::move(res), options, name);
 }
 
 std::vector<unsigned char> prepare_glb_span(const unsigned char *bytes, size_t size, const GlbOptions &options,
                                             const std::string &name) {
     GlbLoadResult res;
-    const tinygltf::Model model = parse_glb_span(bytes, size, name, &res);
+    ObjectTables tables;
+    const tinygltf::Model model = parse_glb_span(bytes, size, name, &res, &tables);
     std::vector<unsigned char> out;
     if (options.animations && !model.animations.empty())
         return out; // what plays them is the renderer's: load_glb_span
@@ -462,7 +486,7 @@ std::vector<unsigned char> prepare_glb_span(const unsigned char *bytes, size_t s
     Writer w{out};
     w.pod(h);
     PreparedSink sink(out);
-    res = with_glb_name(name, [&] { return load_glb_model(sink, model, std::move(res), options); });
+    res = with_glb_name(name, [&] { return load_glb_model(sink, model, std::move(tables), std::move(res), options); });
     h.geometries = sink.geometries;
     h.instances = uint32_t(sink.instances.size());
     h.tail = out.size();

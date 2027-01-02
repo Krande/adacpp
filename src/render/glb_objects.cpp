@@ -3,26 +3,23 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <tuple>
 
 #include "glb_parse.h"
 
 namespace adacpp::render::detail {
 
-void ObjectTable::add_hierarchy(const tinygltf::Value &hierarchy) {
-    std::vector<std::string> parents;
-    for (const auto &id : hierarchy.Keys()) {
-        const auto &v = hierarchy.Get(id);
-        const int32_t at = by_id(id);
-        parents.resize(objects_.size());
-        if (!v.IsArray() || v.ArrayLen() < 1)
-            continue;
-        objects_[at].name = text(v.Get(0));
-        if (v.ArrayLen() > 1)
-            parents[at] = text(v.Get(1));
+void ObjectTable::add_hierarchy(std::vector<NamedObject> hierarchy) {
+    objects_.reserve(objects_.size() + hierarchy.size());
+    index_.reserve(index_.size() + hierarchy.size());
+    std::vector<int32_t> at(hierarchy.size());
+    for (size_t i = 0; i < hierarchy.size(); ++i) {
+        at[i] = by_id(hierarchy[i].id);
+        objects_[at[i]].name = std::move(hierarchy[i].name);
     }
-    for (size_t i = 0; i < parents.size(); ++i)
-        if (auto it = index_.find(parents[i]); it != index_.end() && it->second != int32_t(i))
-            objects_[i].parent = it->second;
+    for (size_t i = 0; i < hierarchy.size(); ++i)
+        if (auto it = index_.find(hierarchy[i].parent); it != index_.end() && it->second != at[i])
+            objects_[at[i]].parent = it->second;
     sort_by_id_ = true;
 }
 
@@ -65,9 +62,15 @@ void ObjectTable::finish(GlbLoadResult &res) {
     std::vector<int32_t> order(n);
     for (size_t i = 0; i < n; ++i)
         order[i] = int32_t(i);
-    if (sort_by_id_)
-        std::sort(order.begin(), order.end(),
-                  [&](int32_t a, int32_t b) { return id_less(objects_[a].id, objects_[b].id); });
+    if (sort_by_id_) {
+        std::vector<IdKey> keys;
+        keys.reserve(n);
+        for (const GlbObject &o : objects_)
+            keys.push_back(id_key(o.id));
+        std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+            return keys[a] != keys[b] ? keys[a] < keys[b] : objects_[a].id < objects_[b].id;
+        });
+    }
     std::vector<std::vector<int32_t>> children(n);
     std::vector<int32_t> roots;
     for (int32_t i : order)
@@ -121,62 +124,66 @@ void ObjectTable::finish(GlbLoadResult &res) {
     index_.clear();
 }
 
-std::string ObjectTable::text(const tinygltf::Value &v) {
-    if (v.IsString())
-        return v.Get<std::string>();
-    if (v.IsInt())
-        return std::to_string(v.Get<int>());
-    if (v.IsReal())
-        return std::to_string(int64_t(std::clamp(v.Get<double>(), -9e18, 9e18)));
-    return {};
-}
-
-bool ObjectTable::id_less(const std::string &a, const std::string &b) {
-    auto digits = [](const std::string &s) {
-        return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; });
-    };
-    const bool da = digits(a), db = digits(b);
-    if (da != db)
-        return da;
-    if (da && a.size() != b.size())
-        return a.size() < b.size();
-    return a < b;
+ObjectTable::IdKey ObjectTable::id_key(const std::string &id) {
+    const bool digits = !id.empty() && std::all_of(id.begin(), id.end(), [](char c) { return c >= '0' && c <= '9'; });
+    uint64_t start = 0;
+    for (size_t i = 0; i < 8; ++i)
+        start = start << 8 | (i < id.size() ? uint8_t(id[i]) : 0u);
+    return {digits ? id.size() : SIZE_MAX, start};
 }
 
 namespace {
 constexpr uint64_t kMaxRangeOverlap = 64;
 }
 
-std::vector<RangeSegment> segments_from_extras(const tinygltf::Value *ranges, size_t index_count,
-                                               ObjectTable &objects) {
-    struct Range {
-        uint32_t start, count;
-        const std::string *id;
+std::vector<NamedObject> hierarchy_from_extras(const tinygltf::Value &hierarchy) {
+    const auto text = [](const tinygltf::Value &v) -> std::string {
+        if (v.IsString())
+            return v.Get<std::string>();
+        if (v.IsInt())
+            return std::to_string(v.Get<int>());
+        if (v.IsReal())
+            return std::to_string(int64_t(std::clamp(v.Get<double>(), -9e18, 9e18)));
+        return {};
     };
-    std::vector<Range> rs;
-    std::vector<std::string> keys;
-    if (ranges && ranges->IsObject()) {
-        keys = ranges->Keys();
-        for (const auto &key : keys) {
-            const auto &v = ranges->Get(key);
-            if (!v.IsArray() || v.ArrayLen() < 2)
-                continue;
-            // tinygltf keeps an integer as an int: one above 2^31 has wrapped, and wraps back here.
-            auto num = [](const tinygltf::Value &x) {
-                return x.IsInt()    ? uint32_t(x.Get<int>())
-                       : x.IsReal() ? uint32_t(std::clamp(x.Get<double>(), 0.0, double(UINT32_MAX)))
-                                    : 0u;
-            };
-            rs.push_back({num(v.Get(0)), num(v.Get(1)), &key});
-        }
+    std::vector<NamedObject> out;
+    for (const auto &[id, v] : hierarchy.Get<tinygltf::Value::Object>()) {
+        if (!v.IsArray() || v.ArrayLen() < 1)
+            out.push_back({id, id, {}});
+        else
+            out.push_back({id, text(v.Get(0)), v.ArrayLen() > 1 ? text(v.Get(1)) : std::string()});
     }
-    std::stable_sort(rs.begin(), rs.end(), [](const Range &a, const Range &b) {
-        return a.start != b.start ? a.start < b.start : a.count < b.count;
+    return out;
+}
+
+std::vector<DrawRange> ranges_from_extras(const tinygltf::Value &ranges) {
+    // tinygltf keeps an integer as an int: one above 2^31 has wrapped, and wraps back here.
+    const auto num = [](const tinygltf::Value &x) {
+        return x.IsInt()    ? uint32_t(x.Get<int>())
+               : x.IsReal() ? uint32_t(std::clamp(x.Get<double>(), 0.0, double(UINT32_MAX)))
+                            : 0u;
+    };
+    std::vector<DrawRange> out;
+    for (const auto &[id, v] : ranges.Get<tinygltf::Value::Object>()) // empty for a value of another type
+        if (v.IsArray() && v.ArrayLen() >= 2)
+            out.push_back({num(v.Get(0)), num(v.Get(1)), id});
+    return out;
+}
+
+std::vector<RangeSegment> segments_from_ranges(const std::vector<DrawRange> &ranges, size_t index_count,
+                                               ObjectTable &objects) {
+    std::vector<const DrawRange *> rs;
+    rs.reserve(ranges.size());
+    for (const DrawRange &r : ranges)
+        rs.push_back(&r);
+    std::sort(rs.begin(), rs.end(), [](const DrawRange *a, const DrawRange *b) {
+        return std::tie(a->start, a->count, a->id) < std::tie(b->start, b->count, b->id);
     });
     std::vector<RangeSegment> out;
     uint32_t cursor = 0;
     uint64_t covered = 0;
-    for (const Range &r : rs) {
+    for (const DrawRange *range : rs) {
+        const DrawRange &r = *range;
         if (r.start >= index_count || r.count == 0)
             continue;
         if (r.start > cursor)
@@ -187,7 +194,7 @@ std::vector<RangeSegment> segments_from_extras(const tinygltf::Value *ranges, si
         if (covered / kMaxRangeOverlap > index_count)
             throw GlbError("the draw ranges cover the " + std::to_string(index_count) + " indices more than " +
                            std::to_string(kMaxRangeOverlap) + " times over");
-        out.push_back({r.start, c, objects.by_id(*r.id)});
+        out.push_back({r.start, c, objects.by_id(r.id)});
         cursor = std::max(cursor, r.start + c);
     }
     if (!out.empty() && cursor < index_count)

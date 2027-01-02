@@ -20,6 +20,8 @@ struct ShaderEdit {
 };
 
 inline constexpr ShaderEdit kPresentationEdits[] = {
+    // The feature edges as they were: strips, and faded by the triangles beside them.
+    {R"WGSL(const PLAIN_EDGES: bool = true;)WGSL", R"WGSL(const PLAIN_EDGES: bool = false;)WGSL"},
     {R"WGSL(    lights: array<Light, 16>,
 )WGSL",
      R"WGSL(    lights: array<Light, 16>,

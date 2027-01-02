@@ -1,13 +1,17 @@
-"""The pages in docs/explain: their index, and that nothing in the renderer has gone past them.
+"""The pages in docs/explain and their index, and that everything in the renderer has its text in explanations.toml.
 
-Recording the frames again needs a graphics adapter: ctest's render_frame_pages does that.
+The pages may be older than the renderer, so nothing here compares the two. Making pages of the frames as they are now
+needs a graphics adapter: ctest's render_frame_pages does that.
 """
 
-import html
-import importlib.util
+import importlib
 import json
 import pathlib
 import re
+import shutil
+import subprocess
+import sys
+import types
 
 import pytest
 
@@ -22,7 +26,15 @@ EXPLAIN = ROOT / "docs" / "explain"
 KEYS = {"id": str, "title": str, "sentence": str, "file": str, "system": str, "files": list, "symbols": list}
 INDEX = json.loads((EXPLAIN / "index.json").read_text(encoding="utf-8"))
 WORDS = tomllib.loads((ROOT / "tools" / "render_frame" / "explanations.toml").read_text(encoding="utf-8"))
+OVERVIEW = (ROOT / "docs" / "render_frame.md").read_text(encoding="utf-8")
 MAX_BYTES = 3 * 1024 * 1024
+# MSVC refuses a longer string literal (error C2026); adjacent ones may be longer together.
+MAX_LITERAL = 16380
+# Comments, raw strings, strings and characters of C++, whichever comes first: a quote in a comment starts no string.
+LITERALS = re.compile(
+    r"""//[^\n]*|/\*.*?\*/|R"(?P<end>\w*)\((?P<raw>.*?)\)(?P=end)"|"(?P<text>(?:\\.|[^"\\\n])*)"|'(?:\\.|[^'\\\n])+'""",
+    re.DOTALL,
+)
 # What makes a browser fetch something: an attribute, or CSS, or a script. Links to click on (a href) load nothing.
 LOADS = re.compile(
     r"""<(?!a\s)[a-z]+\b[^>]*?\s(?:src|srcset|href|data|poster|action|xlink:href)\s*=\s*(?!["']?(?:data:|\#))"""
@@ -35,16 +47,14 @@ LOADS = re.compile(
 def index_errors(entry: dict, root: pathlib.Path = ROOT) -> list[str]:
     if {k: type(v) for k, v in entry.items()} != KEYS or not all(entry.values()):
         return [f"wants the keys {', '.join(KEYS)}, each with a value of its type"]
-    errors = [f"there is no {f}" for f in [entry["file"], *entry["files"]] if not (root / f).is_file()]
-    if errors:
-        return errors
-    page = (root / entry["file"]).read_bytes()
+    if not (root / entry["file"]).is_file():
+        return [f"there is no {entry['file']}"]
+    errors, page = [], (root / entry["file"]).read_bytes()
     if len(page) > MAX_BYTES:
         errors.append(f"{entry['file']} has {len(page)} bytes, over {MAX_BYTES}")
     if found := loads(page.decode()):
         errors.append(f"{entry['file']} loads something from elsewhere: {found}")
-    code = "\n".join((root / f).read_text(encoding="utf-8") for f in entry["files"])
-    return errors + [f"{s} is in none of its files" for s in entry["symbols"] if not in_code(s, code)]
+    return errors
 
 
 def loads(page: str) -> str | None:
@@ -55,11 +65,6 @@ def loads(page: str) -> str | None:
 
 def page_part(found: re.Match) -> str:
     return found.string[found.start() : found.end() + 60]
-
-
-def in_code(symbol: str, code: str) -> bool:
-    """Whether each part of a name is in the code: a method is often written inside its class, without the class's name."""
-    return all(re.search(rf"\b{re.escape(part)}\b", code) for part in symbol.split("::"))
 
 
 def labels_and_entries(files: dict[str, str]) -> tuple[set[str], set[str]]:
@@ -102,11 +107,23 @@ def coverage_errors(files: dict[str, str], words: dict = WORDS) -> list[str]:
     return errors
 
 
+def literals_too_long(files: dict[str, str]) -> list[str]:
+    errors = []
+    for name, text in files.items():
+        for found in LITERALS.finditer(text):
+            size = len((found["raw"] or found["text"] or "").encode())
+            if size > MAX_LITERAL:
+                line = text.count("\n", 0, found.start()) + 1
+                errors.append(f"{name}:{line}: a string literal of {size} bytes, over {MAX_LITERAL}: split it in two")
+    return errors
+
+
 def load_tool(name: str):
-    spec = importlib.util.spec_from_file_location(name, ROOT / "tools" / "render_frame" / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    """A module of tools/render_frame, as a part of a package: they import each other."""
+    package = types.ModuleType("render_frame_tools")
+    package.__path__ = [str(ROOT / "tools" / "render_frame")]
+    sys.modules.setdefault(package.__name__, package)
+    return importlib.import_module(f"{package.__name__}.{name}")
 
 
 @pytest.fixture(scope="module")
@@ -130,12 +147,10 @@ def test_index_check_sees_what_is_wrong(tmp_path):
     entry = {"id": "a", "title": "A", "sentence": "An a.", "file": "a.html", "system": "s"}
     entry |= {"files": ["a.cpp"], "symbols": ["A::draw"]}
     (tmp_path / "a.html").write_text('<a href="https://example.org">out</a><img src="data:image/png;base64,AA==">')
-    (tmp_path / "a.cpp").write_text("struct A { void draw(); };")
     assert index_errors(entry, tmp_path) == []
     assert index_errors(entry | {"system": ""}, tmp_path)
     assert index_errors({k: v for k, v in entry.items() if k != "system"}, tmp_path)
-    assert index_errors(entry | {"files": ["b.cpp"]}, tmp_path) == ["there is no b.cpp"]
-    assert index_errors(entry | {"symbols": ["A::dra"]}, tmp_path) == ["A::dra is in none of its files"]
+    assert index_errors(entry | {"file": "b.html"}, tmp_path) == ["there is no b.html"]
     (tmp_path / "a.html").write_bytes(b" " * (MAX_BYTES + 1))
     assert len(index_errors(entry, tmp_path)) == 1
 
@@ -170,92 +185,114 @@ def test_a_new_pass_or_entry_point_is_seen(renderer):
     assert [re.search(r"'(.*?)'", e)[1] for e in errors] == ["adacpp.glow_pass", "glow", "fs_glow"]
 
 
-def test_pages_hold_every_explanation():
-    """A text changed in explanations.toml, but not on the pages, shows here without an adapter. Titles may start small."""
-    pages = "\n".join((ROOT / e["file"]).read_text(encoding="utf-8") for e in INDEX).lower()
-    missing = [
-        f"{kind}.{key}.{part}"
-        for kind, texts in WORDS.items()
-        if kind != "unexplained"
-        for key, parts in texts.items()
-        for part, text in [*parts.items(), *((f"parts.{p['of']}", p["text"]) for p in parts.get("parts", []))]
-        if part not in ("item", "instance", "group")
-        if isinstance(text, str) and html.escape(text).lower() not in pages
+def test_a_text_left_over_is_seen(renderer):
+    words = WORDS | {"pipeline": WORDS["pipeline"] | {"adacpp.gone": {"title": "Gone", "text": "It is gone."}}}
+    words |= {"entry": words["entry"] | {"fs_gone": {"text": "It is gone."}}}
+    before = coverage_errors(renderer)
+    assert [e for e in coverage_errors(renderer, words) if e not in before] == [
+        "the label 'adacpp.gone' of explanations.toml is not in src/render",
+        "the entry point 'fs_gone' of explanations.toml is not in src/render",
     ]
-    assert not missing, "make the pages again: pixi run -e render explain-render"
 
 
-def test_functions_named_on_the_pages_are_in_their_files():
-    for entry in INDEX:
-        page = (ROOT / entry["file"]).read_text(encoding="utf-8")
-        recording = re.search(r'<script type="application/json" id="recording">(.*?)</script>', page, re.DOTALL)
-        for call in json.loads(recording[1])["frame"] if recording else []:
-            for name, file in call["source"]:
-                assert in_code(name, (ROOT / file).read_text(encoding="utf-8")), f"{name} is not in {file}"
+def test_no_string_is_too_long_for_msvc(renderer):
+    assert literals_too_long(renderer) == []
 
 
-def frame_of(page: pathlib.Path) -> tuple[list[dict], list[dict]]:
-    """The objects and the calls that a page was made from."""
-    held = re.search(
-        r'<script type="application/json" id="recording">(.*?)</script>', page.read_text("utf-8"), re.DOTALL
+def test_a_string_too_long_is_seen():
+    most, over = "x" * MAX_LITERAL, "x" * (MAX_LITERAL + 1)
+    fine = f"""// don't stop at a "quote\nauto a = R"W({most})W"\n    // more\n    R"W({most})W";\n"""
+    assert literals_too_long({"a.h": fine}) == []
+    for literal in (f'R"W({over})W"', f'"{over}"'):
+        error = f"a.h:5: a string literal of {len(over)} bytes, over {MAX_LITERAL}: split it in two"
+        assert literals_too_long({"a.h": f"{fine}auto b = {literal};"}) == [error]
+
+
+def frame_with(passes: dict[str, list[str]]) -> tuple[list[dict], list[dict]]:
+    """The objects and calls of a frame that has these passes, each with draws of these pipelines."""
+    objects, frame = [], []
+    for label, names in passes.items():
+        frame.append({"call": "beginRenderPass", "label": label})
+        for name in names:
+            frame += [{"call": "setPipeline", "pipeline": len(objects)}, {"call": "draw"}]
+            objects.append({"label": name})
+    return objects, frame
+
+
+def test_another_order_is_seen():
+    order_errors = load_tool("pages").order_errors
+    cut = frame_with({"adacpp.main": ["adacpp.tri_single", "adacpp.edge", "adacpp.cap_fill", "adacpp.tri_blend_cull"]})
+    assert order_errors(OVERVIEW, *cut) == []
+    caps = re.search(r'(caps\["5.*?"\])', OVERVIEW)[1]
+    blend = re.search(r'(blend\["8.*?"\])', OVERVIEW)[1]
+    turned = OVERVIEW.replace(caps, "X").replace(blend, caps).replace("X", blend)
+    assert order_errors(turned, *cut) == ["draws of adacpp.tri_blend_cull are missing or come earlier in the overview"]
+    two = frame_with({"early": ["adacpp.tri_single"], "late": ["adacpp.tri_single", "adacpp.edge_culled"]})
+    assert order_errors(OVERVIEW, *two) == []
+    renamed = OVERVIEW.replace('early["early<', 'early["first<')
+    assert order_errors(renamed, *two) == ["the pass early is missing or comes earlier in the overview"]
+
+
+def test_a_function_in_another_file_is_seen(tmp_path):
+    (tmp_path / "a.cpp").write_text("struct A { void draw(); };")
+    calls = [{"source": [["A::draw", "a.cpp"]]}, {"source": [["A::dra", "a.cpp"], ["A::draw", "b.cpp"]]}]
+    found = load_tool("pages").misplaced(calls, tmp_path)
+    assert found == ["A::dra is not in a.cpp", "A::draw is not in b.cpp"]
+
+
+def test_an_unused_text_is_seen():
+    words = types.SimpleNamespace(
+        all={
+            "pass": {"a": {"text": "Draws <a>.", "empty": "Draws nothing."}, "b": {"text": "Draws b."}},
+            "order": {"draws": {"parts": [{"of": ["x"], "text": "First x."}, {"of": ["y"], "text": "Then y."}]}},
+            "unexplained": [{"labels": ["c"]}],
+        },
+        used={("pass", "a"), ("order", "draws")},
     )
-    facts = json.loads(held[1])
-    return facts["objects"], facts["frame"]
+    found = load_tool("pages").unused(words, ["<p>draws &lt;a&gt;.</p>", "<li>First x.</li>"])
+    assert found == ["pass.b", "pass.a.empty", "order.draws.parts.['y']"]
 
 
-def order_errors(document: str, objects: list[dict], frame: list[dict]) -> list[str]:
-    """Where the diagrams of docs/render_frame.md give another order than a recorded frame."""
-    passes, draws = (
-        [re.split(r"<br/>", n, maxsplit=1) for n in re.findall(r'\["(.*?)"\]', block)]
-        for block in MERMAID.findall(document)
-    )
-    errors = []
-    names, at = [n[0] for n in passes if len(n) == 2], 0
-    groups = [set(re.split(r",\s*", n[1])) for n in draws]
-    group, pipe = 0, None
-    for call in frame:
-        if call["call"] in ("beginRenderPass", "beginComputePass"):
-            if call["label"] not in names[at:]:
-                errors.append(f"the pass {call['label']} is missing or comes earlier in the overview")
-                continue
-            at += names[at:].index(call["label"])
-            # The second pass of a frame that the GPU culls draws faces once more.
-            group = (
-                groups.index(next(g for g in groups if "adacpp.tri_single" in g)) if call["label"] == "late" else group
-            )
-        elif call["call"] == "setPipeline":
-            pipe = objects[call["pipeline"]]
-        elif call["call"].startswith("draw") and names[at] in IN_ORDER:
-            name = pipe["label"] or pipe["fragment"]["entry"]
-            if (found := next((i for i in range(group, len(groups)) if name in groups[i]), None)) is None:
-                errors.append(f"draws of {name} are missing or come earlier in the overview")
-                continue
-            group = found
-    return errors
+def test_a_page_says_which_version_it_shows(tmp_path):
+    """The version, and the last commit that changed src/render: not a later one that changed something else."""
+    if not shutil.which("git"):
+        pytest.skip("needs git")
 
+    def commit(file: str) -> str:
+        path = tmp_path / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("text")
+        who = ["-c", "user.name=a", "-c", "user.email=a@example.org", "-c", "commit.gpgsign=false"]
+        for arguments in (["add", "."], [*who, "commit", "-q", "-m", file], ["rev-parse", "HEAD"]):
+            done = subprocess.run(["git", "-C", tmp_path, *arguments], check=True, capture_output=True, text=True)
+        return done.stdout.strip()
 
-MERMAID = re.compile(r"```mermaid\n(.*?)```", re.DOTALL)
-IN_ORDER = {
-    "adacpp.main",
-    "early",
-    "late",
-    "adacpp.ocean",
-    "after_ocean",
-}  # the passes that the second diagram is about
-OVERVIEW = (ROOT / "docs" / "render_frame.md").read_text(encoding="utf-8")
+    version = load_tool("pages").version
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "1.2.3"\n')
+    subprocess.run(["git", "init", "-q", tmp_path], check=True)
+    assert version(tmp_path) == {"version": "1.2.3", "commit": None, "date": None, "changed": False}
+    drawn = commit("src/render/a.cpp")
+    assert commit("docs/a.md") != drawn
+    found = version(tmp_path)
+    assert (found["version"], found["commit"], found["changed"]) == ("1.2.3", drawn, False)
 
-
-@pytest.mark.parametrize("entry", INDEX, ids=lambda e: str(e.get("id")))
-def test_the_overview_has_the_order_of_the_pages(entry):
-    assert order_errors(OVERVIEW, *frame_of(ROOT / entry["file"])) == []
+    page = load_tool("make_page").Page.__new__(load_tool("make_page").Page)
+    page.version = found
+    assert f"version 1.2.3, at commit <code>{drawn[:10]}</code> of {found['date']}, the last" in page.shows()
+    (tmp_path / "src/render/a.cpp").write_text("another")
+    page.version = version(tmp_path)
+    assert page.version["changed"] and "in no commit" in page.shows()
 
 
 def parts_of(document: str) -> list[list[str]]:
     """The pipelines of each box in the second diagram of docs/render_frame.md."""
-    return [re.split(r",\s*", n) for n in re.findall(r'\["[^"]*<br/>(.*?)"\]', MERMAID.findall(document)[1])]
+    return [
+        re.split(r",\s*", n)
+        for n in re.findall(r'\["[^"]*<br/>(.*?)"\]', load_tool("pages").MERMAID.findall(document)[1])
+    ]
 
 
-def test_the_overview_and_the_pages_give_one_order():
+def test_the_overview_and_the_explanations_give_one_order():
     parts = [part["of"] for part in WORDS["order"]["draws"]["parts"]]
     assert parts_of(OVERVIEW) == parts
     assert parts_of(OVERVIEW.replace("adacpp.cap_reset", "adacpp.cap_clear")) != parts
@@ -264,16 +301,6 @@ def test_the_overview_and_the_pages_give_one_order():
 def test_the_overview_links_to_every_page():
     links = set(re.findall(r"\]\((explain/[^)#]+)\)", OVERVIEW))
     assert links == {entry["file"].removeprefix("docs/") for entry in INDEX}
-
-
-def test_another_order_is_seen():
-    mixed = frame_of(EXPLAIN / "render-frame-mixed.html")
-    caps = re.search(r'(caps\["5.*?"\])', OVERVIEW)[1]
-    blend = re.search(r'(blend\["8.*?"\])', OVERVIEW)[1]
-    turned = OVERVIEW.replace(caps, "X").replace(blend, caps).replace("X", blend)
-    assert any("blend" in e or "cap" in e for e in order_errors(turned, *mixed))
-    large = frame_of(EXPLAIN / "render-frame-large.html")
-    assert any("early" in e for e in order_errors(OVERVIEW.replace('early["early<', 'early["first<'), *large))
 
 
 def test_what_a_shader_does_with_its_bindings():
@@ -314,3 +341,22 @@ def test_the_picture_after_several_draws():
     assert pictures.now == [black, black, red, blue, black, black]
     assert pictures.step(2, [7])["changed"] == 0
     assert [s[0] for s in pictures.data(None)["steps"]] == [1]
+
+
+def test_a_list_of_faces_and_lines():
+    """The list of visible things holds clusters and pieces of lines: a piece takes one place, not one for each line."""
+    shader = load_tool("wgsl").Shader(
+        """
+const LINE_CHUNK: u32 = 64u;
+fn line_at(vid: u32, per: u32) -> u32 { return vid / (LINE_CHUNK * per); }
+@vertex fn vs_line(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(line_at(vid, 2u)));
+}
+@vertex fn vs_face(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(vid / 372u));
+}
+""",
+        {},
+    )
+    assert (shader.vertices_per_item("vs_line"), shader.items_per_place("vs_line")) == (2, 64)
+    assert (shader.vertices_per_item("vs_face"), shader.items_per_place("vs_face")) == (372, 1)

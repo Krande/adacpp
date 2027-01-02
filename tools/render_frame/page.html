@@ -40,6 +40,7 @@ img { display: block; width: 100%; height: auto; border: 1px solid var(--line); 
 
 header { padding-top: 1.5rem; display: grid; gap: 1.25rem; }
 header p { margin-top: .5rem; }
+header .version { color: var(--soft); font-size: .9375rem; }
 .facts { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem 1rem; }
 .facts div { display: flex; flex-direction: column-reverse; justify-content: flex-end; }
 .facts + p { margin-top: 1rem; }
@@ -169,6 +170,7 @@ footer { margin-top: 3rem; padding-bottom: 3rem; color: var(--soft); font-size: 
   <div>
     <h1>One frame, call by call</h1>
     <p><strong>{{TITLE}}.</strong> {{SCENE}}</p>
+    <p class="version">{{VERSION}}</p>
   </div>
   <div>{{FACTS}}</div>
   <div class="others" role="navigation" aria-label="Other frames"><p>Four frames are explained like this. Each page is a file of its own, and the links work where the files lie side by side.</p><ul>{{OTHERS}}</ul></div>

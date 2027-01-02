@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -35,11 +36,29 @@ std::vector<uint32_t> read_indices(const tinygltf::Model &model, int accessor_in
 // (the accessors of such a primitive only describe them). False for a primitive without the extension.
 bool read_draco(const tinygltf::Model &model, const tinygltf::Primitive &prim, std::vector<float> &positions,
                 std::vector<float> &normals, std::vector<float> &colors, std::vector<uint32_t> &indices);
+// What adapy's scene extras say of the objects.
+struct NamedObject {
+    std::string id, name, parent; // "id_hierarchy": {id: [name, parent]}
+};
+struct DrawRange {
+    uint32_t start, count;
+    std::string id; // "draw_ranges_<node>": {id: [start, count]}
+};
+// Those tables read straight from the GLB's text. In a model of many small objects they are nearly all of it, and
+// tinygltf keeps every number and string of them as a value of its own, by way of a tree of the parser's. In the
+// model such a table is `true` instead.
+struct ObjectTables {
+    std::vector<NamedObject> hierarchy;
+    std::map<std::string, std::vector<DrawRange>> ranges; // by their key
+};
+
 // The GLB's document, EXT_/KHR_meshopt_compression views decoded, images skipped. Throws, naming the GLB `name`, when
 // it cannot be read or needs Draco and the build has none. With `res`: also GlbLoadResult::extras and ::ada_ext_data,
-// from the GLB as it was handed in.
-tinygltf::Model parse_glb(std::vector<unsigned char> bytes, const std::string &name, GlbLoadResult *res = nullptr);
+// from the GLB as it was handed in. With `tables`: the tables of the default scene that are as adapy writes them; any
+// other stays in the model.
+tinygltf::Model parse_glb(std::vector<unsigned char> bytes, const std::string &name, GlbLoadResult *res = nullptr,
+                          ObjectTables *tables = nullptr);
 tinygltf::Model parse_glb_span(const unsigned char *bytes, size_t size, const std::string &name,
-                               GlbLoadResult *res = nullptr);
+                               GlbLoadResult *res = nullptr, ObjectTables *tables = nullptr);
 
 } // namespace adacpp::render::detail

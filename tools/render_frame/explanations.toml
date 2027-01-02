@@ -253,11 +253,11 @@ title = "Faces, both sides"
 text = "Draws solid triangles, whichever side they show the camera. Objects marked as double-sided use it."
 
 [pipeline."adacpp.edge"]
-title = "Edges"
+title = "Edges as strips"
 text = """
-Draws the lines where two faces meet. Each edge is made of two thin strips, one to each side of it. A strip takes its \
-depth from the face on its side, so the edge lies on the model instead of sinking into it. Edges of faces that are very \
-small on screen fade out, which is why these draws are blended."""
+Draws the lines where two faces meet, as two thin strips for each, one to each side of the edge. A strip takes its \
+depth from the face on its side, so the edge lies on the model instead of sinking into it. Edges fade out as what they \
+outline gets very small on screen, which is why these draws are blended."""
 
 [pipeline.cs_early]
 title = "First culling pass"
@@ -283,18 +283,20 @@ visible and was not visible in the last frame goes into the second list. Pieces 
 well."""
 
 [pipeline."adacpp.edge_line_culled"]
-title = "Edges near by"
+title = "Edges as lines"
 group = "edges"
 text = """
-Draws the lines where two faces meet, as plain lines. The fragment shader works out the depth of each sample from the \
-two faces, so that the line lies on the model instead of sinking into it."""
+Draws the lines where two faces meet, as plain lines a pixel wide. The fragment shader works out the depth of each \
+sample from the two faces, so that the line lies on the model instead of sinking into it. Edges fade out where they \
+would run together on screen: those of narrow faces, unless the parts they belong to stand clear of each other. That \
+is why these draws are blended."""
 
 [pipeline."adacpp.edge_far_culled"]
 title = "Edges far away"
 group = "edges"
 text = """
-Draws edges that are small on screen as plain lines with a simple shift towards the camera. Here the fragment shader \
-need not run for every sample."""
+Draws pieces of edges that are small on screen as plain lines with a simple shift towards the camera. They fade like \
+the others. Here the fragment shader need not run for every sample."""
 
 [pipeline."adacpp.edge_culled"]
 title = "Wide edges"
@@ -513,8 +515,10 @@ text = "One run looks at one cluster, or at one piece of lines."
 [entry.vs_edge_line_culled]
 item = "edge"
 text = """
-It gets a number. It looks up in the list which piece of lines that belongs to, and then the edge. It hands the \
-fragment shader what it needs to work out the depth from the edge's two faces."""
+It gets a number. It looks up in the list which piece of lines that belongs to, and then the edge. Every piece takes \
+the same number of vertices, and the spare ones collapse to nothing. It cuts the edge \
+off a little outside the view, and works out its colour and how far it has faded. It hands the fragment shader what \
+that needs to work out the depth from the edge's two faces."""
 
 [entry.vs_edge_far_culled]
 item = "edge"
@@ -534,7 +538,12 @@ text = "It finds its line through the list and places one end of it."
 
 [entry.fs_edge]
 text = """
-It gives an edge its colour, and works out the depth of each sample from the planes of the edge's two faces."""
+It passes on the edge's colour, and works out the depth of each sample from the planes of the edge's two faces."""
+
+[entry.fs_edge_far]
+text = """
+It passes on the edge's colour, unless a section plane or the gap of a dash cuts it off there. The depth is the line's \
+own, from its two ends."""
 
 [entry.vs_shadow]
 item = "cluster"
@@ -626,8 +635,9 @@ text = "What is the same for the whole frame: the camera, the light, the size of
 [buffer."adacpp.visible"]
 stands_out = true
 text = """
-The list of visible clusters: for each, the number of its object and its own. It is the result of culling. The vertex \
-shader reads from it what to draw, so this list, and not the draw call, says which triangles are drawn."""
+The list of what is visible, clusters and pieces of edges: for each, the number of its object and its own. It is the \
+result of culling. The vertex shader reads from it what to draw, so this list, and not the draw call, says which \
+triangles and edges are drawn."""
 
 [buffer."adacpp.instances"]
 text = "One record for each object: where it stands, its colour, how it reflects light, and its switches."
@@ -646,7 +656,7 @@ direction into a face takes the normal's place."""
 [buffer."adacpp.prim"]
 text = """
 How the points of one geometry are joined. For faces: its clusters, their points and their triangles. For lines: the \
-end points in order."""
+end points in order, and the part each line belongs to. For edges also the size that they fade by."""
 
 [buffer."adacpp.dummy"]
 text = """
@@ -659,7 +669,7 @@ text = "What the culling shaders need to know: the camera, the planes that bound
 [buffer."adacpp.cull_items"]
 text = """
 One record for each cluster of the scene and each piece of lines: the ball that encloses it, the directions its \
-triangles face, and the object it belongs to."""
+triangles face or, for edges, the size that they fade by, and the object it belongs to."""
 
 [buffer."adacpp.cull_history"]
 stands_out = true
@@ -944,7 +954,8 @@ labels = [
     "adacpp.tri_double_front", "hzb_init_ss", "late_lines", "late_tris",
 ]
 entries = [
-    "cs_brdf", "cs_irradiance", "cs_prefilter", "fs_composite", "fs_down", "fs_pick", "fs_pick_corner",
+    "cs_brdf", "cs_irradiance", "cs_prefilter", "fs_composite", "fs_down", "fs_pick",
+    "fs_pick_corner",
     "fs_prefilter", "fs_shadow_cut", "fs_up", "vs_full", "vs_shadow_cut", "vs_tri_corners", "vs_tri_pick",
     "vs_wide_pick",
 ]
