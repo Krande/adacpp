@@ -166,6 +166,12 @@ What is missing in the written file is told on stderr, which `printErr` in the f
 `[BREP-DROPPED] ...: <n> <reason>, ...` for geometry and, from IFC, `[BREP-NOT-KEPT] ...: <n> <type>, ...` for the rest.
 The numbers and names are those of `drop_reasons` and `not_kept` in Python. No line, nothing missing.
 
+Every conversion, also those to GLB, has one more line there, `[SHELL-LOOPS] ...`, if loops on tori contradict the faces
+beside them, or are made of the seams only and run the wrong way round: how many were turned (`shell:loop-turned`, the
+shape is repaired) and how many were left as they are (`shell:loop-unclear`), because nothing tells which face is wrong or
+because it is the other one. Python has the same numbers in `shell_notes`. The shapes are in the output, so this is no
+loss. Workers that share a conversion each tell what they met.
+
 FEA load combinations, via `adacpp_fea` -- the same C++ the server's Python module (`adacpp.fea`)
 runs, so a combination materialised in the browser is byte-identical to one the server writes. Inputs
 are baked field blobs (AFBL nodal / AFEL per element type: a 1 KB header, then float32

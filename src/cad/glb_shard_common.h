@@ -25,6 +25,7 @@
 #include "../geom/neutral/amount_limits.h"
 #include "../geom/neutral/ngeom_tessellate.h"
 #include "../geom/neutral/ngeom_weld.h"
+#include "sliced_loops.h"
 
 namespace adacpp::shard {
 
@@ -97,34 +98,42 @@ inline std::string part_path(const std::string &dir, long h, long f0) {
 // One face range of a huge root, tessellated unwelded, to its part file. Returns the triangles, or -1
 // when the file could not be written. `left_out`: why the root must not be in the GLB, if this range tells; the other
 // ranges may be sound, so the worker that joins them has to know. `corners`: what the reader counted of its faces.
-inline long write_part(const std::string &path, const ngeom::TessMesh &tm, const std::string &left_out,
-                       const limits::Corners::Log &corners) {
+inline long write_part(const std::string &path, const ngeom::TessMesh &tm, const SlicedLoops &loops,
+                       const std::string &left_out, const limits::Corners::Log &corners) {
     adacpp::step::binio::Out o(path);
     o.vec(tm.positions);
     o.vec(tm.indices);
     o.vec(tm.normals);
     o.str(left_out);
     o.vec(corners);
+    o.vec(loops.uses);
+    o.vec(loops.says);
+    o.vec(loops.tori);
+    o.vec(loops.turned);
     return o ? (long) (tm.indices.size() / 3) : -1;
 }
 
 // Join a huge root's parts -- ranges of `chunk` faces from 0 to `nfaces` -- in face order, then weld once
 // when `weld`. The part files are removed. False when a part is missing or truncated. `left_out` gets the reason of the
 // first range that has one (write_part): the mesh isn't the whole root then. `too_much`: the record with which the
-// faces of all ranges had too many corners, or 0; there is no mesh then either.
-inline bool join_parts(const std::string &dir, long h, long nfaces, long chunk, bool weld, ngeom::TessMesh &tm,
-                       std::string &left_out, long &too_much) {
+// faces of all ranges had too many corners, or 0; there is no mesh then either. `finish(tm, loops)` comes before the
+// weld, and not for a root that is left out.
+template <class Finish>
+bool join_parts(const std::string &dir, long h, long nfaces, long chunk, bool weld, ngeom::TessMesh &tm,
+                std::string &left_out, long &too_much, Finish finish) {
     if (chunk < 1)
         return false;
     tm = ngeom::TessMesh{};
     left_out.clear();
     limits::Corners corners;
+    SlicedLoops loops;
     for (long f0 = 0; f0 < nfaces; f0 += chunk) {
         const std::string path = part_path(dir, h, f0);
         std::vector<float> pos, nrm;
         std::vector<uint32_t> idx;
         std::string reason;
         limits::Corners::Log log;
+        SlicedLoops part;
         {
             adacpp::step::binio::In in(path);
             if (!in)
@@ -134,6 +143,10 @@ inline bool join_parts(const std::string &dir, long h, long nfaces, long chunk, 
             in.vec(nrm);
             in.str(reason);
             in.vec(log);
+            in.vec(part.uses);
+            in.vec(part.says);
+            in.vec(part.tori);
+            in.vec(part.turned);
             if (!in)
                 return false;
         }
@@ -145,6 +158,7 @@ inline bool join_parts(const std::string &dir, long h, long nfaces, long chunk, 
             continue; // the other parts are removed
         }
         const uint32_t base = (uint32_t) (tm.positions.size() / 3);
+        loops.append(std::move(part), base, tm.indices.size(), (uint32_t) f0);
         tm.positions.insert(tm.positions.end(), pos.begin(), pos.end());
         tm.normals.insert(tm.normals.end(), nrm.begin(), nrm.end());
         tm.indices.reserve(tm.indices.size() + idx.size());
@@ -152,6 +166,8 @@ inline bool join_parts(const std::string &dir, long h, long nfaces, long chunk, 
             tm.indices.push_back(base + i);
     }
     too_much = corners.too_much();
+    if (left_out.empty() && !too_much)
+        finish(tm, loops);
     if (weld)
         ngeom::weld_mesh(tm.positions, tm.indices, tm.normals);
     return true;

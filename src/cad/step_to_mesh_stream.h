@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include "turned_loops_report.h"
 #include "mem_trim.h"
 #include "mem_tune.h"
 #include "effective_concurrency.h"
@@ -420,6 +421,7 @@ inline long stream_step_to_mesh(const std::string &in_path, const std::string &o
     prof.note("threads", nthreads);
     if (adacpp::ngeom::tess_dropped_faces() || adacpp::ngeom::tess_suspect_faces())
         std::fprintf(stderr, "[GEOMHEALTH-JSON] %s\n", adacpp::ngeom::tess_geomhealth_json().c_str());
+    adacpp::report_turned_loops(adacpp::ngeom::tess_turned_loops());
     return total;
 }
 

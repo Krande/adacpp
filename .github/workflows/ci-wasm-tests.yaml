@@ -179,6 +179,13 @@ jobs:
         if: steps.changes.outputs.run != 'false'
         run: pixi run -e wasm test-stepglb-wasm
 
+      # Amounts that overflow where size_t has 32 bits, as it has in these modules: the native run can't tell.
+      - name: STEP reader unit tests in wasm32
+        if: steps.changes.outputs.run != 'false'
+        run: >-
+          pixi run -e wasm env CXX=em++ RUNNER=node
+          bash tests/step/run.sh -sALLOW_MEMORY_GROWTH -fexceptions
+
       # The IFC module's SEMANTIC verb: the member scan a browser clash check and take-off read,
       # written as JSONL. Builds the same module the ->GLB verb ships in, so wiring this up costs
       # one node run on top of a build CI would otherwise do only for the geometry half.

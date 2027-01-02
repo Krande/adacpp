@@ -38,20 +38,26 @@ constexpr std::size_t MAX_REPEATED_PIECES = 20'000;
 // there twice where a tool cuts several parts of one solid: this is a tool of 1,000 square faces in 125 of them. Nobody
 // looks for them before the solid has FREE_CORNERS, so that it costs the others nothing.
 constexpr std::size_t MAX_REPEATED_CORNERS = 500'000, FREE_CORNERS = 100'000;
+// What tells which way a loop has to run compares each outline of a face with all others. These are the outlines that
+// are there again times the points of all: at the limit that takes 0.05 s. A face over it tells nothing.
+constexpr std::size_t MAX_REPEATED_COMPARISONS = 5'000'000;
 
 // How deep curves, shells and profiles are in others of their kind. Right ones are in two or three, and each level
 // takes stack.
 constexpr int MAX_NESTING = 200;
 
-// Mapped items inside others, of one product: how deep, how many, and the faces they bring. The solids and surfaces
-// that they place are limited by MAX_PLACES.
-constexpr std::size_t MAX_MAPPED_DEPTH = 64, MAX_NESTED_MAPPED = 250'000, MAX_NESTED_FACES = 5'000'000;
-// Of one opening: the time of the mesh boolean grows with the square of it.
+// Mapped items of one product: how deep they are in each other, how many are inside others, and the faces that all of
+// them place, each face once for each place: at the limit 6 s and 1.2 GB. The solids and
+// surfaces that they place are limited by MAX_PLACES.
+constexpr std::size_t MAX_MAPPED_DEPTH = 64, MAX_NESTED_MAPPED = 250'000, MAX_MAPPED_FACES = 20'000'000;
+// The places of uncut solids in one opening, and the copies of them that all openings of a product take together: the
+// time of the mesh boolean grows with the square of it.
 constexpr std::size_t MAX_NESTED_CUTTERS = 20'000;
 // The solids that the copies of a cut solid consist of, when an opening or its host is placed several times. Each copy
 // is a solid of its own, as it is somewhere else. To write them takes 0.1 s, but to cut the mesh takes time with the
 // square of a copy's solids: at the limit 10 to 30 s for 100 copies of 99 solids, and 110 s for 10 of 990, all in 160
-// MB. Copies of an uncut solid don't count.
+// MB. Copies of an uncut solid count for MAX_NESTED_CUTTERS instead. The corners of both kinds, which each copy has
+// anew, count for MAX_REPEATED_CORNERS.
 constexpr std::size_t MAX_COPIED_SOLIDS = 10'000;
 
 // The items that are looked at to estimate the cost of a product, which only orders the work.
@@ -112,6 +118,26 @@ private:
     bool over_ = false;
 };
 
+// The pieces of records that are named again in one list, as the same hole of a profile. Ask before each is read.
+class Again {
+public:
+    // Whether the record would bring too many pieces again.
+    bool too_many(long record) {
+        const auto known = pieces_.find(record);
+        if (known != pieces_.end())
+            again_ += known->second;
+        return again_ > MAX_REPEATED_PIECES;
+    }
+    // The record has as many pieces.
+    void read(long record, std::size_t pieces) {
+        pieces_.try_emplace(record, std::clamp<std::size_t>(pieces, 1, MAX_REPEATED_PIECES + 1));
+    }
+
+private:
+    std::unordered_map<long, std::size_t> pieces_;
+    std::size_t again_ = 0;
+};
+
 // The edges and corners of one solid's faces that are there again. What is too many depends neither on the order of the
 // faces nor on how they are shared out: a part of them that is read by itself keeps a log, and who joins the parts
 // counts the logs one after the other.
@@ -153,7 +179,7 @@ public:
         if (logs_)
             append(log_, face, n);
         for (std::size_t k = 0; k < n; ++k)
-            all_ += face[k].corners;
+            all_ = std::min<std::uint64_t>(all_ + face[k].corners, FREE_CORNERS + 1);
         if (all_ <= FREE_CORNERS) {
             append(early_, face, n);
             return false;
@@ -211,18 +237,22 @@ private:
     }
     void add(const Count *face, std::size_t n) {
         if (face->corners == TOO_MANY)
-            again_ += MAX_REPEATED_CORNERS + 1;
+            again(TOO_MANY);
         else if (!faces_.insert(face->record))
-            again_ += face->corners;
+            again(face->corners);
         else
             for (std::size_t k = 1; k < n; ++k)
-                again_ += loops_.insert(face[k].record) ? 0 : face[k].corners;
+                if (face[k].corners == TOO_MANY || !loops_.insert(face[k].record))
+                    again(face[k].corners);
+    }
+    void again(std::uint32_t corners) {
+        again_ = std::min<std::uint64_t>(again_ + corners, MAX_REPEATED_CORNERS + 1);
     }
 
     Met faces_, loops_;
     Log early_, log_; // those of the first FREE_CORNERS, which are looked at only once there are more
     bool logs_ = false;
-    std::size_t all_ = 0, again_ = 0;
+    std::uint64_t all_ = 0, again_ = 0; // one more than their limit at most
     long too_much_ = 0;
 };
 

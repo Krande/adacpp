@@ -26,6 +26,7 @@
 #include "../geom/neutral/ngeom_bspline.h"
 #include "../geom/neutral/ngeom_curves.h"
 #include "../geom/neutral/ngeom_outline.h"
+#include "../geom/neutral/ngeom_shell_sense.h"
 #include "../geom/neutral/ngeom_surfaces.h"
 #include "../geom/neutral/ngeom_topology.h"
 #include "solid_transform.h"
@@ -875,6 +876,7 @@ public:
             root.sweep = nullptr;
             root.boolean = nullptr;
             root.polylines.clear();
+            root.loops = {};
             if (n_dropped_++ < DroppedProduct::MAX_NAMED) // the rest are only counted
                 dropped_.push_back({pid, product_guid(pid), product_name(pid), product_type(pid), loss_.text()});
         } else if (misfit_ && n_misfits_++ < DroppedProduct::MAX_NAMED) {
@@ -912,14 +914,18 @@ public:
         misfit_ = nullptr;
         path_ = {};
         face_seen_ = 0;
+        shell_seen_ = 0;
+        loops_ = {};
         solid_src_ = 0;
         mixed_ = false;
+        boolean_ = false;
         uses_.clear();
         face_items_.clear();
+        placed_faces_ = 0;
         mapped_path_.clear();
         nested_mapped_ = 0;
         mapped_over_ = false;
-        corners_.clear(face_lo_ != 0 || (face_hi_ != 0 && face_hi_ != (size_t) -1));
+        corners_.clear(face_windowed() && face_hi_ != 0 && !face_records_);
         corners_over_ = false;
         body_over_ = false;
         in_openings_ = false;
@@ -1055,6 +1061,7 @@ public:
             if (solid_ok(base)) {
                 std::array<float, 16> host_inv = rigid_inverse(object_placement(ref_arg(*p, 5)));
                 begin_openings();
+                const TurnedLoops of_body = loops_;
                 SolidItemN acc = base;
                 std::vector<Cut> cuts;
                 std::vector<std::vector<long>> bodies;
@@ -1069,7 +1076,8 @@ public:
                 HostFrame host;
                 if (root.transforms.size() > 1 || (root.transforms.size() == 1 && !is_identity(root.transforms[0])))
                     host = host_frame(pid, base, root.transforms, acc);
-                const bool copied_host = asked_ > 0; // every cut is one of its copies then
+                // Every cut is one of its copies then. Those of an uncut one are cheap, and counted before all others.
+                const bool copied_host = asked_ > 0 && base.boolean;
                 for (size_t k = 0; k < vit->second.size(); ++k) {
                     const long opid = vit->second[k];
                     const Instance *op = inst(opid);
@@ -1088,12 +1096,17 @@ public:
                     if (host.kind == HostFrame::Lost || (openings_over() && (copied_host || asking_.count(bid))))
                         continue;
                     const size_t asked = asked_;
+                    const TurnedLoops before = loops_;
+                    const auto own_loops = [&] {
+                        return TurnedLoops{loops_.turned - before.turned, loops_.unclear - before.unclear};
+                    };
                     const std::array<float, 16> rel = mat_mul(host_inv, op_place);
                     const Instance *item = inst(bid);
                     if (host.kind == HostFrame::Through || (item && iequals(item->type, "IFCMAPPEDITEM"))) {
                         SolidItemN cut;
-                        if (cut_mapped_opening(opid, bid, solid_transform::widen(rel), host, cut))
-                            cuts.push_back({std::move(cut), asked_ != asked});
+                        long once = 0;
+                        if (cut_mapped_opening(opid, bid, solid_transform::widen(rel), host, cut, once))
+                            cuts.push_back({std::move(cut), asked_ != asked, own_loops(), once});
                         if (asked_ != asked)
                             asking_.insert(bid);
                         continue;
@@ -1110,10 +1123,14 @@ public:
                         lose(opid, "an opening made of faces");
                         continue;
                     }
-                    cuts.push_back({std::move(cut), asked_ != asked});
+                    cuts.push_back({std::move(cut), asked_ != asked, own_loops()});
                 }
-                if (openings_over()) // some of those that ask for copies would be arbitrary ones
-                    std::erase_if(cuts, [&](const Cut &c) { return copied_host || c.asks; });
+                if (openings_over()) { // some of those that ask for copies would be arbitrary ones
+                    std::erase_if(cuts, [&](const Cut &c) { return copied_host || c.asks || asking_.count(c.once); });
+                    loops_ = of_body; // of those that are cut, for the same reason
+                    for (const Cut &c : cuts)
+                        loops_.add(c.loops);
+                }
                 for (Cut &c : cuts)
                     acc = combine(0, std::move(acc), std::move(c.cutter)); // difference
                 if (!cuts.empty()) {
@@ -1149,6 +1166,7 @@ public:
             drop_flattened(root);
         if (!loss_.empty())
             root.recognized_empty = false; // nothing left, but not on purpose
+        root.loops = loops_;
         return root;
     }
 
@@ -1669,23 +1687,31 @@ public:
         face_lo_ = lo;
         face_hi_ = hi;
     }
+    // Of the faces in the window only those whose records are in `records`, until clear_face_window().
+    void set_face_window(size_t lo, size_t hi, const std::unordered_set<int64_t> &records) {
+        set_face_window(lo, hi);
+        face_records_ = &records;
+    }
     void clear_face_window() {
         face_lo_ = 0;
         face_hi_ = (size_t) -1;
+        face_records_ = nullptr;
     }
     size_t root_faces_seen() const {
         return face_seen_;
     }
     // The face count of product `pid` when it can be split by face range -- a pure face-set body whose
     // every face comes through the windowed path (shells, polygonal face sets): no procedural item, no
-    // triangulated face set, no opening to subtract, not a mixed product -- else 0. Builds no faces.
+    // triangulated face set, no boolean, no opening to subtract, not a mixed product -- else 0. Builds no faces, so
+    // that a boolean comes to nothing here and its operand's faces are counted: a slice would cut a part of the
+    // operand.
     size_t splittable_faces(long pid) {
         set_face_window(0, 0);
         NgeomRoot r = resolve_product_partial(pid);
         clear_face_window();
         clear_cache();
-        const bool pure = !body_over_ && !mixed_ && !voids_.count(pid) && r.faces.empty() && !r.extrusion &&
-                          !r.revolve && !r.sweep && !r.boolean && r.polylines.empty();
+        const bool pure = !body_over_ && !mixed_ && !boolean_ && !voids_.count(pid) && r.faces.empty() &&
+                          !r.extrusion && !r.revolve && !r.sweep && !r.boolean && r.polylines.empty();
         return pure ? face_seen_ : 0;
     }
 
@@ -1818,6 +1844,9 @@ private:
     std::unordered_map<long, std::shared_ptr<Surface>> surf_cache_;
     bool bound_cache_ = false; // enable_cache_bounding(): drop cache_ mid-shell on huge products
     size_t face_lo_ = 0, face_hi_ = (size_t) -1, face_seen_ = 0; // set_face_window
+    const std::unordered_set<int64_t> *face_records_ = nullptr;
+    unsigned shell_seen_ = 0;  // ShellN::number of the next shell
+    TurnedLoops loops_;        // of the product being read
     std::vector<long> recent_; // ids parsed while bounding is on, in order (iter_faces_bounded's marks)
     std::string pread_scratch_;
     long solid_src_ = 0;            // entity id of the one solid this product carries (mapped instances share it)
@@ -1834,7 +1863,11 @@ private:
         std::array<float, 16> matrix = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     };
     std::vector<ItemUse> uses_;
-    std::set<long> face_items_;     // the items whose faces the root has: used again, only their placement is new
+    // The items whose faces the root has: used again, only their placement is new. With how many each has, also of
+    // those outside of a face window: each window has to come to the same limits.
+    std::map<long, size_t> face_items_;
+    uint64_t placed_faces_ = 0;     // of all uses
+    bool boolean_ = false;          // a boolean was met, also one that came to nothing
     bool mixed_ = false;            // product has >1 distinct solid / mixes brep+procedural -> skip (OCC)
     ProductLoss loss_;              // of the product being resolved
     adacpp::step::RecordPath path_; // of it: the records that can lead to one of their own kind
@@ -1848,11 +1881,13 @@ private:
     // What the openings ask for that is counted for all of them together, and the items that did.
     size_t asked_ = 0;
     std::unordered_set<long> asking_;
-    std::set<long> lost_items_;           // the items of it that no solid came of
-    size_t copied_ = 0;                   // solids in the copies that its openings take
-    const char *misfit_ = nullptr;        // a size in its profile that had to be made to fit the others
-    std::vector<DroppedProduct> dropped_; // the first products resolve_product() withheld (report_dropped)
-    std::vector<DroppedProduct> misfits_; // ... and those of which it changed a size (misfit)
+    std::set<long> lost_items_; // the items of it that no solid came of
+    // In the copies that its openings take: the solids of cut ones, the uncut ones, and the corners of both.
+    uint64_t copied_ = 0, copied_uncut_ = 0, copied_corners_ = 0;
+    std::unordered_set<long> placed_once_; // the solids that an opening has placed without asking for a copy
+    const char *misfit_ = nullptr;         // a size in its profile that had to be made to fit the others
+    std::vector<DroppedProduct> dropped_;  // the first products resolve_product() withheld (report_dropped)
+    std::vector<DroppedProduct> misfits_;  // ... and those of which it changed a size (misfit)
     size_t n_misfits_ = 0;
     size_t n_dropped_ = 0;     // how many there were
     double angle_scale_ = 0.0; // radians per model plane-angle unit (0 => not yet computed)
@@ -2180,6 +2215,7 @@ private:
         Vec3 p0 = v0 ? point(ref_arg(*v0, 0)) : Vec3{0, 0, 0};
         Vec3 p1 = v1 ? point(ref_arg(*v1, 0)) : Vec3{0, 0, 0};
         bool same = !(ec->args.size() > 3 && ec->args[3].kind == adacpp::step::Kind::Enum && ec->args[3].s == "F");
+        oe.record_id = (int) ref_arg(*in, 2);
         oe.geometry = curve(ref_arg(*ec, 2));
         oe.e_start = p0;
         oe.e_end = p1;
@@ -2191,6 +2227,7 @@ private:
     }
     std::shared_ptr<LoopN> loop(long id) {
         auto lp = std::make_shared<LoopN>();
+        lp->src_id = id;
         const Instance *in = inst(id);
         if (!in)
             return nullptr;
@@ -2213,7 +2250,9 @@ private:
     std::shared_ptr<FaceSurfaceN> face(long id) {
         const size_t told = loss_.calls;
         std::shared_ptr<FaceSurfaceN> f = build_face(id);
-        if (!f)
+        if (f)
+            loops_.turned += turn_seam_bounds(f);
+        else
             lose_unless(told, id);
         return f;
     }
@@ -2456,11 +2495,18 @@ private:
                 for (const Value &cr : in->args[3].items)
                     if (cr.is_ref())
                         inner.push_back(cr.i);
-            ArcOutline outer = closed_curve2d(ref_arg(*in, 2));
+            // The holes count together with the outline: one that is named again is there again.
+            outline_pieces_.clear();
+            size_t pieces = 0;
+            const size_t limits_told = over_calls_;
+            const long outline = ref_arg(*in, 2);
+            ArcOutline outer = closed_curve2d(outline, pid, pieces);
             std::vector<ArcOutline> holes;
             for (const long id : inner) {
                 const size_t told = loss_.calls;
-                ArcOutline h = closed_curve2d(id);
+                ArcOutline h = closed_curve2d(id, pid, pieces);
+                if (over_calls_ != limits_told)
+                    return nullptr;
                 if (h.bounds())
                     holes.push_back(std::move(h));
                 else
@@ -2533,10 +2579,21 @@ private:
         out.arc_to(a + to_centre, to_centre.norm(), turn > 0, a, b);
     }
     // An outline's curve: IfcPolyline, IfcIndexedPolyCurve, IfcCompositeCurve and IfcTrimmedCurve of these, IfcLine and
-    // IfcCircle, or a whole IfcCircle.
-    ArcOutline closed_curve2d(long cid) {
-        outline_pieces_.clear();
-        ArcOutline o = curve2d(cid);
+    // IfcCircle, or a whole IfcCircle. It is one of those of the profile `pid`, which has `pieces` of them so far; none
+    // if they are too many, which is recorded.
+    ArcOutline closed_curve2d(long cid, long pid, size_t &pieces) {
+        const size_t limits_told = over_calls_;
+        ArcOutline o;
+        if (!outline_pieces_.too_many(pieces, cid)) // for one named again, before it is read again
+            o = *outline_pieces_.part(
+                cid, [&] { return curve2d(cid); },
+                [](const ArcOutline &read) { return std::max<size_t>(read.points.size(), 1); });
+        pieces += outline_pieces_.pieces(cid);
+        if (outline_pieces_.too_many(pieces)) {
+            if (over_calls_ == limits_told) // else the curve has said so
+                lose_repeated(pid, "an outline");
+            return {};
+        }
         o.close();
         return o;
     }
@@ -2826,6 +2883,7 @@ private:
                     const std::string_view op =
                         (in->args[0].kind == adacpp::step::Kind::Enum) ? in->args[0].s : std::string_view("DIFFERENCE");
                     now.boolean = std::make_shared<BooleanN>();
+                    boolean_ = true;
                     now.boolean->op = (op == "UNION") ? 1 : (op == "INTERSECTION") ? 2 : 0;
                     now.first = ref_arg(*in, 1);
                     now.second = ref_arg(*in, 2);
@@ -3553,7 +3611,8 @@ private:
             lose_over(face_ids[0], TOO_MANY_CORNERS); // its opening isn't cut, and that is why
         for (size_t i = 0; i < face_ids.size(); ++i) {
             const size_t k = face_seen_++; // the face window (set_face_window) counts every face here
-            if (k >= face_lo_ && k < face_hi_ && !corners_over_)
+            if (k >= face_lo_ && k < face_hi_ && !corners_over_ &&
+                (!face_records_ || face_records_->count(face_ids[i])))
                 emit(face_ids[i]);
             if (bound_cache_ && (i & 1023u) == 1023u) {
                 for (size_t r = mark; r < recent_.size(); ++r)
@@ -3592,11 +3651,24 @@ private:
         for (const Value &fref : sh->args[0].items) // copy first — iter_faces_bounded may clear cache_
             if (fref.is_ref())
                 face_ids.push_back(fref.i);
+        std::vector<int64_t> records;
         iter_faces_bounded(face_ids, [&](long fid) {
-            if (auto f = face(fid))
+            if (auto f = face(fid)) {
                 out.faces.push_back(f);
+                if (face_windowed())
+                    records.push_back(fid);
+            }
         });
-        add_shell(out, first, of_solid ? Kind::Outer : Kind::Sheet, called);
+        const Kind kind = of_solid ? Kind::Outer : Kind::Sheet;
+        if (called == Called::Closed && !face_windowed() &&
+            !corners_over_) // a part of a shell doesn't tell: see SlicedLoops
+            loops_.add(turn_loops_by_neighbours(out.faces, first, kind));
+        add_shell(out, first, kind, called);
+        if (out.faces.size() > first) {
+            out.shells.back().number = shell_seen_;
+            out.shells.back().records = std::move(records);
+        }
+        ++shell_seen_;
     }
     // A profile's outer outline as a polygon, with points along its arcs.
     static std::vector<Vec3> corners_of(const FaceSurfaceN &profile) {
@@ -3717,14 +3789,16 @@ private:
             }
             if (items.empty())
                 lose_unreadable(id);
-            // The faces outside of a window count, too: each window has to come to the same.
-            if (!enter_mapped(id, std::max(root.faces.size(), face_seen_) * uses_.size() > limits::MAX_NESTED_FACES ||
-                                      uses_.size() > limits::MAX_PLACES))
+            if (!enter_mapped(id, uses_.size() >= limits::MAX_PLACES || placed_faces_ >= limits::MAX_MAPPED_FACES))
                 return;
             const size_t first = uses_.size();
             for (long iid : items)
                 resolve_item(iid, root); // appends the brep faces (shared geometry)
             mapped_path_.pop_back();
+            if (!body_over_ && (uses_.size() > limits::MAX_PLACES || placed_faces_ > limits::MAX_MAPPED_FACES)) {
+                mapped_over_ = true; // its map names an item again and again
+                lose_over(id, mapped_path_.empty() ? TOO_MUCH_MAPPED : TOO_MANY_MAPPED);
+            }
             place_uses(placed, first);
             return;
         }
@@ -3750,7 +3824,8 @@ private:
         }
         if (is_annotation_type(in->type))
             return; // no part of the body
-        if (face_items_.count(id)) {
+        if (const auto faces = face_items_.find(id); faces != face_items_.end()) {
+            placed_faces_ += faces->second;
             uses_.push_back({ItemUse::Faces, false, id});
             return;
         }
@@ -3768,7 +3843,7 @@ private:
                 lose_unless(told, id);
                 lost_items_.insert(id);
             } else {
-                use_faces(id, root.faces.size(), 0);
+                use_faces(id, root.faces.size(), 0, face_seen_ - seen);
             }
             in_curve_item_ = false;
             return;
@@ -3778,7 +3853,7 @@ private:
                 mixed_ = true;
                 return;
             }
-            use_faces(id, root.faces.size(), it.faces.size());
+            use_faces(id, root.faces.size(), it.faces.size(), face_seen_ - seen);
             for (ShellN s : it.shells) {
                 s.first += root.faces.size();
                 root.shells.push_back(s);
@@ -3988,17 +4063,21 @@ private:
     }
     static constexpr std::array<float, 16> IDENTITY = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 
+    static constexpr const char *TOO_MANY_MAPPED = "too many mapped items inside others",
+                                *TOO_MUCH_MAPPED = "too many items placed by mapped items";
     static constexpr const char *MAPS_ITSELF = "a mapped item that contains itself";
     // Put a mapped item on the path, which its caller takes it off again. False, with the reason recorded, when the
-    // limits are reached. `full`: what they have brought so far is as much as it may be.
+    // limits are reached. `full`: what they have brought so far is as much as it may be. One that is in no other isn't
+    // counted, as the file has a record or a reference for each, but what it brings is.
     bool enter_mapped(long id, bool full) {
         const char *why = nullptr;
         if (mapped_path_.size() >= limits::MAX_MAPPED_DEPTH)
             why = "mapped items nested too deeply";
-        else if (!mapped_path_.empty()) {
+        else if (const bool nested = !mapped_path_.empty(); nested || full) {
             asked_ += in_openings_;
-            if (mapped_over_ || ++nested_mapped_ > limits::MAX_NESTED_MAPPED || full) {
-                why = "too many mapped items inside others";
+            nested_mapped_ += nested;
+            if (mapped_over_ || full || nested_mapped_ > limits::MAX_NESTED_MAPPED) {
+                why = nested ? TOO_MANY_MAPPED : TOO_MUCH_MAPPED;
                 mapped_over_ = true;
             }
         }
@@ -4018,8 +4097,10 @@ private:
         root.polylines.clear();
         root.transforms.clear();
     }
-    void use_faces(long id, size_t from, size_t count) {
-        face_items_.insert(id);
+    // `seen`: of `count` and of those outside of the face window together.
+    void use_faces(long id, size_t from, size_t count, size_t seen) {
+        face_items_[id] = seen;
+        placed_faces_ += seen;
         uses_.push_back({ItemUse::Faces, false, id, from, count});
     }
     // The items used since `first` are those of one mapped item: put them under its matrix.
@@ -4158,23 +4239,32 @@ private:
     struct Cut {
         SolidItemN cutter;
         bool asks = false;
+        TurnedLoops loops;
+        long once = 0; // the solid it placed without asking; another opening may ask for a copy of it later
     };
     // The openings have limits of their own: one that is over leaves the body as it is.
     void begin_openings() {
         in_openings_ = true;
         corners_.clear();
         corners_over_ = mapped_over_ = false;
-        nested_mapped_ = copied_ = asked_ = 0;
+        nested_mapped_ = asked_ = 0;
+        copied_ = copied_uncut_ = copied_corners_ = 0;
         asking_.clear();
+        placed_once_.clear();
     }
     // Whether the openings together ask for too much. None that asks for any of it is cut then, so that it doesn't
     // depend on the order of the openings which are.
     bool openings_over() const {
-        return corners_over_ || mapped_over_ || copied_ > limits::MAX_COPIED_SOLIDS;
+        return corners_over_ || mapped_over_ || copies_over();
     }
-    // The solids of an opening's item, as one. False when there are none, or not all of them can be made.
+    bool copies_over() const {
+        return copied_ > limits::MAX_COPIED_SOLIDS || copied_uncut_ > limits::MAX_NESTED_CUTTERS ||
+               copied_corners_ > limits::MAX_REPEATED_CORNERS;
+    }
+    // The solids of an opening's item, as one. `once`: the one it placed without asking for a copy. False when there
+    // are none, or not all of them can be made.
     [[gnu::noinline, gnu::cold]] bool cut_mapped_opening(long opid, long item, const Mat4 &rel, const HostFrame &host,
-                                                         SolidItemN &cutter) {
+                                                         SolidItemN &cutter, long &once) {
         std::vector<PlacedItem> solids;
         const size_t before = loss_.calls, limits_told = over_calls_;
         place_items(item, solid_transform::multiply(host.back, rel), solids);
@@ -4193,7 +4283,12 @@ private:
                 it->second = resolve_solid_item(s.id);
             const SolidItemN &cut = it->second;
             SolidItemN placed;
-            if (!take_copies(opid, s.id, cut, 1) || over_calls_ != limits_told)
+            if (over_calls_ != limits_told)
+                return false;
+            // The first use of an uncut solid is no copy. If there is another one, both count.
+            if (solids.size() == 1 && !cut.boolean && !asking_.count(s.id) && placed_once_.insert(s.id).second)
+                once = s.id;
+            else if (!take_copies(opid, s.id, cut, 1 + placed_once_.erase(s.id)))
                 return false;
             if (!solid_ok(cut)) {
                 if (fresh)
@@ -4212,19 +4307,36 @@ private:
     }
     // Count `n` copies of the solid `of` that the openings of the product take. False if they have too many solids.
     bool take_copies(long id, long of, const SolidItemN &it, size_t n) {
-        if (!it.boolean)
-            return true; // cheap, and no more than the mapped items or records that ask for them
         ++asked_;
         asking_.insert(of);
         if (openings_over())
             return false;
-        size_t solids = 1;
-        ngeom::fold_boolean(
-            *it.boolean, [](const SolidItemN &) { return 0; }, [&](const BooleanN &, int, int) { return ++solids, 0; });
-        copied_ += std::min(n, limits::MAX_COPIED_SOLIDS + 1) * solids;
-        if (copied_ > limits::MAX_COPIED_SOLIDS)
+        uint64_t solids = 1, corners = 0;
+        const auto leaf = [&](const SolidItemN &one) { return corners += corners_of(one), 0; };
+        if (it.boolean)
+            ngeom::fold_boolean(*it.boolean, leaf, [&](const BooleanN &, int, int) { return ++solids, 0; });
+        else
+            leaf(it);
+        // No more than that of each is needed to be over, and the products stay far below 64 bits.
+        const uint64_t times = std::min<uint64_t>(n, limits::MAX_PLACES);
+        (it.boolean ? copied_ : copied_uncut_) += times * std::min<uint64_t>(solids, limits::MAX_PLACES);
+        copied_corners_ += times * std::min<uint64_t>(corners, limits::MAX_PLACES);
+        if (copies_over())
             lose_over(id, "too many copies of solids for openings");
-        return copied_ <= limits::MAX_COPIED_SOLIDS;
+        return !copies_over();
+    }
+    // What a copy of a solid that is no boolean has of its own: the corners of its section, and the stations of a path.
+    // None for a body made of faces, which can't be copied.
+    static uint64_t corners_of(const SolidItemN &it) {
+        const FaceSurfaceN *section = it.extrusion ? it.extrusion->profile.get()
+                                      : it.revolve ? it.revolve->profile.get()
+                                      : it.sweep   ? it.sweep->profile.get()
+                                                   : nullptr;
+        uint64_t n = it.sweep ? it.sweep->origin.size() : 0;
+        if (section)
+            for (const FaceBoundN &b : section->bounds)
+                n += b.loop ? b.loop->edges.size() + b.loop->polygon.size() : 0;
+        return n;
     }
     // An item of an opening, and where the mapped items round it place it.
     struct PlacedItem {

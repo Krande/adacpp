@@ -26,6 +26,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "turned_loops_report.h"
 #include "effective_concurrency.h"
 #include "mem_trim.h"
 #include "mem_tune.h"
@@ -56,6 +57,7 @@ struct IfcGlbReport {
     long total = 0;                         // products attempted (after the include_guids filter)
     long written = 0;                       // products with triangles in the GLB
     long curve_only = 0;                    // curve-only bodies, left out by design
+    ngeom::TurnedLoops loops;               // on tori, against the faces beside them (turned_loops_report.h)
     std::vector<IfcDroppedProduct> dropped; // tessellated to nothing: never silent
     // Products counted in `written` that lost a part of their body. There is no other way to convert one
     // product here (the browser module has none at all), so what could be read is in the GLB.
@@ -364,24 +366,30 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
                         rs.back()->copy_metadata_from(master);
                     }
                 adacpp::ifc_read::ProductLoss loss; // of all the slices
-                bool over = false;
-                HugeRootMesh hm = tessellate_root_by_faces(nthreads, nf, tp, [&](int t, size_t lo, size_t hi) {
-                    adacpp::ifc_read::IfcResolver &rt = *rs[(size_t) t];
-                    rt.set_face_window(lo, hi);
-                    FaceSlice slice{rt.resolve_product_partial(roots[i]), rt.take_corner_log()};
-                    rt.clear_face_window();
-                    rt.clear_cache();
-                    if (!rt.loss().empty()) {
-                        std::lock_guard<std::mutex> lk(drop_mu);
-                        loss.merge(rt.loss());
-                        over |= rt.body_over();
-                    }
-                    return slice;
-                });
+                HugeRootMesh hm = tessellate_root_by_faces(
+                    nthreads, nf, tp,
+                    [&](int t, size_t lo, size_t hi) {
+                        adacpp::ifc_read::IfcResolver &rt = *rs[(size_t) t];
+                        rt.set_face_window(lo, hi);
+                        FaceSlice slice{rt.resolve_product_partial(roots[i]), rt.take_corner_log(), rt.body_over()};
+                        rt.clear_face_window();
+                        rt.clear_cache();
+                        if (!rt.loss().empty()) {
+                            std::lock_guard<std::mutex> lk(drop_mu);
+                            loss.merge(rt.loss());
+                        }
+                        return slice;
+                    },
+                    [&](int t, const std::unordered_set<int64_t> &records) {
+                        adacpp::ifc_read::IfcResolver &rt = *rs[(size_t) t];
+                        rt.set_face_window(0, nf, records);
+                        NgeomRoot picked = rt.resolve_product_partial(roots[i]); // its losses are told already
+                        rt.clear_face_window();
+                        rt.clear_cache();
+                        return picked;
+                    });
                 if (hm.too_much) // in whichever slices it was met: say the same for any number of them
                     loss = adacpp::ifc_read::IfcResolver::too_many_corners(hm.too_much);
-                if (over)
-                    hm.mesh = {}; // all of it or nothing
                 prof.solid(hm.mesh.indices.size() / 3);
                 account(ifc_bake_mesh_status(hm.meta, std::move(hm.mesh), usc, lanes[0]), roots[i], loss);
             }
@@ -417,12 +425,14 @@ inline long stream_ifc_to_glb(const std::string &in_path, const std::string &out
         ::rmdir(spill.c_str());
     if (adacpp::ngeom::tess_dropped_faces() || adacpp::ngeom::tess_suspect_faces())
         std::fprintf(stderr, "[GEOMHEALTH-JSON] %s\n", adacpp::ngeom::tess_geomhealth_json().c_str());
+    adacpp::report_turned_loops(adacpp::ngeom::tess_turned_loops());
     // A product with a body that drew nothing is a converter failure, not a filter: name every one
     // (stderr for logs, last_ifc_glb_report() for callers that must not infer drops from a count).
     IfcGlbReport rep;
     rep.total = (long) roots.size();
     rep.written = nwritten.load();
     rep.curve_only = ncurve.load();
+    rep.loops = adacpp::ngeom::tess_turned_loops();
     auto name_products = [&](std::vector<std::pair<long, std::string>> &from, std::vector<IfcDroppedProduct> &to,
                              const char *what) {
         std::sort(from.begin(), from.end());

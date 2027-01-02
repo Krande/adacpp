@@ -46,9 +46,10 @@
 #include <zlib.h>
 #endif
 
-#include "ngeom_bspline.h"  // BSplineCurve / BSplineSurface / expand_knots
-#include "ngeom_sweep.h"    // make_swept_disk (shared with the IFC reader)
-#include "ngeom_topology.h" // pulls ngeom_curves.h / ngeom_surfaces.h / ngeom_math.h
+#include "ngeom_bspline.h"     // BSplineCurve / BSplineSurface / expand_knots
+#include "ngeom_shell_sense.h" // turn_loops_by_neighbours
+#include "ngeom_sweep.h"       // make_swept_disk (shared with the IFC reader)
+#include "ngeom_topology.h"    // pulls ngeom_curves.h / ngeom_surfaces.h / ngeom_math.h
 #include "../../geom/neutral/amount_limits.h"
 #include "record_path.h"
 #include "step_binio.h"
@@ -1218,9 +1219,15 @@ public:
         face_lo_ = lo;
         face_hi_ = hi;
     }
+    // Of the faces in the window only those whose records are in `records`, until clear_face_window().
+    void set_face_window(size_t lo, size_t hi, const std::unordered_set<int64_t> &records) {
+        set_face_window(lo, hi);
+        face_records_ = &records;
+    }
     void clear_face_window() {
         face_lo_ = 0;
         face_hi_ = (size_t) -1;
+        face_records_ = nullptr;
     }
     size_t root_faces_seen() const {
         return face_seen_;
@@ -1230,6 +1237,8 @@ public:
     ng::NgeomRoot resolve_root(long sid) {
         ng::NgeomRoot root;
         face_seen_ = 0;
+        loops_ = {};
+        window_records_.clear();
         const Instance *in = inst(sid);
         if (!in || in->args.size() < 2)
             return root;
@@ -1240,7 +1249,7 @@ public:
         circular_solid_.clear();
         over_limit_ = nullptr;
         over_limit_solid_.clear();
-        corners_.clear(face_lo_ != 0 || (face_hi_ != 0 && face_hi_ != (size_t) -1));
+        corners_.clear(face_windowed() && face_hi_ != 0 && !face_records_);
         // Collect the shell ids FIRST, then build — `shell_into` may clear parse_cache_ (the
         // bounded giant-shell path), which frees `in` itself. Iterating `in->args` *while* calling
         // shell_into would dereference a freed `in` on the 2nd+ shell (BREP_WITH_VOIDS voids /
@@ -1300,10 +1309,15 @@ public:
                 const bool open = sh && (sh->type == "OPEN_SHELL" || sh->type == "ORIENTED_OPEN_SHELL");
                 const size_t first = root.faces.size();
                 shell_into(shid, root.faces);
+                if (!open && !face_windowed() && !over_limit_) // a part of a shell doesn't tell: see SlicedLoops
+                    loops_.add(ng::turn_loops_by_neighbours(root.faces, first, kind));
                 using Called = ng::ShellN::Called;
-                root.shells.push_back({kind, first, root.faces.size() - first, open ? Called::Open : Called::Closed});
+                root.shells.push_back({kind, first, root.faces.size() - first, open ? Called::Open : Called::Closed,
+                                       (unsigned) root.shells.size(), std::move(window_records_)});
+                window_records_.clear();
             }
         } // end B-rep branch
+        root.loops = loops_;
         if (circle_)
             drop_circular(root, sid);
         else if (over_limit_)
@@ -1657,6 +1671,12 @@ private:
     // parallel writers for those other paths too.
     bool bound_parse_cache_ = false;
     size_t face_lo_ = 0, face_hi_ = (size_t) -1, face_seen_ = 0; // set_face_window
+    const std::unordered_set<int64_t> *face_records_ = nullptr;
+    std::vector<int64_t> window_records_; // ShellN::records of the shell being read
+    ng::TurnedLoops loops_;               // of the root being read
+    bool face_windowed() const {
+        return face_lo_ != 0 || face_hi_ != (size_t) -1;
+    }
     double unit_scale_ = 1.0;
     double angle_scale_ = 1.0; // radians per the file's plane-angle unit (1.0 = radians; ~0.01745 = degrees)
     std::unordered_map<long, std::shared_ptr<ng::Surface>> surf_cache_;
@@ -2002,11 +2022,17 @@ private:
         auto prof = std::make_shared<ng::FaceSurfaceN>();
         prof->surface = std::make_shared<ng::PlaneSurface>(ng::Frame{});
         prof->same_sense = true;
+        limits::Again again;
         for (long cid : curves) {
+            if (again.too_many(cid)) {
+                over_limit("too-many-pieces:outline", pid);
+                return nullptr;
+            }
             ng::FaceBoundN fb;
             const auto lp = profile_loop(cid);
             if (!lp)
                 return nullptr;
+            again.read(cid, lp->polygon.size());
             if (!prof->bounds.empty() && (area2(lp->polygon) > 0) == (area2(prof->bounds[0].loop->polygon) > 0))
                 std::reverse(lp->polygon.begin(), lp->polygon.end());
             fb.loop = lp;
@@ -2045,6 +2071,7 @@ private:
     }
     void drop_over_limit(ng::NgeomRoot &root, long sid, const char *why, long id) {
         over_limit_solid_ = drop(root, sid, why, id);
+        root.loops = {}; // not in the output
     }
     // Leave the solid out because of the record `id`. Returns both, by number, type and name.
     std::string drop(ng::NgeomRoot &root, long sid, std::string why, long id) {
@@ -2245,18 +2272,44 @@ private:
         area.frame = placement(plane->args[1].i);
         if (bounded && enum_flag_true(in->args[3])) // the plane's own edge, which it hasn't got
             return no(":area-without-outline");
+        const auto too_many = [&] {
+            over_limit("too-many-pieces:outline", id);
+            return std::nullopt;
+        };
+        // All bounds count together: one that is named again is there again.
+        pieces_.clear();
+        size_t pieces = 0;
+        limits::Again again;
         for (const Value &v : in->args[bounded ? 2 : 1].items) {
             auto lp = std::make_shared<ng::LoopN>();
             if (bounded) {
-                pieces_.clear();
-                if (!v.is_ref() || !edges_of_curve(v.i, lp->edges))
+                if (!v.is_ref())
                     return no(":outline-of-another-curve");
+                if (pieces_.too_many(pieces, v.i)) // for one named again, before it is read again
+                    return too_many();
+                bool ok = true;
+                const auto read = [&] {
+                    std::vector<ng::OrientedEdgeN> edges;
+                    ok = edges_of_curve(v.i, edges);
+                    return edges;
+                };
+                const auto part = pieces_.part(v.i, read, [](const auto &edges) { return edges.size(); });
+                if (!ok)
+                    return no(":outline-of-another-curve");
+                pieces += pieces_.pieces(v.i);
+                if (pieces_.too_many(pieces))
+                    return too_many();
+                lp->edges = *part;
             } else {
                 const Instance *bound = v.is_ref() ? inst(v.i) : nullptr;
                 if (!bound || bound->args.size() < 2 || !bound->args[1].is_ref())
                     return no(":area-incomplete");
-                lp = loop(bound->args[1].i);
-                const Instance *own = inst(bound->args[1].i);
+                const long named = bound->args[1].i;
+                if (again.too_many(named))
+                    return too_many();
+                lp = loop(named);
+                again.read(named, lp->edges.size() + lp->polygon.size());
+                const Instance *own = inst(named);
                 for (size_t k = 0; k < lp->edges.size(); ++k)
                     if (!lp->edges[k].geometry && !is_straight(own->args[1].items[k].i))
                         return no(":outline-of-another-curve");
@@ -2627,8 +2680,13 @@ private:
                                                       sh->args.size() > 3 && sh->args[3].kind == Kind::Enum &&
                                                       sh->args[3].s == "F")
                     return it;
-            for (const long shell : shells)
+            for (const long shell : shells) {
+                const size_t first = it.faces.size();
                 shell_into(shell, it.faces);
+                if (!face_windowed() && !over_limit_)
+                    loops_.add(ng::turn_loops_by_neighbours(
+                        it.faces, first, shell == shells[0] ? ng::ShellN::Kind::Outer : ng::ShellN::Kind::Cavity));
+            }
         } else {
             unread("not-read:" + (in->complex ? "COMPLEX_RECORD" : std::string(in->type)));
         }
@@ -3149,6 +3207,7 @@ private:
             for (ng::FaceBoundN &b : f->bounds)
                 b.orientation = !b.orientation;
         }
+        loops_.turned += ng::turn_seam_bounds(f);
         out.push_back(std::move(f));
     }
 
@@ -3185,16 +3244,19 @@ private:
             return;
         }
         if (in->args.size() > 1 && in->args[1].kind == Kind::List) {
-            if (face_lo_ != 0 || face_hi_ != (size_t) -1) {
+            if (face_windowed()) {
                 // Face window (set_face_window): build only the faces whose running index falls in it.
                 std::vector<long> face_ids;
                 for (const Value &fr : in->args[1].items)
                     if (fr.is_ref())
                         face_ids.push_back(fr.i);
                 for (long fid : face_ids) {
-                    const size_t k = face_seen_++;
-                    if (k >= face_lo_ && k < face_hi_)
-                        face_into(fid, turned, out);
+                    const size_t k = face_seen_++, before = out.size();
+                    if (k < face_lo_ || k >= face_hi_ || (face_records_ && !face_records_->count(fid)))
+                        continue;
+                    face_into(fid, turned, out);
+                    if (out.size() > before) // not one that can't be read
+                        window_records_.push_back(fid);
                 }
                 return;
             }

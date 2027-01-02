@@ -232,6 +232,29 @@ const manyProducts = byLevels({
                       chained(n, (me, next) => `#${me}=IFCCOMPOSITECURVE((#${me + PARTS},#${me + PARTS}),.F.);\n#${
                                      me + PARTS}=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#${next || 21});`)),
 });
+// The same long outline again and again, as holes: 20,000 times 2,000 points.
+const ring = Array.from(
+    {length : 2000}, (_, k) => [0.5 + 0.1 * Math.cos(k * Math.PI / 1000), 0.5 + 0.1 * Math.sin(k * Math.PI / 1000)].map(
+                         (v) => v.toFixed(7)));
+const ringOf = (name, z) =>
+    ring.map(([ x, y ], k) => `#${10000 + k}=${name}(${z ? "''," : ""}(${x},${y}${z}));`).join("\n");
+const ringRefs = `(${[...ring.keys(), 0].map((k) => `#${10000 + k}`).join(",")})`;
+const often = (id) => `(${Array(20000).fill(id).join(",")})`;
+manySolids["a hole 20000 times"] =
+    step(`#3=EXTRUDED_AREA_SOLID('',#4,#10,#6,1.);\n#4=ARBITRARY_PROFILE_DEF_WITH_VOIDS(.AREA.,'',#9,${often("#11")});
+#6=DIRECTION('',(0.,0.,1.));\n#7=CARTESIAN_POINT('',(1.,0.,0.));\n#8=CARTESIAN_POINT('',(1.,1.,0.));
+#9=POLYLINE('',(#1,#7,#8,#1));\n#10=AXIS2_PLACEMENT_3D('',#1,$,$);\n#11=POLYLINE('',${ringRefs});
+${ringOf("CARTESIAN_POINT", ",0.")}`);
+manyProducts["a hole 20000 times"] = ifc(`#20=IFCEXTRUDEDAREASOLID(#21,#2,#15,1.);
+#21=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#22,${often("#23")});\n#22=IFCPOLYLINE((#1,#24,#25,#1));
+#23=IFCPOLYLINE(${ringRefs});\n#24=IFCCARTESIANPOINT((1.,0.,0.));\n#25=IFCCARTESIANPOINT((1.,1.,0.));
+${ringOf("IFCCARTESIANPOINT", "")}`);
+manyProducts["a mapped item 20000 times of a solid 20000 times"] =
+    new TextEncoder().encode(new TextDecoder()
+                                 .decode(ifc(`#20=IFCMAPPEDITEM(#21,#22);\n#21=IFCREPRESENTATIONMAP(#2,#23);
+#22=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,$,$);
+#23=IFCSHAPEREPRESENTATION(#3,'Body','CSG',${often("#8")});`))
+                                 .replace("'CSG',(#20)", `'CSG',${often("#20")}`));
 // A part in an assembly in an assembly ..., `times` times in each; beside it the right solid.
 const assembly = (n, times) => {
     const lines = [], node = (at, items) => `#${at}=PRODUCT('p','p','',());

@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "turned_loops_report.h"
 #include "mem_trim.h"
 #include "mem_tune.h"
 #include "effective_concurrency.h"
@@ -293,15 +294,26 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
                     std::chrono::steady_clock::time_point tt0;
                     if (tprof)
                         tt0 = std::chrono::steady_clock::now();
-                    HugeRootMesh hm = tessellate_root_by_faces(nthreads, nf, tp, [&](int t, size_t lo, size_t hi) {
-                        adacpp::step::Resolver &rt = *rs[(size_t) t];
-                        rt.set_face_window(lo, hi);
-                        FaceSlice slice{rt.resolve_root(roots[i]), rt.take_corner_log()};
-                        circular.add(roots[i], rt);
-                        rt.clear_face_window();
-                        rt.clear_geom_cache();
-                        return slice;
-                    });
+                    HugeRootMesh hm = tessellate_root_by_faces(
+                        nthreads, nf, tp,
+                        [&](int t, size_t lo, size_t hi) {
+                            adacpp::step::Resolver &rt = *rs[(size_t) t];
+                            rt.set_face_window(lo, hi);
+                            FaceSlice slice{rt.resolve_root(roots[i]), rt.take_corner_log(),
+                                            !rt.over_limit_solid().empty()};
+                            circular.add(roots[i], rt);
+                            rt.clear_face_window();
+                            rt.clear_geom_cache();
+                            return slice;
+                        },
+                        [&](int t, const std::unordered_set<int64_t> &records) {
+                            adacpp::step::Resolver &rt = *rs[(size_t) t];
+                            rt.set_face_window(0, nf, records);
+                            NgeomRoot picked = rt.resolve_root(roots[i]);
+                            rt.clear_face_window();
+                            rt.clear_geom_cache();
+                            return picked;
+                        });
                     if (hm.too_much)
                         circular.add_over_limit(roots[i], r0.too_many_corners(roots[i], hm.too_much));
                     if (tprof && prof.timing())
@@ -365,6 +377,7 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
     // flagged without visual inspection. Only when something dropped — keep the common case quiet.
     if (adacpp::ngeom::tess_dropped_faces() || adacpp::ngeom::tess_suspect_faces())
         std::fprintf(stderr, "[GEOMHEALTH-JSON] %s\n", adacpp::ngeom::tess_geomhealth_json().c_str());
+    adacpp::report_turned_loops(adacpp::ngeom::tess_turned_loops());
     return ok ? nwritten.load() : -1;
 }
 

@@ -128,8 +128,9 @@ public:
         ngeom::TessParams tpu = tp_;
         tpu.weld = false;         // welded once over the whole product by assemble_huge
         tpu.whole_solids = false; // see SLICED_FACES
-        ngeom::TessMesh tm = ngeom::tessellate_doc(one, tpu);
-        return shard::write_part(shard::part_path(parts_dir, h, f0), tm, left_out, corners);
+        SlicedLoops loops;
+        ngeom::TessMesh tm = loops.mesh_slice(one, tpu);
+        return shard::write_part(shard::part_path(parts_dir, h, f0), tm, loops, left_out, corners);
     }
     // Join huge product `h`'s parts, weld once and bake it into this shard's lane. Returns 1 when it
     // added triangles, 0 when not, -1 when a part is missing.
@@ -139,7 +140,17 @@ public:
         ngeom::TessMesh tm;
         std::string left_out; // a range that lost a face is drawn without it, and process_huge has said so
         long too_much = 0;
-        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm, left_out, too_much))
+        const auto pick = [&](int, const std::unordered_set<int64_t> &records) {
+            r_->set_face_window(0, (size_t) huge_faces(h), records);
+            ngeom::NgeomRoot picked = r_->resolve_product_partial(huge_[(size_t) h].first);
+            r_->clear_face_window();
+            r_->clear_cache();
+            return picked;
+        };
+        const auto finish = [&](ngeom::TessMesh &m, SlicedLoops &loops) {
+            ngeom::count_turned_loops(loops.finish(m, tp_, 1, pick));
+        };
+        if (!shard::join_parts(parts_dir, h, huge_faces(h), chunk, tp_.weld, tm, left_out, too_much, finish))
             return -1;
         if (too_much)
             left_out = adacpp::ifc_read::IfcResolver::too_many_corners(too_much).text();
@@ -163,6 +174,8 @@ public:
     }
 
     bool persist() {
+        report_turned_loops(ngeom::tess_turned_loops());
+        ngeom::reset_tess_face_stats(); // told once
         return lane_ && lane_->persist();
     }
 

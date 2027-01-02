@@ -4,6 +4,7 @@ A part of such a body, or some of the cuts of such a host, would be another soli
 """
 
 import json
+import re
 import struct
 
 import pytest
@@ -153,6 +154,85 @@ def test_step_shapes_of_a_face_that_is_there_often(n, tmp_path):
     ((result, _),) = run(s.write(tmp_path), "step_shapes", env={"ADACPP_STEP_SHAPES": "native"}, seconds=SECONDS)
     assert str(result).startswith(f"RuntimeError: read_step_shapes: a solid is over a limit: #{bad} "), result
     assert "too-many-pieces:faces" in result
+
+
+# -- loops on tori, which are turned by the faces beside them ------------------------------------------------------------
+
+
+def turned_ring(name, kind, folder, edit):
+    """A ring whose torus has its loops turned, and the text of the file as `edit` gives it back."""
+    from test_turned_torus_loops import file_of, ring, turn
+
+    src = file_of(ring(name), kind, folder)
+    assert turn(src, "TOROIDALSURFACE")
+    text = src.read_text()
+    src = src.rename(folder / ("in.stp" if kind == "step" else "in.ifc"))
+    src.write_text(edit(text))
+    return src
+
+
+def face_on_a_plane(text):
+    records = dict(re.findall(r"#(\d+)\s*=\s*([^;]*);", text))
+    for number, body in records.items():
+        face = re.match(r"(?i:(?:IFC)?ADVANCED_?FACE)\s*\(.*?\((#[^)]*)\),#(\d+)", body)
+        if face and re.match(r"(?i:(?:IFC)?PLANE)\b", records[face[2]]):
+            return number, body, face[1], max(map(int, records)) + 1
+    raise AssertionError("no plane")
+
+
+def with_a_hole(text, times):
+    """The plane has a small outline `times` times more."""
+    number, body, bounds, first = face_on_a_plane(text)
+    ifc = body.upper().startswith("IFC")
+    lines = []
+
+    def add(name, args):
+        given = args if ifc else "''," + args
+        lines.append(f"#{first + len(lines)}={'IFC' + name.replace('_', '') if ifc else name}({given});")
+        return first + len(lines) - 1
+
+    at = ((-1.5, 0.0), (-1.4, 0.0), (-1.4, 0.1))
+    points = [add("CARTESIAN_POINT", f"({x},{y},0.2)") for x, y in at]
+    vertices = [add("VERTEX_POINT", f"#{p}") for p in points]
+    edges = []
+    for a, b in ((0, 1), (1, 2), (2, 0)):
+        way = add("DIRECTION", f"({at[b][0] - at[a][0]:.6f},{at[b][1] - at[a][1]:.6f},0.)")
+        line = add("LINE", f"#{points[a]},#{add('VECTOR', f'#{way},1.')}")
+        edge = add("EDGE_CURVE", f"#{vertices[a]},#{vertices[b]},#{line},.T.")
+        edges.append(add("ORIENTED_EDGE", f"*,*,#{edge},.T."))
+    bound = add("FACE_BOUND", f"#{add('EDGE_LOOP', refs(edges))},.T.")
+    more = body.replace(bounds, bounds + f",#{bound}" * times, 1)
+    given = re.search(rf"^#{number}\s*=", text, re.MULTILINE).start()
+    return text[:given] + "\n".join(lines) + "\n" + text[given:].replace(body, more, 1)
+
+
+@pytest.mark.parametrize("times, told", [(3, "loop-turned"), (100_000, "loop-unclear")])
+@pytest.mark.parametrize("kind", ["step", "ifc"])
+def test_outline_that_is_there_often_beside_a_torus(kind, times, told, tmp_path):
+    """Each was compared with all others: 30,000 of them took 25 s. Too many don't tell how the torus has to run."""
+    src = turned_ring("top cut off", kind, tmp_path, lambda text: with_a_hole(text, times))
+    verb = "stream_step_to_ifc" if kind == "step" else "stream_ifc_to_step"
+    ((stats, _),) = run(src, verb, seconds=SECONDS)
+    assert stats["solids_out"] == 1
+    assert [what for what in stats["shell_notes"] if "shell:loop" in what] == ["shell:" + told]
+
+
+@pytest.mark.parametrize("kind", ["step", "ifc"])
+def test_no_loops_are_told_of_a_body_that_is_left_out(kind, tmp_path):
+    """Each thread reads some of its faces, and turns loops there."""
+
+    def often(text):
+        shell = re.search(r"CLOSED_?SHELL\((?:'[^']*',)?\(([^)]*)\)", text)
+        plane = f"#{face_on_a_plane(text)[0]}"
+        return text[: shell.end(1)] + f",{plane}" * 300_000 + text[shell.end(1) :]
+
+    src = turned_ring("top cut off", kind, tmp_path, often)
+    verb = f"stream_{kind}_to_glb"
+    found = run(src, *(f"{verb}/{n}" for n in (1, 2, 4)), seconds=SECONDS)
+    for written, said in found:
+        assert written == 0
+        assert "DROPPED] 1 of 1 " in said and "loop" not in said, said[-500:]
+    assert found[0] == found[1] == found[2]
 
 
 # -- openings ---------------------------------------------------------------------------------------------------------

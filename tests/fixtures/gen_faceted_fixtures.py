@@ -7,6 +7,10 @@ and tessellated by face slices) and the browser shards' face split -- only run o
 (MANIFOLD_SOLID_BREP / FACE_SURFACE / POLY_LOOP / PLANE) and as an IFC4 (IfcBuildingElementProxy /
 IfcFacetedBrep / IfcFace / IfcPolyLoop). No dependencies.
 
+A second pair of files, faceted_rings, has rings in the big solid too, each cut off flat: a torus and a plane that share
+two circles. The plane comes after all other faces, so that no slice has both, and the circles run the same way round for
+both, which is wrong for the torus.
+
     python tests/fixtures/gen_faceted_fixtures.py <out_dir> [nu nv nboxes]
 """
 
@@ -62,7 +66,44 @@ def _f(x: float) -> str:
     return f"{x:.6f}"
 
 
-def write_step(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6) -> None:
+def _rings(ent, prefix: str, n: int) -> tuple[list[int], list[int]]:
+    """The tori and the planes of `n` rings. `prefix`: "IFC", or "" for STEP."""
+    step = not prefix
+    name = "''," if step else ""
+
+    def put(kind: str, body: str) -> int:
+        return ent(f"{prefix}{kind if step else kind.replace('_', '')}({name}{body})")
+
+    def axes(x: float, z: float) -> int:
+        at = put("CARTESIAN_POINT", f"({_f(x)},5000.000000,{_f(z)})")
+        up, side = put("DIRECTION", "(0.,0.,1.)"), put("DIRECTION", "(1.,0.,0.)")
+        return put("AXIS2_PLACEMENT_3D", f"#{at},#{up},#{side}")
+
+    tori, planes = [], []
+    for k in range(n):
+        x, major, minor, z = 500.0 * k, 150.0, 50.0, 30.0
+        radii = (major + 40.0, major - 40.0)  # where z is 30
+        edges = []
+        for r in radii:
+            p = put("CARTESIAN_POINT", f"({_f(x + r)},5000.000000,{_f(z)})")
+            v = put("VERTEX_POINT", f"#{p}")
+            c = put("CIRCLE", f"#{axes(x, z)},{_f(r)}")
+            edges.append(put("EDGE_CURVE", f"#{v},#{v},#{c},.T."))
+        for out, kind, at, sizes in (
+            (planes, "PLANE", z, ""),
+            (tori, "TOROIDAL_SURFACE", 0.0, f",{_f(major)},{_f(minor)}"),
+        ):
+            bounds = []
+            for e, way in zip(edges, "TF"):
+                use = put("ORIENTED_EDGE", f"*,*,#{e},.{way}.")
+                loop = put("EDGE_LOOP", f"(#{use})")
+                bounds.append(put("FACE_BOUND", f"#{loop},.T."))
+            surface = put(kind, f"#{axes(x, at)}{sizes}")
+            out.append(put("ADVANCED_FACE", f"(#{bounds[0]},#{bounds[1]}),#{surface},.T."))
+    return tori, planes
+
+
+def write_step(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6, rings: int = 0) -> None:
     lines: list[str] = []
     nid = [0]
 
@@ -71,8 +112,9 @@ def write_step(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6) -> None:
         lines.append(f"#{nid[0]}={text};")
         return nid[0]
 
-    for solid in _solids(nu, nv, nboxes):
-        faces = []
+    tori, planes = _rings(ent, "", rings)
+    for k, solid in enumerate(_solids(nu, nv, nboxes)):
+        faces = tori[:] if k == 0 else []
         for poly in solid:
             pts = [ent(f"CARTESIAN_POINT('',({_f(x)},{_f(y)},{_f(z)}))") for x, y, z in poly]
             loop = ent(f"POLY_LOOP('',({','.join(f'#{p}' for p in pts)}))")
@@ -88,6 +130,7 @@ def write_step(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6) -> None:
             rd = ent(f"DIRECTION('',({_f(refd[0])},{_f(refd[1])},{_f(refd[2])}))")
             pl = ent(f"PLANE('',#{ent(f'AXIS2_PLACEMENT_3D({chr(39)}{chr(39)},#{org},#{ax},#{rd})')})")
             faces.append(ent(f"FACE_SURFACE('',(#{bound}),#{pl},.T.)"))
+        faces += planes if k == 0 else []
         shell = ent(f"CLOSED_SHELL('',({','.join(f'#{f}' for f in faces)}))")
         ent(f"MANIFOLD_SOLID_BREP('',#{shell})")
     text = (
@@ -97,7 +140,10 @@ def write_step(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6) -> None:
     path.write_text(text)
 
 
-def write_ifc(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6) -> None:
+def write_ifc(
+    path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6, rings: int = 0, cut: bool = False, mapped: bool = False
+) -> None:
+    """`cut`: the big solid is the first operand of a boolean. `mapped`: which is in a mapped item."""
     lines: list[str] = []
     nid = [0]
 
@@ -112,16 +158,33 @@ def write_ifc(path: Path, nu: int = 64, nv: int = 40, nboxes: int = 6) -> None:
     wcs = ent(f"IFCAXIS2PLACEMENT3D(#{origin},$,$)")
     ctx = ent(f"IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#{wcs},$)")
     ent(f"IFCPROJECT('0faceted0project0000000',$,'faceted',$,$,$,$,(#{ctx}),#{units})")
+    tori, planes = _rings(ent, "IFC", rings)
     for k, solid in enumerate(_solids(nu, nv, nboxes)):
-        faces = []
+        faces = tori[:] if k == 0 else []
         for poly in solid:
             pts = [ent(f"IFCCARTESIANPOINT(({_f(x)},{_f(y)},{_f(z)}))") for x, y, z in poly]
             loop = ent(f"IFCPOLYLOOP(({','.join(f'#{p}' for p in pts)}))")
             bound = ent(f"IFCFACEOUTERBOUND(#{loop},.T.)")
             faces.append(ent(f"IFCFACE((#{bound}))"))
+        faces += planes if k == 0 else []
         shell = ent(f"IFCCLOSEDSHELL(({','.join(f'#{f}' for f in faces)}))")
         brep = ent(f"IFCFACETEDBREP(#{shell})")
-        rep = ent(f"IFCSHAPEREPRESENTATION(#{ctx},'Body','Brep',(#{brep}))")
+        kind = "Brep"
+        if cut and k == 0:
+            kind = "CSG"
+            low = ent(f"IFCAXIS2PLACEMENT3D(#{ent('IFCCARTESIANPOINT((300.,0.,-1500.))')},$,$)")
+            bar = ent(
+                f"IFCEXTRUDEDAREASOLID(#{ent('IFCRECTANGLEPROFILEDEF(.AREA.,$,$,200.,200.)')},#{low},"
+                f"#{ent('IFCDIRECTION((0.,0.,1.))')},3000.)"
+            )
+            brep = ent(f"IFCBOOLEANRESULT(.DIFFERENCE.,#{brep},#{bar})")
+        if mapped and k == 0:
+            inner = ent(f"IFCSHAPEREPRESENTATION(#{ctx},'Body','{kind}',(#{brep}))")
+            kind = "MappedRepresentation"
+            source = ent(f"IFCREPRESENTATIONMAP(#{wcs},#{inner})")
+            target = ent(f"IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#{origin},1.,$)")
+            brep = ent(f"IFCMAPPEDITEM(#{source},#{target})")
+        rep = ent(f"IFCSHAPEREPRESENTATION(#{ctx},'Body','{kind}',(#{brep}))")
         pds = ent(f"IFCPRODUCTDEFINITIONSHAPE($,$,(#{rep}))")
         place = ent(f"IFCLOCALPLACEMENT($,#{wcs})")
         guid = f"0faceted{k:014d}"
@@ -139,4 +202,7 @@ if __name__ == "__main__":
     args = [int(a) for a in sys.argv[2:5]]
     write_step(out / "faceted_huge.stp", *args)
     write_ifc(out / "faceted_huge.ifc", *args)
+    write_step(out / "faceted_rings.stp", *args, rings=3)
+    write_ifc(out / "faceted_rings.ifc", *args, rings=3)
+    write_ifc(out / "faceted_cut.ifc", *args, rings=3, cut=True, mapped=True)
     print(out / "faceted_huge.stp", out / "faceted_huge.ifc")
