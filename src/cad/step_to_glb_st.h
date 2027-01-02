@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "turned_loops_report.h"
 #include "../cadit/step/circular_solids.h"
 #include "../cadit/step/step_reader.h"
 #include "../geom/neutral/ada_ext_schema.h"
@@ -80,13 +81,13 @@ inline long step_to_glb_single(const std::string &in_path, const std::string &ou
     if (!idx.ok())
         return -1;
 
+    reset_tess_face_stats();
     TessParams tp;
     tp.deflection = deflection;
     tp.max_angle = angular_deg * 3.14159265358979323846 / 180.0;
 
     adacpp::step::Resolver r(idx);
     r.build_metadata(idx.lists);
-    reset_tess_face_stats();
 
     adacpp::glb::GlbSpillWriter lane(spill_dir, 0);
     long ntri = 0;
@@ -97,6 +98,7 @@ inline long step_to_glb_single(const std::string &in_path, const std::string &ou
     }
     circular.report("the GLB", idx.lists.roots.size());
     report_geomhealth(r.straight_edges().counts());
+    report_turned_loops(tess_turned_loops());
     lane.flush();
 
     const std::string ada_ext = adacpp::ada_ext::AdaDesignAndAnalysisExtension{}.to_json();

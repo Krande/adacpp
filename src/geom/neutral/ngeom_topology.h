@@ -298,6 +298,12 @@ struct OrientedEdgeN {
     // sharing a manifold edge carry the SAME edge_id with opposite `orientation` — an exact
     // integer identity for the shared edge, without quantizing endpoints.
     int edge_id = -1;
+    // The same where edge_id is left at -1 and the readers alone may go by it (IFC): two copies of a shell in one body
+    // have the same records there, and whoever takes edge_id for one edge of the whole body would join them.
+    int record_id = -1;
+    int shell_edge() const {
+        return edge_id >= 0 ? edge_id : record_id;
+    }
 
     // Ordered points start->end along the edge (endpoints included). Circle/ellipse edges are a
     // faithful port of model.rs edge_polyline+curve_polyline: rebuild the arc CCW from
@@ -630,6 +636,19 @@ struct ShellN {
     Kind kind = Kind::Outer;
     size_t first = 0, count = 0;
     Called called = Called::Closed;
+    // With a face window (set_face_window of the readers): which shell of the body it is, and the records of its faces.
+    unsigned number = 0;
+    std::vector<int64_t> records;
+};
+
+// Loops on tori that run the wrong way round or contradict the faces beside them (ngeom_shell_sense.h).
+struct TurnedLoops {
+    long turned = 0;  // repaired
+    long unclear = 0; // left as they are: nothing tells which face is wrong, or it is the other one
+    void add(const TurnedLoops &o) {
+        turned += o.turned;
+        unclear += o.unclear;
+    }
 };
 
 // One operand of a boolean (or a root): any of the supported solids.
@@ -720,6 +739,7 @@ struct NgeomRoot {
     // Which of the faces form a shell together, in the order of the faces. Set by the STEP and IFC readers, and in no
     // record. Of a face that is in none it isn't known, and the writers take it for one of a closed shell.
     std::vector<ShellN> shells;
+    TurnedLoops loops;                        // of its shells and its operands'; not where a face window is set
     std::shared_ptr<ExtrusionN> extrusion;    // set if this root is an extruded solid
     std::shared_ptr<RevolveN> revolve;        // set if this root is a revolved solid
     std::shared_ptr<SweepN> sweep;            // set if this root is a fixed-ref swept solid

@@ -271,6 +271,7 @@ class RoundPart;
 struct FaceNotes {
     bool repaired = false;     // mesh_round_face made it: it ends at the points of its own edges
     bool band = false;         // emit_band_loft made it: new points may lie on its border
+    bool any_part = false;     // none of its paths made the part its loops bound
     bool keep_borders = false; // asked: a band without new points on its border
 };
 FaceNotes &face_notes() {
@@ -3333,6 +3334,7 @@ const char *face_to_mesh(const Surface &surf, const std::vector<Loop3> &loops3d,
         face_notes().band = false; // what a band made of it is gone
         return nullptr;
     }
+    face_notes().any_part = true;
     return face_to_mesh(surf, loops3d, tp, same_sense, mesh, /*any_part=*/true); // better than a hole
 }
 
@@ -3716,7 +3718,7 @@ bool tessellate_face_impl(const FaceSurfaceN &face, const TessParams &tp, TessMe
     // NOTE: do NOT bail on empty bounds — a closed quadric (full sphere/torus) or B-spline patch
     // with no FACE_BOUND tessellates via tessellate_unbounded below (tessellate_face: it
     // never short-circuits on empty bounds; empty loops3d -> tessellate_unbounded).
-    face_notes().repaired = face_notes().band = false;
+    face_notes().repaired = face_notes().band = face_notes().any_part = false;
     if (!face.surface)
         return false;
     Mesh mesh(outm);
@@ -3804,6 +3806,14 @@ static std::atomic<std::uint64_t> g_suspect_faces{0};
 static std::atomic<std::uint64_t> g_dropped_by_kind[kNumSurfKinds];
 // Those that the reader left without a surface, by the reason it gave.
 static std::atomic<std::uint64_t> g_dropped_by_reason[LeftOutReasons::COUNT];
+static std::atomic<long> g_turned_loops{0}, g_unclear_loops{0};
+TurnedLoops tess_turned_loops() {
+    return {g_turned_loops.load(std::memory_order_relaxed), g_unclear_loops.load(std::memory_order_relaxed)};
+}
+void count_turned_loops(const TurnedLoops &n) {
+    g_turned_loops.fetch_add(n.turned, std::memory_order_relaxed);
+    g_unclear_loops.fetch_add(n.unclear, std::memory_order_relaxed);
+}
 std::uint64_t tess_dropped_faces() {
     return g_dropped_faces.load(std::memory_order_relaxed);
 }
@@ -3850,6 +3860,8 @@ void reset_tess_face_stats() {
     g_dropped_faces.store(0, std::memory_order_relaxed);
     g_total_faces.store(0, std::memory_order_relaxed);
     g_suspect_faces.store(0, std::memory_order_relaxed);
+    g_turned_loops.store(0, std::memory_order_relaxed);
+    g_unclear_loops.store(0, std::memory_order_relaxed);
     for (auto &c : g_dropped_by_kind)
         c.store(0, std::memory_order_relaxed);
     for (auto &c : g_dropped_by_reason)
@@ -3922,7 +3934,8 @@ bool tessellate_face(const FaceSurfaceN &face, const TessParams &tp, TessMesh &o
             g_dropped_by_reason[face.left_out].fetch_add(1, std::memory_order_relaxed);
     }
     // Partial fill: tessellated (not dropped) but covered < half the expected area — the detection gap.
-    else if (fh.has_expected && fh.expected_area > 1e-6 && emitted_area < 0.5 * fh.expected_area)
+    else if (face_notes().any_part ||
+             (fh.has_expected && fh.expected_area > 1e-6 && emitted_area < 0.5 * fh.expected_area))
         g_suspect_faces.fetch_add(1, std::memory_order_relaxed);
     fh = FaceHealth{}; // reset for the next face (DIAG-independent)
     return ok;
@@ -4648,6 +4661,8 @@ static Vec3 tessellate_one_root(const NgeomRoot &root, const TessParams &tp, Tes
 TessMesh tessellate_doc(const NgeomDoc &doc, const TessParams &tp) {
     TessMesh mesh;
     const auto &roots = doc.roots;
+    for (const NgeomRoot &root : roots)
+        count_turned_loops(root.loops);
     auto _tess_t0 = std::chrono::steady_clock::now();
     struct DocProf {
         bool on;

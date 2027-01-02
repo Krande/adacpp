@@ -25,6 +25,7 @@
 #include "../geom/neutral/ngeom_bspline.h"
 #include "../geom/neutral/ngeom_curves.h"
 #include "../geom/neutral/ngeom_outline.h"
+#include "../geom/neutral/ngeom_shell_sense.h"
 #include "../geom/neutral/ngeom_surfaces.h"
 #include "../geom/neutral/ngeom_topology.h"
 #include "solid_transform.h"
@@ -874,6 +875,7 @@ public:
             root.sweep = nullptr;
             root.boolean = nullptr;
             root.polylines.clear();
+            root.loops = {};
             if (n_dropped_++ < DroppedProduct::MAX_NAMED) // the rest are only counted
                 dropped_.push_back({pid, product_guid(pid), product_name(pid), product_type(pid), loss_.text()});
         } else if (misfit_ && n_misfits_++ < DroppedProduct::MAX_NAMED) {
@@ -911,8 +913,11 @@ public:
         misfit_ = nullptr;
         path_ = {};
         face_seen_ = 0;
+        shell_seen_ = 0;
+        loops_ = {};
         solid_src_ = 0;
         mixed_ = false;
+        boolean_ = false;
         uses_.clear();
         face_items_.clear();
         mapped_path_.clear();
@@ -1118,6 +1123,7 @@ public:
             drop_flattened(root);
         if (!loss_.empty())
             root.recognized_empty = false; // nothing left, but not on purpose
+        root.loops = loops_;
         return root;
     }
 
@@ -1630,23 +1636,31 @@ public:
         face_lo_ = lo;
         face_hi_ = hi;
     }
+    // Of the faces in the window only those whose records are in `records`, until clear_face_window().
+    void set_face_window(size_t lo, size_t hi, const std::unordered_set<int64_t> &records) {
+        set_face_window(lo, hi);
+        face_records_ = &records;
+    }
     void clear_face_window() {
         face_lo_ = 0;
         face_hi_ = (size_t) -1;
+        face_records_ = nullptr;
     }
     size_t root_faces_seen() const {
         return face_seen_;
     }
     // The face count of product `pid` when it can be split by face range -- a pure face-set body whose
     // every face comes through the windowed path (shells, polygonal face sets): no procedural item, no
-    // triangulated face set, no opening to subtract, not a mixed product -- else 0. Builds no faces.
+    // triangulated face set, no boolean, no opening to subtract, not a mixed product -- else 0. Builds no faces, so
+    // that a boolean comes to nothing here and its operand's faces are counted: a slice would cut a part of the
+    // operand.
     size_t splittable_faces(long pid) {
         set_face_window(0, 0);
         NgeomRoot r = resolve_product_partial(pid);
         clear_face_window();
         clear_cache();
-        const bool pure = !mixed_ && !voids_.count(pid) && r.faces.empty() && !r.extrusion && !r.revolve && !r.sweep &&
-                          !r.boolean && r.polylines.empty();
+        const bool pure = !mixed_ && !boolean_ && !voids_.count(pid) && r.faces.empty() && !r.extrusion && !r.revolve &&
+                          !r.sweep && !r.boolean && r.polylines.empty();
         return pure ? face_seen_ : 0;
     }
 
@@ -1774,6 +1788,9 @@ private:
     std::unordered_map<long, std::shared_ptr<Surface>> surf_cache_;
     bool bound_cache_ = false; // enable_cache_bounding(): drop cache_ mid-shell on huge products
     size_t face_lo_ = 0, face_hi_ = (size_t) -1, face_seen_ = 0; // set_face_window
+    const std::unordered_set<int64_t> *face_records_ = nullptr;
+    unsigned shell_seen_ = 0;  // ShellN::number of the next shell
+    TurnedLoops loops_;        // of the product being read
     std::vector<long> recent_; // ids parsed while bounding is on, in order (iter_faces_bounded's marks)
     std::string pread_scratch_;
     long solid_src_ = 0;            // entity id of the one solid this product carries (mapped instances share it)
@@ -1791,6 +1808,7 @@ private:
     };
     std::vector<ItemUse> uses_;
     std::set<long> face_items_;           // the items whose faces the root has: used again, only their placement is new
+    bool boolean_ = false;                // a boolean was met, also one that came to nothing
     bool mixed_ = false;                  // product has >1 distinct solid / mixes brep+procedural -> skip (OCC)
     ProductLoss loss_;                    // of the product being resolved
     adacpp::step::RecordPath path_;       // of it: the records that can lead to one of their own kind
@@ -2117,6 +2135,7 @@ private:
         Vec3 p0 = v0 ? point(ref_arg(*v0, 0)) : Vec3{0, 0, 0};
         Vec3 p1 = v1 ? point(ref_arg(*v1, 0)) : Vec3{0, 0, 0};
         bool same = !(ec->args.size() > 3 && ec->args[3].kind == adacpp::step::Kind::Enum && ec->args[3].s == "F");
+        oe.record_id = (int) ref_arg(*in, 2);
         oe.geometry = curve(ref_arg(*ec, 2));
         if (!oe.geometry)
             note_straight_edge(ref_arg(*in, 2), ref_arg(*ec, 2));
@@ -2152,7 +2171,9 @@ private:
     std::shared_ptr<FaceSurfaceN> face(long id) {
         const size_t told = loss_.calls;
         std::shared_ptr<FaceSurfaceN> f = build_face(id);
-        if (!f)
+        if (f)
+            loops_.turned += turn_seam_bounds(f);
+        else
             lose_unless(told, id);
         return f;
     }
@@ -2734,6 +2755,7 @@ private:
                     const std::string_view op =
                         (in->args[0].kind == adacpp::step::Kind::Enum) ? in->args[0].s : std::string_view("DIFFERENCE");
                     now.boolean = std::make_shared<BooleanN>();
+                    boolean_ = true;
                     now.boolean->op = (op == "UNION") ? 1 : (op == "INTERSECTION") ? 2 : 0;
                     now.first = ref_arg(*in, 1);
                     now.second = ref_arg(*in, 2);
@@ -3424,7 +3446,7 @@ private:
         const size_t mark = recent_.size();
         for (size_t i = 0; i < face_ids.size(); ++i) {
             const size_t k = face_seen_++; // the face window (set_face_window) counts every face here
-            if (k >= face_lo_ && k < face_hi_)
+            if (k >= face_lo_ && k < face_hi_ && (!face_records_ || face_records_->count(face_ids[i])))
                 emit(face_ids[i]);
             if (bound_cache_ && (i & 1023u) == 1023u) {
                 for (size_t r = mark; r < recent_.size(); ++r)
@@ -3463,11 +3485,23 @@ private:
         for (const Value &fref : sh->args[0].items) // copy first — iter_faces_bounded may clear cache_
             if (fref.is_ref())
                 face_ids.push_back(fref.i);
+        std::vector<int64_t> records;
         iter_faces_bounded(face_ids, [&](long fid) {
-            if (auto f = face(fid))
+            if (auto f = face(fid)) {
                 out.faces.push_back(f);
+                if (face_windowed())
+                    records.push_back(fid);
+            }
         });
-        add_shell(out, first, of_solid ? Kind::Outer : Kind::Sheet, called);
+        const Kind kind = of_solid ? Kind::Outer : Kind::Sheet;
+        if (called == Called::Closed && !face_windowed()) // a part of a shell doesn't tell: see SlicedLoops
+            loops_.add(turn_loops_by_neighbours(out.faces, first, kind));
+        add_shell(out, first, kind, called);
+        if (out.faces.size() > first) {
+            out.shells.back().number = shell_seen_;
+            out.shells.back().records = std::move(records);
+        }
+        ++shell_seen_;
     }
     // A profile's outer outline as a polygon, with points along its arcs.
     static std::vector<Vec3> corners_of(const FaceSurfaceN &profile) {

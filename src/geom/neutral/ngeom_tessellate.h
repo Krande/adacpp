@@ -110,6 +110,9 @@ std::string tess_geomhealth_json(const std::map<std::string, long> &edges_straig
 // That line on stderr, unless it has nothing to tell.
 void report_geomhealth(const std::map<std::string, long> &edges_straightened = {});
 void reset_tess_face_stats();
+// The loops on tori that the readers turned, or left as unclear, in the bodies that were meshed (NgeomRoot::loops).
+TurnedLoops tess_turned_loops();
+void count_turned_loops(const TurnedLoops &n);
 
 // Tessellate a whole decoded document (all roots), one TessMesh with a Group per root.
 TessMesh tessellate_doc(const NgeomDoc &doc, const TessParams &tp);

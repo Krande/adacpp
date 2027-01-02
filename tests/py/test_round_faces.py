@@ -360,13 +360,10 @@ def step_mesh(solid, tmp_path, track, deg=DEG):
 
 # The right part of each face, but a neighbour divides an edge they share.
 OPEN_CUTS = {"cone, cut beside its tip", "cone with a hole", "torus, one side"}
-# Not mirrored: OCCT writes the edges between the torus and its neighbours the same way round for both faces, so the
-# torus gets the other part: 42 to 51 % of the volume is lost.
-NOT_MIRRORED = {"torus cut from inside", "torus, one side"}
 
 
 @pytest.mark.parametrize("track", TRACKS)
-@pytest.mark.parametrize("name, mirror", [(n, False) for n in CUT] + [(n, True) for n in CUT if n not in NOT_MIRRORED])
+@pytest.mark.parametrize("name, mirror", [(n, m) for m in (False, True) for n in CUT])
 def test_cut(name, mirror, track, tmp_path):
     solid = placed(cut(*CUT[name]()), (0.2, -0.5, 0.8), (3.0, -2.0, 1.0), mirror)
     mesh = step_mesh(solid, tmp_path, track)

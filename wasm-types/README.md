@@ -171,6 +171,12 @@ own, `[EDGES-STRAIGHTENED] ...: <n> <reason>, ...`, and in the modules that writ
 `[GEOMHEALTH-JSON] {...}`. It is `edges_straightened` in Python, too. An edge counts once, however many faces have it. The
 reasons are `curve:<type of the record>` for a type that isn't read, `curve:damaged` and `curve:missing-record`.
 
+Every conversion, also those to GLB, has one more line there, `[SHELL-LOOPS] ...`, if loops on tori contradict the faces
+beside them, or are made of the seams only and run the wrong way round: how many were turned (`shell:loop-turned`, the
+shape is repaired) and how many were left as they are (`shell:loop-unclear`), because nothing tells which face is wrong or
+because it is the other one. Python has the same numbers in `shell_notes`. The shapes are in the output, so this is no
+loss. Workers that share a conversion each tell what they met.
+
 FEA load combinations, via `adacpp_fea` -- the same C++ the server's Python module (`adacpp.fea`)
 runs, so a combination materialised in the browser is byte-identical to one the server writes. Inputs
 are baked field blobs (AFBL nodal / AFEL per element type: a 1 KB header, then float32

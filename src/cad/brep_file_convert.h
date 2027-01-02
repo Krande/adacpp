@@ -286,12 +286,14 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
     std::vector<long> proxies;
     std::vector<IfcPath> proxy_paths;
     long refused = 0;
+    adacpp::ngeom::TurnedLoops loops;
     std::map<std::string, long> lost; // see Resolver::lost_places
     for (long sid : idx.lists.roots) {
         if (max_solids > 0 && fs.solids_in >= max_solids)
             break;
         adacpp::ngeom::NgeomRoot root = r.resolve_root(sid);
         ++fs.solids_in;
+        loops.add(root.loops);
         prof.solid(root.faces.size());
         refused += emit_solid_ifc(em, buf, root, sid, (uint64_t) fs.solids_in, proxies, &proxy_paths, fs);
         for (const auto &[why, n] : r.lost_places(sid))
@@ -309,6 +311,7 @@ inline adacpp::ifc_emit::FileStats write_ifc_file_impl(const std::string &in_pat
     fs.solids_in -= fs.surfaces_only;
     fs.edges_straightened = r.straight_edges();
     fs.geom = em.stats();
+    fs.geom.note_loops(loops);
     for (const auto &[why, n] : lost)
         fs.geom.count(why, n);
     if (refused)
@@ -843,9 +846,9 @@ template <class Counts> std::string counted_kinds(const Counts &counts, long &to
     return kinds;
 }
 
-// Name on stderr what the written file lacks, for a caller that returns no dict: a line for drop_reasons, one for
-// not_kept and one for edges_straightened, each only if there is something in it. The numbers and names are those of
-// the dicts.
+// Name on stderr what the written file lacks, for a caller that returns no dict: a line for drop_reasons and one for
+// not_kept, each only if there is something in it. And one for edges_straightened and one for the loops that were
+// turned or are unclear, whose faces are written. The numbers and names are those of the dicts.
 inline void report_left_out(const adacpp::ifc_emit::FileStats &fs, const std::map<std::string, long> &not_kept = {}) {
     long n = 0;
     if (const std::string kinds = counted_kinds(fs.geom.drop_reasons, n); n)
@@ -853,6 +856,7 @@ inline void report_left_out(const adacpp::ifc_emit::FileStats &fs, const std::ma
     if (const std::string kinds = counted_kinds(not_kept, n); n)
         std::fprintf(stderr, "[BREP-NOT-KEPT] %ld records of the source have no counterpart: %s\n", n, kinds.c_str());
     fs.edges_straightened.report();
+    report_turned_loops(fs.geom.loops());
 }
 
 // Say on stderr how many bodies are written as open surfaces, for a caller that returns no dict.
@@ -926,6 +930,7 @@ inline IfcToStepStats write_ifc_to_step_impl(const std::string &in_path, const s
             continue;
         }
         ++fs.solids_in;
+        fs.geom.note_loops(root.loops);
         prof.solid(root.faces.size());
         size_t ninst = root.transforms.empty() ? 1 : root.transforms.size();
         bool any = false, any_solid = false, any_surface = false, skipped = false;

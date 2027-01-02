@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "turned_loops_report.h"
 #include "mem_trim.h"
 #include "mem_tune.h"
 #include "effective_concurrency.h"
@@ -300,15 +301,25 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
                     std::chrono::steady_clock::time_point tt0;
                     if (tprof)
                         tt0 = std::chrono::steady_clock::now();
-                    HugeRootMesh hm = tessellate_root_by_faces(nthreads, nf, tp, [&](int t, size_t lo, size_t hi) {
-                        adacpp::step::Resolver &rt = *rs[(size_t) t];
-                        rt.set_face_window(lo, hi);
-                        NgeomRoot slice = rt.resolve_root(roots[i]);
-                        circular.add(roots[i], rt);
-                        rt.clear_face_window();
-                        rt.clear_geom_cache();
-                        return slice;
-                    });
+                    HugeRootMesh hm = tessellate_root_by_faces(
+                        nthreads, nf, tp,
+                        [&](int t, size_t lo, size_t hi) {
+                            adacpp::step::Resolver &rt = *rs[(size_t) t];
+                            rt.set_face_window(lo, hi);
+                            NgeomRoot slice = rt.resolve_root(roots[i]);
+                            circular.add(roots[i], rt);
+                            rt.clear_face_window();
+                            rt.clear_geom_cache();
+                            return slice;
+                        },
+                        [&](int t, const std::unordered_set<int64_t> &records) {
+                            adacpp::step::Resolver &rt = *rs[(size_t) t];
+                            rt.set_face_window(0, nf, records);
+                            NgeomRoot picked = rt.resolve_root(roots[i]);
+                            rt.clear_face_window();
+                            rt.clear_geom_cache();
+                            return picked;
+                        });
                     if (tprof && prof.timing())
                         prof.solid_timed(
                             roots[i], i < est_of_root.size() ? est_of_root[i] : 0, nf, hm.mesh.indices.size() / 3,
@@ -373,6 +384,7 @@ inline long stream_step_to_glb(const std::string &in_path, const std::string &ou
     // Emit a health line the worker folds into the audit (convert_meta) so silently-dropped faces are
     // flagged without visual inspection. Only when something dropped — keep the common case quiet.
     adacpp::ngeom::report_geomhealth(straight.counts());
+    adacpp::report_turned_loops(adacpp::ngeom::tess_turned_loops());
     return ok ? nwritten.load() : -1;
 }
 

@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include "turned_loops_report.h"
 #include "mem_trim.h"
 #include "mem_tune.h"
 #include "effective_concurrency.h"
@@ -424,6 +425,7 @@ inline long stream_step_to_mesh(const std::string &in_path, const std::string &o
         ::rmdir(spill.c_str());
     prof.note("threads", nthreads);
     adacpp::ngeom::report_geomhealth(straight.counts());
+    adacpp::report_turned_loops(adacpp::ngeom::tess_turned_loops());
     return total;
 }
 
